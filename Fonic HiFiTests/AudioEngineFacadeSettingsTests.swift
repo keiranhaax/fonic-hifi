@@ -260,10 +260,12 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
 
         let baseURL = URL(fileURLWithPath: NSTemporaryDirectory())
         let firstURL = baseURL.appendingPathComponent("crossfade-first.flac")
-        let secondURL = baseURL.appendingPathComponent("crossfade-second.flac")
+        // Crossfade validates its target before the engine is touched, so the
+        // incoming track must be a readable file.
+        let secondURL = try makePCMTestAudioFile(fileExtension: "wav", testCase: self)
 
         let firstTrack = LegacyTrack(id: UUID(), title: "First", artist: "Artist", album: "Album", url: firstURL, duration: 180, audioFormat: "FLAC")
-        let secondTrack = LegacyTrack(id: UUID(), title: "Second", artist: "Artist", album: "Album", url: secondURL, duration: 200, audioFormat: "FLAC")
+        let secondTrack = LegacyTrack(id: UUID(), title: "Second", artist: "Artist", album: "Album", url: secondURL, duration: 200, audioFormat: "WAV")
 
         queueManager.enqueue(tracks: [firstTrack, secondTrack])
         queueManager.setCurrentTrack(firstTrack)
