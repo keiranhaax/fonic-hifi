@@ -897,70 +897,6 @@ public actor TrackDataActor {
         }
     }
 
-    /// Get recently played tracks sorted by last played date
-    /// - Parameter limit: Maximum number of tracks to return
-    /// - Returns: Array of Tracks sorted by lastPlayed descending
-    public func getRecentlyPlayed(limit: Int) throws -> [Track] {
-        var descriptor = FetchDescriptor<Track>(
-            predicate: #Predicate<Track> { track in
-                track.lastPlayed != nil
-            },
-            sortBy: [SortDescriptor(\Track.lastPlayed, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
-
-        do {
-            return try modelContext.fetch(descriptor)
-        } catch {
-            logger.error(
-                "Failed to fetch recently played tracks: \(error.localizedDescription, privacy: .private)"
-            )
-            throw TrackDataError.fetchFailed(error)
-        }
-    }
-
-    /// Get most listened tracks sorted by play count
-    /// - Parameter limit: Maximum number of tracks to return
-    /// - Returns: Array of Tracks sorted by playCount descending
-    public func getMostListened(limit: Int) throws -> [Track] {
-        var descriptor = FetchDescriptor<Track>(
-            predicate: #Predicate<Track> { track in
-                track.playCount > 0
-            },
-            sortBy: [SortDescriptor(\Track.playCount, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
-
-        do {
-            return try modelContext.fetch(descriptor)
-        } catch {
-            logger.error(
-                "Failed to fetch most listened tracks: \(error.localizedDescription, privacy: .private)"
-            )
-            throw TrackDataError.fetchFailed(error)
-        }
-    }
-
-    /// Get favorite albums sorted by date added
-    /// - Parameter limit: Maximum number of albums to return
-    /// - Returns: Array of Albums that are marked as favorite
-    public func getFavoriteAlbums(limit: Int) throws -> [Album] {
-        var descriptor = FetchDescriptor<Album>(
-            predicate: #Predicate<Album> { album in
-                album.isFavorite == true
-            },
-            sortBy: [SortDescriptor(\Album.dateAdded, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
-
-        do {
-            return try modelContext.fetch(descriptor)
-        } catch {
-            logger.error("Failed to fetch favorite albums: \(error.localizedDescription, privacy: .private)")
-            throw TrackDataError.fetchFailed(error)
-        }
-    }
-
     /// Quarantine temporarily unavailable tracks and remove only records that exceed the policy.
     ///
     /// Managed media is never deleted here. A successful check resets any prior miss window.
@@ -1068,50 +1004,6 @@ public actor TrackDataActor {
     }
 
     // MARK: - Track Updates
-
-    /// Update track playback statistics
-    /// - Parameters:
-    ///   - id: PersistentIdentifier of the track
-    ///   - playCount: New play count
-    ///   - lastPlayed: Last played date
-    public func updatePlaybackStats(for id: PersistentIdentifier, playCount: Int, lastPlayed: Date) throws {
-        try requireMutationAllowed()
-        let track = try resolveTrack(with: id)
-
-        track.playCount = playCount
-        track.lastPlayed = lastPlayed
-
-        do {
-            try modelContext.save()
-            logger.debug("Updated track playback stats")
-        } catch {
-            logger.error("Failed to update playback stats: \(error.localizedDescription, privacy: .private)")
-            throw TrackDataError.updateFailed(error)
-        }
-    }
-
-    /// Update track user data
-    /// - Parameters:
-    ///   - id: PersistentIdentifier of the track
-    ///   - rating: User rating (1-5)
-    ///   - isFavorite: Favorite status
-    ///   - userTags: User-defined tags
-    public func updateUserData(for id: PersistentIdentifier, rating: Int?, isFavorite: Bool, userTags: [String]) throws {
-        try requireMutationAllowed()
-        let track = try resolveTrack(with: id)
-
-        track.rating = rating
-        track.isFavorite = isFavorite
-        track.userTags = userTags
-
-        do {
-            try modelContext.save()
-            logger.debug("Updated track user data")
-        } catch {
-            logger.error("Failed to update user data: \(error.localizedDescription, privacy: .private)")
-            throw TrackDataError.updateFailed(error)
-        }
-    }
 
     /// Toggle the favorite status of a track
     /// - Parameter trackId: PersistentIdentifier of the track
