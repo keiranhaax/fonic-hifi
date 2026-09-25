@@ -23,26 +23,22 @@ struct SkipPreviousIntent: AudioPlaybackIntent, LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         Self.logger.debug("SkipPreviousIntent perform() called")
 
-        guard let engine = IntentDependencyProvider.shared.audioEngine else {
-            Self.logger.warning("SkipPreviousIntent: AudioEngineFacade not available")
-            return .result()
-        }
+        try await IntentDependencyProvider.shared.performPlaybackAction("SkipPrevious") { engine in
+            // The facade decides between the previous item and restarting the
+            // current track, exactly as in-app and lock-screen Previous do. It
+            // does nothing without any current item, so report that instead.
+            guard engine.currentTrack != nil || engine.queueState.currentTrack != nil else {
+                Self.logger.info("SkipPreviousIntent: No current track")
+                throw PlaybackIntentError.nothingToPlay
+            }
 
-        // Check if there's a previous track available
-        guard engine.queueState.hasPrevious else {
-            Self.logger.info("SkipPreviousIntent: No previous track available")
-            return .result()
+            do {
+                try await engine.playPrevious()
+            } catch AudioError.queueEmpty {
+                throw PlaybackIntentError.nothingToPlay
+            }
+            Self.logger.info("SkipPreviousIntent: Moved to previous track or restarted current track")
         }
-
-        do {
-            try await engine.playPrevious()
-            Self.logger.info("SkipPreviousIntent: Skipped to previous track")
-        } catch {
-            Self.logger.error("SkipPreviousIntent: Failed to skip - \(error.localizedDescription, privacy: .private)")
-        }
-
-        // Sync widget state after track change
-        await IntentDependencyProvider.shared.widgetCoordinator?.syncCurrentState()
 
         return .result()
     }

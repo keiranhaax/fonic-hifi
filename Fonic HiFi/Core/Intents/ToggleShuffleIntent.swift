@@ -23,21 +23,17 @@ struct ToggleShuffleIntent: AppIntent, LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         Self.logger.debug("ToggleShuffleIntent perform() called")
 
-        guard let engine = IntentDependencyProvider.shared.audioEngine else {
-            Self.logger.warning("ToggleShuffleIntent: AudioEngineFacade not available")
-            return .result()
+        // Initialization restores the persisted queue first, so the toggle applies
+        // to the restored queue instead of being overwritten by it.
+        try await IntentDependencyProvider.shared.performPlaybackAction("ToggleShuffle") { engine in
+            // Any active shuffle mode turns off; off turns on random shuffle.
+            let currentMode = engine.queueState.shuffleMode
+            let newMode: QueueShuffleMode = currentMode.isActive ? .off : .random
+
+            engine.setShuffleMode(newMode)
+
+            Self.logger.info("ToggleShuffleIntent: Shuffle mode set to \(newMode.isActive ? "on" : "off", privacy: .public)")
         }
-
-        // Toggle shuffle mode (off -> random -> smart -> off)
-        let currentMode = engine.queueState.shuffleMode
-        let newMode: QueueShuffleMode = currentMode.isActive ? .off : .random
-
-        engine.setShuffleMode(newMode)
-
-        Self.logger.info("ToggleShuffleIntent: Shuffle mode set to \(newMode.isActive ? "on" : "off", privacy: .public)")
-
-        // Sync widget state after shuffle change
-        await IntentDependencyProvider.shared.widgetCoordinator?.syncCurrentState()
 
         return .result()
     }

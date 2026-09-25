@@ -59,6 +59,24 @@ struct FonicHiFiApp: App {
                 dataActor: resolvedDataManager.trackDataActor
             )
         }
+        if let resolvedDataManager = resolution.dataManager, resolution.importService != nil {
+            // Widget and Live Activity intents can launch the app in the background
+            // without a scene, so the view task below may never run. Configure the
+            // provider here; intents initialize the engine themselves.
+            let intentLogger = Log.logger(.app)
+            IntentDependencyProvider.shared.configure(
+                audioEngine: resolution.audioService,
+                widgetCoordinator: resolution.widgetCoordinator,
+                launchPreparation: { [weak resolvedDataManager] engine in
+                    guard let resolvedDataManager else { return }
+                    await FonicHiFiApp.restoreRecentTrackIfNeeded(
+                        audioService: engine,
+                        dataManager: resolvedDataManager,
+                        logger: intentLogger
+                    )
+                }
+            )
+        }
 
         var launchError = resolution.launchError
         let showInitializationError = resolution.showInitializationError
@@ -212,17 +230,18 @@ struct FonicHiFiApp: App {
         logger.info("Initializing Fonic HiFi app...")
 
         do {
-            // Initialize audio service with proper error handling
+            // Initialize audio service with proper error handling. An intent that
+            // launched the app may already have started this; initialize() joins it.
+            // IntentDependencyProvider is configured in init, not here.
             try await audioService.initialize()
             logger.info("Audio service initialized successfully")
-            await restoreRecentTrackIfNeeded()
-
-            // Configure intent dependency provider for widget/Live Activity intents
-            IntentDependencyProvider.shared.configure(
-                audioEngine: audioService,
-                widgetCoordinator: widgetCoordinator
-            )
-            logger.info("IntentDependencyProvider configured")
+            if let dataManager {
+                await Self.restoreRecentTrackIfNeeded(
+                    audioService: audioService,
+                    dataManager: dataManager,
+                    logger: logger
+                )
+            }
 
             // Track app launch time
             let launchDuration = Date().timeIntervalSince(appLaunchStartTime)
@@ -250,9 +269,16 @@ struct FonicHiFiApp: App {
         }
     }
 
+    /// Restores the most recently played track as the paused launch surface when
+    /// queue persistence restored nothing. Idempotent: it does nothing once a
+    /// current track exists, so the launch task and a launching intent can both call it.
     @MainActor
-    private func restoreRecentTrackIfNeeded() async {
-        guard audioService.currentTrack == nil, let dataManager else { return }
+    static func restoreRecentTrackIfNeeded(
+        audioService: AudioEngineFacade,
+        dataManager: DataManager,
+        logger: Logger
+    ) async {
+        guard audioService.currentTrack == nil else { return }
 
         do {
             guard let recentTrack = try await dataManager.getRecentlyPlayedTracks(limit: 1).first,

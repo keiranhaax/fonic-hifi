@@ -24,25 +24,26 @@ struct PlayPauseIntent: AudioPlaybackIntent, LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         Self.logger.debug("PlayPauseIntent perform() called")
 
-        guard let engine = IntentDependencyProvider.shared.audioEngine else {
-            Self.logger.warning("PlayPauseIntent: AudioEngineFacade not available")
-            return .result()
-        }
+        // The provider initializes the engine first; a background launch for this
+        // intent may run before any scene or view task exists.
+        try await IntentDependencyProvider.shared.performPlaybackAction("PlayPause") { engine in
+            if engine.isPlaying {
+                await engine.pause()
+                Self.logger.info("PlayPauseIntent: Paused playback")
+                return
+            }
 
-        if engine.isPlaying {
-            await engine.pause()
-            Self.logger.info("PlayPauseIntent: Paused playback")
-        } else {
+            guard engine.currentTrack != nil || engine.queueState.currentTrack != nil else {
+                Self.logger.info("PlayPauseIntent: No current track to resume")
+                throw PlaybackIntentError.nothingToPlay
+            }
             do {
                 try await engine.resume()
-                Self.logger.info("PlayPauseIntent: Resumed playback")
-            } catch {
-                Self.logger.error("PlayPauseIntent: Failed to resume - \(error.localizedDescription, privacy: .private)")
+            } catch AudioError.queueEmpty {
+                throw PlaybackIntentError.nothingToPlay
             }
+            Self.logger.info("PlayPauseIntent: Resumed playback")
         }
-
-        // Sync widget state after playback change
-        await IntentDependencyProvider.shared.widgetCoordinator?.syncCurrentState()
 
         return .result()
     }
