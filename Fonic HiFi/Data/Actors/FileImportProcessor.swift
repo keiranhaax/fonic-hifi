@@ -81,6 +81,61 @@ actor FileImportProcessor {
         var errorDescription: String? { error?.message }
     }
 
+    /// Bounds for waiting on a file-provider (for example iCloud Drive) download
+    /// before the coordinated copy reads the source.
+    struct UbiquitousDownloadPolicy: Sendable, Equatable {
+        /// Interval between download-state probes.
+        let pollInterval: Duration
+        /// Longest wait without any observed download activity.
+        let idleTimeout: Duration
+        /// Absolute bound on the wait, even while the provider reports activity.
+        let overallTimeout: Duration
+
+        /// Large hi-res files on slow connections can take many minutes; the idle
+        /// timeout, not the overall cap, is what ends a download that never starts.
+        static let `default` = UbiquitousDownloadPolicy(
+            pollInterval: .milliseconds(250),
+            idleTimeout: .seconds(30),
+            overallTimeout: .seconds(30 * 60)
+        )
+    }
+
+    /// Whether a source item still has to be downloaded before it can be read.
+    enum UbiquitousDownloadStatus: Sendable, Equatable {
+        /// Not managed by a file provider; nothing to download.
+        case notUbiquitous
+        /// A local copy is available to read.
+        case local
+        /// The item still has to be downloaded.
+        case pending
+    }
+
+    /// One observation of a source item's download state.
+    struct UbiquitousDownloadObservation: Sendable, Equatable {
+        let status: UbiquitousDownloadStatus
+        /// The provider reports an active transfer.
+        let isDownloading: Bool
+        /// Locally allocated bytes; grows for providers that write incrementally.
+        let allocatedByteCount: Int64?
+    }
+
+    /// Why waiting for a file-provider download ended without a local copy.
+    enum UbiquitousDownloadError: Error, LocalizedError, Equatable, Sendable {
+        /// No download activity was observed for the policy's idle timeout.
+        case stalled
+        /// The download was still in progress at the policy's overall cap.
+        case timedOut
+
+        var errorDescription: String? {
+            switch self {
+            case .stalled:
+                "The audio file stopped downloading. Check your connection and try again."
+            case .timedOut:
+                "The audio file could not be downloaded in time."
+            }
+        }
+    }
+
     // MARK: - Properties
 
     private let logger = Log.logger(.dataFileImportProcessor)
@@ -996,37 +1051,77 @@ actor FileImportProcessor {
     }
 
     private nonisolated static func materializeUbiquitousItem(_ url: URL) async throws {
-        let keys: Set<URLResourceKey> = [
+        try await awaitUbiquitousDownload(
+            policy: .default,
+            clock: ContinuousClock(),
+            probe: { try observeUbiquitousDownload(at: url) },
+            requestDownload: { try FileManager.default.startDownloadingUbiquitousItem(at: url) }
+        )
+    }
+
+    /// Waits for a file-provider item to become local. The wait continues while the
+    /// provider reports an active transfer or the observed state changes, fails once
+    /// nothing has happened for `idleTimeout`, and never exceeds `overallTimeout`.
+    /// Cancellation ends the wait at the next probe or sleep.
+    nonisolated static func awaitUbiquitousDownload<C: Clock>(
+        policy: UbiquitousDownloadPolicy,
+        clock: C,
+        probe: @Sendable () throws -> UbiquitousDownloadObservation,
+        requestDownload: @Sendable () throws -> Void
+    ) async throws where C.Duration == Duration {
+        var previous = try probe()
+        guard previous.status == .pending else { return }
+
+        try requestDownload()
+        let start = clock.now
+        var lastActivity = start
+
+        while true {
+            try Task.checkCancellation()
+            let observation = try probe()
+            guard observation.status == .pending else { return }
+
+            let now = clock.now
+            if observation.isDownloading || observation != previous {
+                lastActivity = now
+            }
+            previous = observation
+
+            if start.duration(to: now) >= policy.overallTimeout {
+                throw UbiquitousDownloadError.timedOut
+            }
+            if lastActivity.duration(to: now) >= policy.idleTimeout {
+                throw UbiquitousDownloadError.stalled
+            }
+            try await clock.sleep(for: policy.pollInterval)
+        }
+    }
+
+    private nonisolated static func observeUbiquitousDownload(at url: URL) throws -> UbiquitousDownloadObservation {
+        // URL resource values are cached per URL object; polling must read fresh state.
+        var probeURL = url
+        probeURL.removeAllCachedResourceValues()
+        let values = try probeURL.resourceValues(forKeys: [
             .isUbiquitousItemKey,
             .ubiquitousItemDownloadingStatusKey,
             .ubiquitousItemDownloadingErrorKey,
-        ]
-        let values = try url.resourceValues(forKeys: keys)
-        guard values.isUbiquitousItem == true else { return }
-
+            .ubiquitousItemIsDownloadingKey,
+            .totalFileAllocatedSizeKey,
+        ])
+        guard values.isUbiquitousItem == true else {
+            return UbiquitousDownloadObservation(status: .notUbiquitous, isDownloading: false, allocatedByteCount: nil)
+        }
         if let error = values.ubiquitousItemDownloadingError {
             throw error
         }
-        if values.ubiquitousItemDownloadingStatus == .current ||
-            values.ubiquitousItemDownloadingStatus == .downloaded {
-            return
-        }
 
-        try FileManager.default.startDownloadingUbiquitousItem(at: url)
-        for _ in 0 ..< 300 {
-            try Task.checkCancellation()
-            let currentValues = try url.resourceValues(forKeys: keys)
-            if let error = currentValues.ubiquitousItemDownloadingError {
-                throw error
-            }
-            if currentValues.ubiquitousItemDownloadingStatus == .current ||
-                currentValues.ubiquitousItemDownloadingStatus == .downloaded {
-                return
-            }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-
-        throw ImportValidationError.materializationTimedOut
+        let isLocal = values.ubiquitousItemDownloadingStatus == .current ||
+            values.ubiquitousItemDownloadingStatus == .downloaded
+        return UbiquitousDownloadObservation(
+            status: isLocal ? .local : .pending,
+            isDownloading: values.ubiquitousItemIsDownloading ?? false,
+            allocatedByteCount: values.totalFileAllocatedSize.map(Int64.init)
+        )
     }
 
     private nonisolated static func coordinateCopy(_ sourceURL: URL, _ destinationURL: URL) throws {
@@ -1061,7 +1156,6 @@ private enum ImportValidationError: Error, LocalizedError, Sendable {
     case invalidMetadata
     case stagingFailed
     case destinationCollisionLimit
-    case materializationTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -1077,8 +1171,6 @@ private enum ImportValidationError: Error, LocalizedError, Sendable {
             "The audio file could not be staged."
         case .destinationCollisionLimit:
             "The managed file name could not be made unique."
-        case .materializationTimedOut:
-            "The audio file could not be downloaded in time."
         }
     }
 }

@@ -1,5 +1,6 @@
 @testable import Fonic_HiFi
 import SwiftData
+import Synchronization
 import XCTest
 
 final class FileImportProcessorTests: XCTestCase {
@@ -269,6 +270,41 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(results.filter { $0.identifier != nil }.count, 2)
         XCTAssertTrue(results.allSatisfy { $0.error == nil })
     }
+
+    @MainActor
+    func testStalledSourceDownloadFailsOnlyThatFileBeforeCopying() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceFiles = try makeTemporaryFiles(count: 2, testCase: self)
+        let stalledURL = sourceFiles[0].standardizedFileURL
+        let materializedURLs = MaterializedURLRecorder()
+        let environment = try makeTestEnvironment(
+            musicContainerURL: managedDirectory,
+            materializer: { url in
+                materializedURLs.record(url.standardizedFileURL)
+                if url.standardizedFileURL == stalledURL {
+                    throw FileImportProcessor.UbiquitousDownloadError.stalled
+                }
+            },
+        )
+        let files = sourceFiles.map {
+            FileImportProcessor.DiscoveredAudioFile(originalURL: $0, securityScopedBookmark: nil)
+        }
+
+        let results = await environment.processor.processFiles(files, maxConcurrentTasks: 2)
+
+        XCTAssertEqual(Set(materializedURLs.urls), Set(sourceFiles.map(\.standardizedFileURL)))
+        let stalledResult = try XCTUnwrap(results.first { $0.file.originalURL.standardizedFileURL == stalledURL })
+        XCTAssertEqual(
+            stalledResult.errorDescription,
+            FileImportProcessor.UbiquitousDownloadError.stalled.errorDescription
+        )
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        XCTAssertTrue(sourceFiles.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        // Only the successfully imported file reaches the managed container.
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).count, 1)
+        let trackCount = try await environment.trackActor.getTracksCount()
+        XCTAssertEqual(trackCount, 1)
+    }
 }
 
 // MARK: - Test Helpers
@@ -282,18 +318,29 @@ private struct TestEnvironment {
 private func makeTestEnvironment(
     metadataExtractor: MetadataExtracting = StubMetadataExtractor(),
     musicContainerURL: URL? = nil,
+    materializer: FileImportProcessor.Materializer? = nil,
 ) throws -> TestEnvironment {
     let schema = Schema([Track.self])
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let trackActor = TrackDataActor(modelContainer: container)
 
-    let processor = FileImportProcessor(
-        trackDataActor: trackActor,
-        metadataExtractor: metadataExtractor,
-        securityAccessor: StubSecurityAccessor(),
-        musicContainerURL: musicContainerURL,
-    )
+    let processor = if let materializer {
+        FileImportProcessor(
+            trackDataActor: trackActor,
+            metadataExtractor: metadataExtractor,
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: musicContainerURL,
+            materializer: materializer,
+        )
+    } else {
+        FileImportProcessor(
+            trackDataActor: trackActor,
+            metadataExtractor: metadataExtractor,
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: musicContainerURL,
+        )
+    }
 
     return TestEnvironment(processor: processor, container: container, trackActor: trackActor)
 }
@@ -341,6 +388,16 @@ private struct StubMetadataExtractor: MetadataExtracting {
             results.append(try await extractTrackMetadata(from: url))
         }
         return results
+    }
+}
+
+private final class MaterializedURLRecorder: Sendable {
+    private let storage = Mutex<[URL]>([])
+
+    var urls: [URL] { storage.withLock { $0 } }
+
+    func record(_ url: URL) {
+        storage.withLock { $0.append(url) }
     }
 }
 
