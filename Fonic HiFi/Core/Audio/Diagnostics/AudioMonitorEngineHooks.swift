@@ -21,7 +21,16 @@ final class AudioMonitorEngineHooks {
     func setEngine(_ engine: AudioEngineService?) {
         metricsTask?.cancel()
         metricsTask = nil
+        let previousEngine = self.engine
         self.engine = engine
+
+        // Render-path measurement follows monitoring, never engine lifetime:
+        // a detached engine drops its taps and a newly attached one installs
+        // them only while monitoring is active.
+        if let previousEngine, !Self.isSameEngine(previousEngine, engine) {
+            previousEngine.setRuntimeMonitoringActive(false)
+        }
+        engine?.setRuntimeMonitoringActive(isMonitoringActive)
 
         guard isMonitoringActive,
               let engine,
@@ -33,6 +42,7 @@ final class AudioMonitorEngineHooks {
     func startMonitoring(interval: TimeInterval) {
         monitoringInterval = interval
         isMonitoringActive = true
+        engine?.setRuntimeMonitoringActive(true)
 
         guard let engine, engine.metricsAvailability.supportsCollection else { return }
         startMetricsTask(for: engine, interval: interval)
@@ -42,6 +52,15 @@ final class AudioMonitorEngineHooks {
         isMonitoringActive = false
         metricsTask?.cancel()
         metricsTask = nil
+        engine?.setRuntimeMonitoringActive(false)
+    }
+
+    private static func isSameEngine(
+        _ lhs: AudioEngineService,
+        _ rhs: AudioEngineService?
+    ) -> Bool {
+        guard let rhs else { return false }
+        return (lhs as AnyObject) === (rhs as AnyObject)
     }
 
     func updateMonitoringInterval(to interval: TimeInterval) {

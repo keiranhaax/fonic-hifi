@@ -103,6 +103,60 @@ final class AudioMonitorEngineHooksTests: XCTestCase {
 
         XCTAssertEqual(engine.collectMetricsCallCount, 0)
     }
+
+    func testRuntimeMonitoringActivationFollowsMonitoringState() {
+        let engine = StubEngine()
+        let hooks = makeHooks()
+
+        hooks.setEngine(engine)
+        XCTAssertEqual(engine.runtimeMonitoringActivations, [false])
+
+        hooks.startMonitoring(interval: 1)
+        XCTAssertEqual(engine.runtimeMonitoringActivations, [false, true])
+
+        hooks.updateMonitoringInterval(to: 5)
+        XCTAssertEqual(engine.runtimeMonitoringActivations, [false, true])
+
+        hooks.stopMonitoring()
+        XCTAssertEqual(engine.runtimeMonitoringActivations, [false, true, false])
+    }
+
+    func testReplacingEngineMovesRuntimeMonitoringActivation() {
+        let first = StubEngine()
+        let second = StubEngine()
+        let hooks = makeHooks()
+
+        hooks.setEngine(first)
+        hooks.startMonitoring(interval: 1)
+        hooks.setEngine(second)
+        XCTAssertEqual(first.runtimeMonitoringActivations, [false, true, false])
+        XCTAssertEqual(second.runtimeMonitoringActivations, [true])
+
+        hooks.setEngine(nil)
+        XCTAssertEqual(second.runtimeMonitoringActivations, [true, false])
+        hooks.stopMonitoring()
+    }
+
+    func testReattachingSameEngineKeepsRuntimeMonitoringActive() {
+        let engine = StubEngine()
+        let hooks = makeHooks()
+
+        hooks.setEngine(engine)
+        hooks.startMonitoring(interval: 1)
+        hooks.setEngine(engine)
+
+        XCTAssertEqual(engine.runtimeMonitoringActivations, [false, true, true])
+        hooks.stopMonitoring()
+    }
+
+    private func makeHooks() -> AudioMonitorEngineHooks {
+        AudioMonitorEngineHooks(
+            logger: Logger(subsystem: "FonicHiFiTests", category: "AudioMonitorEngineHooksTests"),
+            sleep: { interval in
+                try await Task.sleep(nanoseconds: UInt64(max(interval, 0.001) * 1_000_000_000))
+            }
+        )
+    }
 }
 
 @MainActor
@@ -143,5 +197,11 @@ private final class StubEngine: AudioEngineService {
     func collectMetrics() async {
         collectMetricsCallCount += 1
         onCollectMetrics?()
+    }
+
+    private(set) var runtimeMonitoringActivations: [Bool] = []
+
+    func setRuntimeMonitoringActive(_ isActive: Bool) {
+        runtimeMonitoringActivations.append(isActive)
     }
 }

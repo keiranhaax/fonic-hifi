@@ -8,6 +8,7 @@
 import AVFoundation
 import Foundation
 import OSLog
+import Synchronization
 #if canImport(Mach)
     import Mach
 #endif
@@ -65,19 +66,39 @@ public struct MachProcessMetricsProvider: ProcessMetricsProviding {
     }
 }
 
-private actor BufferUnderrunTracker {
-    private var count = 0
+/// Counts forward gaps in the render timeline delivered to the monitoring tap.
+/// A gap means main-mixer frames were never rendered, the observable signature
+/// of a dropped render cycle. Player starvation renders silence without a gap
+/// and is not visible here. Lock-free so the tap block never blocks, logs, or
+/// allocates.
+final class RenderDiscontinuityCounter: Sendable {
+    private static let unknownSampleTime = AVAudioFramePosition.min
 
-    func increment() {
-        count += 1
+    private let count = Atomic<Int>(0)
+    private let expectedSampleTime = Atomic<AVAudioFramePosition>(RenderDiscontinuityCounter.unknownSampleTime)
+
+    /// Record one tap buffer that starts at `sampleTime` on the render timeline.
+    func record(sampleTime: AVAudioFramePosition, frameLength: AVAudioFramePosition) {
+        let expected = expectedSampleTime.load(ordering: .relaxed)
+        if expected != Self.unknownSampleTime, sampleTime > expected {
+            count.wrappingAdd(1, ordering: .relaxed)
+        }
+        expectedSampleTime.store(sampleTime &+ frameLength, ordering: .relaxed)
+    }
+
+    /// Forget the expected position, e.g. when an engine start re-bases the
+    /// render timeline, so the next buffer cannot be misread as a gap.
+    func resetTimeline() {
+        expectedSampleTime.store(Self.unknownSampleTime, ordering: .relaxed)
     }
 
     func reset() {
-        count = 0
+        count.store(0, ordering: .relaxed)
+        resetTimeline()
     }
 
-    func value() -> Int {
-        count
+    var value: Int {
+        count.load(ordering: .relaxed)
     }
 }
 
@@ -245,7 +266,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     /// Performance metrics collector
     private var metricsStartTime: Date?
-    private let bufferUnderruns = BufferUnderrunTracker()
+    private let renderDiscontinuities = RenderDiscontinuityCounter()
+
+    /// Whether runtime diagnostics monitoring is active. The monitoring tap is
+    /// installed only while this is true and a track is loaded.
+    private var isRuntimeMonitoringActive = false
 
     /// Coalesces configuration-change bursts before restarting the graph.
     private var configurationRecoveryScheduler: EngineConfigurationChangeRecoveryScheduler?
@@ -371,8 +396,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     public func load(url: URL) async throws {
         await unloadTrack()
-        setupMonitoring()
-        await bufferUnderruns.reset()
+        renderDiscontinuities.reset()
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
         pendingConfigurationRecoveryFrame = nil
@@ -395,6 +419,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             if !engine.isRunning {
                 try startEngine()
             }
+            installMonitoringTapIfActive()
 
             playbackState = .idle
 
@@ -456,7 +481,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // Progress timer is managed by AudioEngineFacade
         // Record metrics start time
         metricsStartTime = Date()
-        await bufferUnderruns.reset()
+        renderDiscontinuities.reset()
     }
 
     public func pause() async {
@@ -466,6 +491,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let pausedFrame = suspendedPlaybackFrame ?? currentAbsolutePlaybackFrame()
         isSuspendedWithPendingSchedule = hasPendingSchedule
         suspendedPlaybackFrame = hasPendingSchedule ? pausedFrame : nil
+        // A pause that lands between a configuration change and its debounced
+        // recovery (for example route loss) must not be resumed by that rebuild.
+        if pendingConfigurationRecoveryWasPlaying != nil {
+            pendingConfigurationRecoveryWasPlaying = false
+        }
         invalidateArmedInactivePlayer()
         activePlayer.pause()
         playbackState = await .paused(currentTime: currentTime, duration: duration)
@@ -476,7 +506,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         await unloadTrack()
         engine.stop()
         removeMonitoringTap()
-        await bufferUnderruns.reset()
+        renderDiscontinuities.reset()
     }
 
     private func unloadTrack() async {
@@ -541,6 +571,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         hasNextPrepared = false
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
+        // The seek target supersedes a position captured for a pending
+        // configuration recovery.
+        pendingConfigurationRecoveryFrame = nil
 
         // Create new segment
         let framesToPlay = file.length - framePosition
@@ -675,8 +708,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         .partial
     }
 
-    /// AVAudioEngine exposes route/format/latency and the installed underrun tap,
-    /// but not decoder latency, buffer fill, dropped frames, or process CPU.
+    /// AVAudioEngine exposes route/format/latency and, while runtime
+    /// monitoring is active, render-timeline discontinuities observed by the
+    /// main-mixer tap (reported as underruns). It does not expose decoder
+    /// latency, buffer fill, dropped frames, player starvation, or process CPU.
     public func availableMetrics() async -> AudioMetrics? {
         let processMetrics = processMetricsProvider.currentProcessMetrics()
         guard let cpuUsage = processMetrics.cpuUsage,
@@ -698,7 +733,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             engineMetricsAvailability: .partial,
             cpuUsage: cpuUsage,
             memoryUsage: residentMemoryBytes,
-            bufferUnderruns: await bufferUnderruns.value(),
+            bufferUnderruns: renderDiscontinuities.value,
             decodingLatency: 0,
             bufferFillLevel: 0,
             droppedFrames: 0,
@@ -745,9 +780,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         // Configure EQ bands with standard frequencies
         configureEQBands()
-
-        // Set up tap for monitoring (optional)
-        setupMonitoring()
     }
 
     /// Insert EQ node into the audio graph
@@ -824,6 +856,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private func startEngine() throws {
         if !engine.isRunning {
             try engine.start()
+            renderDiscontinuities.resetTimeline()
         }
     }
 
@@ -861,11 +894,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 // Capture transport before the debounce gives the route a
                 // chance to invalidate player render time. The scheduler only
                 // coalesces the subsequent graph rebuild.
-                self.pendingConfigurationRecoveryFrame = self.currentAbsolutePlaybackFrame()
-                self.pendingConfigurationRecoveryWasPlaying = self.playbackState.isPlaying
+                self.captureConfigurationChangeTransport()
                 self.configurationRecoveryScheduler?.schedule()
             }
         }
+    }
+
+    // Internal for deterministic contract tests.
+    func captureConfigurationChangeTransport() {
+        pendingConfigurationRecoveryFrame = currentAbsolutePlaybackFrame()
+        pendingConfigurationRecoveryWasPlaying = playbackState.isPlaying
     }
 
     nonisolated static func isConfigurationChangeForEngine(
@@ -910,9 +948,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             unconsumedPreparedURL = nil
             hasNextPrepared = false
 
+            // The hardware format may have changed under the main mixer; the
+            // monitoring tap is reinstalled against the restarted graph.
+            removeMonitoringTap()
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
             engine.prepare()
             try startEngine()
+            installMonitoringTapIfActive()
 
             guard remainingFrames > 0 else {
                 playbackGeneration = nil
@@ -1123,23 +1165,33 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     // Progress timer functionality moved to AudioEngineFacade's ProgressTimerManager
     // This eliminates race conditions and centralizes progress updates
 
-    private func setupMonitoring() {
-        guard !monitoringTapInstalled else { return }
-        // Install tap on output for monitoring buffer underruns
+    /// Monitoring is off by default in Release, so the render path carries no
+    /// tap unless diagnostics are active and a track is loaded.
+    public func setRuntimeMonitoringActive(_ isActive: Bool) {
+        isRuntimeMonitoringActive = isActive
+        if isActive {
+            installMonitoringTapIfActive()
+        } else {
+            removeMonitoringTap()
+        }
+    }
+
+    private func installMonitoringTapIfActive() {
+        guard isRuntimeMonitoringActive, audioFile != nil, !monitoringTapInstalled else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
-        let tracker = bufferUnderruns
+        renderDiscontinuities.resetTimeline()
 
         do {
             try engine.mainMixerNode.installAudioTap(
                 onBus: 0,
                 bufferSize: 1024,
                 format: format,
-                tapProvider: Self.makeMonitoringTap(tracker: tracker)
+                tapProvider: Self.makeMonitoringTap(counter: renderDiscontinuities)
             )
             monitoringTapInstalled = true
         } catch {
             logger.warning(
-                "Audio underrun monitoring is unavailable: \(error.localizedDescription, privacy: .private)"
+                "Render discontinuity monitoring is unavailable: \(error.localizedDescription, privacy: .private)"
             )
         }
     }
@@ -1158,14 +1210,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         engine.isRunning
     }
 
+    /// The tap only compares buffer timestamps against the expected render
+    /// position; it never allocates, logs, or publishes state per buffer.
     private nonisolated static func makeMonitoringTap(
-        tracker: BufferUnderrunTracker
+        counter: RenderDiscontinuityCounter
     ) -> @Sendable (AVReadOnlyAudioPCMBuffer, AVAudioTime) -> Void {
-        { buffer, _ in
-            guard buffer.frameLength == 0 else { return }
-            Task {
-                await tracker.increment()
+        { buffer, when in
+            guard when.isSampleTimeValid else {
+                counter.resetTimeline()
+                return
             }
+            counter.record(
+                sampleTime: when.sampleTime,
+                frameLength: AVAudioFramePosition(buffer.frameLength)
+            )
         }
     }
 

@@ -148,6 +148,95 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testPauseBetweenConfigurationChangeAndRecoveryIsNotResumed() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.6, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+
+        adapter.captureConfigurationChangeTransport()
+        // Route loss typically pauses playback inside the debounce window.
+        await adapter.pause()
+        adapter.recoverAfterConfigurationChange()
+
+        let isPlaying = await adapter.isPlaying
+        XCTAssertFalse(isPlaying, "The pending rebuild must not undo a pause")
+        let players = try playerNodes(from: adapter)
+        XCTAssertFalse(players.primary.isPlaying)
+        XCTAssertFalse(players.secondary.isPlaying)
+        await adapter.stop()
+    }
+
+    func testMonitoringTapIsInstalledOnlyWhileRuntimeMonitoringIsActive() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+
+        try await adapter.load(url: url)
+        try await adapter.play()
+        XCTAssertFalse(
+            adapter.isMonitoringTapInstalledForTesting,
+            "Loading and playing must not tap the render path while monitoring is inactive"
+        )
+
+        adapter.setRuntimeMonitoringActive(true)
+        XCTAssertTrue(adapter.isMonitoringTapInstalledForTesting)
+
+        adapter.setRuntimeMonitoringActive(false)
+        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+
+        adapter.setRuntimeMonitoringActive(true)
+        await adapter.stop()
+        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting, "Stopping the track removes the tap")
+
+        try await adapter.load(url: url)
+        XCTAssertTrue(
+            adapter.isMonitoringTapInstalledForTesting,
+            "Monitoring that is still active re-arms the tap for the next track"
+        )
+        adapter.setRuntimeMonitoringActive(false)
+        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+        await adapter.stop()
+    }
+
+    func testMonitoringActivationWithoutLoadedTrackDefersTap() async throws {
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+
+        adapter.setRuntimeMonitoringActive(true)
+        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+
+        try await adapter.load(url: url)
+        XCTAssertTrue(adapter.isMonitoringTapInstalledForTesting)
+        await adapter.stop()
+        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+    }
+
+    func testRenderDiscontinuityCounterCountsOnlyForwardTimelineGaps() {
+        let counter = RenderDiscontinuityCounter()
+
+        counter.record(sampleTime: 0, frameLength: 1_024)
+        counter.record(sampleTime: 1_024, frameLength: 1_024)
+        XCTAssertEqual(counter.value, 0, "Contiguous buffers are not discontinuities")
+
+        counter.record(sampleTime: 4_096, frameLength: 1_024)
+        XCTAssertEqual(counter.value, 1, "Frames 2048..<4096 were never delivered")
+
+        counter.record(sampleTime: 5_120, frameLength: 512)
+        XCTAssertEqual(counter.value, 1)
+
+        counter.resetTimeline()
+        counter.record(sampleTime: 100_000, frameLength: 512)
+        XCTAssertEqual(counter.value, 1, "A re-based timeline is not a gap")
+
+        counter.record(sampleTime: 90_000, frameLength: 512)
+        XCTAssertEqual(counter.value, 1, "A backwards timestamp is not a dropout")
+
+        counter.reset()
+        XCTAssertEqual(counter.value, 0)
+    }
+
     func testPlaybackFormatEvidenceReportsLoadStateAndProcessing() async throws {
         let adapter = try AVAudioEngineAdapter()
 

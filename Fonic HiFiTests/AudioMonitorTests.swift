@@ -44,6 +44,36 @@ final class AudioMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.playbackHealthEvents.first?.detail, "test")
     }
 
+    func testRenderTapFollowsMonitoringLifecycleOfAttachedEngine() async throws {
+        // Real engine hooks and a real AVAudioEngine adapter: only the
+        // periodic runtime is stubbed.
+        let monitor = AudioMonitor(
+            alertManager: StubAlertManager(),
+            runtimeController: StubRuntime()
+        )
+        let engine = try AVAudioEngineAdapter()
+        let url = try makePCMTestAudioFile(testCase: self)
+        try await engine.load(url: url)
+
+        await monitor.attachToEngine(engine)
+        XCTAssertFalse(engine.isMonitoringTapInstalledForTesting, "Attaching alone must not tap the render path")
+
+        await monitor.startMonitoring(updateInterval: 2)
+        XCTAssertTrue(engine.isMonitoringTapInstalledForTesting)
+
+        await monitor.updateMonitoringInterval(5)
+        XCTAssertTrue(engine.isMonitoringTapInstalledForTesting)
+
+        await monitor.stopMonitoring()
+        XCTAssertFalse(engine.isMonitoringTapInstalledForTesting)
+
+        await monitor.startMonitoring(updateInterval: 2)
+        await monitor.detachFromEngine()
+        XCTAssertFalse(engine.isMonitoringTapInstalledForTesting, "A detached engine keeps no tap")
+        await monitor.stopMonitoring()
+        await engine.stop()
+    }
+
     private func makeMonitor(runtime: StubRuntime, hooks: StubEngineHooks) -> AudioMonitor {
         AudioMonitor(
             alertManager: StubAlertManager(),

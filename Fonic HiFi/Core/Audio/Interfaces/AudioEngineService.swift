@@ -177,6 +177,11 @@ public protocol AudioEngineService: Sendable {
     /// Collect and store audio metrics for analysis
     func collectMetrics() async
 
+    /// Tell the engine whether runtime diagnostics monitoring is active.
+    /// Engines that measure through render-path taps install them only while
+    /// monitoring is active and remove them as soon as it stops.
+    func setRuntimeMonitoringActive(_ isActive: Bool)
+
     /// Set a completion handler to be called when playback finishes naturally
     /// - Parameter handler: Closure to invoke when track ends
     func setCompletionHandler(_ handler: @escaping () -> Void)
@@ -227,6 +232,11 @@ public extension AudioEngineService {
 
     /// Default implementation does nothing for collectMetrics
     func collectMetrics() async {
+        // Optional implementation
+    }
+
+    /// Default implementation: engines without render-path taps ignore it.
+    func setRuntimeMonitoringActive(_: Bool) {
         // Optional implementation
     }
 
