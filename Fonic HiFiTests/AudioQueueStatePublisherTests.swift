@@ -240,7 +240,8 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         queue.restoreOrder()
         let states = persister.takeRequestedStates()
         XCTAssertEqual(states.count, 1)
-        XCTAssertEqual(states.first?.tracks.map(\.id), [first.id, second.id, next.id])
+        // Play Next keeps its place after the current track once shuffle is off.
+        XCTAssertEqual(states.first?.tracks.map(\.id), [first.id, next.id, second.id])
         XCTAssertEqual(states.first?.shuffleMode, .off)
     }
 

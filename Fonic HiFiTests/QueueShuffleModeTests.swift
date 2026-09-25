@@ -24,6 +24,33 @@ final class QueueShuffleModeTests: XCTestCase {
         XCTAssertEqual(sequence.sorted(), [0, 1, 2, 3, 4])
     }
 
+    func testInjectedGeneratorMakesRandomAndSmartShuffleReproducible() {
+        let tracks = makeTracks([
+            ("A", "Artist 1", "Album 1"),
+            ("B", "Artist 1", "Album 1"),
+            ("C", "Artist 2", "Album 2"),
+            ("D", "Artist 2", "Album 2"),
+            ("E", "Artist 3", "Album 3"),
+            ("F", "Artist 3", "Album 3"),
+        ])
+
+        for mode in [QueueShuffleMode.random, .smart] {
+            var firstGenerator = QueueSeededRandomNumberGenerator(seed: 99)
+            var secondGenerator = QueueSeededRandomNumberGenerator(seed: 99)
+
+            let first = mode.generateShuffleSequence(
+                trackCount: tracks.count, currentIndex: 2, tracks: tracks, using: &firstGenerator
+            )
+            let second = mode.generateShuffleSequence(
+                trackCount: tracks.count, currentIndex: 2, tracks: tracks, using: &secondGenerator
+            )
+
+            XCTAssertEqual(first, second, "\(mode) must draw only from the injected generator")
+            XCTAssertEqual(first.first, 2)
+            XCTAssertEqual(first.sorted(), Array(0 ..< tracks.count))
+        }
+    }
+
     func testSmartShuffleAvoidsImmediateArtistRepetition() {
         let tracks = makeTracks([
             ("A", "Artist 1", "Album 1"),

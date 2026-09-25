@@ -79,6 +79,23 @@ public enum QueueShuffleMode: String, CaseIterable, Sendable {
         currentIndex: Int? = nil,
         tracks: [some TrackProtocol]? = nil,
     ) -> [Int] {
+        var generator = SystemRandomNumberGenerator()
+        return generateShuffleSequence(
+            trackCount: trackCount,
+            currentIndex: currentIndex,
+            tracks: tracks,
+            using: &generator,
+        )
+    }
+
+    /// Generate a shuffle sequence drawing every random choice from `generator`.
+    /// A seeded generator makes the sequence reproducible for tests.
+    public func generateShuffleSequence(
+        trackCount: Int,
+        currentIndex: Int? = nil,
+        tracks: [some TrackProtocol]? = nil,
+        using generator: inout some RandomNumberGenerator,
+    ) -> [Int] {
         guard trackCount > 0 else { return [] }
 
         switch self {
@@ -86,25 +103,29 @@ public enum QueueShuffleMode: String, CaseIterable, Sendable {
             return Array(0 ..< trackCount) // Original order
 
         case .random:
-            return generateRandomShuffle(trackCount: trackCount, currentIndex: currentIndex)
+            return generateRandomShuffle(trackCount: trackCount, currentIndex: currentIndex, using: &generator)
 
         case .smart:
             if let tracks {
-                return generateSmartShuffle(tracks: tracks, currentIndex: currentIndex)
+                return generateSmartShuffle(tracks: tracks, currentIndex: currentIndex, using: &generator)
             } else {
                 // Fallback to random if no track data available
-                return generateRandomShuffle(trackCount: trackCount, currentIndex: currentIndex)
+                return generateRandomShuffle(trackCount: trackCount, currentIndex: currentIndex, using: &generator)
             }
         }
     }
 
     /// Generate a simple random shuffle
-    private func generateRandomShuffle(trackCount: Int, currentIndex: Int?) -> [Int] {
+    private func generateRandomShuffle(
+        trackCount: Int,
+        currentIndex: Int?,
+        using generator: inout some RandomNumberGenerator,
+    ) -> [Int] {
         var indices = Array(0 ..< trackCount)
 
         // Shuffle the array
         for i in stride(from: indices.count - 1, through: 1, by: -1) {
-            let randomIndex = Int.random(in: 0 ... i)
+            let randomIndex = Int.random(in: 0 ... i, using: &generator)
             indices.swapAt(i, randomIndex)
         }
 
@@ -117,18 +138,24 @@ public enum QueueShuffleMode: String, CaseIterable, Sendable {
         return indices
     }
 
-    /// Generate a smart shuffle that avoids artist/album clustering
-    private func generateSmartShuffle(tracks: [some TrackProtocol], currentIndex: Int?) -> [Int] {
+    /// Generate a smart shuffle that avoids artist/album clustering.
+    /// Candidates are kept in index order (not a `Set`) so a seeded generator
+    /// reproduces the same sequence.
+    private func generateSmartShuffle(
+        tracks: [some TrackProtocol],
+        currentIndex: Int?,
+        using generator: inout some RandomNumberGenerator,
+    ) -> [Int] {
         let trackCount = tracks.count
         guard trackCount > 1 else { return Array(0 ..< trackCount) }
 
         var result: [Int] = []
-        var remaining = Set(0 ..< trackCount)
+        var remaining = Array(0 ..< trackCount)
 
         // Start with current track if available
-        if let currentIndex, remaining.contains(currentIndex) {
+        if let currentIndex, let position = remaining.firstIndex(of: currentIndex) {
             result.append(currentIndex)
-            remaining.remove(currentIndex)
+            remaining.remove(at: position)
         }
 
         while !remaining.isEmpty {
@@ -143,10 +170,10 @@ public enum QueueShuffleMode: String, CaseIterable, Sendable {
 
             let nextIndex: Int
 
-            if let candidate = candidates.randomElement() {
+            if let candidate = candidates.randomElement(using: &generator) {
                 // Choose randomly from good candidates
                 nextIndex = candidate
-            } else if let fallback = remaining.randomElement() {
+            } else if let fallback = remaining.randomElement(using: &generator) {
                 // No good candidates, pick any remaining
                 nextIndex = fallback
             } else {
@@ -154,7 +181,9 @@ public enum QueueShuffleMode: String, CaseIterable, Sendable {
             }
 
             result.append(nextIndex)
-            remaining.remove(nextIndex)
+            if let position = remaining.firstIndex(of: nextIndex) {
+                remaining.remove(at: position)
+            }
         }
 
         return result
@@ -165,7 +194,7 @@ public enum QueueShuffleMode: String, CaseIterable, Sendable {
         candidateIndex: Int,
         after lastIndex: Int?,
         tracks: [some TrackProtocol],
-        remaining: Set<Int>,
+        remaining: [Int],
     ) -> Bool {
         guard let lastIndex else { return true }
 
