@@ -75,20 +75,8 @@ struct AccessoryRectangularView: View {
     }
 
     private var progressBar: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                // Background track
-                Capsule()
-                    .fill(colors.tertiary.opacity(0.4))
-                    .frame(height: sizes.progressHeight - 2)
-
-                // Progress fill
-                Capsule()
-                    .fill(colors.primary)
-                    .frame(width: geometry.size.width * entry.progress, height: sizes.progressHeight - 2)
-            }
-        }
-        .frame(height: sizes.progressHeight - 2)
+        // Advances on its own while playing; no timeline reload per update
+        WidgetProgressBar(progress: entry.playbackProgress, tint: colors.primary)
     }
 
     private var emptyView: some View {

@@ -98,29 +98,14 @@ struct LargeWidgetView: View {
 
     private var progressSection: some View {
         VStack(spacing: 2) {
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(colors.tertiary.opacity(0.3))
+            // Advances on its own while playing; no timeline reload per update
+            WidgetProgressBar(progress: entry.playbackProgress, tint: colors.primary)
 
-                    Capsule()
-                        .fill(colors.primary)
-                        .frame(width: geometry.size.width * CGFloat(entry.progress))
-                }
-            }
-            .frame(height: sizes.progressHeight)
-
-            HStack {
-                Text(formatTime(entry.playbackState.projectedCurrentTime))
-                    .font(fonts.monospacedTime(size: 10))
-                    .foregroundStyle(colors.secondary)
-
-                Spacer()
-
-                Text("-\(formatTime(entry.playbackState.remainingTime))")
-                    .font(fonts.monospacedTime(size: 10))
-                    .foregroundStyle(colors.secondary)
-            }
+            WidgetPlaybackTimeLabels(
+                progress: entry.playbackProgress,
+                font: fonts.monospacedTime(size: 10),
+                color: colors.secondary
+            )
         }
     }
 
@@ -244,14 +229,6 @@ struct LargeWidgetView: View {
                 .foregroundStyle(colors.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-    }
-
-    // MARK: - Helpers
-
-    private func formatTime(_ time: TimeInterval) -> String {
-        let minutes = Int(time) / 60
-        let seconds = Int(time) % 60
-        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 

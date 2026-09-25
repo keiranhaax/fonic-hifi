@@ -32,23 +32,21 @@ struct NowPlayingTimelineProvider: TimelineProvider {
     /// Generate timeline entries
     func getTimeline(in context: Context, completion: @escaping (Timeline<NowPlayingEntry>) -> Void) {
         let entry = NowPlayingEntry.fromAppGroup()
+        completion(Timeline(entries: [entry], policy: Self.reloadPolicy(for: entry)))
+    }
 
-        // Determine next refresh time based on playback state
-        let refreshDate: Date
-        if entry.isPlaying {
-            // During playback, refresh more frequently for progress updates
-            // But not too often - iOS limits reloads (~40-70/day)
-            refreshDate = Date().addingTimeInterval(60)
-        } else {
-            // When paused/stopped, refresh less frequently
-            refreshDate = Date().addingTimeInterval(300)
+    /// Progress advances from the entry's timer interval without reloads, and the
+    /// app reloads timelines on every real playback change (track change, pause,
+    /// seek, rate change) while WidgetKit reloads after each widget intent. The
+    /// provider therefore schedules only a fallback reload for a playing entry, near
+    /// the projected track end, so the daily reload budget lasts through long
+    /// listening sessions. Paused, idle, and stale entries wait for the app.
+    static func reloadPolicy(for entry: NowPlayingEntry) -> TimelineReloadPolicy {
+        guard entry.hasContent,
+              let reloadDate = entry.playbackProgress.fallbackReloadDate(after: entry.date)
+        else {
+            return .never
         }
-
-        let timeline = Timeline(
-            entries: [entry],
-            policy: .after(refreshDate)
-        )
-
-        completion(timeline)
+        return .after(reloadDate)
     }
 }

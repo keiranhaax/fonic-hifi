@@ -29,17 +29,14 @@ struct AccessoryCircularView: View {
 
     var body: some View {
         ZStack {
-            // Progress ring background
-            Circle()
-                .stroke(lineWidth: strokeWidth)
-                .opacity(0.3)
-
-            // Progress ring fill
             if entry.hasContent {
+                // Advances on its own while playing; no timeline reload per update
+                WidgetProgressRing(progress: entry.playbackProgress, lineWidth: strokeWidth)
+            } else {
+                // Empty progress ring
                 Circle()
-                    .trim(from: 0, to: entry.progress)
-                    .stroke(style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+                    .stroke(lineWidth: strokeWidth)
+                    .opacity(0.3)
             }
 
             // Center content - play/pause icon
