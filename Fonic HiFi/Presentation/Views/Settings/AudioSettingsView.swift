@@ -11,7 +11,8 @@ import SwiftUI
 struct AudioSettingsView: View {
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.locale) private var locale
-    @AppStorage(AudioEnginePreference.storageKey) private var preferredAudioEngine: AudioEngineType = .avAudioEngine
+    @AppStorage(AudioEnginePreference.storageKey)
+    private var preferredAudioEngine: AudioEngineType = AudioEnginePreference.defaultEngine
 
     private let logger = Log.logger(.audio)
 
@@ -150,13 +151,13 @@ struct AudioSettingsView: View {
         case let .requested(engineType):
             preferredAudioEngine = engineType
         case .unsupported:
-            logger.warning("Unsupported audio engine preference; using Native Audio Engine")
-            preferredAudioEngine = .avAudioEngine
+            logger.warning("Unsupported audio engine preference; using the default audio engine")
+            preferredAudioEngine = AudioEnginePreference.defaultEngine
         }
     }
 
     private func resetToDefaults() {
-        preferredAudioEngine = .avAudioEngine
+        preferredAudioEngine = AudioEnginePreference.defaultEngine
         Task {
             await audioService.updateGaplessEnabled(AudioEngineConfiguration.default.enableGapless)
             await audioService.updateCrossfadeDuration(AudioEngineConfiguration.default.crossfadeDuration)

@@ -9,7 +9,7 @@ import Foundation
 
 /// Types of audio engines available in the system
 public enum AudioEngineType: String, CaseIterable, Sendable {
-    /// Apple's native AVAudioEngine (default)
+    /// Apple's native AVAudioEngine (default; see `AudioEnginePreference.defaultEngine`)
     case avAudioEngine = "AVAudioEngine"
 
     /// AudioKit-based engine for enhanced audio features and better scheduling
@@ -80,6 +80,11 @@ public enum AudioEngineType: String, CaseIterable, Sendable {
 /// Typed interpretation of the persisted engine preference.
 public enum AudioEnginePreference: Equatable, Sendable {
     public static let storageKey = "preferredAudioEngine"
+
+    /// Engine that automatic selection uses whenever it can decode the file.
+    /// Settings displays this engine when no preference is stored and writes
+    /// it on reset, so the stored and automatic defaults cannot diverge.
+    public static let defaultEngine: AudioEngineType = .avAudioEngine
 
     case automatic
     case requested(AudioEngineType)

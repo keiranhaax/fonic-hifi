@@ -52,18 +52,48 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     private var configuration: AudioEngineConfiguration = .default
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
-    private var crossfadeSourceGainDB: Float?
+    /// ReplayGain of the incoming chain while a crossfade owns both players.
+    /// The outgoing chain keeps `currentGainDB` until the transition commits.
+    private var crossfadeTargetGainDB: Float?
     private var crossfadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
     private var currentPlaybackRate: Double = 1.0
     private var currentGainDB: Float = 0
 
+    /// Crossfade weights for each chain. User volume, per-chain ReplayGain
+    /// and these weights are folded into each player's own volume; the shared
+    /// mixer stays at unity so one chain's gain never moves the other's level.
+    private var activeChainWeight: AUValue = 1
+    private var inactiveChainWeight: AUValue = 0
+
+    /// Last position read from a rendering player. AVAudioEngine stops before
+    /// it reports a configuration change or interruption, after which the
+    /// player has no render time; transport falls back to this observation.
+    private var lastRenderedPlaybackTime: TimeInterval?
+
+    private struct ConfigurationRecoverySnapshot {
+        let time: TimeInterval
+        var wasPlaying: Bool
+    }
+
+    /// Coalesces configuration-change bursts before restarting the graph.
+    private var configurationRecoveryScheduler: EngineConfigurationChangeRecoveryScheduler?
+
+    /// Observer for route or hardware changes that stop the underlying engine.
+    private var configurationChangeObserver: NSObjectProtocol?
+
+    private let configurationRecoveryFailureHandler: ConfigurationRecoveryFailureHandler?
+
+    /// Transport captured when the engine reported a configuration change,
+    /// before the debounce. Pause and play update its playing intent.
+    private var pendingConfigurationRecovery: ConfigurationRecoverySnapshot?
+
     // MARK: - AudioEngineService Properties
 
     public var currentTime: TimeInterval {
         get async {
-            _isPlaying ? activePlayer.currentTime : _currentTime
+            transportPosition()
         }
     }
     public var duration: TimeInterval { get async { _duration } }
@@ -107,19 +137,24 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     public private(set) var isInitialized: Bool = false
 
-    override public init() {
+    public init(configurationRecoveryFailureHandler: ConfigurationRecoveryFailureHandler? = nil) {
         primaryPitch = TimePitch(primaryPlayer)
         secondaryPitch = TimePitch(secondaryPlayer)
         activePlayer = primaryPlayer
         inactivePlayer = secondaryPlayer
         activePitch = primaryPitch
         inactivePitch = secondaryPitch
+        self.configurationRecoveryFailureHandler = configurationRecoveryFailureHandler
         super.init()
+        configurationRecoveryScheduler = EngineConfigurationChangeRecoveryScheduler { [weak self] in
+            self?.recoverAfterConfigurationChange()
+        }
         do {
             try setupAudioKitEngine()
         } catch {
             Log.logger(.audioEngine).error("AudioKit initialization failed: \(error.localizedDescription, privacy: .private)")
         }
+        observeConfigurationChanges()
     }
 
     public func checkInitialization() throws {
@@ -131,6 +166,10 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     @MainActor deinit {
+        configurationRecoveryScheduler?.cancel()
+        if let configurationChangeObserver {
+            NotificationCenter.default.removeObserver(configurationChangeObserver)
+        }
         cleanup()
     }
 
@@ -139,6 +178,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     public func load(url: URL) async throws {
         try checkInitialization()
 
+        cancelPendingConfigurationRecovery()
         cancelCrossfade(rearmSourceCompletion: false)
         invalidatePlaybackCompletion()
         activePlayer.stop()
@@ -152,7 +192,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             pendingNextURL = nil
             try activePlayer.load(file: avFile)
             _duration = Double(avFile.length) / avFile.fileFormat.sampleRate
-            _currentTime = 0
+            setTransportPosition(0)
         } catch {
             throw AudioError.decodingFailed(reason: "Failed to load file: \(error.localizedDescription)")
         }
@@ -164,15 +204,31 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             throw AudioError.playbackFailed(reason: "No file loaded")
         }
 
-        // ✅ Restart engine if stopped (e.g., after audio session interruption)
-        // This fixes the "AudioPlayer's engine must be running before playback" error
-        // that occurs after phone calls, Siri, or device lock
+        if pendingConfigurationRecovery != nil {
+            // The graph stopped for a route or hardware change and the
+            // debounced rebuild has not run yet. Rebuild now from the captured
+            // position instead of resuming a schedule the stop discarded.
+            pendingConfigurationRecovery?.wasPlaying = true
+            configurationRecoveryScheduler?.cancel()
+            try performConfigurationRecovery()
+            return
+        }
+
+        // Restart the engine if it stopped (for example after an audio
+        // session interruption); AudioKit players cannot start otherwise.
+        let resumePosition = transportPosition()
+        let engineWasRunning = engine.avEngine.isRunning
         try restartEngineIfNeeded()
+        if !engineWasRunning, activePlayer.status != .stopped {
+            // An engine stop discards the player's schedule. Reschedule from
+            // the recorded position rather than resuming an empty node.
+            activePlayer.stop()
+            activePlayer.editStartTime = resumePosition
+            setTransportPosition(resumePosition)
+        }
 
         applyPlaybackRate(currentPlaybackRate)
-        applyReplayGainImmediately(currentGainDB)
-
-        activePlayer.volume = AUValue(_volume)
+        applyChainVolumes()
         armPlaybackCompletion(for: activePlayerSlot)
         activePlayer.play()
         _isPlaying = true
@@ -180,7 +236,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     public func pause() async {
         cancelCrossfade(rearmSourceCompletion: false)
-        _currentTime = activePlayer.currentTime
+        // While a configuration recovery is pending the stopped player has no
+        // render time; the captured position is authoritative and the rebuild
+        // must not resume playback the user paused.
+        setTransportPosition(pendingConfigurationRecovery?.time ?? transportPosition())
+        pendingConfigurationRecovery?.wasPlaying = false
         invalidatePlaybackCompletion()
         activePlayer.pause()
         inactivePlayer.pause()
@@ -188,13 +248,17 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     public func stop() async {
+        cancelPendingConfigurationRecovery()
         cancelCrossfade(rearmSourceCompletion: false)
         invalidatePlaybackCompletion()
         activePlayer.stop()
         inactivePlayer.stop()
+        // A stopped player schedules from its edit start on the next play(),
+        // so stop returns it to the beginning along with the reported time.
+        activePlayer.editStartTime = 0
         engine.stop()
         _isPlaying = false
-        _currentTime = 0
+        setTransportPosition(0)
     }
 
     public func seek(to time: TimeInterval) async throws {
@@ -202,15 +266,18 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             throw AudioError.playbackFailed(reason: "No file loaded")
         }
 
-        // ✅ Restart engine if stopped before seeking
-        try restartEngineIfNeeded()
-
         let wasPlaying = _isPlaying
+        if wasPlaying {
+            // Only an audible seek needs a running engine.
+            try restartEngineIfNeeded()
+        }
+        cancelPendingConfigurationRecovery()
+
         let targetTime = min(max(0, time), _duration)
         cancelCrossfade(rearmSourceCompletion: false)
         invalidatePlaybackCompletion()
         activePlayer.stop()
-        _currentTime = targetTime
+        setTransportPosition(targetTime)
 
         guard targetTime < _duration else {
             _isPlaying = false
@@ -220,21 +287,21 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             return
         }
 
-        armPlaybackCompletion(for: activePlayerSlot)
-        activePlayer.play(from: targetTime)
         if wasPlaying {
+            armPlaybackCompletion(for: activePlayerSlot)
+            activePlayer.play(from: targetTime)
             _isPlaying = true
         } else {
-            activePlayer.pause()
-            invalidatePlaybackCompletion()
+            // A stopped AudioKit player reports its edit start as the current
+            // time and schedules from it on the next play(), so a paused seek
+            // positions the player without rendering any audio.
+            activePlayer.editStartTime = targetTime
         }
     }
 
     public func setVolume(_ volume: Float) async {
-        let clamped = max(0.0, min(1.0, volume))
-        activePlayer.volume = AUValue(clamped)
-        inactivePlayer.volume = AUValue(clamped)
-        _volume = clamped
+        _volume = max(0.0, min(1.0, volume))
+        applyChainVolumes()
     }
 
     public func configure(with configuration: AudioEngineConfiguration) async throws {
@@ -291,6 +358,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             return .none
         }
 
+        cancelPendingConfigurationRecovery()
         invalidatePlaybackCompletion()
         activePlayer.stop()
         swap(&activePlayer, &inactivePlayer)
@@ -299,11 +367,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         inactiveFile = nil
         pendingNextURL = nil
         _duration = Double(preparedFile.length) / preparedFile.fileFormat.sampleRate
-        _currentTime = 0
+        setTransportPosition(0)
         applyPlaybackRate(currentPlaybackRate)
-        applyReplayGainImmediately(currentGainDB)
-        activePlayer.volume = AUValue(_volume)
-        inactivePlayer.volume = 0
+        activeChainWeight = 1
+        inactiveChainWeight = 0
+        applyChainVolumes()
         armPlaybackCompletion(for: activePlayerSlot)
         activePlayer.play()
         _isPlaying = true
@@ -316,8 +384,8 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     public func applyReplayGain(_ gainDB: Float) async {
-        currentGainDB = gainDB
-        applyReplayGainImmediately(gainDB)
+        currentGainDB = gainDB.isFinite ? gainDB : 0
+        applyChainVolumes()
     }
 
     public var supportsEQ: Bool {
@@ -328,6 +396,9 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         try Task.checkCancellation()
         try checkInitialization()
         cancelCrossfade(rearmSourceCompletion: true)
+        // The incoming player cannot start on a stopped graph; surface that
+        // instead of ramping into silence.
+        try restartEngineIfNeeded()
 
         let nextFile: AVAudioFile = if pendingNextURL == url, let prepared = inactiveFile {
             prepared
@@ -340,12 +411,14 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         pendingNextURL = nil
 
         currentPlaybackRate = playbackRate
-        crossfadeSourceGainDB = currentGainDB
-        currentGainDB = gainDB
         applyPlaybackRate(playbackRate)
-        applyReplayGainImmediately(gainDB)
+        // The outgoing chain keeps its own ReplayGain for the whole ramp; the
+        // target's gain applies only to the incoming chain.
+        crossfadeTargetGainDB = gainDB.isFinite ? gainDB : 0
+        activeChainWeight = 1
+        inactiveChainWeight = 0
+        applyChainVolumes()
 
-        inactivePlayer.volume = 0
         armPlaybackCompletion(for: inactivePlayerSlot)
         inactivePlayer.play()
         _isPlaying = true
@@ -435,6 +508,111 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         }
     }
 
+    // MARK: - Configuration Change Recovery
+
+    private func observeConfigurationChanges() {
+        let avEngine = engine.avEngine
+        let engineIdentifier = ObjectIdentifier(avEngine)
+        configurationChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: avEngine,
+            queue: nil
+        ) { [weak self, engineIdentifier] notification in
+            guard AVAudioEngineAdapter.isConfigurationChangeForEngine(
+                notification,
+                engineIdentifier: engineIdentifier
+            ) else {
+                return
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Capture transport before the debounce; the scheduler only
+                // coalesces the subsequent graph restart.
+                self.captureConfigurationChangeTransport()
+                self.configurationRecoveryScheduler?.schedule()
+            }
+        }
+    }
+
+    /// Record the transport the engine was in when it stopped. The first
+    /// capture of a notification burst is kept; later ones would only observe
+    /// the already stopped graph.
+    // Internal for deterministic contract tests.
+    func captureConfigurationChangeTransport() {
+        guard currentFile != nil, pendingConfigurationRecovery == nil else { return }
+        pendingConfigurationRecovery = ConfigurationRecoverySnapshot(
+            time: transportPosition(),
+            wasPlaying: _isPlaying
+        )
+    }
+
+    /// Restart the AudioKit graph after AVAudioEngine stopped for a hardware or
+    /// route configuration change, then resume from the captured position only
+    /// if playback was active. Route and interruption intent remain owned by
+    /// StateCoordinator; a failure is surfaced once and not retried.
+    // Internal for deterministic contract tests; production notifications
+    // still enter through the debounced observer above.
+    func recoverAfterConfigurationChange() {
+        // A failure has already been reported through the recovery handler.
+        try? performConfigurationRecovery()
+    }
+
+    private func performConfigurationRecovery() throws {
+        // Without a captured transport there is no stopped graph to rebuild:
+        // a superseding command or an earlier rebuild already consumed it.
+        guard let snapshot = pendingConfigurationRecovery else { return }
+        pendingConfigurationRecovery = nil
+        guard isInitialized, currentFile != nil else { return }
+
+        let wasPlaying = snapshot.wasPlaying
+        let capturedTime = min(max(0, snapshot.time), _duration)
+
+        // A crossfade cannot survive the restart. As with pause or seek, the
+        // source keeps ownership and the transition reports cancellation.
+        cancelCrossfade(rearmSourceCompletion: false)
+        invalidatePlaybackCompletion()
+        activePlayer.stop()
+        _isPlaying = false
+        setTransportPosition(capturedTime)
+        activePlayer.editStartTime = capturedTime
+
+        do {
+            try restartEngineIfNeeded()
+        } catch {
+            let detail = "reason=\(String(describing: type(of: error)))"
+            configurationRecoveryFailureHandler?(
+                .audioEngineConfigurationRecoveryFailed,
+                detail
+            )
+            throw error
+        }
+
+        guard capturedTime < _duration else {
+            // Nothing remains to render. Deliver the finish that the engine
+            // stop may have discarded so the queue can advance.
+            if wasPlaying {
+                completionHandler?()
+            }
+            Log.logger(.audioEngine).info("AudioKit configuration recovery reached track end")
+            return
+        }
+
+        if wasPlaying {
+            armPlaybackCompletion(for: activePlayerSlot)
+            activePlayer.play(from: capturedTime)
+            _isPlaying = true
+        }
+        Log.logger(.audioEngine).info("Recovered AudioKit engine after configuration change")
+    }
+
+    /// A command that re-establishes the player schedule itself supersedes a
+    /// pending rebuild and its captured transport.
+    private func cancelPendingConfigurationRecovery() {
+        configurationRecoveryScheduler?.cancel()
+        pendingConfigurationRecovery = nil
+    }
+
     // MARK: - Completion Handler
 
     /// Set a completion handler for when playback finishes
@@ -496,6 +674,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     private func handlePlaybackCompletion(generation: UUID, slot: PlayerSlot) {
         guard playbackGeneration == generation else { return }
+        // AVAudioEngine stops, discarding player schedules, before it reports
+        // a configuration change or interruption. A callback observed while
+        // the graph is stopped is not a natural finish; recovery or the next
+        // play() reschedules from the recorded position under a new generation.
+        guard engine.avEngine.isRunning else { return }
         guard activePlayerSlot == slot else {
             pendingCompletion = (generation, slot)
             return
@@ -507,7 +690,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     private func deliverPlaybackCompletion(generation: UUID) {
         guard playbackGeneration == generation else { return }
         invalidatePlaybackCompletion()
-        _currentTime = _duration
+        setTransportPosition(_duration)
         _isPlaying = false
         completionHandler?()
     }
@@ -518,8 +701,44 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         inactivePitch.rate = value
     }
 
-    private func applyReplayGainImmediately(_ gainDB: Float) {
-        mixer.volume = AUValue(pow(10, gainDB / 20))
+    /// Fold user volume, each chain's ReplayGain and the crossfade weights
+    /// into the player volumes. Outside a crossfade the inactive weight is 0.
+    private func applyChainVolumes() {
+        activePlayer.volume = chainVolume(gainDB: currentGainDB, weight: activeChainWeight)
+        inactivePlayer.volume = chainVolume(
+            gainDB: crossfadeTargetGainDB ?? currentGainDB,
+            weight: inactiveChainWeight
+        )
+    }
+
+    private func chainVolume(gainDB: Float, weight: AUValue) -> AUValue {
+        AUValue(_volume) * Self.linearGain(for: gainDB) * weight
+    }
+
+    /// Player volume is a linear scalar that AudioKit amplifies above 1. Keep
+    /// it within unity, as `AVAudioEngineAdapter` does, so positive
+    /// ReplayGain is represented by the ceiling rather than clipping.
+    static func linearGain(for gainDB: Float) -> AUValue {
+        guard gainDB.isFinite else { return 1 }
+        return min(1, max(0, pow(10, gainDB / 20)))
+    }
+
+    /// Transport position. While playing it is read from the active player;
+    /// once the engine has stopped under the player, the last rendered
+    /// observation stands in for the unavailable render time.
+    private func transportPosition() -> TimeInterval {
+        guard _isPlaying else { return _currentTime }
+        guard activePlayer.playerTime != nil else {
+            return lastRenderedPlaybackTime ?? _currentTime
+        }
+        let time = activePlayer.currentTime
+        lastRenderedPlaybackTime = time
+        return time
+    }
+
+    private func setTransportPosition(_ time: TimeInterval) {
+        _currentTime = time
+        lastRenderedPlaybackTime = nil
     }
 
     private func finishCrossfade(
@@ -530,15 +749,17 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         activePlayer.stop()
         swap(&activePlayer, &inactivePlayer)
         swap(&activePitch, &inactivePitch)
-        activePlayer.volume = AUValue(_volume)
-        inactivePlayer.volume = 0
+        currentGainDB = crossfadeTargetGainDB ?? currentGainDB
+        crossfadeTargetGainDB = nil
+        activeChainWeight = 1
+        inactiveChainWeight = 0
+        applyChainVolumes()
         currentFile = file
         inactiveFile = nil
         _duration = Double(file.length) / file.fileFormat.sampleRate
-        _currentTime = 0
+        setTransportPosition(0)
         crossfadeTask = nil
         crossfadeGeneration = nil
-        crossfadeSourceGainDB = nil
 
         if let pendingCompletion,
            pendingCompletion.generation == playbackGeneration,
@@ -553,17 +774,15 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     ) async throws {
         let steps = max(1, Int(duration / 0.02))
         let interval = duration / Double(steps)
-        let activeStart = activePlayer.volume
-        let inactiveStart = inactivePlayer.volume
-        let inactiveTarget = AUValue(_volume)
 
         for step in 1 ... steps {
             guard !Task.isCancelled, crossfadeGeneration == generation else {
                 throw CancellationError()
             }
             let progress = AUValue(step) / AUValue(steps)
-            activePlayer.volume = activeStart * (1 - progress)
-            inactivePlayer.volume = inactiveStart + (inactiveTarget - inactiveStart) * progress
+            activeChainWeight = 1 - progress
+            inactiveChainWeight = progress
+            applyChainVolumes()
             try await crossfadeSleeper(Swift.Duration.seconds(max(interval, 0)))
         }
     }
@@ -574,14 +793,13 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         crossfadeTask?.cancel()
         crossfadeTask = nil
         crossfadeGeneration = nil
-        if let sourceGain = crossfadeSourceGainDB {
-            currentGainDB = sourceGain
-            applyReplayGainImmediately(sourceGain)
-        }
-        crossfadeSourceGainDB = nil
+        // The outgoing chain kept its own gain throughout the ramp, so
+        // dropping the target's gain restores the source level exactly.
+        crossfadeTargetGainDB = nil
         inactivePlayer.stop()
-        activePlayer.volume = AUValue(_volume)
-        inactivePlayer.volume = 0
+        activeChainWeight = 1
+        inactiveChainWeight = 0
+        applyChainVolumes()
         inactiveFile = nil
         pendingNextURL = nil
         pendingCompletion = nil
@@ -603,6 +821,27 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     var playerVolumesForTesting: (active: AUValue, inactive: AUValue) {
         (activePlayer.volume, inactivePlayer.volume)
+    }
+
+    /// Linear gain each chain contributes to the output: its player volume
+    /// scaled by the shared mixer both chains render through.
+    var chainOutputGainsForTesting: (active: Float, inactive: Float) {
+        (activePlayer.volume * mixer.volume, inactivePlayer.volume * mixer.volume)
+    }
+
+    /// True when the active player holds no schedule, so it cannot render.
+    var isActivePlayerStoppedForTesting: Bool {
+        activePlayer.status == .stopped
+    }
+
+    var isEngineRunningForTesting: Bool {
+        engine.avEngine.isRunning
+    }
+
+    /// Stops the underlying engine the way a hardware or route change does
+    /// before AVAudioEngine posts its configuration-change notification.
+    func stopEngineForTesting() {
+        engine.stop()
     }
 
     func setCrossfadeSleeperForTesting(

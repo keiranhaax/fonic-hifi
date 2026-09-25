@@ -35,7 +35,7 @@ public final class AudioEngineFactory {
     /// Persisted user preference source
     private let preferences: UserDefaults
 
-    /// Optional diagnostics sink for AVAudioEngine route-recovery failures.
+    /// Optional diagnostics sink for route-recovery failures in either adapter.
     private let configurationRecoveryFailureHandler: ConfigurationRecoveryFailureHandler?
 
     /// Registered engine types and their availability
@@ -107,61 +107,35 @@ public final class AudioEngineFactory {
     ) -> AudioEngineType {
         let requiresEQ = configuration.equalizerEnabled
 
-        // A compatible user preference overrides performance-mode selection.
+        // A compatible explicit user preference overrides automatic selection.
         if let preferredEngine = preferredEngineType(for: format, requiringEQ: requiresEQ) {
             return preferredEngine
         }
 
-        // Performance mode influences selection
-        switch configuration.performanceMode {
-        case .efficiency:
-            // Prefer native engine for battery life
-            if canUseAVAudioEngine(for: format), !requiresEQ || AudioEngineType.avAudioEngine.supportsEQ {
-                return .avAudioEngine
-            }
-
-        case .quality:
-            // Prefer high-quality engines for quality mode
-            if availableEngines[.audioKitEngine] == true,
-               AudioEngineType.audioKitEngine.canHandle(format),
-               !requiresEQ || AudioEngineType.audioKitEngine.supportsEQ {
-                return .audioKitEngine
-            }
-            if canUseAVAudioEngine(for: format), !requiresEQ || AudioEngineType.avAudioEngine.supportsEQ {
-                return .avAudioEngine
-            }
-
-        case .balanced:
-            // Use AudioKit for balanced performance if available
-            if availableEngines[.audioKitEngine] == true,
-               AudioEngineType.audioKitEngine.canHandle(format),
-               !requiresEQ || AudioEngineType.audioKitEngine.supportsEQ {
-                return .audioKitEngine
-            }
-            if canUseAVAudioEngine(for: format), !requiresEQ || AudioEngineType.avAudioEngine.supportsEQ {
-                return .avAudioEngine
-            }
+        // Automatic selection uses the default engine that Settings displays
+        // and writes on reset. Performance mode does not pick a different
+        // engine: both adapters render through AVAudioEngine, so AudioKit is a
+        // format or availability fallback rather than a quality tier.
+        let defaultEngine = AudioEnginePreference.defaultEngine
+        if canSelect(defaultEngine, for: format, requiringEQ: requiresEQ) {
+            return defaultEngine
         }
 
-        // Standard selection logic - try AudioKit first if available
-        if availableEngines[.audioKitEngine] == true,
-           AudioEngineType.audioKitEngine.canHandle(format),
-           !requiresEQ || AudioEngineType.audioKitEngine.supportsEQ {
-            return .audioKitEngine
+        let fallbackEngines = AudioEngineType.allCases.filter { $0 != defaultEngine }
+        if let fallbackEngine = fallbackEngines.first(where: {
+            canSelect($0, for: format, requiringEQ: requiresEQ)
+        }) {
+            return fallbackEngine
         }
 
-        if canUseAVAudioEngine(for: format), !requiresEQ || AudioEngineType.avAudioEngine.supportsEQ {
-            return .avAudioEngine
-        }
-
-        if requiresEQ {
+        if requiresEQ,
+           let formatFallback = fallbackEngines.first(where: {
+               canSelect($0, for: format, requiringEQ: false)
+           }) {
             Self.logger.error(
                 "No EQ-capable engine can decode \(format.displayName, privacy: .public); preserving format fallback"
             )
-            if availableEngines[.audioKitEngine] == true,
-               AudioEngineType.audioKitEngine.canHandle(format) {
-                return .audioKitEngine
-            }
+            return formatFallback
         }
 
         // Last resort: try AVAudioEngine anyway
@@ -216,8 +190,14 @@ public final class AudioEngineFactory {
         }
     }
 
-    private func canUseAVAudioEngine(for format: AudioFormat) -> Bool {
-        AVAudioEngineConfig.isFormatNativelySupported(format)
+    private func canSelect(
+        _ engineType: AudioEngineType,
+        for format: AudioFormat,
+        requiringEQ: Bool
+    ) -> Bool {
+        availableEngines[engineType] == true &&
+            engineType.canHandle(format) &&
+            (!requiringEQ || engineType.supportsEQ)
     }
 
     // MARK: - Engine Creation
@@ -236,7 +216,9 @@ public final class AudioEngineFactory {
             )
 
         case .audioKitEngine:
-            let adapter = AudioKitEngineAdapter()
+            let adapter = AudioKitEngineAdapter(
+                configurationRecoveryFailureHandler: configurationRecoveryFailureHandler
+            )
 
             // Check if AudioKit initialized successfully
             do {
