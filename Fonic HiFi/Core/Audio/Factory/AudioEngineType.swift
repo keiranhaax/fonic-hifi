@@ -39,7 +39,7 @@ public enum AudioEngineType: String, CaseIterable, Sendable {
     public var preferredFormats: [AudioFormat] {
         switch self {
         case .avAudioEngine:
-            [.mp3, .aac, .alac, .wav, .aiff]
+            [.mp3, .aac, .alac, .flac, .wav, .aiff] // FLAC decodes through AVAudioFile
         case .audioKitEngine:
             [.mp3, .aac, .alac, .wav, .aiff, .flac] // AudioKit handles most standard formats well
         }

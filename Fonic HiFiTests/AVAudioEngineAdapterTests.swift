@@ -16,6 +16,44 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertNotNil(format)
     }
 
+    func testLoadDecodesAndPlaysFLAC() async throws {
+        let url = try makeFLACTestAudioFile(duration: 0.3, testCase: self)
+        let file = try AVAudioFile(forReading: url)
+        XCTAssertEqual(
+            file.fileFormat.streamDescription.pointee.mFormatID,
+            kAudioFormatFLAC,
+            "The fixture must be a FLAC stream, not PCM behind a .flac extension"
+        )
+        let adapter = try AVAudioEngineAdapter()
+        let completion = expectation(description: "FLAC track completes")
+        adapter.setCompletionHandler {
+            completion.fulfill()
+        }
+
+        try await adapter.load(url: url)
+
+        let duration = await adapter.duration
+        XCTAssertEqual(duration, 0.3, accuracy: 0.01)
+        let format = await adapter.audioFormat
+        XCTAssertEqual(format, .flac)
+        XCTAssertEqual(file.processingFormat.sampleRate, 44_100, accuracy: 0.1)
+        XCTAssertEqual(file.processingFormat.channelCount, 2)
+        assertProcessingChain(
+            adapter.processingChainFormatsForTesting,
+            matches: file.processingFormat
+        )
+
+        try await adapter.play()
+        let isPlaying = await adapter.isPlaying
+        XCTAssertTrue(isPlaying)
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+
+        await fulfillment(of: [completion], timeout: 2)
+        let completedTime = await adapter.currentTime
+        XCTAssertEqual(completedTime, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
     func testLoadHandlesMixedSampleRateFilesSequentially() async throws {
         let highRateURL = try makePCMTestAudioFile(sampleRate: 96_000, testCase: self)
         let standardRateURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)

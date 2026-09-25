@@ -124,9 +124,10 @@ public enum AVAudioEngineConfig {
     /// Check if a format is natively supported by AVAudioEngine
     public static func isFormatNativelySupported(_ format: AudioFormat) -> Bool {
         switch format {
-        case .mp3, .aac, .alac, .wav, .aiff:
+        // FLAC decodes through AVAudioFile, the same reader the AudioKit adapter uses.
+        case .mp3, .aac, .alac, .flac, .wav, .aiff:
             true
-        case .flac, .ape, .dsd:
+        case .ape, .dsd:
             false
         case .unknown:
             false

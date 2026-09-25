@@ -35,7 +35,7 @@ final class AudioEngineFactoryTests: XCTestCase {
         )
     }
 
-    func testNoStoredPreferenceFallsBackToAudioKitWhenNativeEngineCannotDecode() throws {
+    func testNoStoredPreferenceSelectsNativeEngineForFLACInEveryPerformanceMode() throws {
         let preferences = try makePreferences()
         let factory = AudioEngineFactory(preferences: preferences)
 
@@ -45,7 +45,8 @@ final class AudioEngineFactoryTests: XCTestCase {
                     for: .flac,
                     configuration: AudioEngineConfiguration(performanceMode: mode)
                 ),
-                .audioKitEngine
+                .avAudioEngine,
+                "FLAC must not switch engines away from the default (\(mode))"
             )
         }
         XCTAssertNil(preferences.string(forKey: preferenceKey))
@@ -72,10 +73,14 @@ final class AudioEngineFactoryTests: XCTestCase {
         let factory = AudioEngineFactory(preferences: preferences)
         factory.registerEngine(.avAudioEngine, isAvailable: false)
 
-        XCTAssertEqual(
-            factory.selectEngineType(for: .aac, configuration: AudioEngineConfiguration()),
-            .audioKitEngine
-        )
+        for format in [AudioFormat.aac, .flac] {
+            XCTAssertEqual(
+                factory.selectEngineType(for: format, configuration: AudioEngineConfiguration()),
+                .audioKitEngine,
+                "AudioKit remains the availability fallback for \(format)"
+            )
+        }
+        XCTAssertNil(preferences.string(forKey: preferenceKey))
     }
 
     func testEnabledEQRequiresAVAudioEngineForCompatibleFormat() throws {
@@ -87,24 +92,33 @@ final class AudioEngineFactoryTests: XCTestCase {
             equalizerEnabled: true
         )
 
-        XCTAssertEqual(
-            factory.selectEngineType(for: .aac, configuration: configuration),
-            .avAudioEngine
-        )
+        for format in [AudioFormat.aac, .flac] {
+            XCTAssertEqual(
+                factory.selectEngineType(for: format, configuration: configuration),
+                .avAudioEngine,
+                "Enabled EQ needs the EQ-capable engine for \(format)"
+            )
+        }
     }
 
-    func testEnabledEQPreservesFormatFallbackWhenNoEQEngineCanDecode() throws {
+    func testEnabledEQPreservesFormatFallbackWhenNoEQEngineIsAvailable() throws {
         let preferences = try makePreferences()
         preferences.set(AudioEngineType.avAudioEngine.rawValue, forKey: preferenceKey)
         let factory = AudioEngineFactory(preferences: preferences)
+        factory.registerEngine(.avAudioEngine, isAvailable: false)
         let configuration = AudioEngineConfiguration(equalizerEnabled: true)
 
-        // AVAudioEngine intentionally does not claim FLAC decoding. The
-        // factory keeps AudioKit for format compatibility and the manager
-        // reports EQ unsupported rather than lying about capability.
+        // The only EQ-capable engine is unavailable. The factory keeps
+        // AudioKit for format compatibility and the manager reports EQ
+        // unsupported rather than lying about capability.
         XCTAssertEqual(
-            factory.selectEngineType(for: .flac, configuration: configuration),
+            factory.selectEngineType(for: .aac, configuration: configuration),
             .audioKitEngine
+        )
+        XCTAssertEqual(
+            preferences.string(forKey: preferenceKey),
+            AudioEngineType.avAudioEngine.rawValue,
+            "Fallback selection must not rewrite the stored preference"
         )
     }
 
@@ -117,8 +131,10 @@ final class AudioEngineFactoryTests: XCTestCase {
         XCTAssertEqual(engine, .avAudioEngine)
     }
 
-    func testFallsBackToNativeWhenAudioKitUnavailable() {
-        let factory = AudioEngineFactory()
+    func testFallsBackToNativeWhenAudioKitUnavailable() throws {
+        let preferences = try makePreferences()
+        preferences.set(AudioEngineType.audioKitEngine.rawValue, forKey: preferenceKey)
+        let factory = AudioEngineFactory(preferences: preferences)
         factory.registerEngine(.audioKitEngine, isAvailable: false)
 
         let configuration = AudioEngineConfiguration(performanceMode: .quality)
@@ -200,11 +216,24 @@ final class AudioEngineFactoryTests: XCTestCase {
         preferences.set(AudioEngineType.avAudioEngine.rawValue, forKey: preferenceKey)
 
         let factory = AudioEngineFactory(preferences: preferences)
+        let automaticFactory = try AudioEngineFactory(preferences: makePreferences())
         let configuration = AudioEngineConfiguration(performanceMode: .balanced)
 
-        let engine = factory.selectEngineType(for: .flac, configuration: configuration)
+        // Neither engine decodes Monkey's Audio, so the incompatible native
+        // preference is ignored and automatic selection ends at its
+        // last-resort native attempt.
+        let engine = factory.selectEngineType(for: .ape, configuration: configuration)
 
-        XCTAssertEqual(engine, .audioKitEngine)
+        XCTAssertEqual(engine, .avAudioEngine)
+        XCTAssertEqual(
+            engine,
+            automaticFactory.selectEngineType(for: .ape, configuration: configuration),
+            "An incompatible preference must resolve exactly like automatic selection"
+        )
+        XCTAssertEqual(
+            preferences.string(forKey: preferenceKey),
+            AudioEngineType.avAudioEngine.rawValue
+        )
     }
 
     func testUnavailableAudioKitPreferenceFallsBackToNativeEngine() throws {

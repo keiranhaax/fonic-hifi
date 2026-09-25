@@ -129,6 +129,39 @@ final class AudioEngineManagerTests: XCTestCase {
         )
     }
 
+    func testFLACWithoutStoredPreferenceRunsOnNativeEngineWithEqualizer() async throws {
+        let suiteName = "AudioEngineManagerTests.\(UUID().uuidString)"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+        let url = try makeFLACTestAudioFile(testCase: self)
+        let info = try await AudioFormatDetectionManager().detectFormat(at: url)
+        XCTAssertEqual(info.format, .flac)
+
+        let manager = AudioEngineManager(
+            configuration: .default,
+            engineFactory: AudioEngineFactory(preferences: preferences),
+            monitor: AudioMonitor()
+        )
+        let equalizer = try XCTUnwrap(EqualizerConfiguration.presets["Bass Boost"])
+        _ = await manager.updateEqualizerConfiguration(equalizer)
+
+        let engine = try await manager.ensureEngine(for: info)
+        try await engine.load(url: url)
+
+        XCTAssertTrue(engine is AVAudioEngineAdapter)
+        XCTAssertEqual(manager.currentEngineType, .avAudioEngine)
+        XCTAssertEqual(manager.equalizerApplicationResult, .applied(engine: .avAudioEngine))
+        let duration = await engine.duration
+        XCTAssertGreaterThan(duration, 0)
+        XCTAssertNil(
+            preferences.string(forKey: AudioEnginePreference.storageKey),
+            "Automatic selection must not persist an engine preference"
+        )
+        await engine.stop()
+    }
+
     func testEqualizerGraphFailureIsReportedAsNotApplied() async throws {
         let manager = AudioEngineManager(
             configuration: .default,

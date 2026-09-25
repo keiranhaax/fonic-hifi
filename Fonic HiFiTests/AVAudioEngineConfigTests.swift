@@ -39,7 +39,10 @@ final class AVAudioEngineConfigTests: XCTestCase {
 
     func testFormatSupportAndResamplingDecisions() {
         XCTAssertTrue(AVAudioEngineConfig.isFormatNativelySupported(.aac))
-        XCTAssertFalse(AVAudioEngineConfig.isFormatNativelySupported(.flac))
+        XCTAssertTrue(AVAudioEngineConfig.isFormatNativelySupported(.flac))
+        XCTAssertFalse(AVAudioEngineConfig.isFormatNativelySupported(.ape))
+        XCTAssertFalse(AVAudioEngineConfig.isFormatNativelySupported(.dsd))
+        XCTAssertFalse(AVAudioEngineConfig.isFormatNativelySupported(.unknown))
 
         XCTAssertFalse(AVAudioEngineConfig.needsSampleRateConversion(sourceRate: 44100, outputRate: 44100, allowResampling: true))
         XCTAssertTrue(AVAudioEngineConfig.needsSampleRateConversion(sourceRate: 44100, outputRate: 96000, allowResampling: false))

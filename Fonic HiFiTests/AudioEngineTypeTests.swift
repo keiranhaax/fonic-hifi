@@ -12,6 +12,7 @@ final class AudioEngineTypeTests: XCTestCase {
     func testPreferredFormatsIncludeExpectedEntries() {
         XCTAssertTrue(AudioEngineType.avAudioEngine.preferredFormats.contains(.mp3))
         XCTAssertTrue(AudioEngineType.avAudioEngine.preferredFormats.contains(.aiff))
+        XCTAssertTrue(AudioEngineType.avAudioEngine.preferredFormats.contains(.flac))
 
         XCTAssertTrue(AudioEngineType.audioKitEngine.preferredFormats.contains(.flac))
         XCTAssertTrue(AudioEngineType.audioKitEngine.preferredFormats.contains(.aac))
@@ -20,7 +21,9 @@ final class AudioEngineTypeTests: XCTestCase {
     func testCanHandleMatchesEngineCapabilities() {
         XCTAssertTrue(AudioEngineType.avAudioEngine.canHandle(.aac))
         XCTAssertTrue(AudioEngineType.avAudioEngine.canHandle(.alac))
-        XCTAssertFalse(AudioEngineType.avAudioEngine.canHandle(.flac))
+        XCTAssertTrue(AudioEngineType.avAudioEngine.canHandle(.flac))
+        XCTAssertFalse(AudioEngineType.avAudioEngine.canHandle(.ape))
+        XCTAssertFalse(AudioEngineType.avAudioEngine.canHandle(.dsd))
 
         XCTAssertTrue(AudioEngineType.audioKitEngine.canHandle(.flac))
         XCTAssertFalse(AudioEngineType.audioKitEngine.canHandle(.dsd))
