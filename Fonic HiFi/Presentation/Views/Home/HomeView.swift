@@ -487,18 +487,32 @@ struct HomeView: View {
         }
     }
 
+    /// "Play" entry points always play in collection order.
     private func playAlbum(_ tracks: [Track], startIndex: Int) {
         guard tracks.indices.contains(startIndex) else { return }
-        let selectedTrack = tracks[startIndex]
-        audioEngine.replaceQueue(with: tracks, startIndex: startIndex)
-        playTrack(selectedTrack)
+        playCollection(tracks, startIndex: startIndex, shuffled: false)
     }
 
+    /// "Shuffle" starts the shuffled traversal at the chosen track, so every
+    /// other track follows it and none is skipped.
     private func shuffleAlbum(_ tracks: [Track]) {
-        guard let selectedTrack = tracks.randomElement() else { return }
-        audioEngine.setShuffleMode(.random)
-        audioEngine.replaceQueue(with: tracks, startIndex: 0)
-        playTrack(selectedTrack)
+        guard let startIndex = tracks.indices.randomElement() else { return }
+        playCollection(tracks, startIndex: startIndex, shuffled: true)
+    }
+
+    /// The facade replaces the queue only once the chosen track has started.
+    private func playCollection(_ tracks: [Track], startIndex: Int, shuffled: Bool) {
+        Task {
+            do {
+                try await audioEngine.playCollection(tracks, startIndex: startIndex, shuffled: shuffled)
+                showingNowPlaying.wrappedValue = true
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Home collection playback failed: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+            }
+        }
     }
 
     private func playTrack(_ track: Track) {

@@ -599,29 +599,48 @@ struct LibraryView: View {
         }
     }
 
+    /// The facade replaces the queue only once the chosen track has started, so
+    /// a failed start leaves the previous queue matching the audible track.
     private func playAlbum(_ tracks: [TrackEntity], shuffled: Bool) {
-        guard let first = shuffled ? tracks.randomElement() : tracks.first else { return }
-        audioEngine.setShuffleMode(shuffled ? .random : .off)
-        audioEngine.replaceQueue(
-            with: tracks.map { $0.asTrackRepresentation() },
-            startIndex: tracks.firstIndex { $0.id == first.id }
-        )
-        playTrack(first)
+        guard let startIndex = shuffled ? tracks.indices.randomElement() : tracks.indices.first else { return }
+        let first = tracks[startIndex]
+        Task {
+            let artwork = await artworkService?.artwork(for: first.id)
+            var collection = tracks.map { $0.asTrackRepresentation() }
+            collection[startIndex] = first.asTrackRepresentation(artwork: artwork)
+            showingNowPlaying.wrappedValue = true
+            do {
+                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                Log.logger(.library).error("Failed to play collection: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+                if audioEngine.currentTrack == nil {
+                    showingNowPlaying.wrappedValue = false
+                }
+            }
+        }
     }
 
+    /// The facade publishes the new current track only once playback starts; a
+    /// failure keeps the prior track, so Now Playing closes only when nothing
+    /// is left to show. A superseded request leaves the UI to the newer one.
     private func playTrack(_ track: TrackEntity) {
         Task {
             let artwork = await artworkService?.artwork(for: track.id)
             let playableTrack = track.asTrackRepresentation(artwork: artwork)
-            audioEngine.setCurrentTrack(playableTrack)
             showingNowPlaying.wrappedValue = true
             do {
                 try await audioEngine.play(track: playableTrack)
+            } catch is CancellationError {
+                return
             } catch {
-                audioEngine.reportPlaybackControlError(error)
-                audioEngine.setCurrentTrack(nil)
-                showingNowPlaying.wrappedValue = false
                 Log.logger(.library).error("Failed to play track: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+                if audioEngine.currentTrack == nil {
+                    showingNowPlaying.wrappedValue = false
+                }
             }
         }
     }

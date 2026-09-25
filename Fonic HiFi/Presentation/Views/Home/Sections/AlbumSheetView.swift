@@ -70,6 +70,7 @@ struct AlbumSheetView: View {
     }
 
     @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.showingNowPlaying) private var showingNowPlaying
     @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedDetent: PresentationDetent = .fraction(0.67)
@@ -145,13 +146,30 @@ struct AlbumSheetView: View {
     }
 
     private func play() {
-        guard let first = tracks.first else { return }
-        if let onPlay { onPlay(tracks, 0) } else { onTrackTap(first) }
+        guard !tracks.isEmpty else { return }
+        if let onPlay { onPlay(tracks, 0) } else { startCollection(at: 0, shuffled: false) }
     }
 
     private func shuffle() {
-        guard let first = tracks.randomElement() else { return }
-        if let onShuffle { onShuffle(tracks) } else { onTrackTap(first) }
+        guard let startIndex = tracks.indices.randomElement() else { return }
+        if let onShuffle { onShuffle(tracks) } else { startCollection(at: startIndex, shuffled: true) }
+    }
+
+    /// Fallback when the presenter supplies no collection callbacks: Play
+    /// turns shuffle off, Shuffle turns it on with the chosen track first. The
+    /// facade replaces the queue only once the chosen track has started.
+    private func startCollection(at startIndex: Int, shuffled: Bool) {
+        let collection = tracks
+        Task {
+            do {
+                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
+                showingNowPlaying.wrappedValue = true
+            } catch is CancellationError {
+                return
+            } catch {
+                audioEngine.reportPlaybackControlError(error)
+            }
+        }
     }
 
     private var tracksSection: some View {

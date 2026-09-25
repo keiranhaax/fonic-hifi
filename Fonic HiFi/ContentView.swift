@@ -296,15 +296,19 @@ struct ContentView: View {
                 return
             }
 
-            guard let firstTrack = tracks.first else {
+            guard !tracks.isEmpty else {
                 await playSurpriseFallback(after: nil)
                 return
             }
 
             do {
-                audioService.replaceQueue(with: tracks, startIndex: 0)
-                try await audioService.play(track: firstTrack)
+                // The mix is already ordered; play it as generated rather than
+                // reshuffling it under a shuffle mode left on earlier.
+                try await audioService.playCollection(tracks, startIndex: 0, shuffled: false)
                 showingNowPlaying = true
+            } catch is CancellationError {
+                // A newer playback request owns the transport.
+                return
             } catch {
                 await playSurpriseFallback(after: error)
             }
@@ -340,15 +344,12 @@ struct ContentView: View {
             throw QuickActionError.noPlayableTracks
         }
 
-        audioService.setShuffleMode(.off)
-        audioService.replaceQueue(with: allTracks, startIndex: nil)
-        audioService.setShuffleMode(.random)
-        guard let firstID = audioService.queueState.tracks.first?.id,
-              let firstTrack = allTracks.first(where: { $0.id == firstID })
-        else {
+        guard let startIndex = allTracks.indices.randomElement() else {
             throw QuickActionError.noPlayableTracks
         }
-        try await audioService.play(track: firstTrack)
+        // The facade shuffles with the chosen track first and replaces the
+        // queue only once it has started.
+        try await audioService.playCollection(allTracks, startIndex: startIndex, shuffled: true)
         showingNowPlaying = true
     }
 }

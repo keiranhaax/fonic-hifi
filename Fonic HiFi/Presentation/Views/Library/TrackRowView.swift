@@ -147,18 +147,24 @@ struct TrackRowView: View {
             - isPlaying: \(audioService.isPlaying, privacy: .public)
             """)
 
-        audioService.setCurrentTrack(track)
+        // The facade publishes the new current track only once playback
+        // starts; a failure keeps the prior track, so Now Playing closes only
+        // when nothing is left to show.
         showingNowPlaying.wrappedValue = true
 
         Task {
             do {
                 try await audioService.play(track: track)
                 logger.info("play(track:) succeeded")
+            } catch is CancellationError {
+                // A newer playback request superseded this one and owns the UI.
+                return
             } catch {
                 logger.error("play(track:) FAILED: \(error.localizedDescription, privacy: .private)")
-                // Clear broken state so user isn't left in non-functional UI
-                audioService.setCurrentTrack(nil)
-                showingNowPlaying.wrappedValue = false
+                audioService.reportPlaybackControlError(error)
+                if audioService.currentTrack == nil {
+                    showingNowPlaying.wrappedValue = false
+                }
             }
         }
     }

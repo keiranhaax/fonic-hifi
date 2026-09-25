@@ -277,17 +277,31 @@ struct SearchView: View {
         }
     }
 
+    /// "Play" entry points always play in collection order.
     private func playAlbum(_ tracks: [Track], startIndex: Int) {
         guard tracks.indices.contains(startIndex) else { return }
-        audioService.replaceQueue(with: tracks, startIndex: startIndex)
-        playTrack(tracks[startIndex])
+        playCollection(tracks, startIndex: startIndex, shuffled: false)
     }
 
+    /// "Shuffle" starts the shuffled traversal at the chosen track.
     private func shuffleAlbum(_ tracks: [Track]) {
-        guard let track = tracks.randomElement() else { return }
-        audioService.setShuffleMode(.random)
-        audioService.replaceQueue(with: tracks, startIndex: tracks.firstIndex(where: { $0.id == track.id }))
-        playTrack(track)
+        guard let startIndex = tracks.indices.randomElement() else { return }
+        playCollection(tracks, startIndex: startIndex, shuffled: true)
+    }
+
+    /// The facade replaces the queue only once the chosen track has started.
+    private func playCollection(_ tracks: [Track], startIndex: Int, shuffled: Bool) {
+        Task {
+            do {
+                try await audioService.playCollection(tracks, startIndex: startIndex, shuffled: shuffled)
+                showingNowPlaying.wrappedValue = true
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Search collection playback failed: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
+        }
     }
 
     private func playTrack(_ track: Track) {
