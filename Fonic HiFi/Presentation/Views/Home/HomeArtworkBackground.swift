@@ -1,0 +1,63 @@
+import SwiftUI
+
+/// A stationary content backdrop; system glass remains responsible for navigation.
+@MainActor
+struct HomeArtworkBackground: View {
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.artworkService) private var artworkService
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage("artworkThemingEnabled") private var themingEnabled = true
+    @AppStorage("artworkThemingLightMode") private var lightModeTheming = true
+    @AppStorage("showNowPlayingAnimation") private var animationEnabled = true
+    @StateObject private var presentation = ArtworkPresentation()
+
+    private var showsArtwork: Bool {
+        themingEnabled && !reduceTransparency && (colorScheme == .dark || lightModeTheming)
+    }
+
+    var body: some View {
+        GeometryReader { canvas in
+            let base = Color(uiColor: .systemBackground)
+            ZStack {
+                base
+                if showsArtwork, let artwork = presentation.artwork {
+                    Image(uiImage: artwork.image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: canvas.size.width, height: canvas.size.height)
+                        .clipped()
+                        .blur(radius: 48)
+                        .scaleEffect(1.15)
+                        .id(artwork.id)
+                        .transition(.opacity)
+                    LinearGradient(
+                        stops: [
+                            .init(color: base.opacity(colorScheme == .dark ? 0.55 : 0.82), location: 0),
+                            .init(color: base.opacity(0.72), location: 0.45),
+                            .init(color: base.opacity(0.96), location: 0.85),
+                            .init(color: base, location: 1),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+            }
+            .frame(width: canvas.size.width, height: canvas.size.height)
+            .clipped()
+            .animation(reduceMotion || !animationEnabled ? nil : .easeInOut(duration: 0.6), value: presentation.artwork?.id)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .task(id: audioEngine.currentTrack?.id) {
+            let trackID = audioEngine.currentTrack?.id
+            let fallback = audioEngine.currentTrack?.artwork
+            await presentation.load {
+                guard let trackID else { return nil }
+                return await artworkService?.artwork(for: trackID) ?? fallback
+            }
+        }
+    }
+}

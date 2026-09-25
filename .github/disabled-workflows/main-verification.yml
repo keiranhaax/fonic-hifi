@@ -1,0 +1,114 @@
+# DISABLED: archived outside .github/workflows by owner request on September 7, 2026.
+# Reference only. Restoration and hosted re-enablement require explicit approval.
+# No workflow jobs, run history, or artifacts were deleted by this archival move.
+#
+# Deep verification: UI tests, Release build, and static analysis.
+# Runs on pushes to main, on a weekly schedule that doubles as a toolchain
+# canary (the xcode-27 preview image tracks new Xcode 27 betas, so a quiet-week
+# failure here means "the toolchain moved", not "a PR broke something"), and on
+# demand via workflow_dispatch.
+#
+# This is intentionally not a PR gate: UI tests are the flakiest lane on hosted
+# simulators and the Release lanes are slow. The jobs run on separate ephemeral
+# runners, so they never share DerivedData or result-bundle paths.
+name: Main Verification
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1" # Mondays 05:00 UTC - weekly beta canary
+  workflow_dispatch:
+
+concurrency:
+  group: main-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Keep in sync with the version used locally; bump deliberately.
+  SWIFTLINT_VERSION: 0.65.0
+
+jobs:
+  ui-tests:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned SwiftLint
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/swiftlint.zip" \
+            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
+          unzip -o "$RUNNER_TEMP/swiftlint.zip" -d "$RUNNER_TEMP/swiftlint"
+          sudo install -m 0755 "$RUNNER_TEMP/swiftlint/swiftlint" /usr/local/bin/swiftlint
+          swiftlint --version
+
+      - name: Verify toolchain and environment
+        run: make check-deps
+
+      - name: Cache SwiftPM checkouts
+        uses: actions/cache@v4
+        with:
+          path: build/DerivedData/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('Fonic HiFi.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: UI tests (attempt 1)
+        id: ui-first
+        continue-on-error: true
+        run: make test-ui
+
+      # Bounded retry: exactly one, and it is surfaced as a warning rather than
+      # hidden, so recurring first-attempt failures stay visible as flakiness
+      # instead of silently passing.
+      - name: UI tests (single retry after simulator flake)
+        if: steps.ui-first.outcome == 'failure'
+        run: |
+          echo "::warning::First UI test attempt failed; retrying once. If this recurs, treat it as real flakiness, not noise."
+          make test-ui
+
+      - name: Upload results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-results-${{ github.run_id }}
+          path: build/Results
+          retention-days: 7
+          if-no-files-found: ignore
+
+  release-checks:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned SwiftLint
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/swiftlint.zip" \
+            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/portable_swiftlint.zip"
+          unzip -o "$RUNNER_TEMP/swiftlint.zip" -d "$RUNNER_TEMP/swiftlint"
+          sudo install -m 0755 "$RUNNER_TEMP/swiftlint/swiftlint" /usr/local/bin/swiftlint
+          swiftlint --version
+
+      - name: Verify toolchain and environment
+        run: make check-deps
+
+      - name: Cache SwiftPM checkouts
+        uses: actions/cache@v4
+        with:
+          path: build/DerivedData/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('Fonic HiFi.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: Build (Release)
+        run: make build-release
+
+      - name: Static analysis (Release)
+        run: make analyze
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-results-${{ github.run_id }}
+          path: build/Results
+          retention-days: 7
+          if-no-files-found: ignore

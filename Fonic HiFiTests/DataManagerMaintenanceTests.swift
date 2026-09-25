@@ -1,0 +1,213 @@
+@testable import Fonic_HiFi
+import Foundation
+import SwiftData
+import XCTest
+
+@MainActor
+final class DataManagerMaintenanceTests: XCTestCase {
+    private let completionKey = "library.albumArtistMetadataBackfill.v1.completed"
+
+    override func setUp() async throws {
+        try await super.setUp()
+        UserDefaults.standard.removeObject(forKey: completionKey)
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.removeObject(forKey: completionKey)
+        try await super.tearDown()
+    }
+
+    func testCancellationLeavesBackfillPendingForLaterRetry() async throws {
+        let manager = try makeManager()
+        let trackURL = try makeTemporaryFile(testCase: self)
+        let track = Track(
+            url: trackURL,
+            title: "Cancelled",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC"
+        )
+        manager.mainContext.insert(track)
+        try manager.mainContext.save()
+
+        let extractor = CancellationRepairExtractor()
+        let task = Task {
+            await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+        }
+
+        let extractionStarted = await extractor.waitUntilStarted()
+        XCTAssertTrue(extractionStarted)
+        task.cancel()
+        await task.value
+
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: completionKey))
+        let refreshed = try XCTUnwrap(
+            manager.mainContext.fetch(FetchDescriptor<Track>()).first
+        )
+        XCTAssertNil(refreshed.albumArtist)
+    }
+
+    func testReadOnlyRecoveryDoesNotMarkCompletionOrMutateTracks() async throws {
+        let manager = try makeManager(mutationPolicy: .readOnly)
+        let trackURL = try makeTemporaryFile(testCase: self)
+        let track = Track(
+            url: trackURL,
+            title: "Read Only",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC"
+        )
+        manager.mainContext.insert(track)
+        try manager.mainContext.save()
+
+        let extractor = RepairMetadataExtractor(outcomes: [trackURL: .success(makeMetadata(url: trackURL))])
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: completionKey))
+        let refreshed = try XCTUnwrap(
+            manager.mainContext.fetch(FetchDescriptor<Track>()).first
+        )
+        XCTAssertNil(refreshed.albumArtist)
+    }
+
+    func testPartialMetadataFailureRemainsRetryableAndCompletesAfterRetry() async throws {
+        let manager = try makeManager()
+        let firstURL = try makeTemporaryFile(testCase: self)
+        let secondURL = try makeTemporaryFile(testCase: self)
+        let firstTrack = Track(
+            url: firstURL,
+            title: "First",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC"
+        )
+        let secondTrack = Track(
+            url: secondURL,
+            title: "Second",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC"
+        )
+        manager.mainContext.insert(firstTrack)
+        manager.mainContext.insert(secondTrack)
+        try manager.mainContext.save()
+
+        let firstAttempt = RepairMetadataExtractor(outcomes: [
+            firstURL: .failure,
+            secondURL: .success(makeMetadata(url: secondURL, albumArtist: "Various Artists")),
+        ])
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: firstAttempt)
+
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: completionKey))
+        var tracks = try manager.mainContext.fetch(FetchDescriptor<Track>())
+        XCTAssertNil(tracks.first { $0.id == firstTrack.id }?.albumArtist)
+        XCTAssertEqual(tracks.first { $0.id == secondTrack.id }?.albumArtist, "Various Artists")
+
+        let retry = RepairMetadataExtractor(outcomes: [
+            firstURL: .success(makeMetadata(url: firstURL, albumArtist: "Various Artists")),
+        ])
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: retry)
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: completionKey))
+        tracks = try manager.mainContext.fetch(FetchDescriptor<Track>())
+        XCTAssertTrue(tracks.allSatisfy { $0.albumArtist == "Various Artists" })
+    }
+
+    private func makeManager(mutationPolicy: DataMutationPolicy = .normal) throws -> DataManager {
+        let schema = Schema([Track.self, Album.self, Artist.self, Playlist.self, RecentSearch.self, ListeningSession.self])
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        return DataManager(container: container, isFallback: false, mutationPolicy: mutationPolicy)
+    }
+
+    private func makeTemporaryFile(testCase: XCTestCase) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("repair.flac")
+        try Data([0x01, 0x02, 0x03]).write(to: url)
+        testCase.addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return url
+    }
+
+    private func makeMetadata(url: URL, albumArtist: String = "Various Artists") -> TrackMetadata {
+        TrackMetadata(
+            url: url,
+            title: "Repaired",
+            artist: "Guest Artist",
+            album: "Compilation Album",
+            albumArtist: albumArtist,
+            audioFormat: "FLAC",
+            duration: 1,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            channels: 2,
+            isLossless: true
+        )
+    }
+}
+
+private actor RepairMetadataExtractor: MetadataExtracting {
+    enum Outcome: Sendable {
+        case success(TrackMetadata)
+        case failure
+    }
+
+    private let outcomes: [URL: Outcome]
+
+    init(outcomes: [URL: Outcome]) {
+        self.outcomes = outcomes
+    }
+
+    func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
+        guard let outcome = outcomes[url] else { throw RepairExtractorError.missing }
+        switch outcome {
+        case let .success(metadata):
+            return metadata
+        case .failure:
+            throw RepairExtractorError.failure
+        }
+    }
+
+    func extractMetadata(from urls: [URL], maxConcurrentTasks _: Int) async throws -> [TrackMetadata] {
+        var values: [TrackMetadata] = []
+        for url in urls {
+            values.append(try await extractTrackMetadata(from: url))
+        }
+        return values
+    }
+}
+
+private actor CancellationRepairExtractor: MetadataExtracting {
+    private var started = false
+
+    func extractTrackMetadata(from _: URL) async throws -> TrackMetadata {
+        started = true
+        while true {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func extractMetadata(from _: [URL], maxConcurrentTasks _: Int) async throws -> [TrackMetadata] {
+        try await extractTrackMetadata(from: URL(filePath: "/cancelled"))
+        return []
+    }
+
+    func waitUntilStarted() async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while clock.now < deadline {
+            if started { return true }
+            await Task.yield()
+        }
+        return started
+    }
+}
+
+private enum RepairExtractorError: Error {
+    case missing
+    case failure
+}

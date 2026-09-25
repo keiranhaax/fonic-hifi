@@ -1,0 +1,1062 @@
+//
+//  NowPlayingContent.swift
+//  Fonic HiFi
+//
+//  Artwork-led Now Playing with a sharp sleeve and a soft continuation below it.
+//  Used directly inside fullScreenCover's safeAreaInset for proper zoom transition.
+//
+
+import OSLog
+import SwiftUI
+
+@MainActor
+struct NowPlayingContent: View {
+    private let logger = Log.logger(.nowPlaying)
+    @EnvironmentObject private var audioService: AudioEngineFacade
+    @Environment(\.dataManager) private var dataManager: DataManager?
+    @Environment(\.locale) private var locale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.themePalette) private var theme
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage("showNowPlayingAnimation") private var animationEnabled = true
+
+    let containerSize: CGSize
+    let dismiss: () -> Void
+
+    // UI State
+    @State private var showingQueue = false
+    @State private var trackDetailItem: TrackDetailItem?
+    @State private var showSleepTimerSheet = false
+    @State private var showingLyrics = false
+    @State private var showingSignalPath = false
+    @AccessibilityFocusState private var overflowMenuFocused: Bool
+
+    #if targetEnvironment(simulator)
+    /// Simulator-only volume state. The simulator has no system volume service,
+    /// so the volume row drives the engine mixer directly there; on device the
+    /// system volume control owns volume and this storage is unused.
+    @AppStorage("volume") private var simulatorVolumeStorage: Double = 1.0
+    #endif
+
+    private var sleepTimerManager: SleepTimerManager {
+        audioService.sleepTimerManager
+    }
+
+    private var playbackSpeed: Double {
+        audioService.playbackRate
+    }
+
+    private var shuffleMode: QueueShuffleMode {
+        audioService.queueManager.shuffleMode
+    }
+
+    private var repeatMode: QueueRepeatMode {
+        audioService.queueManager.repeatMode
+    }
+
+    private var isFavorite: Bool {
+        audioService.currentTrack?.isFavorite ?? false
+    }
+
+    private var signalPathEligibility: SignalPathEligibility {
+        audioService.diagnosticsStatus.signalPath?.eligibility ?? .unavailable
+    }
+
+    static func transitionAnimation(reduceMotion: Bool, animationEnabled: Bool) -> Animation? {
+        reduceMotion || !animationEnabled
+            ? nil
+            : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration)
+    }
+
+    private var motionEnabled: Bool {
+        animationEnabled && !reduceMotion
+    }
+
+    private var transitionAnimation: Animation? {
+        Self.transitionAnimation(reduceMotion: reduceMotion, animationEnabled: animationEnabled)
+    }
+
+    private var artworkSize: CGFloat {
+        Self.adaptiveArtworkSize(
+            for: containerSize,
+            accessibilityText: dynamicTypeSize.isAccessibilitySize
+        )
+    }
+
+    private var usesImmersiveArtwork: Bool {
+        containerSize.width < 600 && containerSize.height > containerSize.width
+            && !dynamicTypeSize.isAccessibilitySize
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            dragIndicator
+
+            headerBar
+                .padding(.horizontal, DesignTokens.Spacing.xLarge)
+
+            adaptivePlaybackContent
+        }
+        .frame(
+            width: containerSize.width,
+            height: containerSize.height,
+            alignment: .top
+        )
+        .background {
+            Color.black.ignoresSafeArea()
+            if usesImmersiveArtwork {
+                GeometryReader { canvas in
+                    MorphableArtwork(
+                        size: canvas.size.width,
+                        style: .immersive,
+                        animation: transitionAnimation,
+                        canvasHeight: canvas.size.height
+                    )
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            } else if !reduceTransparency {
+                LinearGradient(
+                    colors: [theme.dominant.opacity(0.25), .clear],
+                    startPoint: .top,
+                    endPoint: .center
+                )
+                .ignoresSafeArea()
+            }
+        }
+        // The listening surface stays dark even when the surrounding library is light.
+        .environment(\.colorScheme, .dark)
+        .modifier(
+            LyricsOverlayModifier(
+                lyrics: audioService.currentTrack?.lyrics,
+                isPresented: $showingLyrics
+            )
+        )
+        .playbackErrorOverlay(
+            audioService.playbackError,
+            accessibilityIdentifier: "NowPlayingPlaybackErrorBanner",
+            dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
+        )
+        .animation(transitionAnimation, value: showingLyrics)
+        .onChange(of: showingLyrics) { wasShowing, isShowing in
+            if wasShowing, !isShowing {
+                overflowMenuFocused = true
+            }
+        }
+        .sheet(item: $trackDetailItem) { item in
+            NavigationStack {
+                TrackDetailView(track: item.track)
+            }
+        }
+        .sheet(isPresented: $showSleepTimerSheet) {
+            SleepTimerSheet(
+                timerManager: sleepTimerManager,
+                startTimer: { seconds, fadeOutDuration in
+                    await audioService.startSleepTimer(
+                        seconds: seconds,
+                        fadeOutDuration: fadeOutDuration
+                    )
+                }
+            )
+            .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showingQueue) {
+            QueueView()
+        }
+        .sheet(isPresented: $showingSignalPath) {
+            NavigationStack {
+                SignalPathView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") {
+                                showingSignalPath = false
+                            }
+                        }
+                    }
+            }
+        }
+        .accessibilityAction(.escape) {
+            dismiss()
+        }
+    }
+
+    static func adaptiveArtworkSize(
+        for containerSize: CGSize,
+        accessibilityText: Bool
+    ) -> CGFloat {
+        let horizontalLimit = max(
+            0,
+            containerSize.width - (DesignTokens.Spacing.medium * 2)
+        )
+        let verticalFraction = accessibilityText ? 0.28 : 0.5
+        let verticalLimit = containerSize.height * verticalFraction
+        let minimumSize = min(120, horizontalLimit)
+        return max(minimumSize, min(horizontalLimit, verticalLimit, 448))
+    }
+
+    static func playbackModeVisualState(
+        isActive: Bool,
+        differentiateWithoutColor: Bool
+    ) -> PlaybackModeVisualState {
+        PlaybackModeVisualState(
+            showsBadge: isActive,
+            showsOutline: isActive || differentiateWithoutColor,
+            outlineWidth: isActive ? 2 : 1
+        )
+    }
+
+    @ViewBuilder
+    private var adaptivePlaybackContent: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            scrollingPlaybackContent
+        } else {
+            ViewThatFits(in: .vertical) {
+                playbackContent
+                    .fixedSize(horizontal: false, vertical: true)
+
+                scrollingPlaybackContent
+            }
+        }
+    }
+
+    private var scrollingPlaybackContent: some View {
+        ScrollView {
+            playbackContent
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .accessibilityIdentifier("NowPlayingScrollableContent")
+    }
+
+    private var playbackContent: some View {
+        VStack(spacing: DesignTokens.Spacing.large) {
+            albumArtworkView
+
+            VStack(spacing: DesignTokens.Spacing.small) {
+                VStack(alignment: .leading, spacing: 0) {
+                    trackInfoView
+                    signalPathBadge()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                progressView
+                playbackControlsView
+
+                volumeView
+                    .padding(.top, DesignTokens.Spacing.small)
+            }
+            .padding(.horizontal, DesignTokens.Spacing.xLarge)
+            .frame(maxWidth: 520)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, DesignTokens.Spacing.large)
+    }
+
+    // MARK: - Drag Indicator
+
+    private var dragIndicator: some View {
+        Capsule()
+            .fill(.primary.secondary)
+            .frame(width: 35, height: 3)
+            .padding(.top, DesignTokens.Spacing.small)
+            .padding(.bottom, DesignTokens.Spacing.xSmall)
+    }
+
+    // MARK: - Header Bar
+
+    private var headerBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.small) {
+                dismissButton
+                    .frame(width: 88 + DesignTokens.Spacing.small, alignment: .leading)
+                Spacer(minLength: DesignTokens.Spacing.small)
+                nowPlayingTitle
+                    .fixedSize()
+                Spacer(minLength: DesignTokens.Spacing.small)
+                trailingHeaderControls
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: DesignTokens.Spacing.small) {
+                    dismissButton
+                    Spacer()
+                    trailingHeaderControls
+                }
+                nowPlayingTitle
+            }
+        }
+        .padding(.vertical, DesignTokens.Spacing.xSmall)
+    }
+
+    private var dismissButton: some View {
+        Button(action: dismiss) {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+        }
+        .buttonStyle(.plain)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(.rect)
+        .accessibilityLabel("Dismiss Now Playing")
+        .accessibilityIdentifier("DismissNowPlayingButton")
+    }
+
+    private var trailingHeaderControls: some View {
+        HStack(spacing: DesignTokens.Spacing.small) {
+            Button {
+                showingQueue = true
+            } label: {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape([.interaction, .accessibility], .rect)
+            .accessibilityLabel("Show queue")
+
+            AirPlayRouteButton()
+                .frame(width: 44, height: 44)
+                .tint(.white)
+        }
+    }
+
+    private var nowPlayingTitle: some View {
+        Text("Now Playing")
+            .font(.headline)
+            .fontWeight(.medium)
+            .foregroundStyle(.white)
+    }
+
+    private func formatSpeed(_ speed: Double) -> String {
+        if speed == 1.0 {
+            "1×"
+        } else if speed.truncatingRemainder(dividingBy: 1.0) == 0 {
+            "\(Int(speed))×"
+        } else {
+            String(format: "%.2g×", speed)
+        }
+    }
+
+    // MARK: - Overflow Menu
+
+    private var hasActiveOverflowFeatures: Bool {
+        sleepTimerManager.isActive || playbackSpeed != 1.0 || showingLyrics
+    }
+
+    private var overflowMenuAccessibilityLabel: String {
+        var activeItems: [String] = []
+        if sleepTimerManager.isActive {
+            activeItems.append("Sleep timer active")
+        }
+        if playbackSpeed != 1.0 {
+            activeItems.append("Speed \(formatSpeed(playbackSpeed))")
+        }
+        if showingLyrics {
+            activeItems.append("Lyrics showing")
+        }
+        return activeItems.isEmpty ? "More options" : "More options: \(activeItems.joined(separator: ", "))"
+    }
+
+    private var overflowMenu: some View {
+        Menu {
+            // Sleep Timer
+            Button {
+                showSleepTimerSheet = true
+            } label: {
+                Label {
+                    HStack {
+                        Text("Sleep Timer")
+                        if sleepTimerManager.isActive {
+                            Spacer()
+                            Text(formatTimerBadge(sleepTimerManager.remainingSeconds))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: sleepTimerManager.isActive ? "moon.zzz.fill" : "moon.zzz")
+                }
+            }
+
+            // Playback Speed Submenu
+            Menu {
+                ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { speed in
+                    Button {
+                        Task {
+                            await audioService.updatePlaybackRate(speed)
+                        }
+                    } label: {
+                        HStack {
+                            Text(formatSpeed(speed))
+                            if playbackSpeed == speed {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label {
+                    HStack {
+                        Text("Playback Speed")
+                        if playbackSpeed != 1.0 {
+                            Spacer()
+                            Text(formatSpeed(playbackSpeed))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "speedometer")
+                }
+            }
+
+            Divider()
+
+            Button {
+                showingSignalPath = true
+            } label: {
+                Label("Signal Path", systemImage: "waveform.path.ecg")
+            }
+
+            // Lyrics Toggle
+            Button {
+                showingLyrics.toggle()
+                logger.info("Lyrics toggled: \(showingLyrics, privacy: .public)")
+            } label: {
+                Label {
+                    HStack {
+                        Text("Lyrics")
+                        if showingLyrics {
+                            Spacer()
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "text.quote")
+                }
+            }
+            .disabled(!hasLyrics)
+
+            // Track Info
+            Button {
+                guard let track = audioService.currentTrack else { return }
+                trackDetailItem = TrackDetailItem(track: track)
+            } label: {
+                Label("Track Info", systemImage: "info.circle")
+            }
+        } label: {
+            Image(systemName: hasActiveOverflowFeatures ? "ellipsis.circle.fill" : "ellipsis.circle")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(hasActiveOverflowFeatures ? .orange : .white)
+                .contentShape(.rect)
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityFocused($overflowMenuFocused)
+        .accessibilityLabel(overflowMenuAccessibilityLabel)
+    }
+
+    // MARK: - Album Artwork
+
+    private var albumArtworkView: some View {
+        Button {
+            guard let track = audioService.currentTrack else { return }
+            trackDetailItem = TrackDetailItem(track: track)
+        } label: {
+            if usesImmersiveArtwork {
+                // The cover is behind the header; this keeps its detail action above the controls.
+                Color.clear
+                    .frame(width: containerSize.width, height: max(120, containerSize.height * 0.54 - 68))
+                    .contentShape(.rect)
+            } else {
+                MorphableArtwork(
+                    size: artworkSize,
+                    style: .sleeve,
+                    animation: transitionAnimation
+                )
+            }
+        }
+        .buttonStyle(.plain)
+        .contentShape([.interaction, .accessibility], .rect(cornerRadius: DesignTokens.CornerRadius.medium))
+        .disabled(audioService.currentTrack == nil)
+        .accessibilityLabel(
+            audioService.currentTrack.map { "Track information for \($0.title)" }
+                ?? "Track information"
+        )
+        .accessibilityHint("Shows details for the current track")
+        .accessibilityIdentifier("NowPlayingArtwork")
+    }
+
+    // MARK: - Track Info
+
+    private var trackInfoView: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.small))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: DesignTokens.Spacing.medium))
+
+        return layout {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+                Text(audioService.currentTrack?.title ?? "Not Playing")
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.white)
+                    .contentTransition(motionEnabled ? .opacity : .identity)
+                    .accessibilityIdentifier("NowPlayingTrackTitle")
+
+                Text(audioService.currentTrack?.artist ?? "No Artist")
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentTransition(motionEnabled ? .opacity : .identity)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(transitionAnimation, value: audioService.currentTrack?.id)
+
+            HStack(spacing: DesignTokens.Spacing.small) {
+                Button {
+                    toggleFavorite()
+                } label: {
+                    Image(systemName: isFavorite ? "heart.fill" : "heart")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(isFavorite ? .red : .white)
+                        .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
+                        .animation(transitionAnimation, value: isFavorite)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+                .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
+
+                overflowMenu
+            }
+            .frame(
+                maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil,
+                alignment: .trailing
+            )
+        }
+    }
+
+    private func signalPathBadge() -> some View {
+        SignalPathBadge(
+            eligibility: signalPathEligibility,
+            technicalReadout: TechnicalReadout(
+                currentTrack: audioService.currentTrack.map { PlayableTrackSnapshot(track: $0) },
+                signalPath: audioService.diagnosticsStatus.signalPath
+            ).string(locale: locale),
+            action: { showingSignalPath = true }
+        )
+    }
+
+    // MARK: - Progress View
+
+    private var progressView: some View {
+        PlaybackProgressSection(
+            progressStore: audioService.progressStore,
+            abLoopState: audioService.abLoopState,
+            reduceMotion: !motionEnabled,
+            onSeek: { time in
+                try await audioService.seek(to: time)
+            },
+            onLoopTap: handleLoopTap
+        )
+    }
+
+    // MARK: - Playback Controls
+
+    private var playbackControlsView: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.small) {
+                shuffleButton
+                Spacer(minLength: 0)
+                previousButton
+                Spacer(minLength: 0)
+                playPauseButton
+                Spacer(minLength: 0)
+                nextButton
+                Spacer(minLength: 0)
+                repeatButton
+            }
+
+            VStack(spacing: DesignTokens.Spacing.small) {
+                HStack(spacing: DesignTokens.Spacing.section) {
+                    previousButton
+                    playPauseButton
+                    nextButton
+                }
+
+                HStack(spacing: DesignTokens.Spacing.section) {
+                    shuffleButton
+                    repeatButton
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 68)
+    }
+
+    private var shuffleButton: some View {
+        Button(action: toggleShuffle) {
+            playbackModeIcon(
+                systemName: "shuffle",
+                isActive: shuffleMode.isActive
+            )
+        }
+        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+        .accessibilityLabel("Shuffle")
+        .accessibilityValue(shuffleMode.isActive ? "On" : "Off")
+        .accessibilityIdentifier("ShuffleButton")
+    }
+
+    private var previousButton: some View {
+        Button(action: playPrevious) {
+            Image(systemName: "backward.fill")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+        .accessibilityLabel("Previous track")
+    }
+
+    private var playPauseButton: some View {
+        Button(action: togglePlayPause) {
+            ZStack {
+                Circle()
+                    .fill(theme.accent)
+                    .shadow(color: theme.accent.opacity(0.3), radius: 6, x: 0, y: 2)
+                Image(systemName: audioService.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.black.opacity(0.85))
+                    .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
+                    .animation(transitionAnimation, value: audioService.isPlaying)
+            }
+            .frame(width: 68, height: 68)
+        }
+        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+        .accessibilityLabel(audioService.isPlaying ? "Pause" : "Play")
+        .accessibilityIdentifier("NowPlayingPlayPauseButton")
+    }
+
+    private var nextButton: some View {
+        Button(action: playNext) {
+            Image(systemName: "forward.fill")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+        .accessibilityLabel("Next track")
+    }
+
+    private var repeatButton: some View {
+        Button(action: cycleRepeatMode) {
+            playbackModeIcon(
+                systemName: repeatModeIcon,
+                isActive: repeatMode != .none
+            )
+        }
+        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+        .accessibilityLabel("Repeat")
+        .accessibilityValue(repeatModeAccessibilityValue)
+        .accessibilityIdentifier("RepeatButton")
+    }
+
+    private func playbackModeIcon(systemName: String, isActive: Bool) -> some View {
+        let visualState = Self.playbackModeVisualState(
+            isActive: isActive,
+            differentiateWithoutColor: differentiateWithoutColor
+        )
+
+        return ZStack(alignment: .topTrailing) {
+            Image(systemName: systemName)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.white.opacity(isActive ? 1.0 : 0.6))
+
+            if visualState.showsBadge {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.black, .white)
+                    .offset(x: 7, y: -7)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(width: 44, height: 44)
+        .background {
+            if visualState.showsOutline {
+                Circle()
+                    .strokeBorder(
+                        .white.opacity(isActive ? 0.9 : 0.45),
+                        lineWidth: visualState.outlineWidth
+                    )
+                    .padding(4)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    // MARK: - Volume View
+
+    private var volumeView: some View {
+        HStack(spacing: DesignTokens.Spacing.medium) {
+            Image(systemName: "speaker.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            #if targetEnvironment(simulator)
+            // The simulator has no system volume service, so MPVolumeView
+            // exposes no slider there. Drive the engine mixer directly instead.
+            Slider(
+                value: Binding(
+                    get: { simulatorVolumeStorage },
+                    set: { newValue in
+                        simulatorVolumeStorage = newValue
+                        Task {
+                            await audioService.setVolume(Float(newValue))
+                        }
+                    }
+                ),
+                in: 0 ... 1
+            )
+            .tint(theme.accent)
+            .accessibilityLabel("Playback Volume")
+            .accessibilityValue("\(Int((simulatorVolumeStorage * 100).rounded())) percent")
+            #else
+            // System volume, not the engine mixer: it tracks hardware-button
+            // changes bidirectionally and keeps digital gain at unity.
+            SystemVolumeSlider()
+                .tint(theme.accent)
+            #endif
+
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("PlaybackVolumeControl")
+    }
+
+    // MARK: - Helpers
+
+    private var repeatModeIcon: String {
+        switch repeatMode {
+        case .none: "repeat"
+        case .all: "repeat"
+        case .one: "repeat.1"
+        }
+    }
+
+    private var repeatModeAccessibilityValue: String {
+        switch repeatMode {
+        case .none: "Off"
+        case .all: "All"
+        case .one: "One"
+        }
+    }
+
+    private var hasLyrics: Bool {
+        guard let lyrics = audioService.currentTrack?.lyrics else { return false }
+        return !lyrics.isEmpty
+    }
+
+    // MARK: - A-B Loop Helpers
+
+    private func handleLoopTap() {
+        if audioService.abLoopState.isEnabled {
+            audioService.clearLoop()
+        } else if audioService.abLoopState.pointA != nil {
+            audioService.setLoopPointB()
+        } else {
+            audioService.setLoopPointA()
+        }
+    }
+
+    private func formatTimerBadge(_ seconds: Int) -> String {
+        let minutes = seconds / 60
+        if minutes >= 60 {
+            return "\(minutes / 60)h"
+        } else {
+            return "\(minutes)m"
+        }
+    }
+
+    // MARK: - Actions
+
+    private func togglePlayPause() {
+        // Diagnostic logging for debugging controls issue
+        let serviceID = String(describing: ObjectIdentifier(audioService))
+        logger.debug("""
+        togglePlayPause called
+        - audioService ID: \(serviceID, privacy: .private(mask: .hash))
+        - isReady: \(audioService.isReady, privacy: .public)
+        - isPlaying: \(audioService.isPlaying, privacy: .public)
+        - currentTrack: \(audioService.currentTrack != nil ? "present" : "nil", privacy: .public)
+        """)
+
+        Task { @MainActor in
+            do {
+                if audioService.isPlaying {
+                    await audioService.pause()
+                } else {
+                    try await audioService.resume()
+                }
+            } catch {
+                logger.error("Failed to toggle playback: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
+        }
+    }
+
+    private func playNext() {
+        Task { @MainActor in
+            do {
+                try await audioService.playNext()
+            } catch {
+                logger.error("Failed to play next: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
+        }
+    }
+
+    private func playPrevious() {
+        Task { @MainActor in
+            do {
+                try await audioService.playPrevious()
+            } catch {
+                logger.error("Failed to play previous: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
+        }
+    }
+
+    private func toggleShuffle() {
+        Task { @MainActor in
+            let newMode: QueueShuffleMode = shuffleMode.isActive ? .off : .random
+            audioService.setShuffleMode(newMode)
+        }
+    }
+
+    private func cycleRepeatMode() {
+        Task { @MainActor in
+            let newMode: QueueRepeatMode = switch repeatMode {
+            case .none: .all
+            case .all: .one
+            case .one: .none
+            }
+            audioService.setRepeatMode(newMode)
+        }
+    }
+
+    private func toggleFavorite() {
+        guard let track = audioService.currentTrack,
+              let trackDataActor = dataManager?.trackDataActor else { return }
+
+        // Haptic feedback
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+
+        Task { @MainActor in
+            do {
+                let persistedValue = try await trackDataActor.toggleFavorite(trackUUID: track.id)
+                guard audioService.currentTrack?.id == track.id else { return }
+                track.isFavorite = persistedValue
+                logger.info("Favorite toggled: \(persistedValue, privacy: .public)")
+            } catch {
+                logger.error("Failed to toggle favorite: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+}
+
+// MARK: - Supporting Types
+
+@MainActor
+private struct PlaybackProgressSection: View {
+    private let logger = Log.logger(.nowPlaying)
+
+    @ObservedObject var progressStore: PlaybackProgressStore
+    let abLoopState: ABLoopState
+    let reduceMotion: Bool
+    let onSeek: (TimeInterval) async throws -> Void
+    let onLoopTap: () -> Void
+
+    @State private var sliderProgress = 0.0
+    @State private var isUserDragging = false
+
+    private var currentState: PlaybackState {
+        progressStore.currentState
+    }
+
+    private var currentTime: TimeInterval {
+        currentState.currentTime ?? 0
+    }
+
+    private var duration: TimeInterval {
+        currentState.duration ?? 0
+    }
+
+    private var playbackProgress: Double {
+        currentState.progress ?? 0
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            CustomProgressSlider(
+                progress: $sliderProgress,
+                onEditingChanged: { editing in
+                    isUserDragging = editing
+                    guard !editing, duration > 0 else { return }
+
+                    let targetTime = sliderProgress * duration
+                    Task { @MainActor in
+                        do {
+                            try await onSeek(targetTime)
+                            logger.debug("Seek committed at \(targetTime, privacy: .public)s")
+                        } catch {
+                            logger.error("Seek failed: \(error.localizedDescription, privacy: .private)")
+                        }
+                    }
+                },
+                abLoopState: abLoopState,
+                duration: duration,
+                animationEnabled: !reduceMotion
+            )
+            .onAppear {
+                sliderProgress = playbackProgress
+            }
+            .onChange(of: playbackProgress) { _, newValue in
+                if !isUserDragging {
+                    sliderProgress = newValue
+                }
+            }
+
+            HStack {
+                timeLabel(isUserDragging ? sliderProgress * duration : currentTime)
+
+                Spacer()
+
+                Button(action: onLoopTap) {
+                    Image(systemName: loopButtonIcon)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(loopButtonTint)
+                        .frame(width: 44, height: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(loopAccessibilityLabel)
+
+                Spacer()
+
+                timeLabel(duration)
+            }
+        }
+    }
+
+    private var loopButtonIcon: String {
+        if abLoopState.isEnabled {
+            return "repeat.circle.fill"
+        }
+        if abLoopState.pointA != nil {
+            return "b.square"
+        }
+        return "a.square"
+    }
+
+    private var loopButtonTint: Color {
+        if abLoopState.isEnabled {
+            return .orange
+        }
+        if abLoopState.pointA != nil {
+            return .orange.opacity(0.8)
+        }
+        return .white.opacity(0.6)
+    }
+
+    private var loopAccessibilityLabel: String {
+        if abLoopState.isEnabled {
+            return "Clear loop"
+        }
+        if abLoopState.pointA != nil {
+            return "Set loop point B"
+        }
+        return "Set loop point A"
+    }
+
+    private func timeLabel(_ time: TimeInterval) -> some View {
+        Text(formatTime(time))
+            .font(.footnote)
+            .monospacedDigit()
+            .foregroundStyle(.white.opacity(0.8))
+            .contentTransition(reduceMotion ? .identity : .numericText())
+            .transaction { transaction in
+                transaction.animation = reduceMotion
+                    ? nil
+                    : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration)
+            }
+    }
+
+    private func formatTime(_ time: TimeInterval) -> String {
+        let minutes = Int(time) / 60
+        let seconds = Int(time) % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
+struct PlaybackModeVisualState: Equatable {
+    let showsBadge: Bool
+    let showsOutline: Bool
+    let outlineWidth: CGFloat
+}
+
+private struct LyricsOverlayModifier: ViewModifier {
+    let lyrics: String?
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        ZStack {
+            baseLayer(content)
+
+            if isPresented {
+                LyricsView(lyrics: lyrics, isPresented: $isPresented)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func baseLayer(_ content: Content) -> some View {
+        if isPresented {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityHidden(true)
+        } else {
+            content
+        }
+    }
+}
+
+private struct TrackDetailItem: Identifiable {
+    let id: UUID
+    let track: Track
+
+    init(track: Track) {
+        id = track.id
+        self.track = track
+    }
+}
+
+// MARK: - Preview
+
+#Preview {
+    GeometryReader { container in
+        NowPlayingContent(containerSize: container.size, dismiss: {})
+            .audioEngine(AudioEngineFacade())
+    }
+}

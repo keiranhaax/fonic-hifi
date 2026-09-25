@@ -1,0 +1,190 @@
+import XCTest
+
+@MainActor
+final class UICharacterEnhancementTests: XCTestCase {
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        continueAfterFailure = false
+    }
+
+    private func launchApp(arguments: [String] = []) -> XCUIApplication {
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-UITestPreviewData",
+            "-UITestQueueData",
+            "-UITestArtwork",
+            "-UITestResetQueuePersistence",
+        ] + arguments
+        app.launch()
+        addTeardownBlock { app.terminate() }
+        return app
+    }
+
+    private func openPlayer(in app: XCUIApplication) {
+        let miniPlayer = app.otherElements["MiniPlayer"]
+        XCTAssertTrue(miniPlayer.waitForExistence(timeout: 10))
+        miniPlayer.tap()
+        XCTAssertTrue(app.buttons["DismissNowPlayingButton"].waitForExistence(timeout: 5))
+    }
+
+    private func openQueue(in app: XCUIApplication) {
+        let queue = app.buttons["Show queue"]
+        XCTAssertTrue(queue.waitForExistence(timeout: 5))
+        queue.tap()
+        XCTAssertTrue(app.navigationBars["Queue"].waitForExistence(timeout: 5))
+    }
+
+    private func capture(_ name: String, in app: XCUIApplication) {
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = name
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.name = name + " - Accessibility Layout"
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+    }
+
+    private func assertTarget(_ element: XCUIElement, in app: XCUIApplication) {
+        XCTAssertGreaterThanOrEqual(element.frame.width, 43.99)
+        XCTAssertGreaterThanOrEqual(element.frame.height, 43.99)
+        XCTAssertGreaterThanOrEqual(element.frame.minX, app.windows.firstMatch.frame.minX)
+        XCTAssertLessThanOrEqual(element.frame.maxX, app.windows.firstMatch.frame.maxX)
+    }
+
+    private func assertPlayerTitle(_ title: String, in app: XCUIApplication) {
+        XCTAssertTrue(app.staticTexts["NowPlayingTrackTitle"].wait(for: \.label, toEqual: title, timeout: 5))
+    }
+
+    func testHomeFeaturedSleeveKeepsPlaybackAction() {
+        let app = launchApp(arguments: ["-darkModeEnabled", "NO"])
+        let featured = app.buttons["HomeFeaturedTrack"]
+        XCTAssertTrue(featured.waitForExistence(timeout: 10))
+        XCTAssertEqual(featured.label, "Play Semantic Track by Semantic Artist")
+        XCTAssertTrue(featured.isHittable)
+        XCTAssertGreaterThan(featured.frame.width, app.windows.firstMatch.frame.width * 0.8)
+        XCTAssertTrue(app.scrollViews["HomeRecentTrackCarousel"].exists)
+        assertTarget(featured, in: app)
+        capture("Home - Featured Sleeve - Light", in: app)
+
+        featured.tap()
+        assertPlayerTitle("Semantic Track", in: app)
+        XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].isHittable)
+        capture("Home - Featured Playback", in: app)
+        app.buttons["DismissNowPlayingButton"].tap()
+        XCTAssertTrue(featured.waitForExistence(timeout: 5))
+    }
+
+    func testQueueDistinguishesUpcomingTracksAndPreservesEditing() {
+        let app = launchApp()
+        openPlayer(in: app)
+        openQueue(in: app)
+
+        let current = app.buttons["Semantic Track"]
+        let second = app.buttons["Second Movement"]
+        let uncovered = app.buttons["Uncovered Track"]
+        XCTAssertTrue(current.waitForExistence(timeout: 5))
+        XCTAssertEqual(current.value as? String, "Semantic Artist, Paused")
+        XCTAssertEqual(second.value as? String, "Semantic Artist, Up Next")
+        XCTAssertEqual(uncovered.value as? String, "Semantic Artist, Up Next")
+        assertTarget(current, in: app)
+        assertTarget(second, in: app)
+        capture("Queue - Local Covers and Missing Cover", in: app)
+
+        second.swipeLeft()
+        let delete = app.buttons["Delete"].firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 3))
+        delete.tap()
+        XCTAssertTrue(second.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["Up Next · 2 tracks"].exists)
+
+        app.buttons["Night Signal"].tap()
+        app.navigationBars["Queue"].buttons["Done"].tap()
+        assertPlayerTitle("Night Signal", in: app)
+        capture("Now Playing - Dark Sleeve", in: app)
+        openQueue(in: app)
+        XCTAssertEqual(app.buttons["Night Signal"].value as? String, "Semantic Artist, Playing")
+    }
+
+    func testAccessibilityTextKeepsHomeAndQueueUsable() {
+        let app = launchApp(arguments: [
+            "-UITestAccessibilityText",
+            "-UITestLongNowPlayingMetadata",
+            "-showNowPlayingAnimation", "NO",
+        ])
+        let featured = app.buttons["HomeFeaturedTrack"]
+        XCTAssertTrue(featured.waitForExistence(timeout: 10))
+        assertTarget(featured, in: app)
+        capture("Home - Accessibility Text", in: app)
+        openPlayer(in: app)
+        openQueue(in: app)
+
+        let current = app.buttons["Semantic Track"]
+        let second = app.buttons["Second Movement — Echoes Across the Longest Room"]
+        XCTAssertTrue(current.waitForExistence(timeout: 5))
+        XCTAssertTrue(second.exists)
+        assertTarget(current, in: app)
+        assertTarget(second, in: app)
+        XCTAssertGreaterThan(second.frame.height, current.frame.height)
+        XCTAssertEqual(second.value as? String, "Fonic Ensemble with the Signal Paths Orchestra, Up Next")
+        XCTAssertTrue(app.navigationBars["Queue"].buttons["Done"].isHittable)
+        capture("Queue - Accessibility Text", in: app)
+        app.navigationBars["Queue"].buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["DismissNowPlayingButton"].isHittable)
+        capture("Now Playing - Animations Disabled", in: app)
+    }
+
+    func testTrackChangesAndPlayerReopeningKeepControlsUsable() {
+        let app = launchApp()
+        openPlayer(in: app)
+        for title in ["Second Movement", "Night Signal", "Uncovered Track"] {
+            app.buttons["Next track"].tap()
+            assertPlayerTitle(title, in: app)
+            XCTAssertTrue(app.buttons["NowPlayingArtwork"].isHittable)
+            XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].isHittable)
+        }
+        capture("Now Playing - Missing Cover After Track Changes", in: app)
+        for _ in 0..<2 {
+            app.buttons["DismissNowPlayingButton"].tap()
+            openPlayer(in: app)
+            assertPlayerTitle("Uncovered Track", in: app)
+        }
+    }
+
+    func testScrubbingKeepsPausedTransportAnchored() {
+        let app = launchApp()
+        let featured = app.buttons["HomeFeaturedTrack"]
+        XCTAssertTrue(featured.waitForExistence(timeout: 10))
+        featured.tap()
+        assertPlayerTitle("Semantic Track", in: app)
+        let transport = app.buttons["NowPlayingPlayPauseButton"]
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Pause", timeout: 5))
+        transport.tap()
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Play", timeout: 5))
+        let transportFrame = transport.frame
+
+        let progress = app.otherElements["Playback progress"]
+        XCTAssertTrue(progress.isHittable)
+        assertTarget(progress, in: app)
+        progress.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+            .press(
+                forDuration: 0.1,
+                thenDragTo: progress.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
+            )
+        let updatedProgress = XCTNSPredicateExpectation(
+            predicate: NSPredicate { object, _ in
+                guard let element = object as? XCUIElement,
+                      let value = element.value as? String,
+                      let number = value.split(separator: " ").first,
+                      let percent = Int(number) else { return false }
+                return (63...66).contains(percent)
+            },
+            object: progress
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [updatedProgress], timeout: 5), .completed)
+        XCTAssertEqual(transport.label, "Play")
+        XCTAssertEqual(transport.frame, transportFrame)
+        capture("Now Playing - Paused Scrubbing", in: app)
+    }
+}

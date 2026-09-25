@@ -1,0 +1,63 @@
+import SwiftUI
+
+struct MetadataEnrichmentReviewView: View {
+    @ObservedObject var service: MetadataEnrichmentService
+    let enabled: Bool
+
+    var body: some View {
+        List {
+            Section {
+                Text("""
+                Check the artist and edition before accepting a match. Existing information and embedded artwork are preserved.
+                Removing downloads keeps any values you edited afterward.
+                """)
+                    .font(.callout)
+            }
+            if service.isRunning {
+                ProgressView("Checking artwork and details…")
+            }
+            if !service.status.isEmpty { Text(service.status).font(.caption).foregroundStyle(.secondary) }
+            ForEach(service.reviewItems) { item in
+                Section {
+                    Text(item.target.kind == .artist ? item.target.artist : item.target.title).font(.headline)
+                    if item.target.kind == .album { Text(item.target.artist).foregroundStyle(.secondary) }
+                    if let candidate = item.candidate {
+                        Text("Suggested match").font(.caption).foregroundStyle(.secondary)
+                        Text(candidate.record[item.target.kind == .artist ? "strArtist" : "strAlbum"] ?? "")
+                        if item.target.kind == .album, let artist = candidate.record["strArtist"] { Text(artist).font(.subheadline) }
+                        if let year = candidate.record.integer("intYearReleased") { Text(String(year)).font(.caption) }
+                        if let country = candidate.record["strCountry"] { Text(country).font(.caption) }
+                        if let label = candidate.record["strLabel"] { Text(label).font(.caption) }
+                        if let url = candidate.sourceURL { Link("View source on \(candidate.source)", destination: url) }
+                        Button("Use This Match") { Task { await service.confirm(item) } }
+                            .disabled(!enabled || service.isRunning)
+                        Button("Reject This Match", role: .destructive) { Task { await service.reject(item) } }
+                            .disabled(service.isRunning)
+                    } else if item.target.downloadedSources.isEmpty {
+                        Text("No accepted download. A reliable match may need more identifying information.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !item.target.downloadedSources.isEmpty {
+                        Text("Sources: \(Set(item.target.downloadedSources.values).sorted().joined(separator: ", "))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Remove Downloaded Details", role: .destructive) { Task { await service.reject(item, removeDownloads: true) } }
+                            .disabled(service.isRunning)
+                    }
+                    Button("Check Again") { service.retry(item.target) }
+                        .disabled(!enabled || service.isRunning)
+                }
+            }
+            Section("Sources") {
+                if let url = URL(string: "https://music.apple.com/") { Link("Apple Music — catalog details and artwork", destination: url) }
+                if let url = URL(string: "https://www.theaudiodb.com/docs_terms_of_use.php") { Link("TheAudioDB — data and artwork", destination: url) }
+                if let url = URL(string: "https://musicbrainz.org/doc/About/Data_License") { Link("MusicBrainz — core metadata (CC0)", destination: url) }
+                if let url = URL(string: "https://musicbrainz.org/doc/Cover_Art_Archive") { Link("Cover Art Archive — artwork rights", destination: url) }
+                Text("Images remain subject to their owners’ rights. Source attribution is retained with downloads.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Artwork & Details")
+        .task { await service.refreshReviewItems() }
+    }
+
+}

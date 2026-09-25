@@ -1,0 +1,370 @@
+//
+//  SwiftDataLibraryRepository.swift
+//  Fonic HiFi
+//
+//  Created by Codex on 3/6/26.
+//
+//  Simplified SwiftData-backed implementation of the LibraryRepository.
+//  Provides basic paging and search support by bridging existing SwiftData
+//  models to the domain entities.
+//
+
+import Foundation
+import SwiftData
+import os
+
+public actor SwiftDataLibraryRepository: LibraryRepository {
+    private let container: ModelContainer
+    private var statisticsCache = LibraryStatisticsCache()
+    private let invalidationGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private var statisticsGeneration: UInt64 = 0
+
+    public init(container: ModelContainer) {
+        self.container = container
+    }
+
+    var statisticsComputationCount: Int {
+        statisticsCache.computationCount
+    }
+
+    // MARK: - LibraryRepository
+
+    public func tracks(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .recentlyAdded
+    ) async throws -> Page<TrackEntity> {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(sortBy: trackSortDescriptors(for: sort))
+
+        if let query = normalized(searchQuery) {
+            descriptor.predicate = #Predicate<Track> { track in
+                track.title.localizedStandardContains(query) ||
+                    track.artist.localizedStandardContains(query) ||
+                    track.album.localizedStandardContains(query) ||
+                    (track.albumArtist?.localizedStandardContains(query) ?? false) ||
+                    (track.genre?.localizedStandardContains(query) ?? false)
+            }
+        }
+
+        let fetch = PaginatedModelFetch(
+            descriptor: descriptor,
+            page: page,
+            pageSize: pageSize,
+        )
+        let result = try fetch.execute(in: context)
+        let mapped = result.items.map(TrackEntity.init(track:))
+        return Page(items: mapped, hasMore: result.hasMore, nextPage: page + 1)
+    }
+
+    public func albums(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<AlbumEntity> {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Album>(sortBy: albumSortDescriptors(for: sort))
+
+        if let query = normalized(searchQuery) {
+            descriptor.predicate = #Predicate<Album> { album in
+                album.title.localizedStandardContains(query) ||
+                    album.albumArtist.localizedStandardContains(query)
+            }
+        }
+
+        let fetch = PaginatedModelFetch(
+            descriptor: descriptor,
+            page: page,
+            pageSize: pageSize,
+        )
+        let result = try fetch.execute(in: context)
+        let mapped = try albumEntities(result.items, in: context)
+        return Page(items: mapped, hasMore: result.hasMore, nextPage: page + 1)
+    }
+
+    public func artists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<ArtistEntity> {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Artist>(sortBy: artistSortDescriptors(for: sort))
+        descriptor.relationshipKeyPathsForPrefetching = [\Artist.albums]
+
+        if let query = normalized(searchQuery) {
+            descriptor.predicate = #Predicate<Artist> { artist in
+                artist.name.localizedStandardContains(query) ||
+                    artist.sortName.localizedStandardContains(query)
+            }
+        }
+
+        let fetch = PaginatedModelFetch(
+            descriptor: descriptor,
+            page: page,
+            pageSize: pageSize,
+        )
+        let result = try fetch.execute(in: context)
+        let mapped = try artistEntities(result.items, in: context)
+        return Page(items: mapped, hasMore: result.hasMore, nextPage: page + 1)
+    }
+
+    public func playlists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<PlaylistEntity> {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Playlist>(sortBy: playlistSortDescriptors(for: sort))
+
+        if let query = normalized(searchQuery) {
+            descriptor.predicate = #Predicate<Playlist> { playlist in
+                playlist.name.localizedStandardContains(query) ||
+                    (playlist.playlistDescription?.localizedStandardContains(query) ?? false)
+            }
+        }
+
+        let fetch = PaginatedModelFetch(
+            descriptor: descriptor,
+            page: page,
+            pageSize: pageSize,
+        )
+        let result = try fetch.execute(in: context)
+        let mapped = result.items.map { PlaylistEntity(playlist: $0) }
+        return Page(items: mapped, hasMore: result.hasMore, nextPage: page + 1)
+    }
+
+    public func tracks(inAlbum albumId: UUID) async throws -> [TrackEntity] {
+        let context = try makeContext()
+        let descriptor = FetchDescriptor<Track>(
+            predicate: #Predicate<Track> { track in
+                track.albumRelation?.id == albumId
+            },
+            sortBy: [
+                SortDescriptor(\.discNumber),
+                SortDescriptor(\.trackNumber),
+            ]
+        )
+        return try context.fetch(descriptor).map(TrackEntity.init(track:))
+    }
+
+    public func album(id: UUID) async throws -> AlbumEntity? {
+        try Task.checkCancellation()
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Album>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        return try albumEntities(context.fetch(descriptor), in: context).first
+    }
+
+    public func artist(id: UUID) async throws -> ArtistEntity? {
+        try Task.checkCancellation()
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Artist>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        descriptor.relationshipKeyPathsForPrefetching = [\Artist.albums]
+        return try artistEntities(context.fetch(descriptor), in: context).first
+    }
+
+    public func albums(by artist: String) async throws -> [AlbumEntity] {
+        try Task.checkCancellation()
+        let context = try makeContext()
+        let descriptor = FetchDescriptor<Album>(predicate: #Predicate { $0.albumArtist == artist })
+        return try albumEntities(context.fetch(descriptor), in: context).sorted {
+            if $0.year != $1.year { return ($0.year ?? 0) > ($1.year ?? 0) }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+    }
+
+    public func tracks(by artist: String) async throws -> [TrackEntity] {
+        let context = try makeContext()
+        let descriptor = FetchDescriptor<Track>(
+            predicate: #Predicate { $0.artist == artist || $0.albumArtist == artist },
+            sortBy: [SortDescriptor(\.title)]
+        )
+        var result: [TrackEntity] = []
+        try context.enumerate(descriptor, batchSize: 100) { track in
+            try Task.checkCancellation()
+            result.append(TrackEntity(track: track))
+        }
+        return result
+    }
+
+    public func recentAdditions(limit: Int) async throws -> [TrackEntity] {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(sortBy: [SortDescriptor(\.dateAdded, order: .reverse)])
+        descriptor.fetchLimit = limit
+        let tracks = try context.fetch(descriptor)
+        return tracks.map(TrackEntity.init(track:))
+    }
+
+    public func libraryStatistics() async throws -> LibraryStatisticsEntity {
+        try Task.checkCancellation()
+        let generation = invalidationGeneration.withLock { $0 }
+        if statisticsGeneration != generation {
+            statisticsCache.invalidate()
+            statisticsGeneration = generation
+        }
+        let now = Date()
+
+        let context = try makeContext()
+        let aggregate = try statisticsCache.statistics(in: context, now: now)
+
+        let statistics = LibraryStatisticsEntity(
+            trackCount: aggregate.trackCount,
+            albumCount: aggregate.albumCount,
+            artistCount: aggregate.artistCount,
+            playlistCount: aggregate.playlistCount,
+            totalDuration: aggregate.totalDuration,
+            totalFileSize: aggregate.totalFileSize,
+            losslessTrackCount: aggregate.losslessTrackCount,
+            hiResTrackCount: aggregate.hiResTrackCount
+        )
+        return statistics
+    }
+
+    public func uniqueGenres() async throws -> [String] {
+        try makeContext().uniqueLibraryGenres()
+    }
+
+    nonisolated func invalidateLibraryStatisticsCache() {
+        invalidationGeneration.withLock { $0 &+= 1 }
+    }
+
+    func updateStatisticsCacheTTL(_ ttl: TimeInterval) {
+        statisticsCache.updateTTL(ttl)
+    }
+
+    // MARK: - Helpers
+
+    private typealias TrackTotals = (count: Int, plays: Int, duration: TimeInterval)
+
+    private func trackTotals(
+        in context: ModelContext,
+        predicate: Predicate<Track>,
+        relationship: PartialKeyPath<Track>,
+        groupID: (Track) -> UUID?
+    ) throws -> [UUID: TrackTotals] {
+        var descriptor = FetchDescriptor<Track>(predicate: predicate)
+        descriptor.propertiesToFetch = [\Track.playCount, \Track.duration, relationship]
+        var totals: [UUID: TrackTotals] = [:]
+        try context.enumerate(descriptor, batchSize: 500) { track in
+            try Task.checkCancellation()
+            guard let id = groupID(track) else { return }
+            var total = totals[id, default: (0, 0, 0)]
+            total.count += 1
+            total.plays += track.playCount
+            total.duration += track.duration
+            totals[id] = total
+        }
+        return totals
+    }
+
+    private func albumEntities(_ albums: [Album], in context: ModelContext) throws -> [AlbumEntity] {
+        guard !albums.isEmpty else { return [] }
+        let ids = albums.map(\.id)
+        let totals = try trackTotals(
+            in: context,
+            predicate: #Predicate { track in
+                if let album = track.albumRelation { ids.contains(album.id) } else { false }
+            },
+            relationship: \Track.albumRelation,
+            groupID: { $0.albumRelation?.id }
+        )
+        return albums.map { album in
+            let total = totals[album.id, default: (0, 0, 0)]
+            return AlbumEntity(
+                id: album.id, title: album.title, albumArtist: album.albumArtist,
+                trackCount: total.count, artworkSha: nil, year: album.year,
+                dateAdded: album.dateAdded, playCount: total.plays, label: album.label,
+                notes: album.notes, genre: album.primaryGenre,
+                releaseType: album.releaseType == .unknown ? nil : album.releaseType.rawValue,
+                producer: album.producer, totalDuration: total.duration
+            )
+        }
+    }
+
+    private func artistEntities(_ artists: [Artist], in context: ModelContext) throws -> [ArtistEntity] {
+        guard !artists.isEmpty else { return [] }
+        let ids = artists.map(\.id)
+        let totals = try trackTotals(
+            in: context,
+            predicate: #Predicate { track in
+                if let artist = track.artistRelation { ids.contains(artist.id) } else { false }
+            },
+            relationship: \Track.artistRelation,
+            groupID: { $0.artistRelation?.id }
+        )
+        return artists.map { artist in
+            let representative = artist.albums.first
+            let total = totals[artist.id, default: (0, 0, 0)]
+            return ArtistEntity(
+                id: artist.id, name: artist.name, sortName: artist.sortName,
+                albumCount: artist.albums.count, trackCount: total.count, playCount: total.plays,
+                representativeAlbumTitle: representative?.title,
+                representativeAlbumArtist: representative?.albumArtist,
+                biography: artist.biography, country: artist.country, genre: artist.primaryGenre
+            )
+        }
+    }
+
+    private func trackSortDescriptors(for sort: LibrarySortOption) -> [SortDescriptor<Track>] {
+        switch sort {
+        case .titleAscending:
+            [SortDescriptor(\.title)]
+        case .artistAscending:
+            [SortDescriptor(\.artist), SortDescriptor(\.title)]
+        case .recentlyAdded:
+            [SortDescriptor(\.dateAdded, order: .reverse), SortDescriptor(\.title)]
+        case .recentlyPlayed:
+            [SortDescriptor(\.lastPlayed, order: .reverse), SortDescriptor(\.title)]
+        case .mostPlayed:
+            [SortDescriptor(\.playCount, order: .reverse), SortDescriptor(\.title)]
+        }
+    }
+
+    private func albumSortDescriptors(for sort: LibrarySortOption) -> [SortDescriptor<Album>] {
+        switch sort {
+        case .titleAscending:
+            [SortDescriptor(\.title)]
+        case .artistAscending:
+            [SortDescriptor(\.albumArtist), SortDescriptor(\.title)]
+        case .recentlyAdded:
+            [SortDescriptor(\.dateAdded, order: .reverse), SortDescriptor(\.title)]
+        case .recentlyPlayed, .mostPlayed:
+            [SortDescriptor(\.title)]
+        }
+    }
+
+    private func artistSortDescriptors(for sort: LibrarySortOption) -> [SortDescriptor<Artist>] {
+        switch sort {
+        case .titleAscending, .artistAscending, .recentlyPlayed, .mostPlayed, .recentlyAdded:
+            [SortDescriptor(\.sortName)]
+        }
+    }
+
+    private func playlistSortDescriptors(for sort: LibrarySortOption) -> [SortDescriptor<Playlist>] {
+        switch sort {
+        case .titleAscending:
+            [SortDescriptor(\.name)]
+        case .recentlyAdded:
+            [SortDescriptor(\.dateCreated, order: .reverse), SortDescriptor(\.name)]
+        case .artistAscending, .recentlyPlayed, .mostPlayed:
+            [SortDescriptor(\.name)]
+        }
+    }
+
+    private func makeContext() throws -> ModelContext {
+        try Task.checkCancellation()
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        return context
+    }
+
+    private func normalized(_ query: String?) -> String? {
+        guard let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

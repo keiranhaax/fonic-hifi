@@ -1,0 +1,1707 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "" : {
+
+    },
+    "-12 dB" : {
+
+    },
+    "%@ — %@" : {
+      "comment" : "Artist and album metadata; translators may reorder placeholders and punctuation",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ — %2$@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ — %2$@"
+          }
+        }
+      }
+    },
+    "%@ • %@" : {
+      "comment" : "Track title and artist metadata; translators may reorder placeholders and punctuation",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ • %2$@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ • %2$@"
+          }
+        }
+      }
+    },
+    "%@ dB" : {
+      "comment" : "Equalizer gain. The placeholder is a signed locale-formatted number.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ dB"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ dB"
+          }
+        }
+      }
+    },
+    "%@ decibels" : {
+      "comment" : "VoiceOver value for an equalizer gain control",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ decibels"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ décibels"
+          }
+        }
+      }
+    },
+    "%@ does not support equalizer processing. Your setting is saved and will be reapplied when a compatible engine is used." : {
+      "comment" : "Equalizer limitation. The placeholder is an audio engine name.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ does not support equalizer processing. Your setting is saved and will be reapplied when a compatible engine is used."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ ne prend pas en charge l’égaliseur. Votre réglage est enregistré et sera réappliqué avec un moteur compatible."
+          }
+        }
+      }
+    },
+    "%@ Hz" : {
+      "comment" : "Audio sample rate. The placeholder is a locale-formatted number.\nEqualizer band frequency. The placeholder is a locale-formatted number.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Hz"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Hz"
+          }
+        }
+      }
+    },
+    "%@ kHz" : {
+      "comment" : "Audio sample rate in kilohertz. The placeholder is a locale-formatted number."
+    },
+    "%@, %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@, %2$@"
+          }
+        }
+      }
+    },
+    "%@, by %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@, by %2$@"
+          }
+        }
+      }
+    },
+    "%lld" : {
+
+    },
+    "%lld added, %lld already in your library, %lld failed" : {
+      "comment" : "Import overlay completion summary"
+    },
+    "%lld albums" : {
+      "comment" : "Album count shown in library summaries",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld album"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld albums"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld album"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld albums"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld artists" : {
+
+    },
+    "%lld channels" : {
+
+    },
+    "%lld columns" : {
+
+    },
+    "%lld files failed to import" : {
+      "comment" : "Summary of files that could not be imported",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld file failed to import"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld files failed to import"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Échec de l’importation de %lld fichier"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Échec de l’importation de %lld fichiers"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld percent" : {
+
+    },
+    "%lld seconds" : {
+      "comment" : "Crossfade duration value announced by VoiceOver",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld second"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld seconds"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld seconde"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld secondes"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld tracks" : {
+      "comment" : "Track count shown in library summaries",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld track"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld tracks"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld piste"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld pistes"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld Tracks" : {
+
+    },
+    "%lld-bit" : {
+      "comment" : "Audio bit depth shown in the signal-path readout"
+    },
+    "%lld/%lld" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$lld/%2$lld"
+          }
+        }
+      }
+    },
+    "%lld%%" : {
+
+    },
+    "%u-bit" : {
+
+    },
+    "•" : {
+
+    },
+    "+12 dB" : {
+
+    },
+    "0 dB" : {
+
+    },
+    "10-band parametric EQ" : {
+
+    },
+    "About" : {
+
+    },
+    "About Fonic HiFi" : {
+
+    },
+    "Actions" : {
+
+    },
+    "Active" : {
+
+    },
+    "Active Timer" : {
+
+    },
+    "Add to favorites" : {
+
+    },
+    "Add to Queue" : {
+
+    },
+    "Add Tracks" : {
+
+    },
+    "Add tracks from the library to populate this playlist." : {
+
+    },
+    "Additional validation issues" : {
+
+    },
+    "Adds this track to the playlist" : {
+
+    },
+    "Adjust your rules or add more music to see results." : {
+
+    },
+    "Album" : {
+
+    },
+    "Album artwork" : {
+
+    },
+    "Albums" : {
+
+    },
+    "Albums you love" : {
+
+    },
+    "All Tracks" : {
+
+    },
+    "Allow Apple Music access in Settings to use this fallback." : {
+
+    },
+    "Also send artist and album names or barcodes to MusicBrainz to match releases, and download matching covers from Cover Art Archive.\nAccepted details stay on this device." : {
+
+    },
+    "App volume %lld%%" : {
+
+    },
+    "Appearance" : {
+
+    },
+    "Apple Music — catalog details and artwork" : {
+
+    },
+    "Apple Music catalog connection verified." : {
+
+    },
+    "Apple Music could not authenticate this build. Check that MusicKit is enabled for Fonic’s App ID." : {
+
+    },
+    "Apple Music fallback" : {
+
+    },
+    "Apple Music is unavailable. Check your connection and try again." : {
+
+    },
+    "Are you sure you want to delete %lld files? This action cannot be undone." : {
+      "comment" : "Confirmation before permanently deleting the selected files",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Are you sure you want to delete %lld file? This action cannot be undone."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Are you sure you want to delete %lld files? This action cannot be undone."
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Voulez-vous vraiment supprimer %lld fichier ? Cette action est irréversible."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Voulez-vous vraiment supprimer %lld fichiers ? Cette action est irréversible."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Artist" : {
+
+    },
+    "Artists" : {
+
+    },
+    "Artwork & Details" : {
+
+    },
+    "Artwork mosaic" : {
+
+    },
+    "Artwork Theming" : {
+
+    },
+    "At least one measured or reported condition prevents eligibility." : {
+
+    },
+    "Audio Engine" : {
+
+    },
+    "Audio Information" : {
+
+    },
+    "Audio Settings" : {
+
+    },
+    "AudioKit Engine" : {
+      "comment" : "AudioKit engine name shown in Settings"
+    },
+    "Automatic Artwork & Details" : {
+
+    },
+    "Automatically find artwork & details" : {
+
+    },
+    "Awaiting measured engine evidence" : {
+
+    },
+    "Back" : {
+
+    },
+    "Bass Boost" : {
+
+    },
+    "Bit-Perfect Eligibility" : {
+
+    },
+    "Browse and manage imported files" : {
+
+    },
+    "Browse by Genre" : {
+
+    },
+    "By using Fonic HiFi, you agree to these terms." : {
+
+    },
+    "Bypassed" : {
+
+    },
+    "Cancel" : {
+
+    },
+    "Cancel Import" : {
+
+    },
+    "Cancel Timer" : {
+
+    },
+    "Cancelling…" : {
+
+    },
+    "Capabilities are reported or estimated for the active route; physical output is not measured." : {
+
+    },
+    "Check Again" : {
+
+    },
+    "Check the artist and edition before accepting a match. Existing information and embedded artwork are preserved.\nRemoving downloads keeps any values you edited afterward." : {
+
+    },
+    "Checking artwork and details…" : {
+
+    },
+    "Checks configuration; physical output is not measured" : {
+
+    },
+    "Choose your preferred audio backend" : {
+
+    },
+    "Choosing…" : {
+
+    },
+    "Clear" : {
+
+    },
+    "Close lyrics" : {
+
+    },
+    "Collection Unavailable" : {
+
+    },
+    "Connect Apple Music" : {
+
+    },
+    "Connecting to Apple Music…" : {
+
+    },
+    "Continue Listening" : {
+
+    },
+    "Controls artwork and playback-control motion. System navigation is unchanged." : {
+
+    },
+    "Conversion or processing detected" : {
+
+    },
+    "Cover Art Archive — artwork rights" : {
+
+    },
+    "Create" : {
+
+    },
+    "Create playlists to organize your music" : {
+
+    },
+    "Crossfade" : {
+
+    },
+    "Crossfade Duration" : {
+
+    },
+    "Dark Mode" : {
+
+    },
+    "Data Collection" : {
+
+    },
+    "Date Modified" : {
+
+    },
+    "Decoded by %@" : {
+
+    },
+    "Delete" : {
+
+    },
+    "Delete %lld files" : {
+      "comment" : "Destructive action label for the selected file count",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Delete %lld file"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Delete %lld files"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Supprimer %lld fichier"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Supprimer %lld fichiers"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Delete Files" : {
+
+    },
+    "Description (optional)" : {
+
+    },
+    "Details" : {
+
+    },
+    "Detected Issues" : {
+
+    },
+    "Dismiss" : {
+
+    },
+    "Dismiss Now Playing" : {
+
+    },
+    "Dismiss playback error" : {
+
+    },
+    "Done" : {
+
+    },
+    "Double tap for evidence details" : {
+
+    },
+    "DSP" : {
+
+    },
+    "DSP Active" : {
+
+    },
+    "Duration" : {
+
+    },
+    "Empty playlist" : {
+
+    },
+    "Empty Playlist" : {
+
+    },
+    "Enable Equalizer" : {
+
+    },
+    "Enabling the equalizer makes playback ineligible for bit-perfect output." : {
+
+    },
+    "Engine and playback settings" : {
+
+    },
+    "Engine Output" : {
+
+    },
+    "Enter a name for the new folder." : {
+
+    },
+    "Equalizer" : {
+
+    },
+    "Equalizer Unavailable" : {
+
+    },
+    "Estimated" : {
+
+    },
+    "Events Recorded" : {
+
+    },
+    "Every library track is already in this playlist." : {
+
+    },
+    "Export Settings" : {
+
+    },
+    "Fade Out" : {
+
+    },
+    "Fade Out Duration" : {
+
+    },
+    "Favorites" : {
+
+    },
+    "Features" : {
+
+    },
+    "Feedback" : {
+
+    },
+    "File actions" : {
+
+    },
+    "File Details" : {
+
+    },
+    "File Information" : {
+
+    },
+    "File Management" : {
+
+    },
+    "File Manager" : {
+
+    },
+    "File metadata" : {
+
+    },
+    "File Operation Failed" : {
+
+    },
+    "Find tracks, albums, artists, and playlists" : {
+
+    },
+    "Finding artwork and details…" : {
+
+    },
+    "Finished checking the library." : {
+
+    },
+    "Flat" : {
+
+    },
+    "Folder Name" : {
+
+    },
+    "Fonic checks software eligibility. iOS, the active route, and connected hardware can still alter output. Physical output is not measured." : {
+
+    },
+    "Fonic HiFi" : {
+      "shouldTranslate" : false
+    },
+    "Fonic HiFi could not access the library repository." : {
+
+    },
+    "Fonic HiFi Could Not Start" : {
+
+    },
+    "Fonic HiFi is a high-fidelity music player designed for audiophiles who demand the best possible sound quality from their digital music collection." : {
+
+    },
+    "Fonic HiFi is intended for personal use with legally obtained music files.\nUsers are responsible for ensuring they have the right to play the music files they import." : {
+
+    },
+    "Fonic HiFi only accesses your music files with your explicit permission.\nFonic does not upload your audio files." : {
+
+    },
+    "Fonic keeps up to 200 events in memory for this app session. Track names and file locations are never recorded." : {
+
+    },
+    "For You" : {
+
+    },
+    "Frequency Bands" : {
+
+    },
+    "Frequency Response" : {
+
+    },
+    "From your library" : {
+
+    },
+    "Gapless Playback" : {
+
+    },
+    "Gapless uses native boundary scheduling for compatible tracks; AudioKit uses a preloaded stop/start fallback. Crossfade overlaps compatible tracks, with a normal transition when unsupported. Replay Gain adjusts volume when gain metadata is available. Audible continuity depends on the device and route." : {
+
+    },
+    "Generated on device" : {
+
+    },
+    "Genre" : {
+
+    },
+    "Good afternoon" : {
+
+    },
+    "Good evening" : {
+
+    },
+    "Good morning" : {
+
+    },
+    "Gradually reduce volume before pausing." : {
+
+    },
+    "Haptic Feedback" : {
+
+    },
+    "High-Resolution Support" : {
+
+    },
+    "Home" : {
+
+    },
+    "Images remain subject to their owners’ rights. Source attribution is retained with downloads." : {
+
+    },
+    "Import cancelled" : {
+      "comment" : "Import progress status after the user cancels an import"
+    },
+    "Import complete, %lld tracks added" : {
+      "comment" : "VoiceOver import completion announcement"
+    },
+    "Import completed: %lld imported, %lld skipped, %lld failed" : {
+      "comment" : "Import completion summary with imported, duplicate, and failed file counts"
+    },
+    "Import Errors" : {
+
+    },
+    "Import Files" : {
+
+    },
+    "Import Music" : {
+
+    },
+    "Import music to get started" : {
+
+    },
+    "Import music to see your library here" : {
+
+    },
+    "Import music, create a playlist, or start playback" : {
+
+    },
+    "Import Selected" : {
+
+    },
+    "Import Settings" : {
+
+    },
+    "Import to Library" : {
+
+    },
+    "Importing %lld files (concurrency %lld)" : {
+      "comment" : "Import progress status with discovered file and worker counts"
+    },
+    "Importing 1 file (concurrency %lld)" : {
+      "comment" : "Import progress status after discovering the first audio file"
+    },
+    "Importing Music" : {
+
+    },
+    "Initialization Issue" : {
+
+    },
+    "Its tracks are managed automatically by playlist rules." : {
+
+    },
+    "Less" : {
+
+    },
+    "Liability" : {
+
+    },
+    "Library" : {
+
+    },
+    "Library & Storage" : {
+
+    },
+    "Library Unavailable" : {
+
+    },
+    "Library View" : {
+
+    },
+    "Library-managed music" : {
+
+    },
+    "Load more albums" : {
+
+    },
+    "Load more artists" : {
+
+    },
+    "Load more playlists" : {
+
+    },
+    "Load more tracks" : {
+
+    },
+    "Loading artist…" : {
+
+    },
+    "Loading metadata..." : {
+
+    },
+    "Loading more library items" : {
+
+    },
+    "Loading more results…" : {
+
+    },
+    "Loading playlist…" : {
+
+    },
+    "Loading Smart Playlist…" : {
+
+    },
+    "Loading tracks…" : {
+
+    },
+    "Loading your music..." : {
+
+    },
+    "Loading..." : {
+
+    },
+    "Local Storage" : {
+
+    },
+    "Lyrics" : {
+
+    },
+    "Made for You" : {
+
+    },
+    "Managed by the music library and unavailable for file operations." : {
+
+    },
+    "Measured" : {
+
+    },
+    "Media Service Resets" : {
+
+    },
+    "Modified" : {
+
+    },
+    "Mono" : {
+
+    },
+    "More" : {
+
+    },
+    "More actions for %@" : {
+
+    },
+    "Multiple Audio Engines" : {
+
+    },
+    "MusicBrainz — core metadata (CC0)" : {
+
+    },
+    "MusicBrainz & Cover Art Archive" : {
+
+    },
+    "My Mix" : {
+
+    },
+    "Name" : {
+
+    },
+    "Native Audio Engine" : {
+      "comment" : "Apple AVAudioEngine name shown in Settings"
+    },
+    "New Folder" : {
+
+    },
+    "New Playlist" : {
+
+    },
+    "New to your library" : {
+
+    },
+    "Next track" : {
+
+    },
+    "Next Track" : {
+
+    },
+    "No accepted download. A reliable match may need more identifying information." : {
+
+    },
+    "No Albums" : {
+
+    },
+    "No audio files found" : {
+      "comment" : "Import progress status when discovery finds no supported audio files"
+    },
+    "No detected conversion" : {
+
+    },
+    "No lyrics available" : {
+
+    },
+    "No matching tracks yet" : {
+
+    },
+    "No metadata available" : {
+
+    },
+    "No Playback Events" : {
+
+    },
+    "No Playlists" : {
+
+    },
+    "No results for \"%@\"" : {
+
+    },
+    "No Tracks" : {
+
+    },
+    "No Tracks to Add" : {
+
+    },
+    "Not available" : {
+
+    },
+    "Not bit-perfect eligible" : {
+
+    },
+    "Now Playing" : {
+
+    },
+    "Now Playing Animations" : {
+
+    },
+    "Off" : {
+
+    },
+    "OK" : {
+
+    },
+    "On" : {
+
+    },
+    "Open album %@ by %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Open album %1$@ by %2$@"
+          }
+        }
+      }
+    },
+    "Open artist %@" : {
+
+    },
+    "Open Now Playing" : {
+
+    },
+    "Open playlist %@" : {
+
+    },
+    "Opens technical playback details" : {
+
+    },
+    "Operation Cancelled" : {
+
+    },
+    "Optionally send artist and album names or barcodes to Apple Music to find missing details and artwork. Audio files and listening history stay on this device." : {
+
+    },
+    "Organize your music collection" : {
+
+    },
+    "Path" : {
+
+    },
+    "Pause" : {
+
+    },
+    "Paused" : {
+
+    },
+    "Play" : {
+
+    },
+    "Play %@" : {
+
+    },
+    "Play %@ by %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Play %1$@ by %2$@"
+          }
+        }
+      }
+    },
+    "Play a track to collect source, engine, processing, and output evidence." : {
+
+    },
+    "Play a track to start building your queue." : {
+
+    },
+    "Play Next" : {
+
+    },
+    "Play or Pause" : {
+
+    },
+    "Play your recommendations" : {
+
+    },
+    "Playback Features" : {
+
+    },
+    "Playback Health" : {
+
+    },
+    "Playback progress" : {
+
+    },
+    "Playback signal path" : {
+
+    },
+    "Playback Speed" : {
+
+    },
+    "Playback will pause when the timer ends." : {
+
+    },
+    "Playback, appearance, haptics, file display, and artwork theme preferences return to defaults. Your music library and imported files are not deleted." : {
+
+    },
+    "Playing" : {
+
+    },
+    "Playlist Name" : {
+
+    },
+    "Playlist storage is unavailable." : {
+
+    },
+    "Playlist Unavailable" : {
+
+    },
+    "Playlists" : {
+
+    },
+    "Plays this track" : {
+
+    },
+    "Post-load engine output evidence is required before Fonic can assess eligibility." : {
+
+    },
+    "Preset" : {
+
+    },
+    "Previous track" : {
+
+    },
+    "Privacy Policy" : {
+
+    },
+    "Processed %lld of %lld files" : {
+      "comment" : "Import overlay progress count\nImport progress status with processed and discovered file counts"
+    },
+    "Queue" : {
+
+    },
+    "Queue is Empty" : {
+
+    },
+    "Quick Actions" : {
+
+    },
+    "Recent Events" : {
+
+    },
+    "Recent Finds" : {
+
+    },
+    "Recent recovery and reliability events" : {
+
+    },
+    "Recent Searches" : {
+
+    },
+    "Recently Added" : {
+
+    },
+    "Recoveries Succeeded" : {
+
+    },
+    "Recovery and reliability events will appear here when they occur." : {
+
+    },
+    "Recovery Failures" : {
+
+    },
+    "Rediscover" : {
+
+    },
+    "Refresh" : {
+
+    },
+    "Reject This Match" : {
+
+    },
+    "Remove Downloaded Details" : {
+
+    },
+    "Remove from favorites" : {
+
+    },
+    "Repeat" : {
+
+    },
+    "Replay Gain" : {
+
+    },
+    "Reset All Settings" : {
+
+    },
+    "Reset all settings?" : {
+
+    },
+    "Reset Settings" : {
+
+    },
+    "Reset to Defaults" : {
+
+    },
+    "Reset to Flat" : {
+
+    },
+    "Retry related albums" : {
+
+    },
+    "Review Artwork & Details" : {
+
+    },
+    "Rock" : {
+
+    },
+    "Route / Device" : {
+
+    },
+    "Scanning for audio files..." : {
+      "comment" : "Import progress status while the app discovers supported audio files"
+    },
+    "Search" : {
+
+    },
+    "Search %@" : {
+
+    },
+    "Search files..." : {
+
+    },
+    "Search Library" : {
+
+    },
+    "Search Unavailable" : {
+
+    },
+    "Search your library" : {
+
+    },
+    "Searching..." : {
+
+    },
+    "Searching…" : {
+
+    },
+    "Select AirPlay device" : {
+      "comment" : "AirPlay route picker"
+    },
+    "Set Timer" : {
+
+    },
+    "Settings" : {
+
+    },
+    "Share File" : {
+
+    },
+    "Show details" : {
+
+    },
+    "Show File Extensions" : {
+
+    },
+    "Show full album description" : {
+
+    },
+    "Show less album description" : {
+
+    },
+    "Show queue" : {
+
+    },
+    "Shows details for the current track" : {
+
+    },
+    "Shows tracks in this genre" : {
+
+    },
+    "Shuffle" : {
+
+    },
+    "Shuffle All" : {
+
+    },
+    "Signal Path" : {
+
+    },
+    "Signal path unverified" : {
+
+    },
+    "Signal Path Unverified" : {
+
+    },
+    "Size" : {
+
+    },
+    "Skip to Next Track" : {
+
+    },
+    "Skip to Previous Track" : {
+
+    },
+    "Skip to the next track in the queue." : {
+
+    },
+    "Skip to the previous track in the queue." : {
+
+    },
+    "Sleep Timer" : {
+
+    },
+    "Smart Playlist" : {
+
+    },
+    "Smart playlists automatically update based on rules you define" : {
+
+    },
+    "Some details are unavailable. Fonic will try again later." : {
+
+    },
+    "Some matches need review. Existing details were kept." : {
+
+    },
+    "Sort" : {
+
+    },
+    "Sort by" : {
+
+    },
+    "Sort by:" : {
+
+    },
+    "Sort files" : {
+
+    },
+    "Sorting, layout, and library actions" : {
+
+    },
+    "Sound" : {
+
+    },
+    "Source" : {
+
+    },
+    "Source, processing, and output evidence" : {
+
+    },
+    "Sources" : {
+
+    },
+    "Sources: %@" : {
+
+    },
+    "Starts playback" : {
+
+    },
+    "Stereo" : {
+
+    },
+    "Suggested match" : {
+
+    },
+    "Surprise Me" : {
+
+    },
+    "System volume %lld%%" : {
+
+    },
+    "Technical Details" : {
+
+    },
+    "Terms of Service" : {
+
+    },
+    "The app encountered an issue during startup and is running with limited functionality." : {
+
+    },
+    "The app is provided 'as is' without warranties.\nWe are not liable for any data loss or damage resulting from the use of this app." : {
+
+    },
+    "The current audio engine" : {
+      "comment" : "Fallback audio engine name shown in Settings"
+    },
+    "The file operation could not be completed." : {
+
+    },
+    "The file operation was cancelled." : {
+
+    },
+    "The file picker could not complete the import request. Try again." : {
+
+    },
+    "The file picker could not complete your selection. Try again." : {
+
+    },
+    "The measured engine output matches the source, tracked DSP is bypassed, and software volumes are at unity." : {
+
+    },
+    "The playlist could not be loaded." : {
+
+    },
+    "TheAudioDB — data and artwork" : {
+
+    },
+    "Theme in Light Mode" : {
+
+    },
+    "This album does not contain any playable tracks." : {
+
+    },
+    "This album has no playable tracks." : {
+
+    },
+    "This item could not be opened. Refresh your search and try again." : {
+
+    },
+    "This Session" : {
+
+    },
+    "Time Remaining" : {
+
+    },
+    "Title" : {
+
+    },
+    "Toggle playback of the current track." : {
+
+    },
+    "Toggle Shuffle" : {
+
+    },
+    "Toggle shuffle mode for the playback queue." : {
+
+    },
+    "Track" : {
+
+    },
+    "Track Details" : {
+
+    },
+    "Track Info" : {
+
+    },
+    "Track information" : {
+
+    },
+    "Track information for %@" : {
+
+    },
+    "Tracks" : {
+
+    },
+    "Treble Boost" : {
+
+    },
+    "Try Again" : {
+
+    },
+    "Try searching for something else" : {
+
+    },
+    "Type" : {
+
+    },
+    "Unable to Create Playlist" : {
+
+    },
+    "Unable to Import Files" : {
+
+    },
+    "Unable to Load Artist" : {
+
+    },
+    "Unable to load downloaded details. Try again." : {
+
+    },
+    "Unable to Load Library" : {
+
+    },
+    "Unable to Load Playlist" : {
+
+    },
+    "Unable to Load Tracks" : {
+
+    },
+    "Unable to remove downloaded details. Try again." : {
+
+    },
+    "Unable to save this match. Try again." : {
+
+    },
+    "Unable to Select Files" : {
+
+    },
+    "Unable to Update Playlist" : {
+
+    },
+    "Unverified" : {
+
+    },
+    "Up Next" : {
+
+    },
+    "Up Next · %lld tracks" : {
+      "comment" : "Queue section heading followed by the number of upcoming tracks",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Up Next · %lld track"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Up Next · %lld tracks"
+                }
+              }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "À suivre · %lld piste"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "À suivre · %lld pistes"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Up to %lld (%@)" : {
+
+    },
+    "Up to 192kHz/24-bit audio" : {
+
+    },
+    "Updates paused. Fonic will retry when next opened." : {
+
+    },
+    "Usage" : {
+
+    },
+    "Use Add Tracks to choose music from your library." : {
+
+    },
+    "Use This Match" : {
+
+    },
+    "Uses artist and album names to download missing artwork and information from TheAudioDB." : {
+
+    },
+    "Version %@ (%@)" : {
+      "comment" : "App version followed by the build number",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version %1$@ (%2$@)"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Version %1$@ (%2$@)"
+          }
+        }
+      }
+    },
+    "View" : {
+
+    },
+    "View Details" : {
+
+    },
+    "View Mode" : {
+
+    },
+    "View source on %@" : {
+
+    },
+    "Vocal" : {
+
+    },
+    "Welcome to Fonic HiFi" : {
+
+    },
+    "When you enable this setting, Fonic sends artist and album names to TheAudioDB to find artwork and music information.\nTurning it off stops further lookups and keeps information already downloaded.\nThe optional MusicBrainz and Cover Art Archive setting also sends artist and album names or barcodes to those services.\nThe optional Apple Music fallback sends identifying names or barcodes to Apple after you authorize MusicKit access.\nAudio files, listening history and local track lists are not uploaded." : {
+
+    },
+    "Worth another listen" : {
+
+    },
+    "Year" : {
+
+    },
+    "You haven't played these in a while" : {
+
+    },
+    "Your Artists" : {
+
+    },
+    "Your Library is Empty" : {
+
+    },
+    "Your library isn't available to search right now. Try again." : {
+
+    },
+    "Your library, preferences, and downloaded artwork and information are saved on your device." : {
+
+    },
+    "Your preference is used when compatible with the file and playback settings. The equalizer requires the native engine. Source resolution and software eligibility do not verify physical output quality." : {
+
+    },
+    "Your privacy is important to us. This policy explains how we handle your data." : {
+
+    }
+  },
+  "version" : "1.3"
+}

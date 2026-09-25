@@ -1,0 +1,172 @@
+//
+//  LibraryRepository.swift
+//  Fonic HiFi
+//
+//  Created by Codex on 3/6/26.
+//
+//  Abstractions for accessing library data. The archived plan expected a
+//  repository-centric domain boundary so that SwiftUI views and use cases
+//  never touch SwiftData directly. These protocols establish that boundary.
+//
+
+import Foundation
+
+public enum LibrarySection: String, CaseIterable, Hashable, Sendable {
+    case tracks
+    case albums
+    case artists
+    case playlists
+}
+
+public enum LibrarySortOption: String, CaseIterable, Hashable, Sendable {
+    case titleAscending
+    case artistAscending
+    case recentlyAdded
+    case recentlyPlayed
+    case mostPlayed
+
+    public static func options(for section: LibrarySection) -> [Self] {
+        switch section {
+        case .tracks:
+            [.titleAscending, .artistAscending, .recentlyAdded, .recentlyPlayed, .mostPlayed]
+        case .albums:
+            [.titleAscending, .artistAscending, .recentlyAdded]
+        case .artists:
+            [.titleAscending]
+        case .playlists:
+            [.titleAscending, .recentlyAdded]
+        }
+    }
+
+    public static func defaultOption(for section: LibrarySection) -> Self {
+        switch section {
+        case .tracks: .recentlyAdded
+        case .albums, .artists, .playlists: .titleAscending
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .titleAscending: "Title"
+        case .artistAscending: "Artist"
+        case .recentlyAdded: "Recently Added"
+        case .recentlyPlayed: "Recently Played"
+        case .mostPlayed: "Most Played"
+        }
+    }
+}
+
+public struct Page<Element>: Sendable where Element: Sendable {
+    public let items: [Element]
+    public let hasMore: Bool
+    public let nextPage: Int
+    public let totalCount: Int?
+
+    public init(items: [Element], hasMore: Bool, nextPage: Int, totalCount: Int? = nil) {
+        self.items = items
+        self.hasMore = hasMore
+        self.nextPage = nextPage
+        self.totalCount = totalCount
+    }
+}
+
+public struct LibraryPaginationConfiguration: Sendable {
+    public let pageSize: Int
+    public let prefetchThreshold: Int
+
+    public init(pageSize: Int = 100, prefetchThreshold: Int = 20) {
+        self.pageSize = pageSize
+        self.prefetchThreshold = prefetchThreshold
+    }
+}
+
+public protocol LibraryRepository: Sendable {
+    func tracks(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption
+    ) async throws -> Page<TrackEntity>
+    func albums(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption
+    ) async throws -> Page<AlbumEntity>
+    func artists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption
+    ) async throws -> Page<ArtistEntity>
+    func playlists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption
+    ) async throws -> Page<PlaylistEntity>
+
+    func tracks(inAlbum albumId: UUID) async throws -> [TrackEntity]
+    func album(id: UUID) async throws -> AlbumEntity?
+    func artist(id: UUID) async throws -> ArtistEntity?
+    func albums(by artist: String) async throws -> [AlbumEntity]
+    func tracks(by artist: String) async throws -> [TrackEntity]
+
+    func recentAdditions(limit: Int) async throws -> [TrackEntity]
+    func libraryStatistics() async throws -> LibraryStatisticsEntity
+    func uniqueGenres() async throws -> [String]
+}
+
+public extension LibraryRepository {
+    func tracks(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<TrackEntity> {
+        try await tracks(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: .recentlyAdded)
+    }
+
+    func albums(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<AlbumEntity> {
+        try await albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: .titleAscending)
+    }
+
+    func artists(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<ArtistEntity> {
+        try await artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: .titleAscending)
+    }
+
+    func playlists(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<PlaylistEntity> {
+        try await playlists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: .titleAscending)
+    }
+}
+
+@MainActor
+public protocol LibraryRepositoryFactory {
+    func makeLibraryRepository() -> LibraryRepository
+}
+
+public struct LibraryStatisticsEntity: Sendable {
+    public let trackCount: Int
+    public let albumCount: Int
+    public let artistCount: Int
+    public let playlistCount: Int
+    public let totalDuration: TimeInterval
+    public let totalFileSize: Int64
+    public let losslessTrackCount: Int
+    public let hiResTrackCount: Int
+
+    public init(
+        trackCount: Int,
+        albumCount: Int,
+        artistCount: Int,
+        playlistCount: Int,
+        totalDuration: TimeInterval,
+        totalFileSize: Int64,
+        losslessTrackCount: Int,
+        hiResTrackCount: Int,
+    ) {
+        self.trackCount = trackCount
+        self.albumCount = albumCount
+        self.artistCount = artistCount
+        self.playlistCount = playlistCount
+        self.totalDuration = totalDuration
+        self.totalFileSize = totalFileSize
+        self.losslessTrackCount = losslessTrackCount
+        self.hiResTrackCount = hiResTrackCount
+    }
+}

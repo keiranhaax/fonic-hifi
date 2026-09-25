@@ -1,0 +1,211 @@
+//
+//  AlbumSheetView.swift
+//  Fonic HiFi
+//
+//  Full Liquid Glass sheet for album playback and track browsing from Home.
+//
+
+import Foundation
+import SwiftData
+import SwiftUI
+
+@MainActor
+struct AlbumSheetView: View {
+    let album: Album
+    let onTrackTap: (Track) -> Void
+    let onPlay: (([Track], Int) -> Void)?
+    let onShuffle: (([Track]) -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @Query private var tracks: [Track]
+
+    init(
+        album: Album,
+        onTrackTap: @escaping (Track) -> Void,
+        onPlay: (([Track], Int) -> Void)? = nil,
+        onShuffle: (([Track]) -> Void)? = nil
+    ) {
+        self.album = album
+        self.onTrackTap = onTrackTap
+        self.onPlay = onPlay
+        self.onShuffle = onShuffle
+
+        _tracks = Query(
+            filter: Self.trackPredicate(for: album),
+            sort: [
+                SortDescriptor(\Track.discNumber),
+                SortDescriptor(\Track.trackNumber)
+            ]
+        )
+    }
+
+    /// Matches the durable album relationship first. The scalar branch keeps
+    /// pre-backfill rows visible using the same trimmed album/artist values and
+    /// the metadata fallback (track artist when album artist is missing).
+    static func trackPredicate(for album: Album) -> Predicate<Track> {
+        let albumID = album.id
+        let albumTitle = album.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let albumArtist = album.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let relationshipPredicate = #Predicate<Track> { track in
+            track.albumRelation?.id == albumID
+        }
+        let albumArtistPredicate = #Predicate<Track> { track in
+            track.albumRelation == nil &&
+                track.album == albumTitle &&
+                track.albumArtist == albumArtist
+        }
+        let trackArtistFallbackPredicate = #Predicate<Track> { track in
+            track.albumRelation == nil &&
+                track.album == albumTitle &&
+                track.albumArtist == nil &&
+                track.artist == albumArtist
+        }
+
+        return Predicate(any: [
+            relationshipPredicate,
+            albumArtistPredicate,
+            trackArtistFallbackPredicate,
+        ])
+    }
+
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.locale) private var locale
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedDetent: PresentationDetent = .fraction(0.67)
+
+    var body: some View {
+        GeometryReader { geometry in
+            let progress = expansion(in: geometry)
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        AlbumHeroHeader(
+                            albumID: album.id, title: album.title, artist: album.albumArtist,
+                            summary: summary, notes: album.notes, expansion: progress
+                        )
+                        VStack(alignment: .leading, spacing: 28) {
+                            CollectionPlaybackButtons(isEmpty: tracks.isEmpty, play: play, shuffle: shuffle)
+                            tracksSection
+                            RelatedAlbumsSection(album: album, onTrackTap: onTrackTap, onPlay: onPlay, onShuffle: onShuffle)
+                            CollectionCredits(credits: credits)
+                            if let label = album.label {
+                                Text(label).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 32)
+                    }
+                }
+                .accessibilityIdentifier("AlbumDetailScroll")
+                .background {
+                    Color(uiColor: colorScheme == .dark ? .black : .systemBackground).opacity(progress)
+                }
+                .ignoresSafeArea(.container, edges: .top)
+                .navigationTitle(album.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(.hidden, for: .navigationBar)
+                .toolbar {
+                    ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+            }
+        }
+        .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.resizes)
+    }
+
+    private func expansion(in geometry: GeometryProxy) -> CGFloat {
+        // Measure the viewport, never the scroll content. This keeps scrolling
+        // independent from resizing and follows the native sheet's interactive layout.
+        let bottom = geometry.frame(in: .global).maxY
+        let compactHeight = bottom * 0.67
+        let fullHeight = bottom - max(geometry.safeAreaInsets.top, 54)
+        let distance = max(1, fullHeight - compactHeight)
+        return min(1, max(0, (geometry.size.height - compactHeight) / distance))
+    }
+
+    private var summary: String {
+        [
+            album.year.map(String.init),
+            album.releaseType == .unknown ? nil : album.releaseType.rawValue,
+            LocalizedFormatters.trackCount(tracks.count, locale: locale),
+            Duration.seconds(tracks.reduce(0) { $0 + $1.duration }).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated)),
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var credits: [CollectionCredit] {
+        CollectionCredit.grouped(
+            artist: album.albumArtist, producer: album.producer,
+            composers: tracks.compactMap(\.composer)
+        )
+    }
+
+    private func play() {
+        guard let first = tracks.first else { return }
+        if let onPlay { onPlay(tracks, 0) } else { onTrackTap(first) }
+    }
+
+    private func shuffle() {
+        guard let first = tracks.randomElement() else { return }
+        if let onShuffle { onShuffle(tracks) } else { onTrackTap(first) }
+    }
+
+    private var tracksSection: some View {
+        LazyVStack(spacing: 0) {
+            if tracks.isEmpty {
+                ContentUnavailableView("No Tracks", systemImage: "music.note", description: Text("This album has no playable tracks."))
+            }
+            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                CollectionTrackRow(
+                    number: track.trackNumber ?? index + 1,
+                    title: track.title, duration: track.formattedDuration,
+                    isCurrent: audioEngine.currentTrack?.id == track.id,
+                    isPlaying: audioEngine.isPlaying,
+                    play: { onTrackTap(track) }
+                ) {
+                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track) }
+                    Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track]) }
+                }
+                if index < tracks.count - 1 {
+                    Divider().padding(.leading, 50)
+                }
+            }
+        }
+        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 20))
+    }
+}
+
+@MainActor
+private struct RelatedAlbumsSection: View {
+    @Query private var albums: [Album]
+    @Environment(\.locale) private var locale
+    let onTrackTap: (Track) -> Void
+    let onPlay: (([Track], Int) -> Void)?
+    let onShuffle: (([Track]) -> Void)?
+    @State private var selectedAlbum: Album?
+
+    init(album: Album, onTrackTap: @escaping (Track) -> Void, onPlay: (([Track], Int) -> Void)?, onShuffle: (([Track]) -> Void)?) {
+        let artist = album.albumArtist
+        let albumID = album.id
+        _albums = Query(
+            filter: #Predicate<Album> { $0.albumArtist == artist && $0.id != albumID },
+            sort: [SortDescriptor(\Album.year, order: .reverse), SortDescriptor(\Album.title)]
+        )
+        self.onTrackTap = onTrackTap
+        self.onPlay = onPlay
+        self.onShuffle = onShuffle
+    }
+
+    var body: some View {
+        CollectionAlbumShelf(albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) }) { id in
+            selectedAlbum = albums.first { $0.id == id }
+        }
+        .sheet(item: $selectedAlbum) { album in
+            AlbumSheetView(album: album, onTrackTap: onTrackTap, onPlay: onPlay, onShuffle: onShuffle)
+        }
+    }
+}

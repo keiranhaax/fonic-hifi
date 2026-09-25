@@ -1,0 +1,355 @@
+import Foundation
+import MusicKit
+import OSLog
+import SwiftUI
+
+/// Owns the one cancellable library enrichment run, independent of Settings visibility.
+@MainActor
+final class MetadataEnrichmentService: ObservableObject {
+    static let preferenceKey = "automaticMetadataEnrichment"
+    static let musicBrainzPreferenceKey = "musicBrainzMetadataEnrichment"
+    static let musicKitPreferenceKey = "musicKitMetadataEnrichment"
+
+    struct ReviewItem: Identifiable {
+        let target: MetadataEnrichmentTarget
+        let candidate: MetadataEnrichmentResult?
+        var id: String { target.cacheKey }
+    }
+
+    @Published private(set) var isRunning = false
+    @Published private(set) var status = ""
+    @Published private(set) var revision: UInt64 = 0
+    @Published private(set) var reviewItems: [ReviewItem] = []
+    @Published private(set) var musicKitStatus = ""
+    @Published private(set) var isConnectingMusicKit = false
+
+    private let dataActor: TrackDataActor
+    private let client: AudioDBClient
+    private let musicBrainz: MusicBrainzClient
+    private let musicKit: MusicKitClient
+    private let allowsChanges: Bool
+    private let didChangeLibrary: () -> Void
+    private var enabled = false
+    private var active = false
+    private var needsAnotherPass = false
+    private var musicBrainzEnabled = false
+    private var musicKitEnabled = false
+    private var forcedTargets: Set<String> = []
+    private var candidates: [String: MetadataEnrichmentResult] = [:]
+    private var task: Task<Void, Never>?
+
+    init(
+        dataActor: TrackDataActor,
+        client: AudioDBClient = AudioDBClient(),
+        musicBrainz: MusicBrainzClient = MusicBrainzClient(),
+        musicKit: MusicKitClient = MusicKitClient(),
+        allowsChanges: Bool = true,
+        didChangeLibrary: @escaping () -> Void = {}
+    ) {
+        self.dataActor = dataActor
+        self.client = client
+        self.musicBrainz = musicBrainz
+        self.musicKit = musicKit
+        self.allowsChanges = allowsChanges
+        self.didChangeLibrary = didChangeLibrary
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard self.enabled != enabled else { return }
+        self.enabled = enabled
+        if enabled {
+            requestRun()
+        } else {
+            needsAnotherPass = false
+            task?.cancel()
+            status = ""
+        }
+    }
+
+    func setActive(_ active: Bool) {
+        guard self.active != active else { return }
+        self.active = active
+        if active {
+            requestRun()
+        } else {
+            needsAnotherPass = false
+            task?.cancel()
+        }
+    }
+
+    func requestRun() {
+        guard enabled, active, allowsChanges else { return }
+        guard task == nil, !isRunning else {
+            needsAnotherPass = true
+            return
+        }
+        isRunning = true
+        status = String(localized: "Finding artwork and details…")
+        task = Task { [weak self] in
+            await self?.run()
+        }
+    }
+
+    func setMusicBrainzEnabled(_ enabled: Bool) {
+        guard musicBrainzEnabled != enabled else { return }
+        musicBrainzEnabled = enabled
+        task?.cancel()
+        needsAnotherPass = task != nil
+        if task == nil { requestRun() }
+    }
+
+    func setMusicKitEnabled(_ enabled: Bool) {
+        guard musicKitEnabled != enabled else { return }
+        musicKitEnabled = enabled
+        task?.cancel()
+        needsAnotherPass = task != nil
+        if task == nil { requestRun() }
+    }
+
+    func connectMusicKit() async -> Bool {
+        guard !isConnectingMusicKit, allowsChanges, enabled, active else { return false }
+        isConnectingMusicKit = true
+        defer { isConnectingMusicKit = false }
+        musicKitStatus = String(localized: "Connecting to Apple Music…")
+        guard await MusicAuthorization.request() == .authorized else {
+            musicKitStatus = MusicKitClient.connectionMessage(MusicKitClient.Failure.authorizationRequired)
+            return false
+        }
+        do {
+            try Task.checkCancellation()
+            guard enabled, active else { return false }
+            try await MusicKitClient.checkAccess()
+            guard enabled, active else { return false }
+            musicKitStatus = String(localized: "Apple Music catalog connection verified.")
+            return true
+        } catch {
+            musicKitStatus = MusicKitClient.connectionMessage(error)
+            AudioDBClient.logFailure(error, phase: "apple_connection")
+            return false
+        }
+    }
+
+    func refreshReviewItems() async {
+        do {
+            let targets = try await dataActor.metadataEnrichmentTargets()
+            reviewItems = targets.map { ReviewItem(target: $0, candidate: candidates[$0.cacheKey]) }
+        } catch {
+            status = String(localized: "Unable to load downloaded details. Try again.")
+        }
+    }
+
+    func retry(_ target: MetadataEnrichmentTarget) {
+        forcedTargets.insert(target.cacheKey)
+        requestRun()
+    }
+
+    func confirm(_ item: ReviewItem) async {
+        guard !isRunning, enabled, active, allowsChanges, let candidate = item.candidate else { return }
+        isRunning = true
+        defer { finishReviewChange() }
+        do {
+            try await dataActor.confirmMetadataIdentity(item.target, providerIDs: candidate.providerIDs)
+            candidates[item.id] = nil
+            forcedTargets.insert(item.id)
+            needsAnotherPass = true
+        } catch {
+            status = String(localized: "Unable to save this match. Try again.")
+        }
+    }
+
+    func reject(_ item: ReviewItem, removeDownloads: Bool = false) async {
+        guard !isRunning, allowsChanges else { return }
+        let candidate = removeDownloads ? nil : item.candidate
+        let provider = candidate?.source ?? ["TheAudioDB", "MusicBrainz", "Apple Music"].first { item.target.providerIDs[$0] != nil } ?? "TheAudioDB"
+        guard let id = candidate?.providerIDs[provider] ?? item.target.providerIDs[provider] else { return }
+        isRunning = true
+        defer { finishReviewChange() }
+        do {
+            try await dataActor.rejectMetadataEnrichment(item.target, provider: provider, id: id, removeDownloads: removeDownloads)
+            candidates[item.id] = nil
+            didChangeLibrary()
+            revision &+= 1
+            await refreshReviewItems()
+        } catch {
+            status = String(localized: "Unable to remove downloaded details. Try again.")
+        }
+    }
+
+    private func finishReviewChange() {
+        isRunning = false
+        if needsAnotherPass {
+            needsAnotherPass = false
+            requestRun()
+        }
+    }
+
+    private func run() async {
+        let logger = Log.logger(.dataMetadataExtraction)
+        var attempted = 0
+        var matched = 0
+        var updated = 0
+        var imagesDownloaded = 0
+        var imageFailures = 0
+        var failures = 0
+        var outcome = "completed"
+        var phase = "library"
+        var unresolved = 0
+        defer {
+            let result = Task.isCancelled ? "cancelled" : outcome
+            logger.info(
+                """
+                Metadata enrichment finished: outcome=\(result, privacy: .public) \
+                attempted=\(attempted, privacy: .public) matched=\(matched, privacy: .public) \
+                updated=\(updated, privacy: .public) images_downloaded=\(imagesDownloaded, privacy: .public) \
+                image_failures=\(imageFailures, privacy: .public) errors=\(failures, privacy: .public)
+                """
+            )
+            task = nil
+            isRunning = false
+            if needsAnotherPass {
+                needsAnotherPass = false
+                requestRun()
+            }
+        }
+        do {
+            await client.setCheckpointScope("audiodb-v2|mb=\(musicBrainzEnabled)|apple=\(musicKitEnabled)")
+            for kind in [MetadataEnrichmentTarget.Kind.album, .artist] {
+                // Album identities can establish artist identity before the artist pass.
+                let targets = try await dataActor.metadataEnrichmentTargets()
+                let pending = await client.pendingTargets(targets, force: forcedTargets).filter { $0.kind == kind }
+                var retries: [String: TimeInterval] = [:]
+                for original in pending {
+                    try Task.checkCancellation()
+                    var target = original
+                    forcedTargets.remove(target.cacheKey)
+                    attempted += 1
+                    phase = "lookup"
+                    do {
+                        let results = try await lookup(target)
+                        candidates[target.cacheKey] = nil
+                        var retryIn: TimeInterval = results.isEmpty ? 24 * 60 * 60 : 7 * 24 * 60 * 60
+                        if results.isEmpty { unresolved += 1 }
+                        for result in results {
+                            try Task.checkCancellation()
+                            guard enabled, active else { return }
+                            if result.providerFailed { failures += 1 }
+                            if result.providerFailed || result.artworkFailed || result.tracksFailed {
+                                retryIn = min(retryIn, max(60 * 60, result.retryAfter ?? 0))
+                            }
+                            if result.requiresConfirmation {
+                                candidates[target.cacheKey] = result
+                                unresolved += 1
+                                retryIn = min(retryIn, 24 * 60 * 60)
+                                continue
+                            }
+                            candidates[target.cacheKey] = nil
+                            matched += 1
+                            if result.artwork != nil { imagesDownloaded += 1 }
+                            if result.artworkFailed { imageFailures += 1 }
+                            if result.tracksFailed { failures += 1 }
+                            phase = "save"
+                            if try await dataActor.applyMetadataEnrichment(result, to: target) {
+                                updated += 1
+                                didChangeLibrary()
+                                revision &+= 1
+                                target.year = target.year ?? result.record.integer("intYearReleased")
+                                target.providerIDs.merge(result.providerIDs) { _, new in new }
+                            }
+                        }
+                        try Task.checkCancellation()
+                        retries[target.cacheKey] = retryIn
+                    } catch {
+                        try Task.checkCancellation()
+                        if error is CancellationError { throw error }
+                        failures += 1
+                        if case let AudioDBClient.Failure.throttled(delay) = error {
+                            await client.recordAttempt(target, retryIn: delay)
+                            throw error
+                        }
+                        if error is URLError { throw error }
+                        if case let AudioDBClient.Failure.http(code) = error, [401, 403, 429].contains(code) || code >= 500 { throw error }
+                        AudioDBClient.logFailure(error, phase: phase)
+                        await client.recordAttempt(target, retryIn: 60 * 60)
+                    }
+                }
+                // Cache the post-save signature, so filling a year or image does not cause an immediate repeat.
+                let refreshed = try await dataActor.metadataEnrichmentTargets()
+                for target in refreshed {
+                    if let delay = retries[target.cacheKey] { await client.recordAttempt(target, retryIn: delay) }
+                }
+            }
+            try Task.checkCancellation()
+            let hadFailures = failures > 0 || imageFailures > 0
+            outcome = hadFailures ? "partial" : "completed"
+            status = hadFailures
+                ? String(localized: "Some details are unavailable. Fonic will try again later.")
+                : unresolved > 0 ? String(localized: "Some matches need review. Existing details were kept.")
+                : String(localized: "Finished checking the library.")
+        } catch {
+            if Task.isCancelled || error is CancellationError {
+                outcome = "cancelled"
+                return
+            }
+            outcome = "paused"
+            if phase == "library" { failures += 1 }
+            AudioDBClient.logFailure(error, phase: phase)
+            needsAnotherPass = false
+            status = String(localized: "Updates paused. Fonic will retry when next opened.")
+            Log.logger(.dataMetadataExtraction).notice("Automatic metadata update paused")
+        }
+        await refreshReviewItems()
+    }
+
+    private func lookup(_ target: MetadataEnrichmentTarget) async throws -> [MetadataEnrichmentResult] {
+        var results: [MetadataEnrichmentResult] = []
+        var audioTarget = target
+        var errors: [any Error] = []
+        if musicBrainzEnabled {
+            do {
+                if let result = try await musicBrainz.fetch(target) {
+                    results.append(result)
+                    audioTarget.providerIDs.merge(result.providerIDs) { _, new in new }
+                    if result.artwork != nil { audioTarget.needsArtwork = false }
+                }
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                errors.append(error)
+                AudioDBClient.logFailure(error, phase: "musicbrainz")
+            }
+        }
+        do {
+            if let result = try await client.fetch(audioTarget) {
+                let rejected = result.providerIDs[result.source].map { target.rejectedIDs.contains(result.source + ":" + $0) } ?? false
+                if !rejected { results.append(result) }
+            }
+        } catch {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            errors.append(error)
+            AudioDBClient.logFailure(error, phase: "audiodb")
+        }
+        if musicKitEnabled {
+            var appleTarget = target
+            if results.contains(where: { !$0.requiresConfirmation && $0.artwork != nil }) { appleTarget.needsArtwork = false }
+            do {
+                if let result = try await musicKit.fetch(appleTarget) { results.append(result) }
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                errors.append(error)
+                musicKitStatus = MusicKitClient.connectionMessage(error)
+                AudioDBClient.logFailure(error, phase: "apple_catalog")
+            }
+        }
+        if let error = errors.first {
+            guard !results.isEmpty else { throw error }
+            results[0].providerFailed = true
+            results[0].retryAfter = errors.compactMap { error in
+                if case let AudioDBClient.Failure.throttled(delay) = error { return delay }
+                return nil
+            }.max()
+        }
+        return results
+    }
+}

@@ -1,0 +1,530 @@
+//
+//  ContentView.swift
+//  Fonic HiFi
+//
+//  Created by Keiran on 5/27/25.
+//
+
+import OSLog
+import SwiftUI
+
+@MainActor
+struct ContentView: View {
+    @Environment(\.dataManager) private var dataManager
+    @EnvironmentObject private var audioService: AudioEngineFacade
+    @EnvironmentObject private var importService: LibraryImportService
+    @Environment(\.libraryRepository) private var libraryRepository
+    @Environment(\.artworkRevision) private var artworkRevision
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @ObservedObject private var colorService = DominantColorService.shared
+    @AppStorage("darkModeEnabled") private var darkModeEnabled = true
+    @AppStorage("artworkThemingEnabled") private var artworkThemingEnabled = true
+    @AppStorage("artworkThemingLightMode") private var artworkThemingLightMode = true
+
+    @Namespace private var miniPlayerNamespace
+    @State private var showingNowPlaying = false
+    @State private var searchText = ""
+    @State private var isMiniPlayerVisible = false
+    @State private var hasAppliedRestoredMiniPlayerVisibility = false
+
+    // Quick Actions (navigation bar menu on Home and Library)
+    @State private var recommendationService = RecommendationService()
+    @State private var surpriseMeRequestGate = SurpriseMeRequestGate()
+    @State private var showingFilePicker = false
+    @State private var pickerFailure: ImportPickerFailure?
+    @State private var showingCreatePlaylist = false
+
+    private let logger = Log.logger(.presentation)
+
+    private var miniPlayerActive: Bool {
+        audioService.showMiniPlayer && audioService.currentTrack != nil
+    }
+
+    private var isReadOnly: Bool {
+        dataManager?.mutationPolicy == .readOnly
+    }
+
+    private var quickActionsContext: QuickActionsContext {
+        QuickActionsContext(
+            availability: QuickActionAvailability(
+                isReadOnly: isReadOnly,
+                isImporting: importService.isImporting,
+                isSurpriseMeRunning: surpriseMeRequestGate.isRunning
+            ),
+            select: performQuickAction
+        )
+    }
+
+    var body: some View {
+        TabView {
+            Tab {
+                HomeView(recommendationService: recommendationService)
+                    .environment(\.showingNowPlaying, $showingNowPlaying)
+            } label: {
+                tabLabel("Home", systemImage: "house.fill")
+            }
+
+            Tab {
+                if let repository = libraryRepository {
+                    LibraryView(viewModel: LibraryViewModel(repository: repository))
+                        .environment(\.showingNowPlaying, $showingNowPlaying)
+                } else {
+                    LibraryUnavailableView()
+                }
+            } label: {
+                tabLabel("Library", systemImage: "music.note.list")
+            }
+
+            Tab {
+                NavigationStack {
+                    if let repository = libraryRepository {
+                        SearchView(
+                            searchText: $searchText,
+                            viewModel: LibraryViewModel(repository: repository, configuration: .init(pageSize: 25))
+                        )
+                        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
+                        .environment(\.showingNowPlaying, $showingNowPlaying)
+                        .audioEngine(audioService)
+                    } else {
+                        ContentUnavailableView(
+                            "Search Unavailable", systemImage: "magnifyingglass",
+                            description: Text("Your library isn't available to search right now. Try again.")
+                        )
+                    }
+                }
+            } label: {
+                tabLabel("Search", systemImage: "magnifyingglass")
+            }
+
+            Tab {
+                SettingsView()
+            } label: {
+                tabLabel("Settings", systemImage: "gear")
+            }
+        }
+        .preferredColorScheme(darkModeEnabled ? .dark : nil)
+        .environment(\.quickActions, quickActionsContext)
+        .fileImporter(
+            isPresented: $showingFilePicker,
+            allowedContentTypes: AudioImportContentTypes.all + [.folder],
+            allowsMultipleSelection: true
+        ) { result in
+            handleFileSelection(result)
+        }
+        .alert(item: $pickerFailure) { failure in
+            Alert(
+                title: Text(failure.title),
+                message: Text(failure.message),
+                primaryButton: .default(Text("Try Again")) {
+                    guard !isReadOnly, !importService.isImporting else { return }
+                    showingFilePicker = true
+                },
+                secondaryButton: .cancel()
+            )
+        }
+        .sheet(isPresented: $showingCreatePlaylist) {
+            CreatePlaylistView { _ in
+                dataManager?.invalidateLibrary()
+            }
+        }
+        .tabBarMinimizeBehavior(.never)
+        .tabViewBottomAccessory(isEnabled: isMiniPlayerVisible) {
+            LiquidGlassMiniPlayer(
+                onOpen: {
+                    showingNowPlaying = true
+                    let generator = UIImpactFeedbackGenerator(style: .medium)
+                    generator.impactOccurred(intensity: 0.9)
+                }
+            )
+                .audioEngine(audioService)
+                .matchedTransitionSource(id: "miniplayer", in: miniPlayerNamespace)
+        }
+        .onChange(of: miniPlayerActive, initial: true) { _, active in
+            if active,
+               audioService.restoredTrackAtLaunch,
+               !hasAppliedRestoredMiniPlayerVisibility {
+                isMiniPlayerVisible = active
+                hasAppliedRestoredMiniPlayerVisibility = true
+                return
+            }
+
+            // The accessory only animates its glass insertion/removal when the
+            // change happens inside an explicit animated transaction.
+            if reduceMotion {
+                isMiniPlayerVisible = active
+            } else {
+                withAnimation(.smooth(duration: 0.35)) {
+                    isMiniPlayerVisible = active
+                }
+            }
+        }
+        .playbackErrorOverlay(
+            audioService.playbackError,
+            accessibilityIdentifier: "RootPlaybackErrorBanner",
+            dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
+        )
+        .overlay {
+            ImportStatusOverlay()
+        }
+        .fullScreenCover(isPresented: $showingNowPlaying) {
+            GeometryReader { container in
+                ScrollView {}
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        NowPlayingContent(
+                            containerSize: CGSize(
+                                width: container.size.width,
+                                height: max(0, container.size.height - container.safeAreaInsets.bottom)
+                            ),
+                            dismiss: { showingNowPlaying = false }
+                        )
+                        .audioEngine(audioService)
+                        .navigationTransition(.zoom(sourceID: "miniplayer", in: miniPlayerNamespace))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(.background)
+            }
+        }
+        .environment(\.themePalette, colorService.palette)
+        .task(id: "\(audioService.currentTrack?.id.uuidString ?? "none"):\(artworkRevision)") {
+            await colorService.extractColor(for: audioService.currentTrack, refreshArtwork: artworkRevision > 0)
+        }
+        .onChange(of: colorScheme) { _, newScheme in
+            colorService.updateColorScheme(newScheme)
+        }
+        .onChange(of: reduceMotion) { _, enabled in
+            colorService.updateReduceMotion(enabled)
+        }
+        .onChange(of: artworkThemingEnabled) { _, enabled in
+            colorService.updateThemingEnabled(enabled)
+        }
+        .onChange(of: artworkThemingLightMode) { _, enabled in
+            colorService.updateLightModeThemingEnabled(enabled)
+        }
+        .onAppear {
+            colorService.updateReduceMotion(reduceMotion)
+            colorService.updateColorScheme(colorScheme)
+            colorService.updateThemingEnabled(artworkThemingEnabled)
+            colorService.updateLightModeThemingEnabled(artworkThemingLightMode)
+        }
+        .onOpenURL { url in
+            guard url.scheme == "fonichifi", url.host == "nowplaying", url.path.isEmpty else {
+                return
+            }
+            showingNowPlaying = true
+        }
+    }
+
+    @ViewBuilder
+    private func tabLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(title))
+        } else {
+            Label(title, systemImage: systemImage)
+        }
+    }
+
+    // MARK: - Quick Actions
+
+    private func performQuickAction(_ action: QuickAction) {
+        switch action {
+        case .importMusic:
+            guard !isReadOnly, !importService.isImporting else { return }
+            showingFilePicker = true
+        case .newPlaylist:
+            guard !isReadOnly else { return }
+            showingCreatePlaylist = true
+        case .shuffleAll:
+            shuffleAll()
+        case .surpriseMe:
+            surpriseMe()
+        }
+    }
+
+    private func handleFileSelection(_ result: Result<[URL], Error>) {
+        guard !isReadOnly, !importService.isImporting else { return }
+        switch ImportPickerSelection.resolve(result, surface: .fileSelection) {
+        case let .selected(urls):
+            guard !urls.isEmpty else { return }
+            importService.importFiles(from: urls)
+        case let .failed(failure):
+            if case let .failure(error) = result {
+                logger.error(
+                    "File selection failed: \(error.localizedDescription, privacy: .private)"
+                )
+            }
+            pickerFailure = failure
+        }
+    }
+
+    private func shuffleAll() {
+        Task {
+            do {
+                try await playShuffledLibrary()
+            } catch {
+                logger.error("Shuffle All failed: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
+        }
+    }
+
+    private func surpriseMe() {
+        guard surpriseMeRequestGate.begin() else { return }
+
+        Task {
+            defer { surpriseMeRequestGate.finish() }
+
+            let tracks: [Track]
+            do {
+                guard let dataManager else {
+                    throw QuickActionError.libraryUnavailable
+                }
+
+                let candidates = try await dataManager.trackDataActor.getRecommendationCandidates(limit: 40)
+                let trackIDs = recommendationService.makeLocalSurpriseMix(
+                    candidates: candidates
+                )
+
+                tracks = try dataManager.fetchTracks(by: trackIDs)
+            } catch {
+                await playSurpriseFallback(after: error)
+                return
+            }
+
+            guard let firstTrack = tracks.first else {
+                await playSurpriseFallback(after: nil)
+                return
+            }
+
+            do {
+                audioService.replaceQueue(with: tracks, startIndex: 0)
+                try await audioService.play(track: firstTrack)
+                showingNowPlaying = true
+            } catch {
+                await playSurpriseFallback(after: error)
+            }
+        }
+    }
+
+    private func playSurpriseFallback(after surpriseError: Error?) async {
+        if let surpriseError {
+            logger.error(
+                "Surprise Me failed; trying Shuffle All: \(surpriseError.localizedDescription, privacy: .private)"
+            )
+        } else {
+            logger.info("Surprise Me resolved no tracks; trying Shuffle All")
+        }
+
+        do {
+            try await playShuffledLibrary()
+        } catch {
+            logger.error(
+                "Surprise Me fallback failed: \(error.localizedDescription, privacy: .private)"
+            )
+            audioService.reportPlaybackControlError(error)
+        }
+    }
+
+    private func playShuffledLibrary() async throws {
+        guard let dataManager else {
+            throw QuickActionError.libraryUnavailable
+        }
+
+        let allTracks = try await dataManager.fetchAllTracksInBatches()
+        guard !allTracks.isEmpty else {
+            throw QuickActionError.noPlayableTracks
+        }
+
+        audioService.setShuffleMode(.off)
+        audioService.replaceQueue(with: allTracks, startIndex: nil)
+        audioService.setShuffleMode(.random)
+        guard let firstID = audioService.queueState.tracks.first?.id,
+              let firstTrack = allTracks.first(where: { $0.id == firstID })
+        else {
+            throw QuickActionError.noPlayableTracks
+        }
+        try await audioService.play(track: firstTrack)
+        showingNowPlaying = true
+    }
+}
+
+private enum QuickActionError: LocalizedError {
+    case libraryUnavailable
+    case noPlayableTracks
+
+    var errorDescription: String? {
+        switch self {
+        case .libraryUnavailable:
+            "Your music library is unavailable."
+        case .noPlayableTracks:
+            "No music is available to play."
+        }
+    }
+}
+
+private struct LibraryUnavailableView: View {
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 40, weight: .regular))
+                .foregroundStyle(.secondary)
+
+            Text("Library Unavailable")
+                .font(.headline)
+
+            Text("Fonic HiFi could not access the library repository.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+#if DEBUG
+private struct PreviewLibraryRepository: LibraryRepository {
+    func uniqueGenres() async throws -> [String] { Array(Set(sampleTracks.compactMap(\.genre))).sorted() }
+    func album(id: UUID) async throws -> AlbumEntity? { sampleAlbums.first { $0.id == id } }
+    func artist(id: UUID) async throws -> ArtistEntity? { sampleArtists.first { $0.id == id } }
+    func albums(by artist: String) async throws -> [AlbumEntity] { sampleAlbums.filter { $0.albumArtist == artist } }
+    func tracks(by artist: String) async throws -> [TrackEntity] { sampleTracks.filter { $0.artist == artist || $0.albumArtist == artist } }
+
+    func tracks(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .recentlyAdded
+    ) async throws -> Page<TrackEntity> {
+        Page(items: sampleTracks, hasMore: false, nextPage: page + 1, totalCount: sampleTracks.count)
+    }
+
+    func albums(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<AlbumEntity> {
+        Page(items: sampleAlbums, hasMore: false, nextPage: page + 1, totalCount: sampleAlbums.count)
+    }
+
+    func artists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<ArtistEntity> {
+        Page(items: sampleArtists, hasMore: false, nextPage: page + 1, totalCount: sampleArtists.count)
+    }
+
+    func playlists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<PlaylistEntity> {
+        Page(items: samplePlaylists, hasMore: false, nextPage: page + 1, totalCount: samplePlaylists.count)
+    }
+
+    func tracks(inAlbum albumId: UUID) async throws -> [TrackEntity] {
+        sampleTracks
+    }
+
+    func recentAdditions(limit: Int) async throws -> [TrackEntity] {
+        Array(sampleTracks.prefix(limit))
+    }
+
+    func libraryStatistics() async throws -> LibraryStatisticsEntity {
+        LibraryStatisticsEntity(
+            trackCount: sampleTracks.count,
+            albumCount: sampleAlbums.count,
+            artistCount: sampleArtists.count,
+            playlistCount: samplePlaylists.count,
+            totalDuration: sampleTracks.reduce(0) { $0 + $1.duration },
+            totalFileSize: sampleTracks.reduce(0) { $0 + $1.fileSize },
+            losslessTrackCount: sampleTracks.filter(\.isLossless).count,
+            hiResTrackCount: sampleTracks.filter { $0.sampleRate > 48_000 || $0.bitDepth > 16 }.count
+        )
+    }
+
+    private var sampleTracks: [TrackEntity] {
+        [
+            TrackEntity(
+                id: UUID(),
+                title: "Impulse Response",
+                artist: "Fonic Ensemble",
+                album: "Signal Paths",
+                albumArtist: "Fonic Ensemble",
+                duration: 245,
+                trackNumber: 1,
+                discNumber: 1,
+                genre: "Electronic",
+                year: 2025,
+                audioFormat: "FLAC",
+                artworkSha: nil,
+                fileURL: URL(fileURLWithPath: "/tmp/impulse.flac"),
+                fileSize: 28_000_000,
+                bitDepth: 24,
+                sampleRate: 96_000,
+                channels: 2,
+                bitrate: nil,
+                isLossless: true,
+                dateAdded: .now
+            ),
+        ]
+    }
+
+    private var sampleAlbums: [AlbumEntity] {
+        [
+            AlbumEntity(
+                id: UUID(),
+                title: "Signal Paths",
+                albumArtist: "Fonic Ensemble",
+                trackCount: 10,
+                artworkSha: nil,
+                year: 2025,
+                dateAdded: .now
+            ),
+        ]
+    }
+
+    private var sampleArtists: [ArtistEntity] {
+        [
+            ArtistEntity(
+                id: UUID(),
+                name: "Fonic Ensemble",
+                sortName: "Fonic Ensemble",
+                albumCount: 2,
+                trackCount: 20
+            ),
+        ]
+    }
+
+    private var samplePlaylists: [PlaylistEntity] {
+        [
+            PlaylistEntity(
+                id: UUID(),
+                name: "Reference Mixes",
+                description: "Test tracks for system calibration",
+                trackCount: 12
+            ),
+        ]
+    }
+}
+
+#Preview {
+    if let importService = DataManager.makePreviewImportService() {
+        ContentView()
+            .importService(importService)
+            .audioEngine(AudioEngineFacade())
+            .libraryRepository(PreviewLibraryRepository())
+    } else {
+        Text("Preview unavailable")
+    }
+}
+#endif
