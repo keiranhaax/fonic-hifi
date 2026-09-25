@@ -143,12 +143,25 @@ struct PlaybackControllerTests {
             .with(playbackRate: 1.25)
             .with(replayGainMode: .track)
 
-        let harness = makeHarness(configuration: configuration)
-
         let first = makeAudioTrack(name: "first", duration: 180)
         var second = makeAudioTrack(name: "second", duration: 200)
         second.replayGainTrack = -4
         let third = makeAudioTrack(name: "third", duration: 220)
+
+        // Crossfade validates the target before touching the engine.
+        let formatDetectionManager = PlaybackControllerFormatDetectionServiceStub(info: AudioFileInfo(
+            url: second.url,
+            format: .flac,
+            duration: second.duration,
+            bitDepth: 24,
+            sampleRate: 48_000,
+            channels: 2,
+            fileSize: 1_024
+        ))
+        let harness = makeHarness(
+            configuration: configuration,
+            formatDetectionManager: formatDetectionManager
+        )
 
         harness.queueManager.enqueue(tracks: [first, second, third])
         _ = harness.queueManager.setCurrentTrack(second)
@@ -156,6 +169,7 @@ struct PlaybackControllerTests {
         let displayTrack = makeDisplayTrack(from: second)
         try await harness.controller.crossfade(to: second, displayTrack: displayTrack)
 
+        #expect(await formatDetectionManager.detectedURLs == [second.url])
         #expect(harness.engine.crossfadeCalls.count == 1)
         let call = try #require(harness.engine.crossfadeCalls.first)
         #expect(call.url == second.url)

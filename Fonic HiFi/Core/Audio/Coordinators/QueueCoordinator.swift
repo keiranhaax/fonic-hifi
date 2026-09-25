@@ -21,6 +21,19 @@ public final class QueueCoordinator {
     private let logger = Log.logger(.audioQueueCoordinator)
     private var navigationGeneration = UUID()
 
+    /// Queue entries whose start failed for a track-specific reason (missing,
+    /// unreadable, or undecodable file). Next/Previous and auto-advance step
+    /// over them, and over entries already marked unavailable, so one broken
+    /// file cannot pin the queue. Each command still makes at most one
+    /// playback attempt, and an explicit selection retries the entry.
+    private var unplayableTrackIDs: Set<UUID> = []
+
+    private enum NavigationCommit {
+        case next(expectedCurrentID: UUID?)
+        case previous(expectedCurrentID: UUID?)
+        case selection
+    }
+
     // MARK: - Initialization
 
     init(
@@ -37,12 +50,14 @@ public final class QueueCoordinator {
 
     // MARK: - Queue Navigation
 
-    /// Play the next track in the queue
+    /// Play the next track in the queue.
+    /// - Returns: `false` when the queue has no next item; playback is then
+    ///   finished with the last track kept as a stopped surface.
     @discardableResult
     public func playNext() async throws -> Bool {
         try await playNext(
             queueManager.peekNextManually(),
-            expectedCurrentID: queueManager.currentTrack?.id
+            navigationMode: queueManager.repeatMode.manualNavigationMode
         )
     }
 
@@ -51,75 +66,194 @@ public final class QueueCoordinator {
     func playNextAfterCompletion() async throws -> Bool {
         try await playNext(
             queueManager.peekNextAfterCompletion(),
-            expectedCurrentID: queueManager.currentTrack?.id
+            navigationMode: queueManager.repeatMode
         )
     }
 
     private func playNext(
-        _ nextTrack: AudioTrack?,
-        expectedCurrentID: UUID?
+        _ candidate: AudioTrack?,
+        navigationMode: QueueRepeatMode
     ) async throws -> Bool {
         let generation = UUID()
         navigationGeneration = generation
         try Task.checkCancellation()
-        guard let nextTrack else {
+        let expectedCurrentID = queueManager.currentTrack?.id
+        guard let candidate else {
             logger.info("No next track available")
-            await playbackController.stop()
+            await playbackController.finishQueuePlayback()
             return false
         }
-
-        let snapshot = PlayableTrackSnapshot(audioTrack: nextTrack)
-        if engineManager.configuration.crossfadeDuration > 0,
-           stateManager.currentState.isPlaying {
-            try await playbackController.crossfade(to: snapshot, queueEntry: nextTrack) {
-                guard self.navigationGeneration == generation else { throw CancellationError() }
-                guard self.queueManager.commitNext(nextTrack, expectedCurrentID: expectedCurrentID) else {
-                    throw AudioError.playbackFailed(reason: "Queue changed during playback")
-                }
-            }
-            return true
-        } else {
-            try await playbackController.play(snapshot: snapshot, queueEntry: nextTrack)
+        guard let nextTrack = firstPlayableTrack(
+            startingAt: candidate,
+            navigationMode: navigationMode,
+            forward: true
+        ) else {
+            logger.info("No playable next track remains in the queue")
+            throw AudioError.playbackFailed(reason: "No playable track remains in the queue")
         }
 
-        guard navigationGeneration == generation else { throw CancellationError() }
-        guard queueManager.commitNext(nextTrack, expectedCurrentID: expectedCurrentID) else {
-            await playbackController.stop()
-            throw AudioError.playbackFailed(reason: "Queue changed during playback")
-        }
+        try await startNavigation(
+            to: nextTrack,
+            commit: .next(expectedCurrentID: expectedCurrentID),
+            allowsCrossfade: true,
+            generation: generation
+        )
         return true
     }
 
-    /// Play the previous track in the queue
-    public func playPrevious() async throws {
+    /// Play the previous track in the queue.
+    /// - Returns: `false` when no playable previous item exists.
+    @discardableResult
+    public func playPrevious() async throws -> Bool {
         let generation = UUID()
         navigationGeneration = generation
         try Task.checkCancellation()
         let expectedCurrentID = queueManager.currentTrack?.id
-        guard let previousTrack = queueManager.peekPreviousManually() else {
+        guard let previousTrack = playablePreviousTrack() else {
             logger.info("No previous track available")
-            return
+            return false
         }
 
-        let snapshot = PlayableTrackSnapshot(audioTrack: previousTrack)
-        if engineManager.configuration.crossfadeDuration > 0,
-           stateManager.currentState.isPlaying {
-            try await playbackController.crossfade(to: snapshot, queueEntry: previousTrack) {
-                guard self.navigationGeneration == generation else { throw CancellationError() }
-                guard self.queueManager.commitPrevious(previousTrack, expectedCurrentID: expectedCurrentID) else {
-                    throw AudioError.playbackFailed(reason: "Queue changed during playback")
+        try await startNavigation(
+            to: previousTrack,
+            commit: .previous(expectedCurrentID: expectedCurrentID),
+            allowsCrossfade: true,
+            generation: generation
+        )
+        return true
+    }
+
+    /// Whether manual Previous has a playable queue item to move to.
+    public var hasPlayablePrevious: Bool {
+        playablePreviousTrack() != nil
+    }
+
+    /// Clears a failure mark once a track has started through another path,
+    /// such as a library selection.
+    func markTrackPlayable(_ trackID: UUID) {
+        unplayableTrackIDs.remove(trackID)
+    }
+
+    private func playablePreviousTrack() -> AudioTrack? {
+        firstPlayableTrack(
+            startingAt: queueManager.peekPreviousManually(),
+            navigationMode: queueManager.repeatMode.manualNavigationMode,
+            forward: false
+        )
+    }
+
+    /// Starts `track` and commits it to the queue only after playback owns it.
+    private func startNavigation(
+        to track: AudioTrack,
+        commit: NavigationCommit,
+        allowsCrossfade: Bool,
+        generation: UUID
+    ) async throws {
+        let snapshot = PlayableTrackSnapshot(audioTrack: track)
+        do {
+            if allowsCrossfade,
+               engineManager.configuration.crossfadeDuration > 0,
+               stateManager.currentState.isPlaying {
+                try await playbackController.crossfade(to: snapshot, queueEntry: track) {
+                    guard self.navigationGeneration == generation else { throw CancellationError() }
+                    guard self.commitNavigation(to: track, commit) else {
+                        throw AudioError.playbackFailed(reason: "Queue changed during playback")
+                    }
                 }
+                unplayableTrackIDs.remove(track.id)
+                return
             }
-            return
-        } else {
-            try await playbackController.play(snapshot: snapshot, queueEntry: previousTrack)
+            try await playbackController.play(snapshot: snapshot, queueEntry: track)
+        } catch {
+            recordStartFailure(error, for: track)
+            throw error
         }
+        unplayableTrackIDs.remove(track.id)
 
         guard navigationGeneration == generation else { throw CancellationError() }
-        guard queueManager.commitPrevious(previousTrack, expectedCurrentID: expectedCurrentID) else {
+        guard commitNavigation(to: track, commit) else {
             await playbackController.stop()
             throw AudioError.playbackFailed(reason: "Queue changed during playback")
         }
+    }
+
+    private func commitNavigation(to track: AudioTrack, _ commit: NavigationCommit) -> Bool {
+        switch commit {
+        case let .next(expectedCurrentID):
+            queueManager.commitNext(track, expectedCurrentID: expectedCurrentID)
+        case let .previous(expectedCurrentID):
+            queueManager.commitPrevious(track, expectedCurrentID: expectedCurrentID)
+        case .selection:
+            queueManager.setCurrentTrack(track) && queueManager.currentTrack?.id == track.id
+        }
+    }
+
+    /// Walks from `candidate` in the navigation direction past entries known
+    /// to be unplayable. Each queue entry is visited at most once, so the walk
+    /// is bounded by the queue length even under repeat-all wraparound.
+    private func firstPlayableTrack(
+        startingAt candidate: AudioTrack?,
+        navigationMode: QueueRepeatMode,
+        forward: Bool
+    ) -> AudioTrack? {
+        var candidate = candidate
+        var visitedIDs = Set<UUID>()
+        while let track = candidate, isKnownUnplayable(track) {
+            guard visitedIDs.insert(track.id).inserted else { return nil }
+            candidate = neighbor(of: track, navigationMode: navigationMode, forward: forward)
+        }
+        return candidate
+    }
+
+    private func isKnownUnplayable(_ track: AudioTrack) -> Bool {
+        !track.isAvailable || unplayableTrackIDs.contains(track.id)
+    }
+
+    /// `tracks` is the traversal order in both shuffle modes, so a neighbor is
+    /// the adjacent index under the navigation repeat mode.
+    private func neighbor(
+        of track: AudioTrack,
+        navigationMode: QueueRepeatMode,
+        forward: Bool
+    ) -> AudioTrack? {
+        let tracks = queueManager.tracks
+        guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { return nil }
+        let neighborIndex = forward
+            ? navigationMode.nextIndex(from: index, queueCount: tracks.count)
+            : navigationMode.previousIndex(from: index, queueCount: tracks.count)
+        guard let neighborIndex, tracks.indices.contains(neighborIndex) else { return nil }
+        return tracks[neighborIndex]
+    }
+
+    private func recordStartFailure(_ error: any Error, for track: AudioTrack) {
+        guard Self.isTrackSpecificStartFailure(error) else { return }
+        unplayableTrackIDs.insert(track.id)
+        // Marks only matter for entries still queued; this also bounds the set.
+        unplayableTrackIDs.formIntersection(queueManager.tracks.map(\.id))
+        logger.notice("Queued track could not be started; navigation will step over it")
+    }
+
+    /// Failures caused by the file itself. Session, engine-availability, and
+    /// cancellation failures are not the track's fault and are retried.
+    static func isTrackSpecificStartFailure(_ error: any Error) -> Bool {
+        if let audioError = error as? AudioError {
+            switch audioError {
+            case .fileNotFound, .unsupportedFormat, .decodingFailed, .permissionDenied:
+                return true
+            default:
+                return false
+            }
+        }
+        if let detectionError = error as? DetectionError {
+            switch detectionError {
+            case .fileNotFound, .accessDenied, .unknownFormat, .invalidFile,
+                 .assetLoadingFailed, .metadataExtractionFailed:
+                return true
+            case .timeout:
+                return false
+            }
+        }
+        return false
     }
 
     // MARK: - Queue Management
@@ -144,6 +278,7 @@ public final class QueueCoordinator {
     /// playback state propagation.
     public func replaceQueue(with tracks: [Track], startIndex: Int? = nil) {
         navigationGeneration = UUID()
+        unplayableTrackIDs.removeAll()
         queueManager.replaceQueue(
             with: tracks.map { $0.toAudioTrack() },
             startIndex: startIndex
@@ -161,26 +296,23 @@ public final class QueueCoordinator {
     }
 
     /// Start a queued item and commit it only after playback has started.
+    /// An explicit selection is attempted even if navigation marked the item
+    /// unplayable, so a restored file can be played again.
     public func jumpToTrack(_ track: AudioTrack) async throws {
         let generation = UUID()
         navigationGeneration = generation
+        try Task.checkCancellation()
         guard queueManager.tracks.contains(where: { $0.id == track.id }) else {
             throw AudioError.playbackFailed(reason: "Track is not in the queue")
         }
 
         let expectedCurrentID = queueManager.currentTrack?.id
-        try await playbackController.play(
-            snapshot: PlayableTrackSnapshot(audioTrack: track),
-            queueEntry: track
+        try await startNavigation(
+            to: track,
+            commit: .selection,
+            allowsCrossfade: false,
+            generation: generation
         )
-
-        guard navigationGeneration == generation else { throw CancellationError() }
-        guard queueManager.setCurrentTrack(track),
-              queueManager.currentTrack?.id == track.id
-        else {
-            await playbackController.stop()
-            throw AudioError.playbackFailed(reason: "Queue changed during playback")
-        }
 
         if expectedCurrentID != track.id {
             logger.info("Jumped to queued track")

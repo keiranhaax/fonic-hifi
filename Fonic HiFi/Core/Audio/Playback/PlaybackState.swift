@@ -57,6 +57,13 @@ public enum PlaybackState: Sendable, Equatable, CustomStringConvertible {
         }
     }
 
+    /// Whether playback ended on an error. The engine no longer owns a
+    /// resumable item, so play must reload the displayed track.
+    public var isError: Bool {
+        if case .error = self { return true }
+        return false
+    }
+
     /// Whether the state represents an active operation
     public var isActive: Bool {
         switch self {

@@ -106,7 +106,7 @@ final class QueueCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordination.playback.playCalls.last?.queueEntry?.id, tracks[0].id)
     }
 
-    func testPlayNextStopsWhenNoUpcomingTrack() async {
+    func testPlayNextFinishesQueueWhenNoUpcomingTrack() async {
         let queueManager = AudioQueueManager()
         let stateManager = PlaybackStateManager()
         stateManager.forceUpdateState(.playing(currentTime: 0, duration: 120))
@@ -119,8 +119,11 @@ final class QueueCoordinatorTests: XCTestCase {
 
         let didAdvance = try? await coordination.coordinator.playNext()
 
+        // End of queue keeps the last track as a stopped surface instead of
+        // tearing playback down.
         XCTAssertFalse(didAdvance ?? true)
-        XCTAssertEqual(coordination.playback.stopCalls, 1)
+        XCTAssertEqual(coordination.playback.finishQueueCalls, 1)
+        XCTAssertEqual(coordination.playback.stopCalls, 0)
         XCTAssertTrue(coordination.playback.playCalls.isEmpty)
         XCTAssertTrue(coordination.playback.crossfadeCalls.isEmpty)
     }
@@ -147,6 +150,166 @@ final class QueueCoordinatorTests: XCTestCase {
             XCTAssertTrue(queueManager.history.isEmpty)
             XCTAssertEqual(coordination.playback.playCalls.count, 1)
         }
+    }
+
+    func testManualNextStepsPastTrackThatFailedToStart() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 3)
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        coordination.playback.playErrorsByURL[tracks[1].url] = AudioError.fileNotFound(tracks[1].url)
+
+        do {
+            try await coordination.coordinator.playNext()
+            XCTFail("Expected the broken track to fail")
+        } catch {
+            XCTAssertEqual(queueManager.currentTrack?.id, tracks[0].id)
+        }
+
+        try await coordination.coordinator.playNext()
+
+        XCTAssertEqual(coordination.playback.playCalls.map(\.queueEntry?.id), [tracks[1].id, tracks[2].id])
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[2].id)
+        XCTAssertEqual(queueManager.history.map(\.id), [tracks[0].id])
+    }
+
+    func testTransientStartFailureRetriesTheSameTrack() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 3)
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        coordination.playback.playErrorsByURL[tracks[1].url] =
+            AudioError.sessionConfigurationFailed(reason: "injected")
+
+        _ = try? await coordination.coordinator.playNext()
+        coordination.playback.playErrorsByURL.removeAll()
+        try await coordination.coordinator.playNext()
+
+        XCTAssertEqual(coordination.playback.playCalls.map(\.queueEntry?.id), [tracks[1].id, tracks[1].id])
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
+    }
+
+    func testNavigationSkipsUnavailableEntriesWithoutAttemptingThem() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        var tracks = makeQueue(count: 3)
+        tracks[1].isAvailable = false
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+
+        try await coordination.coordinator.playNext()
+        try await coordination.coordinator.playPrevious()
+
+        XCTAssertEqual(coordination.playback.playCalls.map(\.queueEntry?.id), [tracks[2].id, tracks[0].id])
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[0].id)
+    }
+
+    func testRepeatedNextOverBrokenTracksIsBoundedAndSurfaced() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 3)
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        for track in tracks.dropFirst() {
+            coordination.playback.playErrorsByURL[track.url] = AudioError.decodingFailed(reason: "corrupt")
+        }
+
+        for _ in 0 ..< 4 {
+            do {
+                try await coordination.coordinator.playNext()
+                XCTFail("Every remaining track is broken")
+            } catch {
+                XCTAssertFalse(error is CancellationError)
+            }
+        }
+
+        // One attempt per broken track, then a surfaced failure with no
+        // further attempts; the audible track never changes.
+        XCTAssertEqual(coordination.playback.playCalls.map(\.queueEntry?.id), [tracks[1].id, tracks[2].id])
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[0].id)
+        XCTAssertEqual(coordination.playback.finishQueueCalls, 0)
+    }
+
+    func testRepeatAllWalkOverUnavailableEntriesTerminates() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        var tracks = makeQueue(count: 3)
+        tracks[0].isAvailable = false
+        tracks[1].isAvailable = false
+        tracks[2].isAvailable = false
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        queueManager.repeatMode = .all
+
+        do {
+            try await coordination.coordinator.playNextAfterCompletion()
+            XCTFail("No queued track is available")
+        } catch {
+            XCTAssertTrue(coordination.playback.playCalls.isEmpty)
+        }
+    }
+
+    func testExplicitSelectionRetriesAMarkedTrack() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 3)
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        coordination.playback.playErrorsByURL[tracks[1].url] = AudioError.fileNotFound(tracks[1].url)
+        _ = try? await coordination.coordinator.playNext()
+        coordination.playback.playErrorsByURL.removeAll()
+
+        try await coordination.coordinator.jumpToTrack(tracks[1])
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
+
+        // A successful start clears the mark, so Previous may return to it.
+        try await coordination.coordinator.playNext()
+        try await coordination.coordinator.playPrevious()
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
+    }
+
+    func testPlayPreviousReportsNoMoveAtQueueStart() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue()
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+
+        let didMove = try await coordination.coordinator.playPrevious()
+
+        XCTAssertFalse(didMove)
+        XCTAssertFalse(coordination.coordinator.hasPlayablePrevious)
+        XCTAssertTrue(coordination.playback.playCalls.isEmpty)
     }
 
     func testSnapshotRoundTripPreservesIdentityAndReplayGain() {
@@ -200,6 +363,20 @@ final class QueueCoordinatorTests: XCTestCase {
         return (coordinator, playback)
     }
 
+    private func makeQueue(count: Int) -> [AudioTrack] {
+        let baseURL = URL(fileURLWithPath: NSTemporaryDirectory())
+        return (0 ..< count).map { index in
+            LegacyTrack(
+                title: "Track \(index)",
+                artist: "Artist",
+                album: "Album",
+                url: baseURL.appendingPathComponent(UUID().uuidString).appendingPathExtension("flac"),
+                duration: 180,
+                format: .flac,
+            )
+        }
+    }
+
     private func makeQueue() -> [AudioTrack] {
         let baseURL = URL(fileURLWithPath: NSTemporaryDirectory())
         let first = LegacyTrack(
@@ -239,13 +416,18 @@ private final class MockPlaybackQueueHandler: PlaybackQueueHandling {
     private(set) var playCalls: [PlayCall] = []
     private(set) var crossfadeCalls: [CrossfadeCall] = []
     private(set) var stopCalls = 0
+    private(set) var finishQueueCalls = 0
     var playError: (any Error)?
+    var playErrorsByURL: [URL: any Error] = [:]
     var crossfadeError: (any Error)?
 
     func play(track: Track, queueEntry: AudioTrack?) async throws {
         playCalls.append(PlayCall(track: track, queueEntry: queueEntry))
         if let playError {
             throw playError
+        }
+        if let url = queueEntry?.url, let error = playErrorsByURL[url] {
+            throw error
         }
     }
 
@@ -261,5 +443,9 @@ private final class MockPlaybackQueueHandler: PlaybackQueueHandling {
 
     func stop() async {
         stopCalls += 1
+    }
+
+    func finishQueuePlayback() async {
+        finishQueueCalls += 1
     }
 }

@@ -343,13 +343,13 @@ struct NowPlayingContent: View {
 
     // MARK: - Overflow Menu
 
-    private var hasActiveOverflowFeatures: Bool {
-        sleepTimerManager.isActive || playbackSpeed != 1.0 || showingLyrics
+    private func hasActiveOverflowFeatures(sleepTimerActive: Bool) -> Bool {
+        sleepTimerActive || playbackSpeed != 1.0 || showingLyrics
     }
 
-    private var overflowMenuAccessibilityLabel: String {
+    private func overflowMenuAccessibilityLabel(sleepTimerActive: Bool) -> String {
         var activeItems: [String] = []
-        if sleepTimerManager.isActive {
+        if sleepTimerActive {
             activeItems.append("Sleep timer active")
         }
         if playbackSpeed != 1.0 {
@@ -361,7 +361,21 @@ struct NowPlayingContent: View {
         return activeItems.isEmpty ? "More options" : "More options: \(activeItems.joined(separator: ", "))"
     }
 
+    /// The sleep timer is observed only by this menu, so its per-second ticks
+    /// re-render the menu rather than the facade and every view observing it.
     private var overflowMenu: some View {
+        SleepTimerObservingView(timerManager: sleepTimerManager) { timer in
+            overflowMenu(
+                sleepTimerActive: timer.isActive,
+                sleepTimerRemainingSeconds: timer.remainingSeconds
+            )
+        }
+    }
+
+    private func overflowMenu(
+        sleepTimerActive: Bool,
+        sleepTimerRemainingSeconds: Int
+    ) -> some View {
         Menu {
             // Sleep Timer
             Button {
@@ -370,14 +384,14 @@ struct NowPlayingContent: View {
                 Label {
                     HStack {
                         Text("Sleep Timer")
-                        if sleepTimerManager.isActive {
+                        if sleepTimerActive {
                             Spacer()
-                            Text(formatTimerBadge(sleepTimerManager.remainingSeconds))
+                            Text(formatTimerBadge(sleepTimerRemainingSeconds))
                                 .foregroundStyle(.secondary)
                         }
                     }
                 } icon: {
-                    Image(systemName: sleepTimerManager.isActive ? "moon.zzz.fill" : "moon.zzz")
+                    Image(systemName: sleepTimerActive ? "moon.zzz.fill" : "moon.zzz")
                 }
             }
 
@@ -447,14 +461,15 @@ struct NowPlayingContent: View {
                 Label("Track Info", systemImage: "info.circle")
             }
         } label: {
-            Image(systemName: hasActiveOverflowFeatures ? "ellipsis.circle.fill" : "ellipsis.circle")
+            let hasActiveFeatures = hasActiveOverflowFeatures(sleepTimerActive: sleepTimerActive)
+            Image(systemName: hasActiveFeatures ? "ellipsis.circle.fill" : "ellipsis.circle")
                 .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(hasActiveOverflowFeatures ? .orange : .white)
+                .foregroundStyle(hasActiveFeatures ? .orange : .white)
                 .contentShape(.rect)
                 .frame(width: 44, height: 44)
         }
         .accessibilityFocused($overflowMenuFocused)
-        .accessibilityLabel(overflowMenuAccessibilityLabel)
+        .accessibilityLabel(overflowMenuAccessibilityLabel(sleepTimerActive: sleepTimerActive))
     }
 
     // MARK: - Album Artwork
@@ -556,6 +571,7 @@ struct NowPlayingContent: View {
         PlaybackProgressSection(
             progressStore: audioService.progressStore,
             abLoopState: audioService.abLoopState,
+            trackDuration: audioService.currentTrack?.duration ?? 0,
             reduceMotion: !motionEnabled,
             onSeek: { time in
                 try await audioService.seek(to: time)
@@ -884,6 +900,9 @@ private struct PlaybackProgressSection: View {
 
     @ObservedObject var progressStore: PlaybackProgressStore
     let abLoopState: ABLoopState
+    /// Total shown when the state carries no duration, such as the stopped
+    /// end-of-queue surface that still displays its last track.
+    let trackDuration: TimeInterval
     let reduceMotion: Bool
     let onSeek: (TimeInterval) async throws -> Void
     let onLoopTap: () -> Void
@@ -955,7 +974,7 @@ private struct PlaybackProgressSection: View {
 
                 Spacer()
 
-                timeLabel(duration)
+                timeLabel(currentState.duration ?? trackDuration)
             }
         }
     }
@@ -1014,6 +1033,16 @@ struct PlaybackModeVisualState: Equatable {
     let showsBadge: Bool
     let showsOutline: Bool
     let outlineWidth: CGFloat
+}
+
+/// Scopes sleep-timer observation to the content that displays it.
+private struct SleepTimerObservingView<Content: View>: View {
+    @ObservedObject var timerManager: SleepTimerManager
+    @ViewBuilder let content: (SleepTimerManager) -> Content
+
+    var body: some View {
+        content(timerManager)
+    }
 }
 
 private struct LyricsOverlayModifier: ViewModifier {

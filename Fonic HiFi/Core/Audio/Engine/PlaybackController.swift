@@ -20,6 +20,9 @@ protocol PlaybackQueueHandling: AnyObject {
         to audioTrack: AudioTrack, displayTrack: Track, commit: @MainActor () throws -> Void
     ) async throws
     func stop() async
+    /// Ends playback because the queue has no further item, keeping the last
+    /// track as a stopped, position-zero surface that play can restart.
+    func finishQueuePlayback() async
     func prepareUpcomingTrackForCurrentPlayback() async
 }
 
@@ -59,7 +62,20 @@ final class PlaybackController {
     typealias TrackCompletionHandler = @MainActor () async -> Void
     typealias LoopCheckHandler = @MainActor (TimeInterval) -> TimeInterval?
 
-    private static let progressPollInterval: TimeInterval = 0.1
+    /// Foreground cadence keeps the visible progress and A-B loop boundary
+    /// responsive.
+    static let foregroundProgressPollInterval: TimeInterval = 0.1
+    /// Cadence while the app is not active and no A-B loop needs a precise
+    /// boundary. Now Playing extrapolates elapsed time from its rate, so a
+    /// slower poll only reduces wakeups.
+    static let backgroundProgressPollInterval: TimeInterval = 1.0
+
+    /// The successor handed to the engine for a gapless transition, keyed by
+    /// the track that owned playback when it was prepared.
+    private struct PreparedSuccessor: Equatable {
+        let ownerID: UUID
+        let nextID: UUID
+    }
 
     private let sessionManager: any AudioSessionService
     private let formatDetectionManager: any FormatDetectionService
@@ -76,13 +92,19 @@ final class PlaybackController {
     private var lastNowPlayingSyncDate: Date?
     private var nowPlayingMetadataGeneration: UInt64 = 0
     private var nowPlayingArtworkCache: [UUID: MPMediaItemArtwork] = [:]
-    private let maxNowPlayingArtworkCacheEntries = 32
+    /// Artwork cache keys ordered from least to most recently used.
+    private var nowPlayingArtworkRecency: [UUID] = []
+    private let maxNowPlayingArtworkCacheEntries: Int
     /// Source rate for the track currently owning transport. Route changes
     /// must re-assert this preference without re-detecting or replacing the
     /// track, and a stop clears it so focus/session teardown cannot renegotiate.
     private var activeSourceSampleRate: Double?
     private var crossfadeGeneration: UUID?
     private var pendingCrossfadeCompletion = false
+    private var preparedSuccessor: PreparedSuccessor?
+    private var preparationRefreshGeneration: UInt64 = 0
+    private var isApplicationActive = true
+    private var isLoopMonitoringActive = false
 
     /// Callback invoked when a track finishes playing naturally (not stopped by user)
     var onTrackComplete: TrackCompletionHandler?
@@ -105,6 +127,7 @@ final class PlaybackController {
         artworkDataProvider: PlaybackArtworkDataProvider? = nil,
         nowProvider: @escaping @Sendable () -> Date = Date.init,
         nowPlayingSyncInterval: TimeInterval = 5.0,
+        nowPlayingArtworkCacheLimit: Int = 32,
     ) {
         self.sessionManager = sessionManager
         self.formatDetectionManager = formatDetectionManager
@@ -118,6 +141,29 @@ final class PlaybackController {
         self.artworkDataProvider = artworkDataProvider
         self.nowProvider = nowProvider
         self.nowPlayingSyncInterval = max(0, nowPlayingSyncInterval)
+        maxNowPlayingArtworkCacheEntries = max(1, nowPlayingArtworkCacheLimit)
+    }
+
+    // MARK: - Progress Cadence
+
+    /// Poll cadence for the current activity: fast while the app is active or
+    /// an A-B loop needs its boundary checked, slower otherwise.
+    var progressPollInterval: TimeInterval {
+        isApplicationActive || isLoopMonitoringActive
+            ? Self.foregroundProgressPollInterval
+            : Self.backgroundProgressPollInterval
+    }
+
+    func setApplicationActive(_ isActive: Bool) {
+        guard isApplicationActive != isActive else { return }
+        isApplicationActive = isActive
+        progressTimer.updatePollInterval(progressPollInterval)
+    }
+
+    func setLoopMonitoringActive(_ isActive: Bool) {
+        guard isLoopMonitoringActive != isActive else { return }
+        isLoopMonitoringActive = isActive
+        progressTimer.updatePollInterval(progressPollInterval)
     }
 
     // MARK: - Playback Commands
@@ -166,17 +212,26 @@ final class PlaybackController {
         pendingCrossfadeCompletion = false
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
+        let previousSourceSampleRate = activeSourceSampleRate
+        var requestedSourceSampleRate = false
+        // Everything before the engine is touched (format detection and
+        // session activation) leaves the current transport audible. A failure
+        // there keeps the prior playback; after it, the engine is stopped.
+        var engineTouched = false
         var activeEngine: AudioEngineService?
 
         do {
             let info = try await formatDetectionManager.detectFormat(at: audioTrack.url)
             try Task.checkCancellation()
+            requestedSourceSampleRate = true
             await sessionManager.setPreferredSampleRate(info.sampleRate)
             try Task.checkCancellation()
             try await sessionManager.activateAudioSession()
             try Task.checkCancellation()
             logger.info("Detected format for playback: \(info.format.displayName, privacy: .public)")
 
+            engineTouched = true
+            preparedSuccessor = nil
             let preparedEngine = engineManager.currentEngine
             let preparedTransition = if let preparedEngine {
                 await preparedEngine.consumePreparedTransition(to: audioTrack.url)
@@ -260,10 +315,18 @@ final class PlaybackController {
             try Task.checkCancellation()
             return startingTime > 0 ? startingTime : nil
         } catch {
+            guard engineTouched else {
+                await keepPriorTransportAfterUntouchedFailure(
+                    reassertingSampleRate: requestedSourceSampleRate ? previousSourceSampleRate : nil
+                )
+                throw error
+            }
+
             progressTimer.stop()
             activeSourceSampleRate = nil
-            if let activeEngine {
-                await activeEngine.stop()
+            preparedSuccessor = nil
+            if let engine = activeEngine ?? engineManager.currentEngine {
+                await engine.stop()
             }
 
             // Keep the prior library/queue selection, but surface one coherent
@@ -276,6 +339,24 @@ final class PlaybackController {
                 .error(playbackError, lastKnownTime: previousState.currentTime)
             )
             throw error
+        }
+    }
+
+    /// The failed request never reached the engine: the previous item is
+    /// still loaded (and audible if it was playing), and its state was never
+    /// replaced. Re-assert its source rate and progress tracking so state,
+    /// engine, and route negotiation stay coherent. Callers still receive the
+    /// error to report it.
+    private func keepPriorTransportAfterUntouchedFailure(
+        reassertingSampleRate sampleRate: Double?
+    ) async {
+        if let sampleRate, sampleRate > 0, sampleRate.isFinite {
+            await sessionManager.setPreferredSampleRate(sampleRate)
+        }
+        if stateManager.currentState.isPlaying,
+           !progressTimer.isRunning,
+           let engine = engineManager.currentEngine {
+            startProgressTracking(engine: engine)
         }
     }
 
@@ -299,12 +380,12 @@ final class PlaybackController {
         try Task.checkCancellation()
         let duration = await engine.duration
         try Task.checkCancellation()
-        stateManager.updateState(.playing(currentTime: currentTime, duration: duration))
+        publishTransportState(.playing(currentTime: currentTime, duration: duration))
 
         if let track = uiState.currentTrack {
             await updateNowPlayingInfo(track: track, duration: duration, currentTime: currentTime)
             try Task.checkCancellation()
-            await prepareUpcomingTrack(engine: engine)
+            await prepareUpcomingTrack(engine: engine, after: track.id)
             try Task.checkCancellation()
             await diagnosticsHandler(track, nil)
             try Task.checkCancellation()
@@ -322,6 +403,8 @@ final class PlaybackController {
         }
 
         progressTimer.stop()
+        // Pausing drops the engine's armed successor; resume re-prepares it.
+        preparedSuccessor = nil
         await engine.pause()
 
         let currentTime = await engine.currentTime
@@ -335,6 +418,7 @@ final class PlaybackController {
     func stop() async {
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
+        preparedSuccessor = nil
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -346,6 +430,38 @@ final class PlaybackController {
         activeSourceSampleRate = nil
         await sessionManager.clearNowPlayingInfo()
         lastNowPlayingSyncDate = nil
+    }
+
+    /// Stops transport at the end of the queue without tearing down the
+    /// playback surface: the last track stays displayed (and in Now Playing)
+    /// as stopped at position zero, and resuming reloads it from the start.
+    /// Audio-session release remains the caller's terminal decision.
+    func finishQueuePlayback() async {
+        guard let track = uiState.currentTrack else {
+            await stop()
+            return
+        }
+
+        let duration = stateManager.currentState.duration ?? track.duration
+        crossfadeGeneration = nil
+        pendingCrossfadeCompletion = false
+        preparedSuccessor = nil
+        progressTimer.stop()
+
+        if let engine = engineManager.currentEngine {
+            await engine.stop()
+        }
+
+        activeSourceSampleRate = nil
+        // Stopped is the engine's truth even from idle (a restored launch
+        // surface that was never loaded), so it must not be rejected.
+        publishTransportState(.stopped)
+        await updateNowPlayingInfo(
+            track: track,
+            duration: duration,
+            currentTime: 0,
+            playbackRate: 0
+        )
     }
 
     /// Re-assert the source track's preferred sample rate after the system
@@ -376,17 +492,33 @@ final class PlaybackController {
         let currentTime = await engine.currentTime
         let duration = await engine.duration
         stateManager.updateState(.seeking(targetTime: time, currentTime: currentTime))
+        // Engines drop an armed gapless successor when they reschedule.
+        preparedSuccessor = nil
 
         do {
             try await engine.seek(to: time)
-            if currentState.isPlaying {
-                stateManager.updateState(.playing(currentTime: time, duration: duration))
+            if case .seeking = stateManager.currentState {
+                if currentState.isPlaying {
+                    stateManager.updateState(.playing(currentTime: time, duration: duration))
+                } else {
+                    stateManager.updateState(.paused(currentTime: time, duration: duration))
+                }
             } else {
-                stateManager.updateState(.paused(currentTime: time, duration: duration))
+                // A pause landed while the engine was seeking; keep that
+                // transport decision and only move its position.
+                stateManager.updateTime(time, duration: duration)
             }
+            let isPlayingAfterSeek = stateManager.currentState.isPlaying
             if let track = uiState.currentTrack {
-                let playbackRate: Float = currentState.isPlaying ? Float(engineManager.configuration.playbackRate) : 0
+                let playbackRate: Float = isPlayingAfterSeek ? Float(engineManager.configuration.playbackRate) : 0
                 await updateNowPlayingInfo(track: track, duration: duration, currentTime: time, playbackRate: playbackRate)
+            }
+            // Paused transport re-prepares on resume; playing transport needs
+            // its successor re-armed from the new position now.
+            if stateManager.currentState.isPlaying,
+               crossfadeGeneration == nil,
+               let ownerID = uiState.currentTrack?.id {
+                await prepareUpcomingTrack(engine: engine, after: ownerID)
             }
         } catch {
             if currentState.isPlaying {
@@ -432,9 +564,16 @@ final class PlaybackController {
             return
         }
 
+        // Validate the target before the engine is touched, as `play` does: an
+        // unreadable or missing file keeps the current track audible and throws
+        // a detection error that queue navigation can mark as unplayable.
+        _ = try await formatDetectionManager.detectFormat(at: audioTrack.url)
+        try Task.checkCancellation()
+
         let generation = UUID()
         crossfadeGeneration = generation
         pendingCrossfadeCompletion = false
+        preparedSuccessor = nil
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
         do {
@@ -505,6 +644,7 @@ final class PlaybackController {
         preservedPosition: TimeInterval
     ) async throws {
         progressTimer.stop()
+        preparedSuccessor = nil
 
         let engine = try await engineManager.rebuildEngineAfterMediaServicesReset(for: info)
         let audioTrack = queueEntry ?? track.toAudioTrack()
@@ -561,25 +701,27 @@ final class PlaybackController {
         }
     }
 
+    /// Gapless preparation is only valid when enabled and crossfade is off;
+    /// crossfade owns the inactive player otherwise.
+    private var isGaplessPreparationEligible: Bool {
+        engineManager.configuration.enableGapless
+            && engineManager.configuration.crossfadeDuration == 0
+    }
+
     private func prepareUpcomingTrack(
         engine: AudioEngineService,
         after trackID: UUID? = nil
     ) async {
-        guard engineManager.configuration.enableGapless,
-              engineManager.configuration.crossfadeDuration == 0,
-              let nextTrack = nextQueueTrack(after: trackID)
+        guard isGaplessPreparationEligible,
+              let ownerID = trackID ?? queueManager.currentTrack?.id,
+              let nextTrack = queueManager.peekNextAfterCompletion(after: ownerID)
         else {
+            preparedSuccessor = nil
             return
         }
 
         await engine.prepareNext(url: nextTrack.url)
-    }
-
-    private func nextQueueTrack(after trackID: UUID?) -> AudioTrack? {
-        if let trackID {
-            return queueManager.peekNextAfterCompletion(after: trackID)
-        }
-        return queueManager.peekNextAfterCompletion()
+        preparedSuccessor = PreparedSuccessor(ownerID: ownerID, nextID: nextTrack.id)
     }
 
     func prepareUpcomingTrackForCurrentPlayback() async {
@@ -591,11 +733,72 @@ final class PlaybackController {
         await prepareUpcomingTrack(engine: engine, after: currentTrack.id)
     }
 
+    /// The successor the engine should hold right now, or `nil` when no
+    /// gapless preparation is valid (ineligible, not playing, or no next).
+    private func desiredPreparedSuccessor() -> PreparedSuccessor? {
+        guard isGaplessPreparationEligible,
+              crossfadeGeneration == nil,
+              stateManager.currentState.isPlaying,
+              let ownerID = uiState.currentTrack?.id,
+              let nextTrack = queueManager.peekNextAfterCompletion(after: ownerID)
+        else {
+            return nil
+        }
+        return PreparedSuccessor(ownerID: ownerID, nextID: nextTrack.id)
+    }
+
+    /// Reconciles the engine's armed gapless successor after the queue or the
+    /// gapless/crossfade eligibility changed.
+    ///
+    /// A preparation that already matches the current successor is kept, so
+    /// a queue notification delivered after a navigation commit cannot wipe
+    /// the successor that playback just prepared. Otherwise the stale
+    /// preparation is invalidated and, while playback owns a playing track,
+    /// re-armed in the same MainActor pass. A newer refresh supersedes an
+    /// older one that is still awaiting its invalidation.
+    func refreshPreparedTransition() async {
+        preparationRefreshGeneration &+= 1
+        let generation = preparationRefreshGeneration
+        // An in-flight crossfade owns the inactive player.
+        guard crossfadeGeneration == nil,
+              let engine = engineManager.currentEngine
+        else {
+            return
+        }
+
+        if let desired = desiredPreparedSuccessor(), desired == preparedSuccessor {
+            return
+        }
+
+        preparedSuccessor = nil
+        await engine.invalidatePreparedTransition()
+
+        guard generation == preparationRefreshGeneration,
+              let desired = desiredPreparedSuccessor(),
+              let currentEngine = engineManager.currentEngine
+        else {
+            return
+        }
+        await prepareUpcomingTrack(engine: currentEngine, after: desired.ownerID)
+    }
+
     private func startProgressTracking(engine: AudioEngineService) {
-        progressTimer.start(pollInterval: Self.progressPollInterval) { [weak self] in
+        progressTimer.start(pollInterval: progressPollInterval) { [weak self] in
             guard let self else { return }
             await refreshPlaybackProgress(engine: engine)
         }
+    }
+
+    /// Publishes a transport state the engine already reached. The engine is
+    /// the source of truth here, so a transition the validator would reject
+    /// (for example from a stale intermediate state) is logged and forced
+    /// rather than silently leaving the UI on the old state.
+    private func publishTransportState(_ state: PlaybackState) {
+        guard !stateManager.updateState(state) else { return }
+        logger.warning(
+            "Forcing transport state after rejected transition: \(self.stateManager.currentState, privacy: .private) -> \(state, privacy: .private)"
+        )
+        stateManager.forceUpdateState(state)
     }
 
     /// Refresh one playback progress cycle.
@@ -608,6 +811,9 @@ final class PlaybackController {
         async let currentTime = engine.currentTime
         async let duration = engine.duration
         let (time, total) = await (currentTime, duration)
+        // A tick that was already running when transport stopped or paused
+        // must not publish a stale position or Now Playing rate afterwards.
+        guard !Task.isCancelled, stateManager.currentState.isPlaying else { return }
         stateManager.updateTime(time, duration: total)
 
         var elapsedTime = time
@@ -615,6 +821,9 @@ final class PlaybackController {
         if let seekTarget = loopCheckHandler?(time) {
             do {
                 try await engine.seek(to: seekTarget)
+                // The engine dropped its armed successor when it rescheduled;
+                // it is re-armed once the loop is cleared.
+                preparedSuccessor = nil
                 stateManager.updateTime(seekTarget, duration: total)
                 elapsedTime = seekTarget
                 forceNowPlayingUpdate = true
@@ -682,7 +891,7 @@ final class PlaybackController {
         if committedTransition {
             // The adapter and queue already own this track. Publish its identity
             // even if cancellation interrupts the optional artwork fetch below.
-            nowPlayingInfo[MPMediaItemPropertyArtwork] = nowPlayingArtworkCache[track.id]
+            nowPlayingInfo[MPMediaItemPropertyArtwork] = cachedNowPlayingArtwork(for: track.id)
             await sessionManager.updateNowPlayingInfo(nowPlayingInfo)
             lastNowPlayingSyncDate = nowProvider()
         }
@@ -698,7 +907,7 @@ final class PlaybackController {
     }
 
     private func nowPlayingArtwork(for track: Track) async -> MPMediaItemArtwork? {
-        if let cached = nowPlayingArtworkCache[track.id] {
+        if let cached = cachedNowPlayingArtwork(for: track.id) {
             return cached
         }
         let data = await artworkDataProvider?(track.id) ?? track.artwork
@@ -709,12 +918,45 @@ final class PlaybackController {
         guard let image, !Task.isCancelled else { return nil }
 
         let artwork = Self.makeNowPlayingArtwork(image: image)
-        nowPlayingArtworkCache[track.id] = artwork
-        if nowPlayingArtworkCache.count > maxNowPlayingArtworkCacheEntries,
-           let oldestKey = nowPlayingArtworkCache.keys.first {
-            nowPlayingArtworkCache.removeValue(forKey: oldestKey)
-        }
+        storeNowPlayingArtwork(artwork, for: track.id)
         return artwork
+    }
+
+    private func cachedNowPlayingArtwork(for trackID: UUID) -> MPMediaItemArtwork? {
+        guard let artwork = nowPlayingArtworkCache[trackID] else { return nil }
+        markNowPlayingArtworkUsed(trackID)
+        return artwork
+    }
+
+    /// Least-recently-used eviction. The inserted entry and the track that
+    /// currently owns the surface are never evicted, so the lock screen cannot
+    /// lose the cover it is showing.
+    private func storeNowPlayingArtwork(_ artwork: MPMediaItemArtwork, for trackID: UUID) {
+        nowPlayingArtworkCache[trackID] = artwork
+        markNowPlayingArtworkUsed(trackID)
+
+        let protectedIDs = Set([trackID, uiState.currentTrack?.id].compactMap { $0 })
+        var index = nowPlayingArtworkRecency.startIndex
+        while nowPlayingArtworkCache.count > maxNowPlayingArtworkCacheEntries,
+              index < nowPlayingArtworkRecency.endIndex {
+            let candidate = nowPlayingArtworkRecency[index]
+            guard !protectedIDs.contains(candidate) else {
+                index += 1
+                continue
+            }
+            nowPlayingArtworkRecency.remove(at: index)
+            nowPlayingArtworkCache.removeValue(forKey: candidate)
+        }
+    }
+
+    private func markNowPlayingArtworkUsed(_ trackID: UUID) {
+        nowPlayingArtworkRecency.removeAll { $0 == trackID }
+        nowPlayingArtworkRecency.append(trackID)
+    }
+
+    private func removeNowPlayingArtwork(for trackID: UUID) {
+        nowPlayingArtworkCache.removeValue(forKey: trackID)
+        nowPlayingArtworkRecency.removeAll { $0 == trackID }
     }
 
     /// Builds lock-screen artwork whose request handler MediaPlayer invokes on
@@ -758,7 +1000,7 @@ final class PlaybackController {
 
     func refreshNowPlayingMetadata(refreshArtwork: Bool = false) async {
         if refreshArtwork, let id = uiState.currentTrack?.id {
-            nowPlayingArtworkCache.removeValue(forKey: id)
+            removeNowPlayingArtwork(for: id)
         }
         guard let engine = engineManager.currentEngine,
               let track = uiState.currentTrack else { return }

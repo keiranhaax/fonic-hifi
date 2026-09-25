@@ -149,9 +149,17 @@ public final class AudioEngineFacade: ObservableObject {
     private var playbackRequestTask: Task<Void, Error>?
     private var playbackRequestID: UUID?
     private var lastObservedQueueState: QueueState?
+    private var lastObservedTrackID: UUID?
+    /// Latest queue-driven gapless reconciliation. Each refresh waits for the
+    /// previous one, and shutdown cancels the chain.
+    private var preparedTransitionRefreshTask: Task<Void, Never>?
     private var lastHandledPreference: String?
     private var preferenceObserver: NSKeyValueObservation?
+    private let applicationNotificationCenter: NotificationCenter
     private static let runtimeMonitoringDefaultsKey = "audioRuntimeMonitoringEnabled"
+    /// Previous restarts the current track instead of moving back once more
+    /// than this much of it has played.
+    static let previousTrackRestartThreshold: TimeInterval = 3
     private let runtimeMonitoringEnabledOverride: Bool?
 
     var isRuntimeMonitoringEnabled: Bool {
@@ -184,7 +192,9 @@ public final class AudioEngineFacade: ObservableObject {
         runtimeMonitoringEnabled: Bool? = nil,
         sleepTimerManager: SleepTimerManager? = nil,
         artworkDataProvider: PlaybackArtworkDataProvider? = nil,
+        applicationNotificationCenter: NotificationCenter = .default,
     ) {
+        self.applicationNotificationCenter = applicationNotificationCenter
         self.sessionManager = sessionManager ?? AudioSessionManager()
         self.formatDetectionManager = formatDetectionManager ?? AudioFormatDetectionManager()
         self.stateManager = stateManager ?? PlaybackStateManager()
@@ -226,11 +236,8 @@ public final class AudioEngineFacade: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-        self.sleepTimerManager.objectWillChange
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
+        // Sleep-timer ticks are observed by the views that show the timer;
+        // forwarding them here would re-render every facade observer each second.
         engineManager.equalizerApplicationResultHandler = { [weak self] result in
             self?.equalizerApplicationResult = result
         }
@@ -247,26 +254,34 @@ public final class AudioEngineFacade: ObservableObject {
                         wasSkipped: false,
                         wasCompleted: true
                     )
-                    let didAdvance = try await self.queueCoordinator.playNextAfterCompletion()
+                    let didAdvance: Bool
+                    do {
+                        didAdvance = try await self.queueCoordinator.playNextAfterCompletion()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // The finished track cannot hand over. End playback
+                        // on its stopped surface (one attempt, no retry loop)
+                        // and let the outer handler surface the reason.
+                        await self.playbackController.finishQueuePlayback()
+                        await self.releaseAudioSessionAfterPlaybackEnded()
+                        throw error
+                    }
                     try Task.checkCancellation()
                     guard didAdvance else {
                         // Queue exhaustion is a genuine end of playback. The
                         // coordinator already stopped the engine; release
                         // audio focus only on this terminal path.
-                        do {
-                            try await self.sessionManager.deactivateAudioSession()
-                        } catch {
-                            self.logger.error(
-                                "Failed to deactivate audio session at end of queue: \(error.localizedDescription, privacy: .private)"
-                            )
-                        }
+                        await self.releaseAudioSessionAfterPlaybackEnded()
                         return
                     }
                     await self.startSessionForCurrentQueueTrack()
                 }
+            } catch is CancellationError {
+                // A newer playback command owns the transport.
             } catch {
                 self.logger.error("Failed to auto-advance: \(error.localizedDescription, privacy: .private)")
-                self.stateManager.updateState(.stopped)
+                self.reportPlaybackControlError(error)
             }
         }
 
@@ -300,10 +315,19 @@ public final class AudioEngineFacade: ObservableObject {
     /// Configure listening session tracking with the data actor
     /// - Parameter dataActor: The TrackDataActor for persisting listening sessions
     public func configureSessionTracking(dataActor: TrackDataActor) {
-        self.sessionService = ListeningSessionService(dataActor: dataActor)
+        configureSessionTracking(service: ListeningSessionService(dataActor: dataActor))
+    }
+
+    /// Installs a prepared session service; tests use it to inject a recorder
+    /// and clock.
+    func configureSessionTracking(service: ListeningSessionService) {
+        sessionService = service
         logger.info("Session tracking configured")
     }
 
+    /// Starts the session for the committed queue track. `startSession`
+    /// records any still-active session as skipped, so the previous track's
+    /// session ends only once a replacement actually owns playback.
     private func startSessionForCurrentQueueTrack() async {
         guard let track = queueManager.currentTrack else { return }
         let engineDuration = if let engine = engineManager.currentEngine {
@@ -315,12 +339,50 @@ public final class AudioEngineFacade: ObservableObject {
         await sessionService?.startSession(trackId: track.id, duration: duration)
     }
 
+    /// Continues the active session when the same track is reloaded (for
+    /// example after an error), otherwise starts a new one.
+    private func startOrContinueSession(
+        for trackID: UUID,
+        appliedRestoredPosition: TimeInterval?
+    ) async throws {
+        guard let sessionService else { return }
+        if sessionService.activeSession?.trackId == trackID {
+            sessionService.resumeSession()
+        } else if let engine = engineManager.currentEngine {
+            let duration = await engine.duration
+            try Task.checkCancellation()
+            await sessionService.startSession(trackId: trackID, duration: duration)
+        }
+        if appliedRestoredPosition != nil {
+            sessionService.recordSeek()
+        }
+    }
+
+    /// A failed start can leave the engine stopped; stop accruing listening
+    /// time for the track that is no longer audible.
+    private func reconcileSessionAfterFailedStart() {
+        guard !stateManager.currentState.isPlaying else { return }
+        sessionService?.pauseSession()
+    }
+
+    private func releaseAudioSessionAfterPlaybackEnded() async {
+        do {
+            try await sessionManager.deactivateAudioSession()
+        } catch {
+            logger.error(
+                "Failed to deactivate audio session at end of playback: \(error.localizedDescription, privacy: .private)"
+            )
+        }
+    }
+
     // MARK: - Configuration Mutations
 
     public func updateCrossfadeDuration(_ duration: TimeInterval) async {
         let updated = engineManager.configuration.with(crossfadeDuration: duration)
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setCrossfadeDuration(duration)
+        // Crossfade and an armed gapless successor are mutually exclusive.
+        await playbackController.refreshPreparedTransition()
         objectWillChange.send()
     }
 
@@ -352,6 +414,7 @@ public final class AudioEngineFacade: ObservableObject {
         let updated = engineManager.configuration.with(enableGapless: enabled)
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setGaplessEnabled(enabled)
+        await playbackController.refreshPreparedTransition()
         objectWillChange.send()
     }
 
@@ -570,6 +633,10 @@ public final class AudioEngineFacade: ObservableObject {
         }
 
         await cancelPlaybackRequestAndWait()
+        let pendingPreparedTransitionRefresh = preparedTransitionRefreshTask
+        preparedTransitionRefreshTask = nil
+        pendingPreparedTransitionRefresh?.cancel()
+        await pendingPreparedTransitionRefresh?.value
         progressTimer.stop()
         await monitor.stopMonitoring()
         await sessionService?.endSession(
@@ -609,40 +676,75 @@ public final class AudioEngineFacade: ObservableObject {
         assertMainThread()
         restoredTrackAtLaunch = false
         try await performLatestPlaybackRequest {
-            try await self.ensureReadyForPlayback()
-            try Task.checkCancellation()
-            self.logger.info("Starting selected-track playback")
-            let snapshot = PlayableTrackSnapshot(track: track)
-            let wasAlreadyInQueue = self.queueManager.tracks.contains { $0.id == snapshot.id }
-            let restoredPosition = self.pendingRestoredPosition(for: snapshot.id)
+            try await self.startSelectedTrack(track, commitQueue: nil)
+        }
+    }
 
-            let appliedRestoredPosition = try await self.playbackController.play(
+    /// Starts a collection (album, playlist, search results, mix) at
+    /// `startIndex`, in collection order or shuffled with the chosen track
+    /// first. The queue and shuffle mode are replaced only after the chosen
+    /// track has started, so a failed start leaves the previous queue matching
+    /// the audio that is still playing.
+    public func playCollection(_ tracks: [Track], startIndex: Int, shuffled: Bool) async throws {
+        assertMainThread()
+        guard tracks.indices.contains(startIndex) else {
+            throw AudioError.playbackFailed(reason: "The selected track is not in the collection")
+        }
+        restoredTrackAtLaunch = false
+        try await performLatestPlaybackRequest {
+            try await self.startSelectedTrack(tracks[startIndex]) {
+                self.queueCoordinator.setShuffleMode(shuffled ? .random : .off)
+                self.queueCoordinator.replaceQueue(with: tracks, startIndex: startIndex)
+            }
+        }
+    }
+
+    /// Plays `track`, then commits it to the queue. `commitQueue` runs only
+    /// after playback owns the track, before the selection is committed.
+    private func startSelectedTrack(
+        _ track: Track,
+        commitQueue: (@MainActor () -> Void)?
+    ) async throws {
+        try await ensureReadyForPlayback()
+        try Task.checkCancellation()
+        logger.info("Starting selected-track playback")
+        let snapshot = PlayableTrackSnapshot(track: track)
+        let restoredPosition = pendingRestoredPosition(for: snapshot.id)
+
+        let appliedRestoredPosition: TimeInterval?
+        do {
+            appliedRestoredPosition = try await playbackController.play(
                 snapshot: snapshot,
                 queueEntry: nil,
                 initialPosition: restoredPosition
             )
+        } catch {
+            reconcileSessionAfterFailedStart()
+            throw error
+        }
+        try Task.checkCancellation()
+
+        commitQueue?()
+        let wasAlreadyInQueue = queueManager.tracks.contains { $0.id == snapshot.id }
+        guard queueManager.setCurrentTrack(snapshot.audioTrack) else {
+            await playbackController.stop()
+            throw AudioError.playbackFailed(reason: "Unable to commit selected track to queue")
+        }
+        queueCoordinator.markTrackPlayable(snapshot.id)
+        if restoredPosition != nil {
+            pendingRestoredPosition = nil
+        }
+        if !wasAlreadyInQueue || commitQueue != nil {
+            await playbackController.prepareUpcomingTrackForCurrentPlayback()
+        }
+
+        if let engine = engineManager.currentEngine {
+            let duration = await engine.duration
             try Task.checkCancellation()
-
-            guard self.queueManager.setCurrentTrack(snapshot.audioTrack) else {
-                await self.playbackController.stop()
-                throw AudioError.playbackFailed(reason: "Unable to commit selected track to queue")
+            await sessionService?.startSession(trackId: track.id, duration: duration)
+            if appliedRestoredPosition != nil {
+                sessionService?.recordSeek()
             }
-            if restoredPosition != nil {
-                self.pendingRestoredPosition = nil
-            }
-            if !wasAlreadyInQueue {
-                await self.playbackController.prepareUpcomingTrackForCurrentPlayback()
-            }
-
-            if let engine = self.engineManager.currentEngine {
-                let duration = await engine.duration
-                try Task.checkCancellation()
-                await self.sessionService?.startSession(trackId: track.id, duration: duration)
-                if appliedRestoredPosition != nil {
-                    self.sessionService?.recordSeek()
-                }
-            }
-
         }
     }
 
@@ -653,30 +755,14 @@ public final class AudioEngineFacade: ObservableObject {
             try await self.ensureReadyForPlayback()
             try Task.checkCancellation()
 
-            if self.stateManager.currentState.isIdle,
-               let track = self.uiStateStore.currentTrack {
-                self.logger.info("Loading restored track before resuming playback")
-                let restoredPosition = self.pendingRestoredPosition(for: track.id)
-                let appliedRestoredPosition = try await self.playbackController.play(
-                    track: track,
-                    queueEntry: self.queueManager.currentTrack,
-                    initialPosition: restoredPosition
-                )
-                try Task.checkCancellation()
-                if restoredPosition != nil {
-                    self.pendingRestoredPosition = nil
-                }
-
-                if let engine = self.engineManager.currentEngine {
-                    let duration = await engine.duration
-                    try Task.checkCancellation()
-                    await self.sessionService?.startSession(trackId: track.id, duration: duration)
-                    if appliedRestoredPosition != nil {
-                        self.sessionService?.recordSeek()
-                    }
-                }
-
-                self.queueManager.commitRestoredFallbackIfNeeded()
+            // Idle/stopped (launch restore, end of queue), error (a failed
+            // start stopped or unloaded the engine), or a discarded engine
+            // (failed media-services recovery): nothing resumable is loaded,
+            // so reload the current track. A state that still carries a
+            // position (error, or paused after a failed recovery) resumes there.
+            let state = self.stateManager.currentState
+            if state.isIdle || state.isError || self.engineManager.currentEngine == nil {
+                try await self.reloadCurrentTrack(resumingAt: state.currentTime)
                 return
             }
 
@@ -686,10 +772,53 @@ public final class AudioEngineFacade: ObservableObject {
         }
     }
 
+    /// Loads the displayed track (or, after an explicit stop, the queue's
+    /// current item) into the engine and starts it. A pending launch position
+    /// for the same track wins over `fallbackPosition`.
+    private func reloadCurrentTrack(resumingAt fallbackPosition: TimeInterval?) async throws {
+        let track: Track
+        if let displayedTrack = uiStateStore.currentTrack {
+            track = displayedTrack
+        } else if let queuedTrack = queueManager.currentTrack {
+            track = PlayableTrackSnapshot(audioTrack: queuedTrack).makeDisplayTrack()
+        } else {
+            throw AudioError.queueEmpty
+        }
+
+        logger.info("Loading the current track before starting playback")
+        let restoredPosition = pendingRestoredPosition(for: track.id)
+        let queueEntry = queueManager.currentTrack.flatMap { $0.id == track.id ? $0 : nil }
+        let appliedPosition: TimeInterval?
+        do {
+            appliedPosition = try await playbackController.play(
+                track: track,
+                queueEntry: queueEntry,
+                initialPosition: restoredPosition ?? fallbackPosition
+            )
+        } catch {
+            reconcileSessionAfterFailedStart()
+            throw error
+        }
+        try Task.checkCancellation()
+        if restoredPosition != nil {
+            pendingRestoredPosition = nil
+        }
+        queueCoordinator.markTrackPlayable(track.id)
+        try await startOrContinueSession(for: track.id, appliedRestoredPosition: appliedPosition)
+        queueManager.commitRestoredFallbackIfNeeded()
+    }
+
     public func pause() async {
         assertMainThread()
         guard isReady else { return }
         await cancelPlaybackRequestAndWait()
+
+        // After a stop or a failed start nothing is loaded; saving the
+        // engine's zero position would overwrite the resumable one.
+        guard stateManager.currentState.isActive else {
+            sessionService?.pauseSession()
+            return
+        }
 
         // Save current position before pausing
         if let engine = engineManager.currentEngine {
@@ -777,34 +906,102 @@ public final class AudioEngineFacade: ObservableObject {
 
     public func playNext() async throws {
         assertMainThread()
-        pendingRestoredPosition = nil
+        clearLaunchRestoration()
         try await performLatestPlaybackRequest {
             try await self.ensureReadyForPlayback()
             try Task.checkCancellation()
-            await self.sessionService?.endSession(
-                wasSkipped: true,
-                wasCompleted: false
-            )
-            try await self.queueCoordinator.playNext()
-            try Task.checkCancellation()
-            await self.startSessionForCurrentQueueTrack()
+            let didStartTrack = try await self.navigateQueue {
+                try await self.queueCoordinator.playNext()
+            }
+            if !didStartTrack {
+                // End of queue: the skipped track stopped without a successor.
+                await self.sessionService?.endSession(
+                    wasSkipped: true,
+                    wasCompleted: false
+                )
+            }
         }
     }
 
+    /// Moves to the previous queue item, or restarts the current track when
+    /// more than `previousTrackRestartThreshold` has played or no playable
+    /// previous item exists. Remote commands and UI share this path.
     public func playPrevious() async throws {
         assertMainThread()
-        pendingRestoredPosition = nil
+        // A restored launch surface is idle, so its elapsed time lives only in
+        // the pending restored position; read it before the command clears it.
+        let restoredElapsed = pendingRestoredPosition.flatMap {
+            $0.trackID == uiStateStore.currentTrack?.id ? $0.position : nil
+        }
+        clearLaunchRestoration()
         try await performLatestPlaybackRequest {
             try await self.ensureReadyForPlayback()
             try Task.checkCancellation()
-            await self.sessionService?.endSession(
-                wasSkipped: true,
-                wasCompleted: false
-            )
-            try await self.queueCoordinator.playPrevious()
+            let elapsed = max(await self.currentElapsedTime(), restoredElapsed ?? 0)
             try Task.checkCancellation()
-            await self.startSessionForCurrentQueueTrack()
+            guard elapsed <= Self.previousTrackRestartThreshold,
+                  self.queueCoordinator.hasPlayablePrevious
+            else {
+                try await self.restartCurrentTrack()
+                return
+            }
+            try await self.navigateQueue {
+                try await self.queueCoordinator.playPrevious()
+            }
         }
+    }
+
+    /// Runs a queue navigation and keeps listening sessions coherent: a
+    /// started track gets a new session (which records the previous one as
+    /// skipped), and a failed start stops accruing time if nothing is audible.
+    @discardableResult
+    private func navigateQueue(
+        _ navigate: () async throws -> Bool
+    ) async throws -> Bool {
+        let didStartTrack: Bool
+        do {
+            didStartTrack = try await navigate()
+        } catch {
+            reconcileSessionAfterFailedStart()
+            throw error
+        }
+        try Task.checkCancellation()
+        if didStartTrack {
+            await startSessionForCurrentQueueTrack()
+        }
+        return didStartTrack
+    }
+
+    /// Restarting is a seek inside the current listening session, not a
+    /// skip. Without a loaded item (stopped, idle, or error) the track is
+    /// reloaded from the start.
+    private func restartCurrentTrack() async throws {
+        let state = stateManager.currentState
+        if state.isIdle || state.isError || engineManager.currentEngine == nil {
+            guard uiStateStore.currentTrack != nil || queueManager.currentTrack != nil else {
+                logger.info("No current track to restart")
+                return
+            }
+            try await reloadCurrentTrack(resumingAt: nil)
+            return
+        }
+
+        sessionService?.recordSeek()
+        try await playbackController.seek(to: 0)
+    }
+
+    private func currentElapsedTime() async -> TimeInterval {
+        let state = stateManager.currentState
+        if state.canSeek, let engine = engineManager.currentEngine {
+            return await engine.currentTime
+        }
+        return state.currentTime ?? 0
+    }
+
+    /// Any explicit transport command replaces the restored launch surface.
+    private func clearLaunchRestoration() {
+        pendingRestoredPosition = nil
+        restoredTrackAtLaunch = false
     }
 
     // MARK: - A-B Loop
@@ -850,9 +1047,20 @@ public final class AudioEngineFacade: ObservableObject {
         queueCoordinator.removeItem(at: offsets)
     }
 
+    /// Starts a queued item. Runs as the latest playback request, so a row
+    /// tap during an in-flight skip supersedes it instead of racing it on the
+    /// same engine.
     public func jumpToTrack(_ track: AudioTrack) async throws {
-        pendingRestoredPosition = nil
-        try await queueCoordinator.jumpToTrack(track)
+        assertMainThread()
+        clearLaunchRestoration()
+        try await performLatestPlaybackRequest {
+            try await self.ensureReadyForPlayback()
+            try Task.checkCancellation()
+            try await self.navigateQueue {
+                try await self.queueCoordinator.jumpToTrack(track)
+                return true
+            }
+        }
     }
 
     public func setShuffleMode(_ mode: QueueShuffleMode) {
@@ -1031,10 +1239,47 @@ public final class AudioEngineFacade: ObservableObject {
             }
             .store(in: &cancellables)
 
+        lastObservedTrackID = uiStateStore.currentTrack?.id
         uiStateStore.$currentTrack
             .sink { [weak self] track in
-                guard let self, self.currentTrack !== track else { return }
+                guard let self else { return }
+                // Every path that changes the audible track (navigation,
+                // auto-advance, crossfade, selection, stop) publishes here, so
+                // an A-B loop can never carry over to another track.
+                if track?.id != self.lastObservedTrackID {
+                    self.lastObservedTrackID = track?.id
+                    self.clearLoopAfterTrackChange()
+                }
+                guard self.currentTrack !== track else { return }
                 self.currentTrack = track
+            }
+            .store(in: &cancellables)
+
+        $abLoopState
+            .map(\.isEnabled)
+            .removeDuplicates()
+            .sink { [weak self] isEnabled in
+                guard let self else { return }
+                self.playbackController.setLoopMonitoringActive(isEnabled)
+                // Loop seeks drop the armed gapless successor; re-arm it once
+                // the loop no longer holds playback inside the track.
+                if !isEnabled {
+                    self.schedulePreparedTransitionRefresh()
+                }
+            }
+            .store(in: &cancellables)
+
+        playbackController.setApplicationActive(UIApplication.shared.applicationState == .active)
+        applicationNotificationCenter
+            .publisher(for: UIApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                self?.playbackController.setApplicationActive(true)
+            }
+            .store(in: &cancellables)
+        applicationNotificationCenter
+            .publisher(for: UIApplication.willResignActiveNotification)
+            .sink { [weak self] _ in
+                self?.playbackController.setApplicationActive(false)
             }
             .store(in: &cancellables)
 
@@ -1062,12 +1307,39 @@ public final class AudioEngineFacade: ObservableObject {
                 let movedIntoPreviouslyPreparedTrack = state.currentTrack?.id == previousState?.nextTrack?.id
                 let nextTrackChanged = state.nextTrack?.id != previousState?.nextTrack?.id
                 guard nextTrackChanged, !movedIntoPreviouslyPreparedTrack else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, let engine = self.engineManager.currentEngine else { return }
-                    await engine.invalidatePreparedTransition()
-                }
+                self.schedulePreparedTransitionRefresh()
             }
             .store(in: &cancellables)
+    }
+
+    private func clearLoopAfterTrackChange() {
+        guard abLoopState != ABLoopState() else { return }
+        abLoopState.clear()
+        Log.logger(.playback).info("Cleared A-B loop after track change")
+    }
+
+    /// Reconciles gapless preparation after a queue mutation. Invalidation and
+    /// re-preparation run in one MainActor pass against the queue as it is
+    /// when the refresh runs, so a notification from an earlier mutation (for
+    /// example a Previous or jump commit) cannot strand the successor that
+    /// playback prepared afterwards.
+    private func schedulePreparedTransitionRefresh() {
+        let previousRefresh = preparedTransitionRefreshTask
+        preparedTransitionRefreshTask = Task { @MainActor [weak self] in
+            await previousRefresh?.value
+            guard !Task.isCancelled, let self else { return }
+            await self.playbackController.refreshPreparedTransition()
+        }
+    }
+
+    /// Waits for queued gapless reconciliation; a deterministic test seam.
+    func settlePreparedTransitionRefresh() async {
+        await preparedTransitionRefreshTask?.value
+    }
+
+    /// Current progress cadence policy; exposed for verification only.
+    var progressPollInterval: TimeInterval {
+        playbackController.progressPollInterval
     }
 
     private func ensureInitializationIsCurrent(_ initializationLifecycleID: UUID) throws {

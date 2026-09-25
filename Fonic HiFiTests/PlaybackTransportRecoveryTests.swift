@@ -1,0 +1,716 @@
+import AVFAudio
+import Foundation
+import Testing
+
+@testable import Fonic_HiFi
+
+/// Facade -> queue coordinator -> controller behavior with generated PCM
+/// files (real format detection and audio session) and a recording engine.
+/// Waits are deadline-bounded polls on observable state, not timing claims.
+@Suite("Playback Transport Recovery Tests", .serialized)
+struct PlaybackTransportRecoveryTests {
+    // MARK: - Resume after an error
+
+    @Test("Resuming from an error reloads the current track and reaches playing")
+    @MainActor
+    func resumeFromErrorReloadsCurrentTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.loadErrors[tracks[1].url] = AudioError.decodingFailed(reason: "corrupt")
+
+        await #expect(throws: AudioError.decodingFailed(reason: "corrupt")) {
+            try await harness.facade.playNext()
+        }
+        #expect(harness.stateManager.currentState.isError)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        let loadsBeforeResume = harness.engine.loadedURLs.count
+
+        try await harness.facade.resume()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.count == loadsBeforeResume + 1)
+        #expect(harness.engine.loadedURLs.last == tracks[0].url)
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+        await harness.tearDown()
+    }
+
+    // MARK: - Unplayable queue entries
+
+    @Test("A missing next file keeps the prior track playing and the next press moves past it")
+    @MainActor
+    func manualNextMovesPastMissingTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3, missing: [1])
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        let stateBeforeFailure = harness.stateManager.currentState
+        let stopsBeforeFailure = harness.engine.stopCallCount
+
+        await #expect(throws: DetectionError.self) {
+            try await harness.facade.playNext()
+        }
+
+        // The failure happened before the engine was touched.
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.engine.stopCallCount == stopsBeforeFailure)
+        #expect(harness.stateManager.currentState == stateBeforeFailure)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+
+        try await harness.facade.playNext()
+
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        #expect(harness.facade.currentTrack?.id == tracks[2].id)
+        #expect(harness.engine.loadedURLs == [tracks[0].url, tracks[2].url])
+        await harness.tearDown()
+    }
+
+    @Test("Repeated Next over missing files is bounded and always surfaces a failure")
+    @MainActor
+    func repeatedNextOverMissingFilesIsBounded() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3, missing: [1, 2])
+        try await harness.facade.play(track: harness.tracks[0])
+
+        for _ in 0 ..< 4 {
+            do {
+                try await harness.facade.playNext()
+                Issue.record("Every remaining track is missing")
+            } catch {
+                harness.facade.reportPlaybackControlError(error)
+            }
+        }
+
+        #expect(harness.facade.playbackError != nil)
+        #expect(harness.engine.loadedURLs == [harness.tracks[0].url])
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[0].id)
+        await harness.tearDown()
+    }
+
+    @Test("An auto-advance failure is reported and ends on the finished track's stopped surface")
+    @MainActor
+    func autoAdvanceFailureIsReported() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2, missing: [1])
+        try await harness.facade.play(track: harness.tracks[0])
+        #expect(harness.facade.playbackError == nil)
+
+        harness.engine.finishCurrentTrack()
+
+        let didReport = await pollUntil { harness.facade.playbackError != nil }
+        #expect(didReport)
+        #expect(harness.stateManager.currentState == .stopped)
+        #expect(harness.facade.currentTrack?.id == harness.tracks[0].id)
+        #expect(harness.facade.showMiniPlayer)
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[0].id)
+        #expect(harness.engine.isPlayingValue == false)
+        await harness.tearDown()
+    }
+
+    // MARK: - Concurrent commands
+
+    @Test("A queue-row jump superseded by Next ends with one coherent track and session")
+    @MainActor
+    func supersededJumpAndNextStayCoherent() async throws {
+        let harness = try await TransportHarness.make(trackCount: 4)
+        let tracks = harness.tracks
+        let recorder = SessionRecorderStub()
+        let sessions = harness.configureSessions(recorder: recorder)
+        try await harness.facade.play(track: tracks[0])
+        let jumpTarget = try #require(harness.queueManager.tracks.first { $0.id == tracks[2].id })
+        harness.engine.suspendLoad(of: tracks[2].url)
+
+        let jump = Task { @MainActor in try await harness.facade.jumpToTrack(jumpTarget) }
+        await harness.engine.waitUntilLoadSuspended()
+        let next = Task { @MainActor in try await harness.facade.playNext() }
+        try await next.value
+        let jumpResult = await jump.result
+
+        #expect(throws: Never.self) { try jumpResult.get() }
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.isPlayingValue)
+        let records = await recorder.records
+        #expect(records.map(\.trackID) == [tracks[0].id])
+        #expect(records.first?.wasSkipped == true)
+        #expect(sessions.activeSession?.trackId == tracks[1].id)
+        await harness.tearDown()
+    }
+
+    // MARK: - A-B loop
+
+    @Test("An A-B loop clears when queue navigation changes the track")
+    @MainActor
+    func abLoopClearsOnQueueNavigation() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.facade.abLoopState = ABLoopState(isEnabled: true, pointA: 0.05, pointB: 0.2)
+
+        try await harness.facade.playNext()
+
+        #expect(harness.facade.abLoopState == ABLoopState())
+        await harness.tearDown()
+    }
+
+    @Test("An A-B loop clears when auto-advance changes the track")
+    @MainActor
+    func abLoopClearsOnAutoAdvance() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.facade.abLoopState = ABLoopState(isEnabled: true, pointA: 0.05, pointB: 0.2)
+
+        harness.engine.finishCurrentTrack()
+
+        let didAdvance = await pollUntil { harness.facade.currentTrack?.id == harness.tracks[1].id }
+        #expect(didAdvance)
+        #expect(harness.facade.abLoopState == ABLoopState())
+        await harness.tearDown()
+    }
+
+    // MARK: - Gapless preparation
+
+    @Test("Seeking while playing re-arms the gapless successor")
+    @MainActor
+    func seekRearmsGaplessSuccessor() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        try await harness.facade.play(track: harness.tracks[0])
+        await harness.facade.settlePreparedTransitionRefresh()
+        #expect(harness.engine.armedURL == harness.tracks[1].url)
+        harness.engine.events.removeAll()
+
+        try await harness.facade.seek(to: 0.1)
+
+        #expect(harness.engine.events == [.seek(0.1), .prepareNext(harness.tracks[1].url)])
+        #expect(harness.engine.armedURL == harness.tracks[1].url)
+        await harness.tearDown()
+    }
+
+    @Test("Previous re-arms its successor and the later queue notification does not wipe it")
+    @MainActor
+    func previousPreparationSurvivesQueueNotification() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        try await harness.facade.playNext()
+        #expect(harness.engine.armedURL == tracks[2].url)
+
+        try await harness.facade.playPrevious()
+        await harness.facade.settlePreparedTransitionRefresh()
+
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+        #expect(harness.engine.armedURL == tracks[1].url)
+        #expect(harness.engine.events.last == .prepareNext(tracks[1].url))
+        await harness.tearDown()
+    }
+
+    @Test("A queue edit that changes the successor invalidates and re-arms it")
+    @MainActor
+    func queueEditRearmsSuccessor() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        await harness.facade.settlePreparedTransitionRefresh()
+        harness.engine.events.removeAll()
+
+        harness.facade.removeQueueItems(at: IndexSet(integer: 0))
+        await harness.facade.settlePreparedTransitionRefresh()
+
+        #expect(harness.engine.events == [.invalidate, .prepareNext(tracks[2].url)])
+        #expect(harness.engine.armedURL == tracks[2].url)
+        await harness.tearDown()
+    }
+
+    // MARK: - Previous
+
+    @Test("Previous after three seconds restarts the track as a seek, not a skip")
+    @MainActor
+    func previousAfterThresholdRestartsTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        let recorder = SessionRecorderStub()
+        let sessions = harness.configureSessions(recorder: recorder)
+        try await harness.facade.play(track: tracks[0])
+        try await harness.facade.playNext()
+        let recordsBeforeRestart = await recorder.records.count
+        let loadsBeforeRestart = harness.engine.loadedURLs
+        harness.engine.currentTimeValue = 10
+
+        try await harness.facade.playPrevious()
+
+        #expect(harness.engine.seekPositions.last == 0)
+        #expect(harness.engine.loadedURLs == loadsBeforeRestart)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPlaying)
+        let recordsAfterRestart = await recorder.records.count
+        #expect(recordsAfterRestart == recordsBeforeRestart)
+        #expect(sessions.activeSession?.trackId == tracks[1].id)
+
+        harness.engine.currentTimeValue = 1
+        try await harness.facade.playPrevious()
+
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+        #expect(harness.engine.loadedURLs.last == tracks[0].url)
+        await harness.tearDown()
+    }
+
+    @Test("Previous at the start of the queue restarts the current track")
+    @MainActor
+    func previousAtQueueStartRestarts() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        let loadsBeforeRestart = harness.engine.loadedURLs
+        harness.engine.currentTimeValue = 1
+
+        try await harness.facade.playPrevious()
+
+        #expect(harness.engine.seekPositions.last == 0)
+        #expect(harness.engine.loadedURLs == loadsBeforeRestart)
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[0].id)
+        await harness.tearDown()
+    }
+
+    // MARK: - Collection playback
+
+    @Test("A failed collection start keeps the previous queue and shuffle mode")
+    @MainActor
+    func failedCollectionStartKeepsPreviousQueue() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[1])
+        let queueBefore = harness.queueManager.tracks.map(\.id)
+        let stopsBefore = harness.engine.stopCallCount
+        let unreadable = (0 ..< 2).map { index in
+            Track(
+                url: FileManager.default.temporaryDirectory
+                    .appendingPathComponent("collection-missing-\(index)-\(UUID().uuidString)")
+                    .appendingPathExtension("wav"),
+                title: "Missing \(index)",
+                artist: "Artist",
+                album: "Other Album",
+                audioFormat: "WAV",
+                duration: 0.25
+            )
+        }
+
+        await #expect(throws: DetectionError.self) {
+            try await harness.facade.playCollection(unreadable, startIndex: 0, shuffled: true)
+        }
+
+        // The queue still describes the audio that kept playing.
+        #expect(harness.queueManager.tracks.map(\.id) == queueBefore)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.queueManager.shuffleMode == .off)
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.engine.stopCallCount == stopsBefore)
+        await harness.tearDown()
+    }
+
+    @Test("A collection start replaces the queue at the chosen track and arms its successor")
+    @MainActor
+    func collectionStartReplacesQueueAfterPlaybackStarts() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        harness.facade.setShuffleMode(.random)
+
+        try await harness.facade.playCollection(tracks, startIndex: 1, shuffled: false)
+        await harness.facade.settlePreparedTransitionRefresh()
+
+        #expect(harness.queueManager.shuffleMode == .off)
+        #expect(harness.queueManager.tracks.map(\.id) == tracks.map(\.id))
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.armedURL == tracks[2].url)
+
+        try await harness.facade.playCollection(tracks, startIndex: 2, shuffled: true)
+
+        #expect(harness.queueManager.shuffleMode == .random)
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        #expect(harness.queueManager.currentIndex == 0, "The chosen track leads the shuffled traversal")
+        #expect(Set(harness.queueManager.tracks.map(\.id)) == Set(tracks.map(\.id)))
+        await harness.tearDown()
+    }
+
+    // MARK: - Crossfade navigation
+
+    @Test("With crossfade on, a missing next file keeps the current track playing and is stepped over")
+    @MainActor
+    func crossfadeNextOntoMissingFileKeepsPlayback() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3, missing: [1])
+        let tracks = harness.tracks
+        await harness.facade.updateCrossfadeDuration(2)
+        try await harness.facade.play(track: tracks[0])
+        let stateBefore = harness.stateManager.currentState
+        let stopsBefore = harness.engine.stopCallCount
+
+        await #expect(throws: DetectionError.self) {
+            try await harness.facade.playNext()
+        }
+
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.engine.stopCallCount == stopsBefore)
+        #expect(harness.stateManager.currentState == stateBefore)
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+
+        try await harness.facade.playNext()
+
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        #expect(harness.facade.currentTrack?.id == tracks[2].id)
+        await harness.tearDown()
+    }
+
+    // MARK: - End of queue
+
+    @Test("The end of the queue keeps the last track displayed and Play restarts it")
+    @MainActor
+    func endOfQueueKeepsLastTrackAndPlayRestarts() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        try await harness.facade.playNext()
+
+        harness.engine.finishCurrentTrack()
+
+        let didStop = await pollUntil { harness.stateManager.currentState == .stopped }
+        #expect(didStop)
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.facade.showMiniPlayer)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.engine.isPlayingValue == false)
+        #expect(harness.facade.playbackError == nil)
+        #expect(harness.facade.currentTime == 0)
+        let loadsBeforeRestart = harness.engine.loadedURLs.count
+        let seeksBeforeRestart = harness.engine.seekPositions
+
+        try await harness.facade.resume()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.count == loadsBeforeRestart + 1)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.seekPositions == seeksBeforeRestart)
+
+        await harness.facade.stop()
+        #expect(harness.facade.currentTrack == nil)
+        #expect(harness.facade.showMiniPlayer == false)
+        await harness.tearDown()
+    }
+
+    @Test("Manual Next on the last track stops on the same surface without releasing focus")
+    @MainActor
+    func manualNextAtEndOfQueueKeepsSurface() async throws {
+        let harness = try await TransportHarness.make(trackCount: 1)
+        try await harness.facade.play(track: harness.tracks[0])
+        let deactivationsBeforeNext = harness.sessionManager.deactivationTransitionCount
+
+        try await harness.facade.playNext()
+
+        #expect(harness.stateManager.currentState == .stopped)
+        #expect(harness.facade.currentTrack?.id == harness.tracks[0].id)
+        #expect(harness.facade.showMiniPlayer)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext)
+        await harness.tearDown()
+    }
+}
+
+// MARK: - Harness
+
+@MainActor
+private func pollUntil(_ condition: @MainActor () -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: .seconds(5))
+    while !condition() {
+        guard clock.now < deadline else { return false }
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return true
+}
+
+@MainActor
+private final class TransportHarness {
+    let facade: AudioEngineFacade
+    let engine: TransportEngineStub
+    let stateManager: PlaybackStateManager
+    let queueManager: AudioQueueManager
+    let sessionManager: AudioSessionManager
+    let tracks: [Track]
+    private let suiteName: String
+    private let fileURLs: [URL]
+
+    private init(
+        facade: AudioEngineFacade,
+        engine: TransportEngineStub,
+        stateManager: PlaybackStateManager,
+        queueManager: AudioQueueManager,
+        sessionManager: AudioSessionManager,
+        tracks: [Track],
+        suiteName: String,
+        fileURLs: [URL]
+    ) {
+        self.facade = facade
+        self.engine = engine
+        self.stateManager = stateManager
+        self.queueManager = queueManager
+        self.sessionManager = sessionManager
+        self.tracks = tracks
+        self.suiteName = suiteName
+        self.fileURLs = fileURLs
+    }
+
+    static func make(trackCount: Int, missing: Set<Int> = []) async throws -> TransportHarness {
+        let suiteName = "PlaybackTransportRecoveryTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.set(AudioEngineType.avAudioEngine.rawValue, forKey: AudioEnginePreference.storageKey)
+        let notificationCenter = NotificationCenter()
+        let sessionManager = AudioSessionManager(notificationCenter: notificationCenter)
+        let stateManager = PlaybackStateManager()
+        let queueManager = AudioQueueManager(queueStateSuiteName: suiteName)
+        let facade = AudioEngineFacade(
+            configuration: .default.with(performanceMode: .efficiency),
+            sessionManager: sessionManager,
+            engineFactory: AudioEngineFactory(preferences: defaults),
+            stateManager: stateManager,
+            queueManager: queueManager,
+            playbackSettingsStore: AudioPlaybackSettingsStore(suiteName: suiteName),
+            runtimeMonitoringEnabled: false,
+            applicationNotificationCenter: notificationCenter
+        )
+        try await facade.initialize()
+        let engine = TransportEngineStub()
+        facade.setCurrentEngine(engine, type: .avAudioEngine, format: .wav)
+
+        var fileURLs: [URL] = []
+        var tracks: [Track] = []
+        for index in 0 ..< trackCount {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("transport-\(index)-\(UUID().uuidString)")
+                .appendingPathExtension("wav")
+            if !missing.contains(index) {
+                try writePCMFile(to: url)
+                fileURLs.append(url)
+            }
+            tracks.append(Track(
+                url: url,
+                title: "Transport \(index)",
+                artist: "Artist",
+                album: "Album",
+                audioFormat: "WAV",
+                duration: 0.25
+            ))
+        }
+        facade.replaceQueue(with: tracks, startIndex: 0)
+        await facade.settlePreparedTransitionRefresh()
+
+        return TransportHarness(
+            facade: facade,
+            engine: engine,
+            stateManager: stateManager,
+            queueManager: queueManager,
+            sessionManager: sessionManager,
+            tracks: tracks,
+            suiteName: suiteName,
+            fileURLs: fileURLs
+        )
+    }
+
+    /// Installs session tracking with a fixed clock and no minimum duration
+    /// so every ended session is recorded.
+    func configureSessions(recorder: SessionRecorderStub) -> ListeningSessionService {
+        let service = ListeningSessionService(
+            dataActor: recorder,
+            playCountThreshold: 0.5,
+            minimumSessionDuration: 0,
+            now: { Date(timeIntervalSinceReferenceDate: 0) }
+        )
+        facade.configureSessionTracking(service: service)
+        return service
+    }
+
+    func tearDown() async {
+        await facade.shutdown()
+        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        for url in fileURLs {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func writePCMFile(to url: URL) throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 11_025))
+        buffer.frameLength = 11_025
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+    }
+}
+
+private actor SessionRecorderStub: ListeningSessionRecording {
+    struct Record: Sendable {
+        let trackID: UUID
+        let wasSkipped: Bool
+        let wasCompleted: Bool
+    }
+
+    private(set) var records: [Record] = []
+
+    func recordListeningSession(
+        trackId: UUID,
+        startedAt _: Date,
+        durationListened _: TimeInterval,
+        trackDuration _: TimeInterval,
+        completionPercentage _: Double,
+        wasSkipped: Bool,
+        wasCompleted: Bool
+    ) async throws {
+        records.append(Record(trackID: trackId, wasSkipped: wasSkipped, wasCompleted: wasCompleted))
+    }
+
+    func incrementPlayCount(for _: UUID) async throws {}
+}
+
+@MainActor
+private final class TransportEngineStub: AudioEngineService {
+    enum Event: Equatable {
+        case load(URL)
+        case play
+        case pause
+        case stop
+        case seek(TimeInterval)
+        case prepareNext(URL)
+        case invalidate
+    }
+
+    var events: [Event] = []
+    var currentTimeValue: TimeInterval = 0
+    /// Matches the generated files so progress ticks never change the state.
+    var durationValue: TimeInterval = 0.25
+    private(set) var isPlayingValue = false
+    private(set) var armedURL: URL?
+    var loadErrors: [URL: any Error] = [:]
+    private var completionHandler: (() -> Void)?
+    private var suspendedLoadURL: URL?
+    private var suspendedLoadContinuation: CheckedContinuation<Void, any Error>?
+    private var loadSuspensionWaiters: [CheckedContinuation<Void, Never>] = []
+
+    var loadedURLs: [URL] {
+        events.compactMap { event in
+            if case let .load(url) = event { url } else { nil }
+        }
+    }
+
+    var seekPositions: [TimeInterval] {
+        events.compactMap { event in
+            if case let .seek(time) = event { time } else { nil }
+        }
+    }
+
+    var stopCallCount: Int {
+        events.filter { $0 == .stop }.count
+    }
+
+    var currentTime: TimeInterval { get async { currentTimeValue } }
+    var duration: TimeInterval { get async { durationValue } }
+    var isPlaying: Bool { get async { isPlayingValue } }
+    var volume: Float { get async { 1 } }
+    var audioFormat: AudioFormat? { get async { .wav } }
+
+    /// The next load of `url` suspends until its task is cancelled.
+    func suspendLoad(of url: URL) {
+        suspendedLoadURL = url
+    }
+
+    func waitUntilLoadSuspended() async {
+        guard suspendedLoadContinuation == nil else { return }
+        await withCheckedContinuation { continuation in
+            loadSuspensionWaiters.append(continuation)
+        }
+    }
+
+    /// Simulates the engine's natural end-of-track callback.
+    func finishCurrentTrack() {
+        isPlayingValue = false
+        armedURL = nil
+        completionHandler?()
+    }
+
+    func load(url: URL) async throws {
+        events.append(.load(url))
+        if url == suspendedLoadURL {
+            suspendedLoadURL = nil
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    suspendedLoadContinuation = continuation
+                    let waiters = loadSuspensionWaiters
+                    loadSuspensionWaiters.removeAll()
+                    waiters.forEach { $0.resume() }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.cancelSuspendedLoad()
+                }
+            }
+        }
+        if let error = loadErrors[url] {
+            throw error
+        }
+        isPlayingValue = false
+        armedURL = nil
+        currentTimeValue = 0
+    }
+
+    private func cancelSuspendedLoad() {
+        let continuation = suspendedLoadContinuation
+        suspendedLoadContinuation = nil
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    func play() async throws {
+        events.append(.play)
+        isPlayingValue = true
+    }
+
+    func pause() async {
+        events.append(.pause)
+        isPlayingValue = false
+        armedURL = nil
+    }
+
+    func stop() async {
+        events.append(.stop)
+        isPlayingValue = false
+        armedURL = nil
+    }
+
+    func seek(to time: TimeInterval) async throws {
+        events.append(.seek(time))
+        currentTimeValue = time
+        armedURL = nil
+    }
+
+    func setVolume(_: Float) async {}
+    func setPlaybackRate(_: Double) async {}
+    func applyReplayGain(_: Float) async {}
+    func configure(with _: AudioEngineConfiguration) async throws {}
+
+    func prepareNext(url: URL) async {
+        events.append(.prepareNext(url))
+        armedURL = url
+    }
+
+    func invalidatePreparedTransition() async {
+        events.append(.invalidate)
+        armedURL = nil
+    }
+
+    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainDB _: Float) async throws {}
+
+    func setCompletionHandler(_ handler: @escaping () -> Void) {
+        completionHandler = handler
+    }
+
+    var metricsAvailability: AudioMetricsAvailability { .available }
+    func availableMetrics() async -> AudioMetrics? { .empty }
+    func collectMetrics() async {}
+}
