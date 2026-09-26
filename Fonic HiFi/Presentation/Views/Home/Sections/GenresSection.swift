@@ -15,52 +15,44 @@ struct GenresSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Browse by Genre")
-                .font(.title2.bold())
-                .padding(.horizontal)
+            HomeSectionHeader(title: "Browse by Genre")
 
+            // Pills are content, so they use a bordered style rather than glass.
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(genres, id: \.self) { genre in
-                        Button {
+                        Button(genre) {
                             onGenreTap(genre)
-                        } label: {
-                            GenrePillView(genre: genre)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(genre)
                         .accessibilityHint("Shows tracks in this genre")
                     }
                 }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
                 .padding(.horizontal)
             }
         }
     }
 }
 
-private struct GenrePillView: View {
-    let genre: String
-
-    var body: some View {
-        Text(genre)
-            .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(.rect)
-            .glassEffect(.regular)
-    }
-}
-
 @MainActor
 struct GenreTracksView: View {
     let genre: String
+    let onPlay: ([Track], Int) -> Void
+    let onShuffle: ([Track]) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Query private var tracks: [Track]
 
-    init(genre: String) {
+    init(
+        genre: String,
+        onPlay: @escaping ([Track], Int) -> Void,
+        onShuffle: @escaping ([Track]) -> Void
+    ) {
         self.genre = genre
+        self.onPlay = onPlay
+        self.onShuffle = onShuffle
 
         let selectedGenre = genre
         _tracks = Query(
@@ -74,10 +66,19 @@ struct GenreTracksView: View {
     var body: some View {
         NavigationStack {
             TrackListView(tracks: tracks, searchText: .constant(""))
+                .safeAreaBar(edge: .top) {
+                    CollectionPlaybackButtons(
+                        isEmpty: tracks.isEmpty,
+                        play: { onPlay(tracks, 0) },
+                        shuffle: { onShuffle(tracks) }
+                    )
+                    .padding(.horizontal, DesignTokens.Spacing.large)
+                    .padding(.vertical, DesignTokens.Spacing.small)
+                }
                 .navigationTitle(genre)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .confirmationAction) {
                         Button("Done") {
                             dismiss()
                         }

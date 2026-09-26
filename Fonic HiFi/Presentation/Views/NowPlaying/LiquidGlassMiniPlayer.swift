@@ -28,6 +28,10 @@ struct LiquidGlassMiniPlayer: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    // Haptic triggers, advanced by the tap that performs each action.
+    @State private var playPauseFeedbackTrigger = 0
+    @State private var nextFeedbackTrigger = 0
+
     let onOpen: () -> Void
 
     static func accessoryPresentation(
@@ -65,7 +69,8 @@ struct LiquidGlassMiniPlayer: View {
         .contentShape(.rect)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("MiniPlayer")
-        .foregroundStyle(Color.primary)
+        // Hierarchical styles keep the accessory's glass vibrancy.
+        .foregroundStyle(.primary)
         .padding(.horizontal, presentation.horizontalPadding)
     }
 
@@ -77,21 +82,22 @@ struct LiquidGlassMiniPlayer: View {
                 MorphableArtwork(size: 30)
             }
 
-            VStack(alignment: .leading, spacing: presentation.isInline ? 0 : 6) {
+            // Tight line spacing keeps both lines centered in the accessory.
+            VStack(alignment: .leading, spacing: presentation.isInline ? 0 : 1) {
                 Text(audioService.currentTrack?.title ?? "Not Playing")
                     .font(.callout)
-                    // Keep the native accessory legible within its system-owned height.
-                    // The Open Now Playing accessibility value exposes the full metadata.
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .lineLimit(1)
 
                 if presentation.showsArtist && !dynamicTypeSize.isAccessibilitySize {
                     Text(audioService.currentTrack?.artist ?? "No Artist")
                         .font(.caption2)
-                        .foregroundStyle(.gray)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
             }
+            // Keep the native accessory legible within its system-owned height.
+            // The Open Now Playing accessibility value exposes the full metadata.
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
     }
 
@@ -102,6 +108,8 @@ struct LiquidGlassMiniPlayer: View {
 
     // MARK: - Controls
 
+    // Transport feedback matches Now Playing: a medium impact for play/pause
+    // and a light one for skipping.
     private var playPauseButton: some View {
         Button(action: togglePlayPause) {
             Image(systemName: audioService.isPlaying ? "pause.fill" : "play.fill")
@@ -112,6 +120,7 @@ struct LiquidGlassMiniPlayer: View {
         .buttonStyle(.plain)
         .disabled(audioService.currentTrack == nil)
         .opacity(audioService.currentTrack == nil ? 0.4 : 1.0)
+        .hapticFeedback(.impact(weight: .medium), trigger: playPauseFeedbackTrigger)
         .accessibilityLabel(audioService.isPlaying ? "Pause" : "Play")
     }
 
@@ -125,12 +134,14 @@ struct LiquidGlassMiniPlayer: View {
         .buttonStyle(.plain)
         .disabled(audioService.currentTrack == nil)
         .opacity(audioService.currentTrack == nil ? 0.4 : 1.0)
+        .hapticFeedback(.impact(weight: .light), trigger: nextFeedbackTrigger)
         .accessibilityLabel("Next Track")
     }
 
     // MARK: - Actions
 
     private func togglePlayPause() {
+        playPauseFeedbackTrigger += 1
         Task { @MainActor in
             do {
                 if audioService.isPlaying {
@@ -138,9 +149,6 @@ struct LiquidGlassMiniPlayer: View {
                 } else {
                     try await audioService.resume()
                 }
-
-                let generator = UIImpactFeedbackGenerator(style: .medium)
-                generator.impactOccurred(intensity: 1.0)
             } catch {
                 logger.error("Mini player toggle failed: \(error.localizedDescription, privacy: .private)")
                 audioService.reportPlaybackControlError(error)
@@ -149,12 +157,10 @@ struct LiquidGlassMiniPlayer: View {
     }
 
     private func playNext() {
+        nextFeedbackTrigger += 1
         Task { @MainActor in
             do {
                 try await audioService.playNext()
-
-                let generator = UIImpactFeedbackGenerator(style: .light)
-                generator.impactOccurred(intensity: 0.8)
             } catch {
                 logger.error("Mini player next-track failed: \(error.localizedDescription, privacy: .private)")
                 audioService.reportPlaybackControlError(error)

@@ -107,8 +107,9 @@ struct HomeLoadPhase: Equatable {
 struct HomeView: View {
     @Environment(\.dataManager) private var dataManager
     @EnvironmentObject private var audioEngine: AudioEngineFacade
-    @Environment(\.showingNowPlaying) private var showingNowPlaying
     @Environment(\.quickActions) private var quickActions
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
 
     // Fresh library state
     @State private var recentlyAdded: [Track] = []
@@ -159,7 +160,7 @@ struct HomeView: View {
                         retryLoad()
                     }
                 } else if isEmpty {
-                    EmptyHomeView()
+                    EmptyHomeView(quickActions: quickActions)
                 } else {
                     contentView
                 }
@@ -212,7 +213,7 @@ struct HomeView: View {
                 )
             }
             .sheet(item: $selectedGenre) { selection in
-                GenreTracksView(genre: selection.name)
+                GenreTracksView(genre: selection.name, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
         }
         .onDisappear {
@@ -230,13 +231,28 @@ struct HomeView: View {
         continueListening.isEmpty && rediscoverTracks.isEmpty
     }
 
+    /// Every library set appears once: the newest additions lead the
+    /// spotlight and the shelf continues after them, while most played,
+    /// favorite album, and rediscover tracks live only in Made for You.
     @ViewBuilder
     private var contentView: some View {
+        let recentAdditions = HomeRecentAdditions(
+            tracks: recentlyAdded,
+            spotlightLimit: HomeRecentAdditions.spotlightLimit(
+                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+            )
+        )
+        let collections = HomeCollection.madeForYou(
+            mostListened: mostListened,
+            favoriteAlbums: favoriteAlbums,
+            rediscover: rediscoverTracks
+        )
+
         ScrollView {
             VStack(spacing: DesignTokens.Spacing.xLarge) {
                 VStack(spacing: DesignTokens.Spacing.medium) {
                     TimelineView(.periodic(from: .now, by: 60)) { context in
-                        Text(Self.greeting(at: context.date))
+                        Text(HomeGreeting.title(at: context.date))
                             .font(.title3)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -244,15 +260,15 @@ struct HomeView: View {
                     }
 
                     // The local spotlight stays above asynchronous recommendations.
-                    if !recentlyAdded.isEmpty {
-                        RecentlyAddedSection(tracks: recentlyAdded) { track in
+                    if !recentAdditions.spotlight.isEmpty {
+                        RecentlyAddedSection(tracks: recentAdditions.spotlight) { track in
                             playTrack(track)
                         }
                     }
                 }
 
-                if !homeCollections.isEmpty {
-                    HomeCollectionsSection(collections: homeCollections) { tracks in
+                if !collections.isEmpty {
+                    HomeCollectionsSection(collections: collections) { tracks in
                         playAlbum(tracks, startIndex: 0)
                     }
                 }
@@ -264,21 +280,28 @@ struct HomeView: View {
                     }
                 }
 
-                if !recentlyAdded.isEmpty {
-                    HomeTrackShelf(title: "Recently Added", tracks: recentlyAdded, onTrackTap: playTrack)
+                if !recentAdditions.shelf.isEmpty {
+                    HomeTrackShelf(title: "Recently Added", tracks: recentAdditions.shelf, onTrackTap: playTrack)
                 }
 
                 if let greeting = timeBasedGreeting, let track = greetingTracks.first {
+                    let copy = HomeRecommendationCopy(
+                        greeting: greeting,
+                        trackCount: greetingTracks.count,
+                        locale: locale
+                    )
                     Button { playAlbum(greetingTracks, startIndex: 0) } label: {
                         HomeFeatureCard(
                             track: track,
                             eyebrow: "For You",
-                            title: greeting.greeting,
-                            subtitle: greeting.moodDescription
+                            title: copy.title,
+                            subtitle: copy.subtitle,
+                            isGeneratedOnDevice: copy.isGeneratedOnDevice
                         )
                     }
                     .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
                     .accessibilityLabel("Play your recommendations")
+                    .accessibilityValue(Text(verbatim: copy.accessibilityValue))
                     .padding(.horizontal, DesignTokens.Spacing.large)
                 }
 
@@ -310,62 +333,10 @@ struct HomeView: View {
                         CarouselView(tracks: recentlyPlayed, onTrackTap: playTrack)
                     }
                 }
-
-                // Most Listened (if user has history)
-                if !mostListened.isEmpty {
-                    HomeSection(title: "Most Listened") {
-                        CarouselView(tracks: mostListened, onTrackTap: playTrack)
-                    }
-                }
-
-                // Rediscover (if has neglected tracks)
-                if !rediscoverTracks.isEmpty {
-                    RediscoverSection(tracks: rediscoverTracks) { track in
-                        playTrack(track)
-                    }
-                }
-
-                // Favorite Albums
-                if !favoriteAlbums.isEmpty {
-                    AlbumsSection(
-                        title: "Favorite Albums",
-                        albums: favoriteAlbums,
-                        onAlbumTap: { album in
-                            selectedAlbum = album
-                        }
-                    )
-                }
             }
             .padding(.top, DesignTokens.Spacing.xSmall)
             .padding(.bottom, DesignTokens.Spacing.small)
         }
-    }
-
-    private static func greeting(at date: Date) -> LocalizedStringKey {
-        switch Calendar.current.component(.hour, from: date) {
-        case 5..<12: "Good morning"
-        case 12..<18: "Good afternoon"
-        default: "Good evening"
-        }
-    }
-
-    private var homeCollections: [HomeCollection] {
-        let favorites = favoriteAlbums.flatMap(\.tracks)
-        return [
-            HomeCollection(
-                id: "mix", title: "My Mix", subtitle: "From your library",
-                tracks: mostListened.isEmpty ? recentlyAdded : mostListened
-            ),
-            HomeCollection(
-                id: "favorites", title: "Favorites", subtitle: "Albums you love", tracks: favorites
-            ),
-            HomeCollection(
-                id: "rediscover", title: "Rediscover", subtitle: "Worth another listen", tracks: rediscoverTracks
-            ),
-            HomeCollection(
-                id: "recent", title: "Recent Finds", subtitle: "New to your library", tracks: recentlyAdded
-            ),
-        ].filter { !$0.tracks.isEmpty }
     }
 
     private func loadData(showLoading: Bool) async {
@@ -501,11 +472,11 @@ struct HomeView: View {
     }
 
     /// The facade replaces the queue only once the chosen track has started.
+    /// Playback stays on Home; the mini player shows the new track.
     private func playCollection(_ tracks: [Track], startIndex: Int, shuffled: Bool) {
         Task {
             do {
                 try await audioEngine.playCollection(tracks, startIndex: startIndex, shuffled: shuffled)
-                showingNowPlaying.wrappedValue = true
             } catch is CancellationError {
                 return
             } catch {
@@ -519,7 +490,9 @@ struct HomeView: View {
         Task {
             do {
                 try await audioEngine.play(track: track)
-                showingNowPlaying.wrappedValue = true
+            } catch is CancellationError {
+                // A newer playback request superseded this one.
+                return
             } catch {
                 logger.error("Home track playback failed: \(error.localizedDescription, privacy: .private)")
                 audioEngine.reportPlaybackControlError(error)
@@ -550,34 +523,38 @@ private struct GenreSelection: Identifiable {
 // MARK: - Supporting Views
 
 private struct HomeSection<Content: View>: View {
-    let title: String
+    let title: LocalizedStringKey
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
-            Text(title)
-                .font(.title2.bold())
-                .padding(.horizontal)
+            HomeSectionHeader(title: title)
 
             content
         }
     }
 }
 
+/// Shown when the library has nothing to feature; the import action is the
+/// same one the Quick Actions menu offers.
 private struct EmptyHomeView: View {
+    let quickActions: QuickActionsContext?
+
     var body: some View {
-        VStack(spacing: DesignTokens.Spacing.large) {
-            Image(systemName: "music.note.house")
-                .font(.system(size: 60))
-                .foregroundStyle(.tertiary)
-            Text("Welcome to Fonic HiFi")
-                .font(.title3.bold())
+        ContentUnavailableView {
+            Label("Welcome to Fonic HiFi", systemImage: "music.note.house")
+        } description: {
             Text("Import music to see your library here")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        } actions: {
+            if let quickActions {
+                Button("Import Music", systemImage: "square.and.arrow.down") {
+                    quickActions.select(.importMusic)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(quickActions.availability.isImportDisabled)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .frame(minHeight: 300)
     }
 }
 
@@ -624,7 +601,7 @@ private struct HomeRefreshFailureBanner: View {
         }
         .padding(DesignTokens.Spacing.medium)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassSurface(style: .standard, cornerRadius: DesignTokens.CornerRadius.medium)
+        .glassSurface(cornerRadius: DesignTokens.CornerRadius.medium)
         .padding(.horizontal)
         .padding(.top, DesignTokens.Spacing.small)
         .accessibilityElement(children: .contain)
@@ -655,6 +632,7 @@ private struct CarouselView: View {
 
 private struct TrackCardView: View {
     let track: Track
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack(spacing: DesignTokens.Spacing.medium) {
@@ -663,19 +641,19 @@ private struct TrackCardView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(track.title)
                     .font(.callout.bold())
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
 
                 Text(track.artist)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
             }
 
             Spacer()
         }
         .frame(width: 250)
         .padding(DesignTokens.Spacing.small)
-        .glassSurface(style: .standard, cornerRadius: DesignTokens.CornerRadius.medium)
+        .homeCardSurface()
     }
 }
 

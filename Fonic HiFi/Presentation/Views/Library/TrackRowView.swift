@@ -34,26 +34,37 @@ struct TrackRowView: View {
     }
 
     private let source: Source
+    private let onPlay: (() -> Void)?
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
-    @Environment(\.showingNowPlaying) private var showingNowPlaying
     @Environment(\.themePalette) private var theme
+    @State private var playlistRequest: AddToPlaylistRequest?
 
     private let logger = Log.logger(.library)
 
-    init(track: Track) {
+    /// - Parameter onPlay: Replaces single-track playback, for example so a
+    ///   playlist plays from this row onward.
+    init(track: Track, onPlay: (() -> Void)? = nil) {
         source = .model(track)
+        self.onPlay = onPlay
     }
 
     init(track: TrackEntity) {
         source = .snapshot(track)
+        onPlay = nil
+    }
+
+    /// The track number column's text; files without a number show a dash.
+    static func trackNumberText(_ trackNumber: Int?) -> String {
+        guard let trackNumber, trackNumber > 0 else { return "–" }
+        return String(trackNumber)
     }
 
     var body: some View {
         let track = source.metadata
         let isCurrentlyPlaying = audioService.currentTrack?.id == track.id
         let availabilityPresentation = TrackRowAvailabilityPresentation(isAvailable: track.isAvailable)
-        return Button(action: playTrack) {
+        return Button(action: play) {
             HStack(spacing: 12) {
                 // Track number or playing indicator
                 ZStack {
@@ -64,11 +75,11 @@ struct TrackRowView: View {
                     } else if isCurrentlyPlaying, audioService.isPlaying {
                         Image(systemName: "speaker.wave.2.fill")
                             .font(.caption)
-                            .foregroundColor(theme.accent)
+                            .foregroundStyle(theme.legibleAccent)
                     } else {
-                        Text("\(track.trackNumber ?? 0)")
+                        Text(verbatim: Self.trackNumberText(track.trackNumber))
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .frame(width: 24)
@@ -81,7 +92,7 @@ struct TrackRowView: View {
 
                     Text(track.artist)
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
 
                     if let statusText = availabilityPresentation.statusText {
@@ -97,7 +108,7 @@ struct TrackRowView: View {
                 // Duration
                 Text(formatDuration(track.duration))
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
             .contentShape(Rectangle())
@@ -105,13 +116,30 @@ struct TrackRowView: View {
         }
         .buttonStyle(.plain)
         .disabled(!availabilityPresentation.isPlaybackEnabled)
+        .contextMenu {
+            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                queue(playNext: true)
+            }
+            Button("Add to Queue", systemImage: "text.badge.plus") {
+                queue(playNext: false)
+            }
+            Button("Add to Playlist…", systemImage: "music.note.list") {
+                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+            }
+            .disabled(dataManager?.mutationPolicy != .normal)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(availabilityPresentation.accessibilityLabel(
             title: track.title,
             artist: track.artist
         ))
         .accessibilityHint(availabilityPresentation.accessibilityHint)
-        .opacity(audioService.isReady && availabilityPresentation.isPlaybackEnabled ? 1.0 : 0.6)
+        // Only an unavailable file dims; a row whose engine is still starting
+        // stays fully legible because tapping it already works.
+        .opacity(availabilityPresentation.isPlaybackEnabled ? 1.0 : 0.6)
+        .sheet(item: $playlistRequest) { request in
+            AddToPlaylistSheet(trackIDs: request.trackIDs)
+        }
     }
 
     private func formatDuration(_ duration: TimeInterval) -> String {
@@ -120,14 +148,41 @@ struct TrackRowView: View {
         return String(format: "%d:%02d", minutes, seconds)
     }
 
-    @MainActor
+    private func play() {
+        if let onPlay {
+            onPlay()
+        } else {
+            playTrack()
+        }
+    }
+
+    private func resolvedTrack() throws -> Track {
+        guard let selected = try source.playbackTrack(using: dataManager) else {
+            throw AudioError.playbackFailed(reason: "The selected track is no longer in your library.")
+        }
+        return selected
+    }
+
+    private func queue(playNext: Bool) {
+        do {
+            let track = try resolvedTrack()
+            if playNext {
+                audioService.enqueueNext(track)
+            } else {
+                audioService.enqueue([track])
+            }
+        } catch {
+            logger.error("Selected track could not be queued: \(error.localizedDescription, privacy: .private)")
+            audioService.reportPlaybackControlError(error)
+        }
+    }
+
+    /// Plays in place: the mini player picks up the new track, and the
+    /// listener stays in the list they were browsing.
     private func playTrack() {
         let track: Track
         do {
-            guard let selected = try source.playbackTrack(using: dataManager) else {
-                throw AudioError.playbackFailed(reason: "The selected track is no longer in your library.")
-            }
-            track = selected
+            track = try resolvedTrack()
         } catch {
             logger.error("Selected track could not be loaded: \(error.localizedDescription, privacy: .private)")
             audioService.reportPlaybackControlError(error)
@@ -147,24 +202,16 @@ struct TrackRowView: View {
             - isPlaying: \(audioService.isPlaying, privacy: .public)
             """)
 
-        // The facade publishes the new current track only once playback
-        // starts; a failure keeps the prior track, so Now Playing closes only
-        // when nothing is left to show.
-        showingNowPlaying.wrappedValue = true
-
         Task {
             do {
                 try await audioService.play(track: track)
                 logger.info("play(track:) succeeded")
             } catch is CancellationError {
-                // A newer playback request superseded this one and owns the UI.
+                // A newer playback request superseded this one.
                 return
             } catch {
                 logger.error("play(track:) FAILED: \(error.localizedDescription, privacy: .private)")
                 audioService.reportPlaybackControlError(error)
-                if audioService.currentTrack == nil {
-                    showingNowPlaying.wrappedValue = false
-                }
             }
         }
     }

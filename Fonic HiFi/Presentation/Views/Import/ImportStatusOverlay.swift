@@ -1,20 +1,18 @@
 import SwiftUI
-import UIKit
 
-/// Root-hosted import feedback that remains visible while the user moves
-/// between tabs, navigation pushes, and file-manager contexts.
+/// Import feedback shown as a compact floating surface along the bottom of a
+/// tab's content, above the tab bar and mini player. A running import never
+/// blocks tabs, navigation, or playback. An import that ends with something to
+/// explain stays visible until the person acknowledges it.
 @MainActor
 struct ImportStatusOverlay: View {
     @EnvironmentObject private var importService: LibraryImportService
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
-    @Environment(\.themePalette) private var theme
-    @AppStorage("enableHapticFeedback") private var hapticsEnabled = true
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState private var titleFocused: Bool
 
-    @State private var acknowledgement = ImportOverlayAcknowledgement()
+    @Binding var acknowledgement: ImportOverlayAcknowledgement
     @State private var detailsPresented = false
-    @State private var terminalAnimation = 0
 
     private var presentation: ImportProgressPresentationState {
         ImportProgressPresentationState(importService: importService)
@@ -24,188 +22,163 @@ struct ImportStatusOverlay: View {
         acknowledgement.visibleSessionID(for: presentation.outcome)
     }
 
+    private var surfaceAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.standardFadeDuration)
+    }
+
     var body: some View {
-        Group {
+        // A persistent container, so insertion and removal of the surface
+        // animate and the focus task runs even while nothing is shown.
+        VStack(spacing: 0) {
             if visibleSessionID != nil {
-                overlayContent
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.96).combined(with: .opacity))
+                surface(for: presentation.phase)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(
-            reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.standardFadeDuration),
-            value: visibleSessionID
-        )
+        .animation(surfaceAnimation, value: visibleSessionID)
+        .animation(surfaceAnimation, value: presentation.phase)
         // Re-run for the same session as it moves from running to a terminal
         // outcome; the session ID alone is intentionally stable throughout
         // the lifecycle.
         .task(id: importService.importOutcome) {
-            await handleSessionPresentation()
-        }
-        .onChange(of: importService.importOutcome) { _, _ in
-            terminalAnimation &+= 1
+            focusTitleIfAcknowledgementIsNeeded()
         }
         .sheet(isPresented: $detailsPresented) {
             ImportErrorDetailsView(errors: importService.importErrors)
         }
     }
 
-    private var overlayContent: some View {
-        ZStack {
-            Color.black.opacity(0.18)
-                .ignoresSafeArea()
-                .accessibilityHidden(true)
+    private func surface(for phase: ImportOverlayPhase) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
+            summaryLayout {
+                HStack(alignment: .top, spacing: DesignTokens.Spacing.medium) {
+                    statusIcon(for: phase)
 
-            modalCard
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+                        Text(title(for: phase))
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityFocused($titleFocused)
+                            .accessibilityIdentifier("ImportStatusOverlayTitle")
+
+                        detail(for: phase)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if phase.isInProgress {
+                    cancelButton(isCancelling: phase == .cancelling)
+                }
+            }
+
+            if phase.isInProgress {
+                ProgressView(value: presentation.progress)
+                    .accessibilityLabel(Text("Import progress"))
+            } else if phase.requiresAcknowledgement {
+                acknowledgementButtons(showsDetails: showsDetails(for: phase))
+            }
         }
-        .allowsHitTesting(true)
-        // Keep the stable host identifier on the non-modal container. An
-        // interactive card remains a modal accessibility element, which maps
-        // to an Alert in UIKit's accessibility tree.
+        .padding(DesignTokens.Spacing.large)
+        .frame(maxWidth: DesignTokens.ImportOverlay.maxWidth)
+        .glassSurface(cornerRadius: 24)
+        .padding(.horizontal, DesignTokens.Spacing.large)
+        .padding(.bottom, DesignTokens.Spacing.small)
+        // Not modal: the rest of the app stays reachable while the surface
+        // is visible.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ImportStatusOverlay")
     }
 
-    @ViewBuilder
-    private var modalCard: some View {
-        switch presentation.phase {
-        case .completed(_, _, 0):
-            card
-        default:
-            card
-                .accessibilityAddTraits(.isModal)
-        }
-    }
-
-    private var card: some View {
-        VStack(spacing: DesignTokens.ImportOverlay.contentSpacing) {
-            statusIcon
-
-            Text(title)
-                .font(.headline)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .accessibilityFocused($titleFocused)
-                .accessibilityIdentifier("ImportStatusOverlayTitle")
-
-            Text(detail)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity)
-
-            controls
-        }
-        .padding(DesignTokens.ImportOverlay.cardPadding)
-        .frame(maxWidth: DesignTokens.ImportOverlay.maxWidth)
-        .background(Color(uiColor: .systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.large, style: .continuous))
-        .overlay {
-            if differentiateWithoutColor {
-                RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.large, style: .continuous)
-                    .strokeBorder(.secondary.opacity(0.7), lineWidth: 1)
-            }
-        }
-        .shadow(color: .black.opacity(0.2), radius: 18, y: 8)
-        .padding(.horizontal, DesignTokens.Spacing.large)
-        .accessibilityElement(children: .contain)
+    /// Text beside its action normally; stacked at accessibility sizes so
+    /// neither the status nor the button truncates.
+    private var summaryLayout: AnyLayout {
+        dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.medium))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: DesignTokens.Spacing.medium))
     }
 
     @ViewBuilder
-    private var statusIcon: some View {
-        switch presentation.phase {
-        case .running, .cancelling:
-            ZStack {
-                ProgressView(value: presentation.progress)
-                    .progressViewStyle(.circular)
-                    .tint(theme.accent)
-                    .scaleEffect(1.35)
-                Text("\(presentation.filesProcessed)/\(presentation.totalFiles)")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-                    .transaction { transaction in
-                        transaction.animation = reduceMotion ? nil : .easeInOut(duration: 0.2)
-                    }
-                    .accessibilityHidden(true)
-            }
-            .frame(width: 64, height: 64)
+    private func statusIcon(for phase: ImportOverlayPhase) -> some View {
+        switch phase {
+        case let .completed(_, _, failed) where failed > 0:
+            symbol("exclamationmark.triangle.fill", color: .orange)
         case .completed:
-            if reduceMotion {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 56, weight: .medium))
-                    .foregroundStyle(.green)
-            } else {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 56, weight: .medium))
-                    .foregroundStyle(.green)
-                    .symbolEffect(.bounce, value: terminalAnimation)
-            }
+            symbol("checkmark.circle.fill", color: .green)
         case .cancelled:
-            Image(systemName: "pause.circle.fill")
-                .font(.system(size: 56, weight: .medium))
-                .foregroundStyle(.orange)
+            symbol("pause.circle.fill", color: .orange)
         case .noFilesFound:
-            Image(systemName: "music.note.list")
-                .font(.system(size: 52, weight: .medium))
-                .foregroundStyle(.secondary)
+            symbol("music.note.list", color: .secondary)
         case .rejected:
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 52, weight: .medium))
-                .foregroundStyle(.orange)
-        case .idle:
+            symbol("lock.shield.fill", color: .orange)
+        case .idle, .running, .cancelling:
             EmptyView()
         }
     }
 
-    @ViewBuilder
-    private var controls: some View {
-        switch presentation.phase {
-        case .running, .cancelling:
-            Button {
-                importService.cancelImport()
-            } label: {
-                Text(presentation.phase == .cancelling ? "Cancelling…" : "Cancel")
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .disabled(presentation.phase == .cancelling)
-            .accessibilityIdentifier("ImportStatusOverlayCancelButton")
-        case .completed(_, _, let failed) where failed > 0:
-            terminalButtons(showDetails: true)
-        case .completed:
-            EmptyView()
-        case .cancelled, .noFilesFound, .rejected:
-            terminalButtons(showDetails: !importService.importErrors.isEmpty)
-        case .idle:
-            EmptyView()
-        }
+    /// Each outcome has its own symbol shape, so the state never depends on
+    /// color alone; the title carries it for VoiceOver.
+    private func symbol(_ name: String, color: Color) -> some View {
+        Image(systemName: name)
+            .font(.title2)
+            .foregroundStyle(color)
+            .accessibilityHidden(true)
     }
 
-    private func terminalButtons(showDetails: Bool) -> some View {
-        VStack(spacing: DesignTokens.Spacing.small) {
-            if showDetails {
+    private func cancelButton(isCancelling: Bool) -> some View {
+        Button {
+            importService.cancelImport()
+        } label: {
+            Text(isCancelling ? "Cancelling…" : "Cancel")
+                .fontWeight(.semibold)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .disabled(isCancelling)
+        .accessibilityIdentifier("ImportStatusOverlayCancelButton")
+    }
+
+    private func acknowledgementButtons(showsDetails: Bool) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: DesignTokens.Spacing.small))
+            : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.small))
+
+        return layout {
+            if showsDetails {
                 Button("Details") {
                     detailsPresented = true
                 }
-                .controlSize(.large)
-                .frame(maxWidth: .infinity, minHeight: 44)
+                .buttonStyle(.bordered)
                 .accessibilityIdentifier("ImportStatusOverlayDetailsButton")
             }
 
             Button("Done") {
                 acknowledgeCurrentSession()
             }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .tint(theme.accent)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .accessibilityIdentifier("ImportStatusOverlayDoneButton")
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("ImportStatusOverlayDoneButton")
+        }
+        .controlSize(.large)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    private func showsDetails(for phase: ImportOverlayPhase) -> Bool {
+        switch phase {
+        case let .completed(_, _, failed):
+            failed > 0
+        case .cancelled, .noFilesFound, .rejected:
+            !importService.importErrors.isEmpty
+        case .idle, .running, .cancelling:
+            false
         }
     }
 
-    private var title: String {
-        switch presentation.phase {
-        case .running:
+    private func title(for phase: ImportOverlayPhase) -> LocalizedStringResource {
+        switch phase {
+        case .idle, .running:
             "Importing Music"
         case .cancelling:
             "Cancelling Import"
@@ -219,74 +192,138 @@ struct ImportStatusOverlay: View {
             "No Audio Files Found"
         case .rejected:
             "Import Unavailable"
-        case .idle:
-            ""
         }
     }
 
-    private var detail: String {
-        switch presentation.phase {
-        case .running, .cancelling:
-            return String(
-                localized: "Processed \(presentation.filesProcessed) of \(presentation.totalFiles) files",
-                comment: "Import overlay progress count"
-            )
+    private func detail(for phase: ImportOverlayPhase) -> Text {
+        switch phase {
+        case .idle, .running, .cancelling:
+            // Discovery has no file count yet; the service reports what it is doing.
+            presentation.totalFiles > 0
+                ? Text(
+                    "Processed \(presentation.filesProcessed) of \(presentation.totalFiles) files",
+                    comment: "Import status progress count"
+                )
+                : Text(verbatim: presentation.statusMessage)
         case let .completed(imported, skipped, failed):
-            return String(
-                localized: "\(imported) added, \(skipped) already in your library, \(failed) failed",
-                comment: "Import overlay completion summary"
+            Text(
+                "\(imported) added, \(skipped) already in your library, \(failed) failed",
+                comment: "Import status completion summary"
             )
         case .cancelled:
-            return "The import stopped before all selected files were processed."
+            Text("The import stopped before all selected files were processed.")
         case .noFilesFound:
-            return "No supported audio files were found in the selection."
+            Text("No supported audio files were found in the selection.")
         case .rejected:
-            return importService.statusMessage
-        case .idle:
-            return ""
+            Text(verbatim: presentation.statusMessage)
         }
     }
 
-    private func handleSessionPresentation() async {
-        guard let sessionID = visibleSessionID else { return }
-        switch presentation.phase {
-        case .completed(let imported, _, let failed) where failed == 0:
-            if hapticsEnabled {
-                let generator = UINotificationFeedbackGenerator()
-                generator.notificationOccurred(.success)
-            }
-            var announcement = AttributedString(
-                String(localized: "Import complete, \(imported) tracks added", comment: "VoiceOver import completion announcement")
-            )
-            announcement.accessibilitySpeechAnnouncementPriority = .high
-            AccessibilityNotification.Announcement(announcement).post()
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            acknowledge(sessionID: sessionID)
-        case .running, .cancelling, .cancelled, .noFilesFound, .rejected, .completed:
-            guard !Task.isCancelled else { return }
-            titleFocused = true
-            AccessibilityNotification.LayoutChanged().post()
-        case .idle:
-            break
-        }
+    /// Terminal outcomes that need a decision move VoiceOver focus to their
+    /// title, like an alert would; progress is announced without moving focus.
+    private func focusTitleIfAcknowledgementIsNeeded() {
+        guard visibleSessionID != nil, presentation.phase.requiresAcknowledgement else { return }
+        titleFocused = true
+        AccessibilityNotification.LayoutChanged().post()
     }
 
     private func acknowledgeCurrentSession() {
         guard let sessionID = visibleSessionID else { return }
-        acknowledge(sessionID: sessionID)
-    }
-
-    private func acknowledge(sessionID: UUID) {
         acknowledgement.acknowledge(sessionID: sessionID)
         titleFocused = false
     }
 }
 
+/// Feedback that must happen once per import session, however many tabs host
+/// the status surface: VoiceOver announcements, the setting-gated success
+/// haptic, and hands-free dismissal of a clean completion.
+@MainActor
+private struct ImportStatusFeedbackModifier: ViewModifier {
+    @EnvironmentObject private var importService: LibraryImportService
+    @Binding var acknowledgement: ImportOverlayAcknowledgement
+
+    /// The outcome already announced, so a task restarted by a presentation
+    /// (such as Now Playing) does not repeat the announcement or haptic.
+    @State private var announcedOutcome: ImportSessionOutcome?
+    @State private var successCount = 0
+
+    func body(content: Content) -> some View {
+        content
+            .hapticFeedback(.success, trigger: successCount)
+            .task(id: importService.importOutcome) {
+                await respond(to: importService.importOutcome)
+            }
+    }
+
+    private func respond(to outcome: ImportSessionOutcome) async {
+        guard let sessionID = acknowledgement.visibleSessionID(for: outcome) else { return }
+        let isNewOutcome = announcedOutcome != outcome
+        announcedOutcome = outcome
+
+        switch ImportProgressPresentationState(importService: importService).phase {
+        case .running:
+            guard isNewOutcome else { return }
+            announce(String(localized: "Importing music", comment: "VoiceOver announcement when an import starts"))
+        case .cancelling:
+            guard isNewOutcome else { return }
+            announce(String(localized: "Cancelling import", comment: "VoiceOver announcement after Cancel is chosen"))
+        case let .completed(imported, _, failed) where failed == 0:
+            if isNewOutcome {
+                successCount &+= 1
+                announce(
+                    String(
+                        localized: "Import complete, \(imported) tracks added",
+                        comment: "VoiceOver import completion announcement"
+                    ),
+                    isUrgent: true
+                )
+            }
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            acknowledgement.acknowledge(sessionID: sessionID)
+        case .idle, .completed, .cancelled, .noFilesFound, .rejected:
+            // Outcomes that need acknowledgement move focus to the surface.
+            break
+        }
+    }
+
+    private func announce(_ message: String, isUrgent: Bool = false) {
+        var announcement = AttributedString(message)
+        if isUrgent {
+            announcement.accessibilitySpeechAnnouncementPriority = .high
+        }
+        AccessibilityNotification.Announcement(announcement).post()
+    }
+}
+
+extension View {
+    /// Hosts the import status surface in a bar along the bottom of a tab's
+    /// content. The bar insets that content's safe area, so the surface sits
+    /// above the tab bar and mini player without covering them or the tab's
+    /// own bottom controls.
+    func importStatusBar(acknowledgement: Binding<ImportOverlayAcknowledgement>) -> some View {
+        safeAreaBar(edge: .bottom, spacing: 0) {
+            ImportStatusOverlay(acknowledgement: acknowledgement)
+        }
+    }
+
+    /// Announces import progress and plays the success haptic once per
+    /// session. Apply it once, above every tab that hosts `importStatusBar`.
+    func importStatusFeedback(acknowledgement: Binding<ImportOverlayAcknowledgement>) -> some View {
+        modifier(ImportStatusFeedbackModifier(acknowledgement: acknowledgement))
+    }
+}
+
 #Preview {
+    @Previewable @State var acknowledgement = ImportOverlayAcknowledgement()
+
     if let importService = DataManager.makePreviewImportService() {
-        ImportStatusOverlay()
-            .importService(importService)
+        List(0 ..< 30, id: \.self) { index in
+            Text(verbatim: "Row \(index)")
+        }
+        .importStatusBar(acknowledgement: $acknowledgement)
+        .importStatusFeedback(acknowledgement: $acknowledgement)
+        .importService(importService)
     } else {
         Text("Preview unavailable")
     }

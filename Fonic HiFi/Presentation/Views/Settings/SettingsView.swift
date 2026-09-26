@@ -11,18 +11,17 @@ import SwiftUI
 struct SettingsView: View {
     // MARK: - AppStorage (inline toggles)
 
-    @AppStorage("darkModeEnabled") private var darkModeEnabled = true
-    @AppStorage("showNowPlayingAnimation") private var animationEnabled = true
-    @AppStorage("enableHapticFeedback") private var hapticsEnabled = true
-    @AppStorage("showFileExtensions") private var showExtensions = true
-    @AppStorage("artworkThemingEnabled") private var artworkThemingEnabled = true
-    @AppStorage("artworkThemingLightMode") private var artworkThemingLightMode = true
+    @AppStorage(AppPreferenceKey.appearance) private var appearance = AppearanceMode.initialValue()
+    @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var animationEnabled = true
+    @AppStorage(AppPreferenceKey.hapticFeedback) private var hapticsEnabled = true
+    @AppStorage(AppPreferenceKey.showFileExtensions) private var showExtensions = true
+    @AppStorage(AppPreferenceKey.artworkTheming) private var artworkThemingEnabled = true
+    @AppStorage(AppPreferenceKey.artworkThemingInLightMode) private var artworkThemingLightMode = true
     @AppStorage(MetadataEnrichmentService.preferenceKey) private var automaticMetadataEnrichment = false
     @AppStorage(MetadataEnrichmentService.musicBrainzPreferenceKey) private var musicBrainzMetadataEnrichment = false
     @AppStorage(MetadataEnrichmentService.musicKitPreferenceKey) private var musicKitMetadataEnrichment = false
     @State private var showingResetConfirmation = false
 
-    @Environment(\.themePalette) private var theme
     @Environment(\.dataManager) private var dataManager
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -50,7 +49,7 @@ struct SettingsView: View {
                             icon: "slider.horizontal.3",
                             iconColor: DesignTokens.Settings.terracotta,
                             title: "Equalizer",
-                            subtitle: "10-band parametric EQ"
+                            subtitle: "10-band graphic EQ"
                         )
                     }
 
@@ -78,13 +77,19 @@ struct SettingsView: View {
                 }
 
                 Section("Appearance") {
-                    Toggle(isOn: $darkModeEnabled) {
+                    Picker(selection: $appearance) {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    } label: {
                         SettingsRow(
-                            icon: "moon.fill",
+                            icon: "circle.lefthalf.filled",
                             iconColor: DesignTokens.Settings.warmGrey,
-                            title: "Dark Mode"
+                            title: "Appearance"
                         )
                     }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("AppearancePicker")
 
                     Toggle(isOn: $artworkThemingEnabled) {
                         SettingsRow(
@@ -172,26 +177,6 @@ struct SettingsView: View {
                             title: "Show File Extensions"
                         )
                     }
-
-                    Button {
-                        exportSettings()
-                    } label: {
-                        SettingsRow(
-                            icon: "square.and.arrow.up",
-                            iconColor: DesignTokens.Settings.sage,
-                            title: "Export Settings"
-                        )
-                    }
-
-                    Button {
-                        importSettings()
-                    } label: {
-                        SettingsRow(
-                            icon: "square.and.arrow.down",
-                            iconColor: DesignTokens.Settings.amber,
-                            title: "Import Settings"
-                        )
-                    }
                 }
 
                 Section("About") {
@@ -237,7 +222,6 @@ struct SettingsView: View {
                     }
                 }
             }
-            .tint(theme.accent)
             .navigationTitle("Settings")
             .toolbarTitleDisplayMode(dynamicTypeSize.isAccessibilitySize ? .inline : .inlineLarge)
             .alert(
@@ -249,7 +233,11 @@ struct SettingsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Playback, appearance, haptics, file display, and artwork theme preferences return to defaults. Your music library and imported files are not deleted.")
+                Text("""
+                Appearance, animations, haptics, file extensions, and artwork theming return to their defaults, \
+                and automatic artwork and details lookups turn off. Audio and equalizer settings stay as they are. \
+                Your music library and imported files are not deleted.
+                """)
             }
         }
     }
@@ -267,16 +255,9 @@ struct SettingsView: View {
 
     // MARK: - Actions
 
-    private func exportSettings() {
-        logger.info("Exporting settings")
-    }
-
-    private func importSettings() {
-        logger.info("Importing settings")
-    }
-
+    /// Resets exactly the preferences named in the confirmation message.
     private func resetSettings() {
-        darkModeEnabled = true
+        appearance = .system
         animationEnabled = true
         hapticsEnabled = true
         showExtensions = true

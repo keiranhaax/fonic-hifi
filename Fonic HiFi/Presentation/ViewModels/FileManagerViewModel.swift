@@ -29,6 +29,17 @@ enum SortOption: CaseIterable, Sendable {
     }
 }
 
+extension FileItem {
+    /// The name File Manager shows for this item. With extensions hidden, a
+    /// file drops its final extension; folders, and names with no extension
+    /// such as ".DS_Store", keep their full name.
+    func displayName(showingExtension: Bool) -> String {
+        guard !showingExtension, !isDirectory else { return name }
+        let trimmed = (name as NSString).deletingPathExtension
+        return trimmed.isEmpty ? name : trimmed
+    }
+}
+
 struct FileManagerFailure: Identifiable, Equatable {
     enum Operation: Equatable {
         case load
@@ -119,6 +130,12 @@ final class FileManagerViewModel {
 
     var isRootDirectory: Bool {
         currentDirectory.standardizedFileURL == rootDirectory.standardizedFileURL
+    }
+
+    /// The open folder's name, or `nil` at the root, where the screen keeps
+    /// its own title.
+    var currentFolderName: String? {
+        isRootDirectory ? nil : currentDirectory.lastPathComponent
     }
 
     var managedMediaRoot: URL {

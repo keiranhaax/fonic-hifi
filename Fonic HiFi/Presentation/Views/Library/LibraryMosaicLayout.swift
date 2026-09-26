@@ -30,8 +30,8 @@ struct MosaicTile<Item: Identifiable>: Identifiable {
 ///
 /// A band either contains a single featured tile (`featuredTile`) and the
 /// small tiles that fit beside it, or a plain row of small tiles. The
-/// `rowSpan` value is the number of base rows occupied by the band and is
-/// used by the artwork view to calculate cumulative scroll boundaries.
+/// `rowSpan` value is the number of base rows occupied by the band and sets
+/// the band's height in the artwork view.
 struct MosaicBand<Item: Identifiable>: Identifiable {
     let id: Int
     let rowSpan: Int
@@ -182,25 +182,6 @@ enum LibraryMosaicLayout {
             } else {
                 .small
             }
-        }
-    }
-
-    /// Returns the y-origin of every band, including the inter-band gutter in
-    /// each subsequent offset. These prefix sums let scroll feedback trigger
-    /// exactly when a variable-height band boundary crosses the viewport.
-    static func cumulativeBandOffsets<Item: Identifiable>(
-        bands: [MosaicBand<Item>],
-        cellLength: CGFloat,
-        gutter: CGFloat
-    ) -> [CGFloat] {
-        var offset: CGFloat = 0
-        return bands.map { band in
-            defer {
-                offset += cellLength * CGFloat(max(1, band.rowSpan))
-                    + gutter * CGFloat(max(0, band.rowSpan - 1))
-                    + gutter
-            }
-            return offset
         }
     }
 

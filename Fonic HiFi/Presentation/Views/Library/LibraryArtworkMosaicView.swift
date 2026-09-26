@@ -27,7 +27,6 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var magnification: CGFloat = 1
-    @State private var visibleBandIndex = 0
 
     init(
         items: [Item],
@@ -68,23 +67,11 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.hidden)
-            .onScrollGeometryChange(for: Int.self) { scrollGeometry in
-                bandIndex(
-                    at: scrollGeometry.contentOffset.y,
-                    bands: layout.bands,
-                    cellLength: cellLength
-                )
-            } action: { _, newIndex in
-                visibleBandIndex = newIndex
-            }
         }
         .simultaneousGesture(pinchGesture)
         .animation(reduceMotion ? nil : .snappy, value: effectiveColumns)
-        .sensoryFeedback(.selection, trigger: columnsBinding.wrappedValue)
-        .sensoryFeedback(trigger: visibleBandIndex) { oldIndex, newIndex in
-            guard oldIndex != newIndex else { return nil }
-            return .impact(weight: impactWeight)
-        }
+        // Density changes are deliberate, so they get a tick; scrolling does not.
+        .hapticFeedback(.selection, trigger: columnsBinding.wrappedValue)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Artwork mosaic")
         .accessibilityValue("\(committedColumns) columns")
@@ -107,17 +94,6 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
     private var effectiveColumns: Int {
         let proposed = CGFloat(committedColumns) / max(0.25, magnification)
         return max(2, min(6, Int(proposed.rounded())))
-    }
-
-    private var impactWeight: SensoryFeedback.Weight {
-        switch committedColumns {
-        case 5...:
-            .light
-        case 3...4:
-            .medium
-        default:
-            .heavy
-        }
     }
 
     private var pinchGesture: some Gesture {
@@ -229,35 +205,6 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
             .onAppear {
                 onLoadNextPage(tile.originalIndex)
             }
-    }
-
-    private func bandIndex(
-        at offset: CGFloat,
-        bands: [MosaicBand<IndexedItem>],
-        cellLength: CGFloat
-    ) -> Int {
-        guard !bands.isEmpty else { return 0 }
-
-        let starts = LibraryMosaicLayout.cumulativeBandOffsets(
-            bands: bands,
-            cellLength: cellLength,
-            gutter: gutter
-        )
-
-        let y = max(0, offset)
-        var lower = 0
-        var upper = starts.count - 1
-        var result = 0
-        while lower <= upper {
-            let middle = (lower + upper) / 2
-            if starts[middle] <= y {
-                result = middle
-                lower = middle + 1
-            } else {
-                upper = middle - 1
-            }
-        }
-        return result
     }
 }
 

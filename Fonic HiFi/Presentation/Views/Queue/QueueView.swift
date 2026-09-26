@@ -12,6 +12,7 @@ struct QueueView: View {
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
+    @State private var showingClearConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -31,12 +32,11 @@ struct QueueView: View {
             }
             .navigationTitle("Queue")
             .navigationBarTitleDisplayMode(.inline)
-            .scrollEdgeEffectStyle(.hard, for: .top)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     EditButton()
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
@@ -71,11 +71,36 @@ struct QueueView: View {
                 .onMove(perform: moveTrack)
                 .onDelete(perform: deleteTrack)
             } header: {
-                Text(verbatim: LocalizedFormatters.upNextTrackCount(
-                    remaining.count,
-                    locale: locale
-                ))
+                HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.small) {
+                    Text(verbatim: LocalizedFormatters.upNextTrackCount(
+                        remaining.count,
+                        locale: locale
+                    ))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    clearUpNextButton(trackCount: remaining.count)
+                }
             }
+        }
+    }
+
+    private func clearUpNextButton(trackCount: Int) -> some View {
+        Button("Clear", role: .destructive) {
+            showingClearConfirmation = true
+        }
+        .buttonStyle(.borderless)
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(.rect)
+        .disabled(trackCount == 0)
+        .accessibilityLabel("Clear Up Next")
+        .confirmationDialog(
+            "Clear Up Next?",
+            isPresented: $showingClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Up Next", role: .destructive, action: clearUpNext)
+        } message: {
+            Text("Removes \(LocalizedFormatters.trackCount(trackCount, locale: locale)) from the queue.")
         }
     }
 
@@ -95,6 +120,16 @@ struct QueueView: View {
     private func deleteTrack(at offsets: IndexSet) {
         audioService.removeQueueItems(at: offsets)
         Log.logger(.audioQueue).info("Removed track from queue")
+    }
+
+    /// Removes everything after the current track. Offsets are relative to
+    /// the remaining tracks, as in `deleteTrack`, and are read at confirmation
+    /// time so a track change while the dialog was open is respected.
+    private func clearUpNext() {
+        let remaining = audioService.queueManager.queueState.remainingTracks
+        guard !remaining.isEmpty else { return }
+        audioService.removeQueueItems(at: IndexSet(remaining.indices))
+        Log.logger(.audioQueue).info("Cleared Up Next")
     }
 }
 

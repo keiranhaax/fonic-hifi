@@ -9,131 +9,6 @@ import Combine
 import SwiftData
 import SwiftUI
 
-/// List view for playlists
-struct PlaylistListView: View {
-    let playlists: [Playlist]
-    @Binding var searchText: String
-    @Binding var showingCreatePlaylist: Bool
-
-    @State private var selectedPlaylist: Playlist?
-
-    var filteredPlaylists: [Playlist] {
-        if searchText.isEmpty {
-            playlists
-        } else {
-            playlists.filter {
-                $0.name.localizedCaseInsensitiveContains(searchText)
-            }
-        }
-    }
-
-    var body: some View {
-        Group {
-            if playlists.isEmpty {
-                EmptyPlaylistView(showingCreatePlaylist: $showingCreatePlaylist)
-            } else {
-                List(filteredPlaylists) { playlist in
-                    Button {
-                        selectedPlaylist = playlist
-                    } label: {
-                        PlaylistRowView(playlist: playlist)
-                    }
-                        .buttonStyle(.plain)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("Open playlist \(playlist.name)")
-                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                }
-                .listStyle(.plain)
-            }
-        }
-        .sheet(item: $selectedPlaylist) { playlist in
-            NavigationStack {
-                PlaylistDetailView(playlist: playlist, showsDismissButton: true)
-            }
-        }
-        .sheet(isPresented: $showingCreatePlaylist) {
-            CreatePlaylistView()
-        }
-    }
-}
-
-/// Empty playlists state
-struct EmptyPlaylistView: View {
-    @Binding var showingCreatePlaylist: Bool
-
-    var body: some View {
-        VStack {
-            Spacer()
-
-            VStack(spacing: 20) {
-                Image(systemName: "music.note.list")
-                    .font(.system(size: 60))
-                    .foregroundColor(.secondary)
-
-                Text("No Playlists")
-                    .font(.title2)
-                    .fontWeight(.semibold)
-
-                Text("Create playlists to organize your music")
-                    .font(.body)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
-            }
-
-            Spacer()
-        }
-    }
-}
-
-/// Individual playlist row
-struct PlaylistRowView: View {
-    let playlist: Playlist
-
-    var body: some View {
-        HStack(spacing: 12) {
-            // Playlist icon
-            RoundedRectangle(cornerRadius: 8)
-                .fill(playlist.isSmart ? Color.purple.opacity(0.3) : Color.accentColor.opacity(0.3))
-                .frame(width: 50, height: 50)
-                .overlay(
-                    Image(systemName: playlist.isSmart ? "gearshape.fill" : "music.note.list")
-                        .foregroundColor(playlist.isSmart ? .purple : .accentColor),
-                )
-
-            // Playlist info
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playlist.name)
-                    .font(.body)
-                    .lineLimit(1)
-
-                HStack(spacing: 4) {
-                    if playlist.isSmart {
-                        Text("Smart Playlist")
-                            .font(.caption2)
-                            .foregroundColor(.purple)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.2))
-                            .cornerRadius(4)
-                    }
-
-                    Text("\(playlist.trackCount) tracks")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            Spacer()
-
-            Image(systemName: "chevron.right")
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-        .contentShape(Rectangle())
-    }
-}
-
 /// Playlist detail view
 struct PlaylistDetailView: View {
     let playlist: Playlist
@@ -141,6 +16,8 @@ struct PlaylistDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dataManager) private var dataManager
+    @Environment(\.locale) private var locale
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
     @State private var smartTracks: [Track] = []
     @State private var isLoadingSmartPlaylist: Bool
     @State private var smartPlaylistError: String?
@@ -180,9 +57,20 @@ struct PlaylistDetailView: View {
 
         return List {
             Section {
-                headerContent(trackCount: tracks.count, duration: durationText)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical)
+                VStack(spacing: DesignTokens.Spacing.large) {
+                    headerContent(trackCount: tracks.count, duration: durationText)
+                        .frame(maxWidth: .infinity)
+
+                    CollectionPlaybackButtons(
+                        isEmpty: tracks.isEmpty,
+                        play: { play(tracks, startingAt: nil, shuffled: false) },
+                        shuffle: { play(tracks, startingAt: nil, shuffled: true) },
+                        playIdentifier: "PlayPlaylist",
+                        shuffleIdentifier: "ShufflePlaylist"
+                    )
+                    .padding(.horizontal)
+                }
+                .padding(.vertical)
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
@@ -216,8 +104,10 @@ struct PlaylistDetailView: View {
             } else {
                 Section {
                     ForEach(tracks) { track in
-                        TrackRowView(track: track)
-                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                        TrackRowView(track: track) {
+                            play(tracks, startingAt: track.id, shuffled: false)
+                        }
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                     }
                 }
             }
@@ -227,7 +117,7 @@ struct PlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if showsDismissButton {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         dismiss()
                     }
@@ -247,6 +137,16 @@ struct PlaylistDetailView: View {
             return Just(0).eraseToAnyPublisher()
         }
         return dataManager.$libraryRevision.eraseToAnyPublisher()
+    }
+
+    /// Plays the playlist in its shown order, from the chosen track when there
+    /// is one, and stays on this screen while the mini player takes over.
+    private func play(_ tracks: [Track], startingAt trackID: UUID?, shuffled: Bool) {
+        PlaylistPlayback.start(
+            tracks,
+            request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: shuffled),
+            audioEngine: audioEngine
+        )
     }
 
     private func loadSmartPlaylistTracks() async {
@@ -284,6 +184,7 @@ struct PlaylistDetailView: View {
                         .font(.system(size: 36, weight: .semibold))
                         .foregroundStyle(playlist.isSmart ? Color.purple : Color.accentColor),
                 )
+                .accessibilityHidden(true)
 
             Text(playlist.name)
                 .font(.title3)
@@ -304,9 +205,13 @@ struct PlaylistDetailView: View {
                         .foregroundStyle(Color.purple)
                 }
 
-                Label("\(trackCount) tracks", systemImage: "music.note")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Label {
+                    Text(verbatim: LocalizedFormatters.trackCount(trackCount, locale: locale))
+                } icon: {
+                    Image(systemName: "music.note")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
                 if let duration {
                     Label(duration, systemImage: "clock")
@@ -386,14 +291,14 @@ private struct SmartPlaylistLoadKey: Hashable {
     let reloadToken: UUID
 }
 
-/// Create playlist view
+/// Creates a static playlist. Smart playlists need a rule editor, so this
+/// view does not offer them.
 struct CreatePlaylistView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dataManager) private var dataManager
 
     @State private var playlistName = ""
     @State private var playlistDescription = ""
-    @State private var isSmartPlaylist = false
     @State private var isSaving = false
     @State private var alert: PlaylistEditorAlert?
 
@@ -403,6 +308,10 @@ struct CreatePlaylistView: View {
         self.onCreated = onCreated
     }
 
+    private var canCreate: Bool {
+        !playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSaving
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -410,17 +319,6 @@ struct CreatePlaylistView: View {
                     TextField("Playlist Name", text: $playlistName)
                     TextField("Description (optional)", text: $playlistDescription, axis: .vertical)
                         .lineLimit(3 ... 6)
-                }
-
-                Section {
-                    Toggle("Smart Playlist", isOn: $isSmartPlaylist)
-                        .tint(.purple)
-
-                    if isSmartPlaylist {
-                        Text("Smart playlists automatically update based on rules you define")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
                 }
             }
             .navigationTitle("New Playlist")
@@ -432,33 +330,35 @@ struct CreatePlaylistView: View {
                     }
                 }
 
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {
                         Task {
                             await createPlaylist()
                         }
                     }
-                    .disabled(
-                        playlistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                            isSaving
-                    )
+                    .disabled(!canCreate)
                 }
             }
         }
         .interactiveDismissDisabled(isSaving)
-        .alert(item: $alert) { alert in
-            Alert(
-                title: Text("Unable to Create Playlist"),
-                message: Text(alert.message),
-                dismissButton: .default(Text("OK"))
-            )
+        .alert(
+            "Unable to Create Playlist",
+            isPresented: Binding(
+                get: { alert != nil },
+                set: { if !$0 { alert = nil } }
+            ),
+            presenting: alert
+        ) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { alert in
+            Text(alert.message)
         }
     }
 
     @MainActor
     private func createPlaylist() async {
         guard let trackDataActor = dataManager?.trackDataActor else {
-            alert = PlaylistEditorAlert(message: "Playlist storage is unavailable.")
+            alert = PlaylistEditorAlert(message: String(localized: "Playlist storage is unavailable."))
             return
         }
 
@@ -469,7 +369,7 @@ struct CreatePlaylistView: View {
             let playlist = try await trackDataActor.createPlaylist(
                 name: playlistName,
                 description: playlistDescription,
-                isSmart: isSmartPlaylist
+                isSmart: false
             )
             onCreated(playlist)
             dismiss()
@@ -482,5 +382,5 @@ struct CreatePlaylistView: View {
 }
 
 #Preview {
-    PlaylistListView(playlists: [], searchText: .constant(""), showingCreatePlaylist: .constant(false))
+    CreatePlaylistView()
 }

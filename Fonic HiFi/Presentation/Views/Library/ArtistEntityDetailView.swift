@@ -1,14 +1,16 @@
 import SwiftUI
 
+/// An artist pushed onto the Library's navigation stack. Albums push onto the
+/// same stack; playback goes through the Library's callbacks.
 @MainActor
 struct ArtistEntityDetailView: View {
     let artist: ArtistEntity
     @ObservedObject var viewModel: LibraryViewModel
     let onPlayTrack: (TrackEntity) -> Void
     let onPlayAlbum: ([TrackEntity], Bool) -> Void
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
+    @Environment(\.dataManager) private var dataManager
     @State private var refreshedArtist: ArtistEntity?
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @State private var albums: [AlbumEntity] = []
@@ -17,41 +19,43 @@ struct ArtistEntityDetailView: View {
     @State private var loadError: String?
     @State private var retryGeneration = 0
     @State private var selectedAlbum: AlbumEntity?
+    @State private var playlistRequest: AddToPlaylistRequest?
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if isLoading {
-                    ProgressView("Loading artist…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let loadError {
-                    ContentUnavailableView {
-                        Label("Unable to Load Artist", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(loadError)
-                    } actions: {
-                        Button("Try Again") { retryGeneration &+= 1 }
-                    }
-                } else {
-                    ArtistDetailContent(
-                        artistID: artist.id, name: artist.name,
-                        summary: "\(LocalizedFormatters.albumCount(albums.count, locale: locale)) · \(LocalizedFormatters.trackCount(tracks.count, locale: locale))",
-                        biography: (refreshedArtist ?? artist).biography,
-                        albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) },
-                        selectAlbum: { id in selectedAlbum = albums.first { $0.id == id } }
-                    ) {
-                        trackList
-                    }
+        Group {
+            if isLoading {
+                ProgressView("Loading artist…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label("Unable to Load Artist", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("Try Again") { retryGeneration &+= 1 }
+                }
+            } else {
+                ArtistDetailContent(
+                    artistID: artist.id, name: artist.name,
+                    summary: "\(LocalizedFormatters.albumCount(albums.count, locale: locale)) · \(LocalizedFormatters.trackCount(tracks.count, locale: locale))",
+                    biography: (refreshedArtist ?? artist).biography,
+                    albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) },
+                    selectAlbum: { id in selectedAlbum = albums.first { $0.id == id } },
+                    onPlay: tracks.isEmpty ? nil : { onPlayAlbum(tracks, false) },
+                    onShuffle: tracks.isEmpty ? nil : { onPlayAlbum(tracks, true) }
+                ) {
+                    trackList
                 }
             }
-            .navigationTitle("Artist")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } } }
-            .navigationDestination(item: $selectedAlbum) { album in
-                AlbumDetailView(album: album, viewModel: viewModel, onPlayTrack: onPlayTrack, onPlayAlbum: onPlayAlbum)
-            }
-            .task(id: "\(retryGeneration):\(artworkRevision)") { await load() }
         }
-        .presentationDragIndicator(.visible)
+        .navigationTitle("Artist")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $selectedAlbum) { album in
+            AlbumDetailView(album: album, viewModel: viewModel, onPlayTrack: onPlayTrack, onPlayAlbum: onPlayAlbum)
+        }
+        .sheet(item: $playlistRequest) { request in
+            AddToPlaylistSheet(trackIDs: request.trackIDs)
+        }
+        .task(id: "\(retryGeneration):\(artworkRevision)") { await load() }
     }
 
     private var trackList: some View {
@@ -65,6 +69,10 @@ struct ArtistEntityDetailView: View {
                 ) {
                     Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track.asTrackRepresentation()) }
                     Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track.asTrackRepresentation()]) }
+                    Button("Add to Playlist…", systemImage: "music.note.list") {
+                        playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+                    }
+                    .disabled(dataManager?.mutationPolicy != .normal)
                 }
                 if index < tracks.count - 1 { Divider().padding(.leading, 50) }
             }

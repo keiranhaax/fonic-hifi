@@ -8,6 +8,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import WidgetKit
 
 /// Lightweight artwork loader for widget extension
 /// Reads directly from the App Group artwork cache
@@ -41,14 +42,16 @@ enum WidgetArtworkLoader {
 
 /// Artwork view for widgets that handles loading and placeholder
 struct WidgetArtworkView: View {
-    let artworkKey: String?
     let size: CGFloat
 
-    @State private var artwork: Image?
+    /// Widgets render once into a static snapshot, so the image is read while
+    /// the view is built. Deferring it to `onAppear` state can archive the
+    /// placeholder instead of the cover. Cached files are small thumbnails.
+    private let artwork: Image?
 
     init(artworkKey: String?, size: CGFloat = 60) {
-        self.artworkKey = artworkKey
         self.size = size
+        artwork = WidgetArtworkLoader.loadImage(forKey: artworkKey)
     }
 
     var body: some View {
@@ -56,6 +59,9 @@ struct WidgetArtworkView: View {
             if let artwork {
                 artwork
                     .resizable()
+                    // Tinted and clear Home Screens otherwise draw an opaque cover
+                    // as a solid block of the accent color.
+                    .widgetAccentedRenderingMode(.accentedDesaturated)
                     .aspectRatio(contentMode: .fill)
             } else {
                 placeholderView
@@ -63,9 +69,6 @@ struct WidgetArtworkView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.12))
-        .onAppear {
-            artwork = WidgetArtworkLoader.loadImage(forKey: artworkKey)
-        }
     }
 
     private var placeholderView: some View {

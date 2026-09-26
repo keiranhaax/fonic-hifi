@@ -41,6 +41,10 @@ final class LibraryViewModel: ObservableObject {
         .playlists: .titleAscending,
     ]
     @Published var lastError: LibraryViewModelError?
+    /// The latest fetch failure per section. Unlike `lastError`, a later
+    /// statistics failure or another section's failure never hides it, and a
+    /// new request for the section clears it.
+    @Published private(set) var sectionErrors: [Section: LibraryViewModelError] = [:]
     @Published private var loadPhases: [Section: LoadPhase] = [:]
 
     private struct PaginationState<Item: Sendable> {
@@ -73,6 +77,12 @@ final class LibraryViewModel: ObservableObject {
         await fetch(section: section, query: normalized(query), reset: true)
     }
 
+    /// Reloads one section with the query and sort it was last loaded with,
+    /// for example after a playlist edit, leaving the other sections alone.
+    func reload(section: Section) async {
+        await fetch(section: section, query: state(for: section).lastQuery, reset: true)
+    }
+
     func loadNextPageIfNeeded(section: Section, currentItemIndex: Int, query: String?) async {
         let state = state(for: section)
         guard state.hasMore else { return }
@@ -88,6 +98,15 @@ final class LibraryViewModel: ObservableObject {
 
     func loadPhase(for section: Section) -> LoadPhase {
         loadPhases[section] ?? .idle
+    }
+
+    func error(for section: Section) -> LibraryViewModelError? {
+        sectionErrors[section]
+    }
+
+    /// The search query the section's current items were loaded with.
+    func query(for section: Section) -> String? {
+        state(for: section).lastQuery
     }
 
     func currentSort(for section: Section) -> LibrarySortOption {
@@ -160,6 +179,16 @@ final class LibraryViewModel: ObservableObject {
 
     func ensureStatisticsLoaded() async {
         guard statistics == nil else { return }
+        await loadStatistics()
+    }
+
+    /// Loads fresh statistics after the library changed; `ensureStatisticsLoaded`
+    /// keeps its first result.
+    func reloadStatistics() async {
+        await loadStatistics()
+    }
+
+    private func loadStatistics() async {
         do {
             let loaded = try await repository.libraryStatistics()
             guard !Task.isCancelled else { return }
@@ -176,6 +205,7 @@ final class LibraryViewModel: ObservableObject {
 
     func resetErrors() {
         lastError = nil
+        sectionErrors = [:]
     }
 
     // MARK: - Internal Fetching
@@ -197,6 +227,9 @@ final class LibraryViewModel: ObservableObject {
 
         let targetPage = state(for: section).nextPage
         let generation = nextRequestGeneration(for: section)
+        if sectionErrors[section] != nil {
+            sectionErrors[section] = nil
+        }
         loadPhases[section] = targetPage == 0 ? .initial : .pagination
 
         let task: Task<Void, Never>
@@ -394,6 +427,7 @@ final class LibraryViewModel: ObservableObject {
         }
         let wrapped = LibraryViewModelError.fetchFailed(section: section, reason: error.localizedDescription)
         lastError = wrapped
+        sectionErrors[section] = wrapped
         logger.error("Failed to fetch section \(String(describing: section), privacy: .public): \(error.localizedDescription, privacy: .private)")
         finishRequest(section: section, generation: generation)
     }

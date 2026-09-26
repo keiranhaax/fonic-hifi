@@ -39,7 +39,7 @@ struct PlaybackErrorBanner: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .glassSurface(style: .standard, cornerRadius: 22)
+        .glassSurface(cornerRadius: 22)
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .accessibilityElement(children: .contain)

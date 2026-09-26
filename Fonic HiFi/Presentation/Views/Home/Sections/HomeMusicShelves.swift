@@ -9,9 +9,7 @@ struct HomeTrackShelf: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
-            Text(title)
-                .font(.headline)
-                .padding(.horizontal, DesignTokens.Spacing.large)
+            HomeSectionHeader(title: title)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: DesignTokens.Spacing.medium) {
                     ForEach(tracks) { track in
@@ -45,13 +43,6 @@ struct HomeTrackShelf: View {
     }
 }
 
-struct HomeCollection: Identifiable {
-    let id: String
-    let title: LocalizedStringKey
-    let subtitle: LocalizedStringKey
-    let tracks: [Track]
-}
-
 @MainActor
 struct HomeCollectionsSection: View {
     let collections: [HomeCollection]
@@ -60,9 +51,7 @@ struct HomeCollectionsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
-            Text("Made for You")
-                .font(.headline)
-                .padding(.horizontal, DesignTokens.Spacing.large)
+            HomeSectionHeader(title: "Made for You")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: DesignTokens.Spacing.small) {
                     ForEach(collections) { collection in

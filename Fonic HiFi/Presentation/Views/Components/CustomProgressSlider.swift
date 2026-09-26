@@ -6,22 +6,38 @@
 //  - Thin track (4pt height), expands slightly while scrubbing (6pt)
 //  - Circular thumb, visible at rest (8pt), expands on drag (14pt)
 //  - Full 44pt touch target for HIG compliance
+//  - Relative scrubbing: touching the bar never seeks. A horizontal drag moves
+//    the progress by its translation, and a mostly vertical drag is left to
+//    swipe-to-dismiss and scrolling.
 //
 
 import SwiftUI
+import UIKit
 
 @MainActor
 struct CustomProgressSlider: View {
     @Binding var progress: Double
+    /// `true` when scrubbing starts, `false` when it ends and the new
+    /// progress should be committed.
     let onEditingChanged: (Bool) -> Void
     var abLoopState: ABLoopState?
     var duration: TimeInterval?
     var animationEnabled = true
+    /// Called instead of `onEditingChanged(false)` when the system cancels a
+    /// scrub. The progress is already restored to where the scrub started.
+    var onEditingCancelled: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
 
     @State private var isDragging = false
+    @State private var dragStartProgress: Double?
     @State private var trackWidth: CGFloat = 1 // Avoid division by zero
+
+    /// Seconds moved by one VoiceOver adjustment when the duration is known.
+    static let accessibilityStepSeconds: TimeInterval = 10
+    /// Fraction moved by one VoiceOver adjustment when the duration is unknown.
+    static let accessibilityFallbackStep = 0.05
 
     private var thumbSize: CGFloat {
         isDragging ? 14 : 8
@@ -110,37 +126,20 @@ struct CustomProgressSlider: View {
         } action: { width in
             trackWidth = width
         }
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    if !isDragging {
-                        isDragging = true
-                        onEditingChanged(true)
-                    }
-                    let newProgress = max(0, min(1, value.location.x / trackWidth))
-                    progress = newProgress
-                }
-                .onEnded { _ in
-                    isDragging = false
-                    onEditingChanged(false)
-                }
-        )
+        .gesture(HorizontalScrubGesture(onPhase: handleScrub))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Playback progress")
-        .accessibilityValue("\(Int(progress * 100)) percent")
+        .accessibilityValue(Self.accessibilityValue(progress: progress, duration: duration, locale: locale))
         .accessibilityAdjustableAction { direction in
+            let steps: Int
             switch direction {
-            case .increment:
-                progress = min(1, progress + 0.05)
-                onEditingChanged(true)
-                onEditingChanged(false)
-            case .decrement:
-                progress = max(0, progress - 0.05)
-                onEditingChanged(true)
-                onEditingChanged(false)
-            @unknown default:
-                break
+            case .increment: steps = 1
+            case .decrement: steps = -1
+            @unknown default: return
             }
+            progress = Self.adjustedProgress(progress, steps: steps, duration: duration)
+            onEditingChanged(true)
+            onEditingChanged(false)
         }
     }
 
@@ -151,6 +150,168 @@ struct CustomProgressSlider: View {
         let availableTrackLength = trackWidth - thumbSize
         return availableTrackLength * progress
     }
+
+    private func handleScrub(_ phase: HorizontalScrubGesture.Phase) {
+        switch phase {
+        case let .changed(translation):
+            let start: Double
+            if let dragStartProgress {
+                start = dragStartProgress
+            } else {
+                start = progress
+                dragStartProgress = start
+                isDragging = true
+                onEditingChanged(true)
+            }
+            progress = Self.scrubbedProgress(from: start, translation: translation, trackWidth: trackWidth)
+        case .ended:
+            guard dragStartProgress != nil else { return }
+            dragStartProgress = nil
+            isDragging = false
+            onEditingChanged(false)
+        case .cancelled:
+            guard let start = dragStartProgress else { return }
+            dragStartProgress = nil
+            isDragging = false
+            progress = start
+            if let onEditingCancelled {
+                onEditingCancelled()
+            } else {
+                onEditingChanged(false)
+            }
+        }
+    }
+
+    // MARK: - Scrubbing and Accessibility Values
+
+    /// Whether a drag that starts on the bar is a scrub: its movement so far
+    /// is mostly horizontal or, before any movement registers, its velocity
+    /// is. Anything else is left to swipe-to-dismiss and scrolling.
+    static func beginsScrub(translation: CGPoint, velocity: CGPoint) -> Bool {
+        if translation != .zero {
+            return abs(translation.x) > abs(translation.y)
+        }
+        return abs(velocity.x) > abs(velocity.y)
+    }
+
+    /// Progress after dragging `translation` points from `start` along a
+    /// track `trackWidth` points wide, clamped to the track.
+    static func scrubbedProgress(from start: Double, translation: CGFloat, trackWidth: CGFloat) -> Double {
+        guard trackWidth > 0, translation.isFinite else { return clamped(start) }
+        return clamped(start + Double(translation / trackWidth))
+    }
+
+    /// Progress after `steps` VoiceOver adjustments: a fixed number of
+    /// seconds each when the duration is known, otherwise a fixed fraction.
+    static func adjustedProgress(_ progress: Double, steps: Int, duration: TimeInterval?) -> Double {
+        let step = if let duration, duration.isFinite, duration > 0 {
+            accessibilityStepSeconds / duration
+        } else {
+            accessibilityFallbackStep
+        }
+        return clamped(progress + step * Double(steps))
+    }
+
+    /// Spoken position, such as "1 minute, 5 seconds of 4 minutes". Falls
+    /// back to a percentage while the duration is unknown.
+    static func accessibilityValue(
+        progress: Double,
+        duration: TimeInterval?,
+        locale: Locale = .current,
+        bundle: Bundle = .main
+    ) -> String {
+        let position = clamped(progress)
+        guard let duration, duration.isFinite, duration > 0 else {
+            let percent = Int(position * 100)
+            return String(
+                localized: "\(percent) percent",
+                bundle: bundle,
+                locale: locale,
+                comment: "VoiceOver value for playback progress when the track length is unknown"
+            )
+        }
+
+        let style = Duration.UnitsFormatStyle(
+            allowedUnits: [.hours, .minutes, .seconds],
+            width: .wide
+        ).locale(locale)
+        // Whole seconds like the visible time labels; the small tolerance keeps
+        // a 10-second step from reading as 9 after floating-point rounding.
+        let elapsed = Duration.seconds(Int((position * duration + 0.001).rounded(.down))).formatted(style)
+        let total = Duration.seconds(Int(duration)).formatted(style)
+        return String(
+            localized: "\(elapsed) of \(total)",
+            bundle: bundle,
+            locale: locale,
+            comment: "VoiceOver value for playback progress: elapsed time of total time"
+        )
+    }
+
+    private static func clamped(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(1, max(0, value))
+    }
+}
+
+// MARK: - Horizontal Scrub Gesture
+
+/// A one-finger pan that begins only for mostly horizontal movement. A
+/// vertical swipe that starts on the bar fails this gesture, so the zoom
+/// transition's swipe-down dismissal and surrounding scroll views keep it.
+private struct HorizontalScrubGesture: UIGestureRecognizerRepresentable {
+    enum Phase {
+        /// Horizontal translation in points since the touch went down.
+        case changed(translation: CGFloat)
+        case ended
+        case cancelled
+    }
+
+    let onPhase: (Phase) -> Void
+
+    func makeCoordinator(converter _: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let recognizer = UIPanGestureRecognizer()
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        switch recognizer.state {
+        case .began, .changed:
+            onPhase(.changed(translation: context.converter.localTranslation?.x ?? 0))
+        case .ended:
+            onPhase(.ended)
+        case .cancelled, .failed:
+            onPhase(.cancelled)
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+            return CustomProgressSlider.beginsScrub(
+                translation: pan.translation(in: pan.view),
+                velocity: pan.velocity(in: pan.view)
+            )
+        }
+
+        /// Scrolling and swipe-to-dismiss pans wait for this gesture to fail,
+        /// which it does as soon as the movement reads as vertical, so a
+        /// horizontal scrub is never taken over by them.
+        func gestureRecognizer(
+            _: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer is UIPanGestureRecognizer
+        }
+    }
 }
 
 // MARK: - Preview
@@ -159,7 +320,7 @@ struct CustomProgressSlider: View {
     @Previewable @State var progress = 0.5
 
     VStack(spacing: 40) {
-        CustomProgressSlider(progress: $progress) { _ in }
+        CustomProgressSlider(progress: $progress, onEditingChanged: { _ in }, duration: 240)
             .padding(.horizontal, 24)
 
         Text("Progress: \(Int(progress * 100))%")

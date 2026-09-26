@@ -14,6 +14,7 @@ struct TrackListView: View {
     let tracks: [Track]
     @Binding var searchText: String
 
+    @Environment(\.locale) private var locale
     @State private var sortOrder = TrackSortOrder.title
     @State private var selectedTrack: Track?
 
@@ -23,17 +24,27 @@ struct TrackListView: View {
         case album = "Album"
         case dateAdded = "Date Added"
         case duration = "Duration"
+
+        var title: LocalizedStringResource {
+            switch self {
+            case .title: "Title"
+            case .artist: "Artist"
+            case .album: "Album"
+            case .dateAdded: "Date Added"
+            case .duration: "Duration"
+            }
+        }
     }
 
     var sortedTracks: [Track] {
         tracks.sorted { track1, track2 in
             switch sortOrder {
             case .title:
-                track1.title < track2.title
+                track1.title.localizedStandardCompare(track2.title) == .orderedAscending
             case .artist:
-                track1.artist < track2.artist
+                track1.artist.localizedStandardCompare(track2.artist) == .orderedAscending
             case .album:
-                track1.album < track2.album
+                track1.album.localizedStandardCompare(track2.album) == .orderedAscending
             case .dateAdded:
                 track1.dateAdded > track2.dateAdded
             case .duration:
@@ -43,137 +54,185 @@ struct TrackListView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Sort options
-            HStack {
-                Text("Sort by:")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+        List(sortedTracks) { track in
+            HStack(spacing: 8) {
+                TrackRowView(track: track)
 
-                Picker("Sort", selection: $sortOrder) {
-                    ForEach(TrackSortOrder.allCases, id: \.self) { order in
-                        Text(order.rawValue).tag(order)
-                    }
+                Button {
+                    selectedTrack = track
+                } label: {
+                    Image(systemName: "info.circle")
+                        .frame(width: 44, height: 44)
                 }
-                .pickerStyle(.menu)
-                .font(.caption)
-
-                Spacer()
-
-                Text("\(tracks.count) tracks")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Track information for \(track.title)")
             }
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-
-            List(sortedTracks) { track in
-                HStack(spacing: 8) {
-                    TrackRowView(track: track)
-
-                    Button {
-                        selectedTrack = track
-                    } label: {
-                        Image(systemName: "info.circle")
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Track information for \(track.title)")
-                }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-            }
-            .listStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+        }
+        .listStyle(.plain)
+        // The sort bar insets the list, so rows scroll under it with the
+        // system scroll edge effect instead of ending at a hard edge.
+        .safeAreaBar(edge: .top) {
+            sortBar
         }
         .sheet(item: $selectedTrack) { track in
             TrackDetailView(track: track)
         }
     }
+
+    private var sortBar: some View {
+        HStack {
+            Text("Sort by:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker("Sort", selection: $sortOrder) {
+                ForEach(TrackSortOrder.allCases, id: \.self) { order in
+                    Text(order.title).tag(order)
+                }
+            }
+            .pickerStyle(.menu)
+            .font(.caption)
+
+            Spacer()
+
+            Text(verbatim: LocalizedFormatters.trackCount(tracks.count, locale: locale))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal)
+        .padding(.vertical, DesignTokens.Spacing.small)
+    }
 }
 
-/// Track detail view
+/// Catalog and technical details for one track, read from either the
+/// persisted model or its transport snapshot.
+struct TrackDetailPresentation: Equatable {
+    let id: UUID
+    let title: String
+    let artist: String
+    let album: String
+    let genre: String?
+    let year: Int?
+    let format: String
+    let duration: String
+    let sampleRate: Double
+    let bitDepth: Int
+    let channels: Int
+    let bitrate: Int?
+    let fileSize: String
+
+    init(track: Track) {
+        id = track.id
+        title = track.title
+        artist = track.artist
+        album = track.album
+        genre = track.genre
+        year = track.year
+        format = track.audioFormat
+        duration = track.formattedDuration
+        sampleRate = track.sampleRate
+        bitDepth = track.bitDepth
+        channels = track.channels
+        bitrate = track.bitrate
+        fileSize = track.formattedFileSize
+    }
+
+    init(track: TrackEntity) {
+        id = track.id
+        title = track.title
+        artist = track.artist
+        album = track.album
+        genre = track.genre
+        year = track.year
+        format = track.audioFormat
+        duration = track.formattedDuration
+        sampleRate = track.sampleRate
+        bitDepth = track.bitDepth
+        channels = track.channels
+        bitrate = track.bitrate
+        fileSize = track.formattedFileSize
+    }
+
+    func sampleRateText(locale: Locale) -> String {
+        LocalizedFormatters.sampleRate(sampleRate, locale: locale)
+    }
+
+    var bitDepthText: String {
+        String(localized: "\(bitDepth)-bit")
+    }
+
+    var channelsText: String {
+        switch channels {
+        case 1: String(localized: "Mono")
+        case 2: String(localized: "Stereo")
+        default: String(localized: "\(channels) channels")
+        }
+    }
+
+    var bitrateText: String? {
+        bitrate.map { String(localized: "\($0) kbps") }
+    }
+}
+
+/// Track details, presented as a sheet from the Library, Now Playing, and the
+/// genre list.
 struct TrackDetailView: View {
-    let track: Track
+    private let details: TrackDetailPresentation
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+
+    init(track: Track) {
+        details = TrackDetailPresentation(track: track)
+    }
+
+    init(track: TrackEntity) {
+        details = TrackDetailPresentation(track: track)
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // Artwork
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.gray.opacity(0.3))
-                        .aspectRatio(1, contentMode: .fit)
-                        .overlay(
-                            Image(systemName: "music.note")
-                                .font(.system(size: 60))
-                                .foregroundColor(.secondary),
-                        )
-                        .padding(.horizontal, 40)
-
-                    // Basic info
-                    VStack(alignment: .leading, spacing: 12) {
-                        DetailRow(label: "Title", value: track.title)
-                        DetailRow(label: "Artist", value: track.artist)
-                        DetailRow(label: "Album", value: track.album)
-                        if let genre = track.genre {
-                            DetailRow(label: "Genre", value: genre)
-                        }
-                        if let year = track.year {
-                            DetailRow(label: "Year", value: String(year))
-                        }
-                    }
-                    .padding(.horizontal)
-
-                    Divider()
-
-                    // Technical info
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Technical Details")
-                            .font(.headline)
-                            .padding(.horizontal)
-
-                        DetailRow(label: "Format", value: track.audioFormat)
-                        DetailRow(label: "Duration", value: track.formattedDuration)
-                        DetailRow(label: "Sample Rate", value: "\(Int(track.sampleRate)) Hz")
-                        DetailRow(label: "Bit Depth", value: "\(track.bitDepth)-bit")
-                        DetailRow(label: "Channels", value: track.channels == 2 ? "Stereo" : "\(track.channels) channels")
-                        if let bitrate = track.bitrate {
-                            DetailRow(label: "Bitrate", value: "\(bitrate) kbps")
-                        }
-                        DetailRow(label: "File Size", value: track.formattedFileSize)
-                    }
-                    .padding(.horizontal)
+            Form {
+                Section {
+                    LazyArtworkView(trackId: details.id, size: 220, cornerRadius: 12)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityHidden(true)
                 }
-                .padding(.vertical)
+                .listRowBackground(Color.clear)
+
+                Section("Info") {
+                    LabeledContent("Title", value: details.title)
+                    LabeledContent("Artist", value: details.artist)
+                    LabeledContent("Album", value: details.album)
+                    if let genre = details.genre {
+                        LabeledContent("Genre", value: genre)
+                    }
+                    if let year = details.year {
+                        LabeledContent("Year", value: String(year))
+                    }
+                }
+
+                Section("Technical Details") {
+                    LabeledContent("Format", value: details.format)
+                    LabeledContent("Duration", value: details.duration)
+                    LabeledContent("Sample Rate", value: details.sampleRateText(locale: locale))
+                    LabeledContent("Bit Depth", value: details.bitDepthText)
+                    LabeledContent("Channels", value: details.channelsText)
+                    if let bitrate = details.bitrateText {
+                        LabeledContent("Bitrate", value: bitrate)
+                    }
+                    LabeledContent("File Size", value: details.fileSize)
+                }
             }
             .navigationTitle("Track Details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         dismiss()
                     }
                 }
             }
-        }
-    }
-}
-
-/// Detail row helper
-struct DetailRow: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        HStack {
-            Text(label)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .frame(width: 100, alignment: .leading)
-
-            Text(value)
-                .font(.subheadline)
-                .lineLimit(2)
         }
     }
 }

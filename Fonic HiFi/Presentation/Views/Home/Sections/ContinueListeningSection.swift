@@ -9,9 +9,7 @@ struct ContinueListeningSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Continue Listening")
-                .font(.title2.bold())
-                .padding(.horizontal)
+            HomeSectionHeader(title: "Continue Listening")
 
             VStack(spacing: 8) {
                 ForEach(tracks.prefix(3)) { track in
@@ -54,9 +52,10 @@ private struct ContinueListeningRow: View {
                     .foregroundStyle(.primary)
             }
             .padding(12)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .homeCardSurface()
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Play \(track.title) by \(track.artist)")
     }
 }
 

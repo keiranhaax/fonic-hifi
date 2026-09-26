@@ -55,7 +55,7 @@ struct QueueRowView: View {
                     if state.isCurrent {
                         Label(state.title, systemImage: state == .playing ? "play.fill" : "pause.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.accent)
+                            .foregroundStyle(theme.legibleAccent)
                             .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                             .animation(
                                 reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration),

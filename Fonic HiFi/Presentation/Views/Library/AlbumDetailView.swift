@@ -10,6 +10,7 @@ struct AlbumDetailView: View {
 
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
+    @Environment(\.dataManager) private var dataManager
     @State private var refreshedAlbum: AlbumEntity?
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var audioEngine: AudioEngineFacade
@@ -19,6 +20,7 @@ struct AlbumDetailView: View {
     @State private var relatedFailed = false
     @State private var relatedRetry = 0
     @State private var selectedAlbum: AlbumEntity?
+    @State private var playlistRequest: AddToPlaylistRequest?
 
     private enum LoadState {
         case loading
@@ -65,10 +67,15 @@ struct AlbumDetailView: View {
         .accessibilityIdentifier("AlbumDetailScroll")
         .background(colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground))
         .ignoresSafeArea(.container, edges: .top)
+        // The title stays set for back buttons and the bar's identity; the
+        // hero header already shows it, so the bar does not repeat it.
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
+        .toolbar(removing: .title)
+        .sheet(item: $playlistRequest) { request in
+            AddToPlaylistSheet(trackIDs: request.trackIDs)
+        }
         .task(id: LoadTaskID(albumID: album.id, retryGeneration: retryGeneration, artworkRevision: artworkRevision)) {
             await loadTracks()
         }
@@ -121,6 +128,10 @@ struct AlbumDetailView: View {
                             audioEngine.enqueueNext(track.asTrackRepresentation())
                         }
                         Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track.asTrackRepresentation()]) }
+                        Button("Add to Playlist…", systemImage: "music.note.list") {
+                            playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+                        }
+                        .disabled(dataManager?.mutationPolicy != .normal)
                     }
                     if index < tracks.count - 1 { Divider().padding(.leading, 50) }
                 }

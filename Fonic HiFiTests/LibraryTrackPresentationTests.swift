@@ -1,0 +1,89 @@
+@testable import Fonic_HiFi
+import Foundation
+import XCTest
+
+@MainActor
+final class LibraryTrackPresentationTests: XCTestCase {
+    func testQualityBadgeSeparatesHiResFromLosslessAndHidesLossy() {
+        XCTAssertNil(LibraryTrackQuality(isLossless: false, sampleRate: 96_000, bitDepth: 24))
+        XCTAssertEqual(LibraryTrackQuality(isLossless: true, sampleRate: 44_100, bitDepth: 16), .lossless)
+        XCTAssertEqual(LibraryTrackQuality(isLossless: true, sampleRate: 48_000, bitDepth: 16), .lossless)
+        XCTAssertEqual(LibraryTrackQuality(isLossless: true, sampleRate: 96_000, bitDepth: 16), .hiRes)
+        XCTAssertEqual(LibraryTrackQuality(isLossless: true, sampleRate: 44_100, bitDepth: 24), .hiRes)
+    }
+
+    func testQualityBadgeTitlesStayCompact() {
+        XCTAssertEqual(String(localized: LibraryTrackQuality.hiRes.title), "Hi-Res")
+        XCTAssertEqual(String(localized: LibraryTrackQuality.lossless.title), "Lossless")
+    }
+
+    func testMissingTrackNumberShowsDashInsteadOfZero() {
+        XCTAssertEqual(TrackRowView.trackNumberText(nil), "–")
+        XCTAssertEqual(TrackRowView.trackNumberText(0), "–")
+        XCTAssertEqual(TrackRowView.trackNumberText(7), "7")
+    }
+
+    func testTrackDetailsFormatTechnicalValuesForDisplay() {
+        let details = TrackDetailPresentation(track: makeEntity(channels: 2, bitrate: nil))
+
+        XCTAssertEqual(details.sampleRateText(locale: Locale(identifier: "en_US")), "96,000 Hz")
+        XCTAssertEqual(details.bitDepthText, "24-bit")
+        XCTAssertEqual(details.channelsText, "Stereo")
+        XCTAssertNil(details.bitrateText)
+        XCTAssertEqual(details.duration, "4:05")
+    }
+
+    func testTrackDetailsDescribeMonoMultichannelAndBitrate() {
+        XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 1, bitrate: nil)).channelsText, "Mono")
+        XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 6, bitrate: nil)).channelsText, "6 channels")
+        XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 2, bitrate: 320)).bitrateText, "320 kbps")
+    }
+
+    func testModelAndSnapshotShowTheSameDetails() {
+        let track = Track(
+            url: URL(fileURLWithPath: "/fixture/signal.flac"),
+            title: "Signal",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC",
+            duration: 245,
+            sampleRate: 96_000,
+            bitDepth: 24,
+            channels: 2,
+            isLossless: true
+        )
+        track.genre = "Electronic"
+        track.year = 2025
+        track.fileSize = 28_000_000
+
+        XCTAssertEqual(
+            TrackDetailPresentation(track: track),
+            TrackDetailPresentation(track: TrackEntity(track: track))
+        )
+    }
+
+    private func makeEntity(channels: Int, bitrate: Int?) -> TrackEntity {
+        TrackEntity(
+            id: UUID(),
+            title: "Signal",
+            artist: "Artist",
+            album: "Album",
+            albumArtist: nil,
+            duration: 245,
+            trackNumber: 1,
+            discNumber: 1,
+            genre: nil,
+            year: 2025,
+            audioFormat: "FLAC",
+            artworkSha: nil,
+            fileURL: URL(fileURLWithPath: "/fixture/signal.flac"),
+            fileSize: 28_000_000,
+            bitDepth: 24,
+            sampleRate: 96_000,
+            channels: channels,
+            bitrate: bitrate,
+            isLossless: true,
+            dateAdded: .now
+        )
+    }
+}

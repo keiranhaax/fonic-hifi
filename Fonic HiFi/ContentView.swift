@@ -20,15 +20,18 @@ struct ContentView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ObservedObject private var colorService = DominantColorService.shared
-    @AppStorage("darkModeEnabled") private var darkModeEnabled = true
-    @AppStorage("artworkThemingEnabled") private var artworkThemingEnabled = true
-    @AppStorage("artworkThemingLightMode") private var artworkThemingLightMode = true
+    @AppStorage(AppPreferenceKey.appearance) private var appearance = AppearanceMode.initialValue()
+    @AppStorage(AppPreferenceKey.artworkTheming) private var artworkThemingEnabled = true
+    @AppStorage(AppPreferenceKey.artworkThemingInLightMode) private var artworkThemingLightMode = true
 
     @Namespace private var miniPlayerNamespace
     @State private var showingNowPlaying = false
     @State private var searchText = ""
     @State private var isMiniPlayerVisible = false
     @State private var hasAppliedRestoredMiniPlayerVisibility = false
+    /// Shared by every tab's import status surface so acknowledging a finished
+    /// import in one tab dismisses it everywhere.
+    @State private var importAcknowledgement = ImportOverlayAcknowledgement()
 
     // Quick Actions (navigation bar menu on Home and Library)
     @State private var recommendationService = RecommendationService()
@@ -63,17 +66,21 @@ struct ContentView: View {
             Tab {
                 HomeView(recommendationService: recommendationService)
                     .environment(\.showingNowPlaying, $showingNowPlaying)
+                    .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Home", systemImage: "house.fill")
             }
 
             Tab {
-                if let repository = libraryRepository {
-                    LibraryView(viewModel: LibraryViewModel(repository: repository))
-                        .environment(\.showingNowPlaying, $showingNowPlaying)
-                } else {
-                    LibraryUnavailableView()
+                Group {
+                    if let repository = libraryRepository {
+                        LibraryView(viewModel: LibraryViewModel(repository: repository))
+                            .environment(\.showingNowPlaying, $showingNowPlaying)
+                    } else {
+                        LibraryUnavailableView()
+                    }
                 }
+                .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Library", systemImage: "music.note.list")
             }
@@ -95,17 +102,19 @@ struct ContentView: View {
                         )
                     }
                 }
+                .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Search", systemImage: "magnifyingglass")
             }
 
             Tab {
                 SettingsView()
+                    .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Settings", systemImage: "gear")
             }
         }
-        .preferredColorScheme(darkModeEnabled ? .dark : nil)
+        .preferredColorScheme(appearance.colorScheme)
         .environment(\.quickActions, quickActionsContext)
         .fileImporter(
             isPresented: $showingFilePicker,
@@ -114,16 +123,18 @@ struct ContentView: View {
         ) { result in
             handleFileSelection(result)
         }
-        .alert(item: $pickerFailure) { failure in
-            Alert(
-                title: Text(failure.title),
-                message: Text(failure.message),
-                primaryButton: .default(Text("Try Again")) {
-                    guard !isReadOnly, !importService.isImporting else { return }
-                    showingFilePicker = true
-                },
-                secondaryButton: .cancel()
-            )
+        .alert(
+            Text(verbatim: pickerFailure?.title ?? ""),
+            isPresented: isPickerFailurePresented,
+            presenting: pickerFailure
+        ) { _ in
+            Button("Try Again") {
+                guard !isReadOnly, !importService.isImporting else { return }
+                showingFilePicker = true
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { failure in
+            Text(verbatim: failure.message)
         }
         .sheet(isPresented: $showingCreatePlaylist) {
             CreatePlaylistView { _ in
@@ -132,13 +143,7 @@ struct ContentView: View {
         }
         .tabBarMinimizeBehavior(.never)
         .tabViewBottomAccessory(isEnabled: isMiniPlayerVisible) {
-            LiquidGlassMiniPlayer(
-                onOpen: {
-                    showingNowPlaying = true
-                    let generator = UIImpactFeedbackGenerator(style: .medium)
-                    generator.impactOccurred(intensity: 0.9)
-                }
-            )
+            LiquidGlassMiniPlayer(onOpen: { showingNowPlaying = true })
                 .audioEngine(audioService)
                 .matchedTransitionSource(id: "miniplayer", in: miniPlayerNamespace)
         }
@@ -166,9 +171,7 @@ struct ContentView: View {
             accessibilityIdentifier: "RootPlaybackErrorBanner",
             dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
         )
-        .overlay {
-            ImportStatusOverlay()
-        }
+        .importStatusFeedback(acknowledgement: $importAcknowledgement)
         .fullScreenCover(isPresented: $showingNowPlaying) {
             GeometryReader { container in
                 ScrollView {}
@@ -184,7 +187,9 @@ struct ContentView: View {
                         .navigationTransition(.zoom(sourceID: "miniplayer", in: miniPlayerNamespace))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(.background)
+                    // Now Playing is always dark; a dark backing keeps any
+                    // uncovered edge from showing a light band.
+                    .background(Color.black, ignoresSafeAreaEdges: .all)
             }
         }
         .environment(\.themePalette, colorService.palette)
@@ -303,9 +308,9 @@ struct ContentView: View {
 
             do {
                 // The mix is already ordered; play it as generated rather than
-                // reshuffling it under a shuffle mode left on earlier.
+                // reshuffling it under a shuffle mode left on earlier. Playback
+                // stays in context: the mini player appears, Now Playing does not.
                 try await audioService.playCollection(tracks, startIndex: 0, shuffled: false)
-                showingNowPlaying = true
             } catch is CancellationError {
                 // A newer playback request owns the transport.
                 return
@@ -350,7 +355,15 @@ struct ContentView: View {
         // The facade shuffles with the chosen track first and replaces the
         // queue only once it has started.
         try await audioService.playCollection(allTracks, startIndex: startIndex, shuffled: true)
-        showingNowPlaying = true
+    }
+
+    private var isPickerFailurePresented: Binding<Bool> {
+        Binding(
+            get: { pickerFailure != nil },
+            set: { isPresented in
+                if !isPresented { pickerFailure = nil }
+            }
+        )
     }
 }
 

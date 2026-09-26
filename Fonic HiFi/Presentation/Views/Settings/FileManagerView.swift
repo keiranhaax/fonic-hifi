@@ -12,6 +12,8 @@ struct FileManagerView: View {
     @EnvironmentObject private var importService: LibraryImportService
     @Environment(\.editMode) private var editMode
     @Environment(\.locale) private var locale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AppStorage(AppPreferenceKey.showFileExtensions) private var showsFileExtensions = true
     @State private var viewModel: FileManagerViewModel
 
     init(viewModel: FileManagerViewModel = .live()) {
@@ -21,74 +23,46 @@ struct FileManagerView: View {
     var body: some View {
         @Bindable var viewModel = viewModel
 
-        VStack(spacing: 0) {
-            directoryHeader(sortOption: $viewModel.sortOption)
-
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-
-                TextField("Search files...", text: $viewModel.searchText)
-                    .textFieldStyle(.roundedBorder)
-            }
-            .padding(.horizontal)
-
+        Group {
             if viewModel.isLoading {
                 ProgressView("Loading...")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(selection: $viewModel.selectedItems) {
-                    ForEach(viewModel.filteredContents, id: \.id) { item in
-                        let isLibraryManaged = viewModel.isLibraryManaged(item)
-                        FileRowView(
-                            item: item,
-                            isEditing: editMode?.wrappedValue.isEditing == true,
-                            onTap: {
-                                Task {
-                                    await viewModel.open(item)
-                                }
-                            },
-                            onLongPress: {
-                                viewModel.showDetails(for: item)
-                            }
-                        )
-                        .tag(item)
-                        .selectionDisabled(isLibraryManaged)
-                        .overlay(alignment: .topTrailing) {
-                            if isLibraryManaged {
-                                Image(systemName: "lock.shield.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                            }
+                fileList(selection: $viewModel.selectedItems)
+            }
+        }
+        .navigationTitle(navigationTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(
+            text: $viewModel.searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: Text("Search Files")
+        )
+        .toolbar {
+            // Beside the system back button, which returns to Settings.
+            if !viewModel.isRootDirectory {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task {
+                            await viewModel.navigateToParent()
                         }
-                        .accessibilityValue(
-                            isLibraryManaged ? "Library-managed music" : ""
-                        )
-                        .accessibilityHint(
-                            isLibraryManaged
-                                ? "Managed by the music library and unavailable for file operations."
-                                : ""
-                        )
+                    } label: {
+                        Label("Parent Folder", systemImage: "arrow.turn.left.up")
                     }
-                }
-                .refreshable {
-                    await viewModel.loadDirectoryContents()
                 }
             }
 
-            if !viewModel.selectedItems.isEmpty {
-                selectionToolbar
-            }
-        }
-        .navigationTitle("File Manager")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
                 EditButton()
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
-                actionsMenu
+
+            ToolbarItem(placement: .topBarTrailing) {
+                actionsMenu(sortOption: $viewModel.sortOption)
+            }
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            if !viewModel.selectedItems.isEmpty {
+                selectionBar
             }
         }
         .task {
@@ -129,27 +103,31 @@ struct FileManagerView: View {
         } message: {
             Text("Enter a name for the new folder.")
         }
-        .alert(item: $viewModel.pickerFailure) { failure in
-            Alert(
-                title: Text(failure.title),
-                message: Text(failure.message),
-                primaryButton: .default(Text("Try Again")) {
-                    viewModel.showingFileImporter = true
-                },
-                secondaryButton: .cancel()
-            )
+        .alert(
+            Text(verbatim: viewModel.pickerFailure?.title ?? ""),
+            isPresented: isPresenting($viewModel.pickerFailure),
+            presenting: viewModel.pickerFailure
+        ) { _ in
+            Button("Try Again") {
+                viewModel.showingFileImporter = true
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { failure in
+            Text(verbatim: failure.message)
         }
-        .alert(item: $viewModel.failure) { failure in
-            Alert(
-                title: Text(operationFailureTitle(for: failure)),
-                message: Text(verbatim: failure.message),
-                dismissButton: .default(Text("OK"))
-            )
+        .alert(
+            Text(viewModel.failure.map(operationFailureTitle(for:)) ?? "File Operation Failed"),
+            isPresented: isPresenting($viewModel.failure),
+            presenting: viewModel.failure
+        ) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { failure in
+            Text(verbatim: failure.message)
         }
         .sheet(item: $viewModel.selectedFileForDetails) { file in
             FileDetailsView(file: file) {
-                // Clear the presenting binding before the root overlay is
-                // allowed to render, so feedback cannot sit behind the sheet.
+                // Clear the presenting binding before the import starts, so
+                // the import status surface cannot sit behind the sheet.
                 viewModel.selectedFileForDetails = nil
                 Task { @MainActor in
                     await Task.yield()
@@ -159,46 +137,71 @@ struct FileManagerView: View {
         }
     }
 
-    private func directoryHeader(sortOption: Binding<SortOption>) -> some View {
-        HStack {
-            Button("Back") {
-                Task {
-                    await viewModel.navigateToParent()
-                }
-            }
-            .disabled(viewModel.isRootDirectory)
-
-            Spacer()
-
-            Text(viewModel.currentDirectory.lastPathComponent)
-                .font(.headline)
-                .lineLimit(1)
-
-            Spacer()
-
-            Menu {
-                Picker("Sort by", selection: sortOption) {
-                    ForEach(SortOption.allCases, id: \.self) { option in
-                        Label {
-                            Text(option.displayName)
-                        } icon: {
-                            Image(systemName: option.iconName)
-                        }
-                        .tag(option)
-                    }
-                }
-            } label: {
-                Image(systemName: "arrow.up.arrow.down")
-            }
-            .accessibilityLabel("Sort files")
+    /// The open folder's name, or the screen's own title at the root.
+    private var navigationTitle: Text {
+        if let folderName = viewModel.currentFolderName {
+            Text(verbatim: folderName)
+        } else {
+            Text("File Manager")
         }
-        .padding()
-        .background(Color(uiColor: .systemGray6))
     }
 
-    private var selectionToolbar: some View {
-        HStack {
-            Button {
+    private func fileList(selection: Binding<Set<FileItem>>) -> some View {
+        List(selection: selection) {
+            ForEach(viewModel.filteredContents, id: \.id) { item in
+                let isLibraryManaged = viewModel.isLibraryManaged(item)
+                FileRowView(
+                    item: item,
+                    showsFileExtension: showsFileExtensions,
+                    isEditing: editMode?.wrappedValue.isEditing == true,
+                    onTap: {
+                        Task {
+                            await viewModel.open(item)
+                        }
+                    },
+                    onLongPress: {
+                        viewModel.showDetails(for: item)
+                    }
+                )
+                .tag(item)
+                .selectionDisabled(isLibraryManaged)
+                .overlay(alignment: .topTrailing) {
+                    if isLibraryManaged {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .accessibilityValue(
+                    isLibraryManaged ? "Library-managed music" : ""
+                )
+                .accessibilityHint(
+                    isLibraryManaged
+                        ? "Managed by the music library and unavailable for file operations."
+                        : ""
+                )
+            }
+        }
+        .overlay {
+            if !viewModel.searchText.isEmpty, viewModel.filteredContents.isEmpty {
+                ContentUnavailableView.search(text: viewModel.searchText)
+            }
+        }
+        .refreshable {
+            await viewModel.loadDirectoryContents()
+        }
+    }
+
+    /// Selection actions float above the list with the scroll edge effect
+    /// behind them. Side by side normally; stacked at accessibility sizes.
+    private var selectionBar: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: DesignTokens.Spacing.small))
+            : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.medium))
+
+        return layout {
+            Button(role: .destructive) {
                 viewModel.requestDeleteSelectedFiles()
             } label: {
                 Label {
@@ -210,26 +213,30 @@ struct FileManagerView: View {
                     Image(systemName: "trash")
                 }
             }
-            .foregroundStyle(.red)
+            .buttonStyle(.glass)
             .accessibilityIdentifier("DeleteSelectedFilesButton")
 
-            Spacer()
+            if !dynamicTypeSize.isAccessibilitySize {
+                Spacer(minLength: 0)
+            }
 
             Button("Import Selected") {
                 let urls = viewModel.selectedAudioURLsForImport()
                 guard !urls.isEmpty else { return }
                 importService.importFiles(from: urls)
             }
+            .buttonStyle(.glassProminent)
             .disabled(
                 viewModel.selectedItems.filter(\.isAudioFile).isEmpty
                     || importService.isImporting
             )
         }
-        .padding()
-        .background(Color(uiColor: .systemGray6))
+        .controlSize(.large)
+        .padding(.horizontal, DesignTokens.Spacing.large)
+        .padding(.vertical, DesignTokens.Spacing.small)
     }
 
-    private var actionsMenu: some View {
+    private func actionsMenu(sortOption: Binding<SortOption>) -> some View {
         Menu {
             Button {
                 viewModel.showingFileImporter = true
@@ -250,16 +257,38 @@ struct FileManagerView: View {
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
+
+            Picker(selection: sortOption) {
+                ForEach(SortOption.allCases, id: \.self) { option in
+                    Label {
+                        Text(option.displayName)
+                    } icon: {
+                        Image(systemName: option.iconName)
+                    }
+                    .tag(option)
+                }
+            } label: {
+                Label("Sort By", systemImage: "arrow.up.arrow.down")
+            }
+            .pickerStyle(.menu)
         } label: {
-            Image(systemName: "ellipsis.circle")
+            Label("File Actions", systemImage: "ellipsis")
         }
-        .accessibilityLabel("File actions")
     }
 
     private func operationFailureTitle(
         for failure: FileManagerFailure
     ) -> LocalizedStringResource {
         failure.isCancellation ? "Operation Cancelled" : "File Operation Failed"
+    }
+
+    private func isPresenting<Value>(_ value: Binding<Value?>) -> Binding<Bool> {
+        Binding(
+            get: { value.wrappedValue != nil },
+            set: { isPresented in
+                if !isPresented { value.wrappedValue = nil }
+            }
+        )
     }
 }
 
@@ -268,9 +297,11 @@ struct FileManagerView: View {
     let importService = DataManager.makePreviewImportService()
 
     if let previewDataManager, let importService {
-        FileManagerView()
-            .dataManager(previewDataManager)
-            .importService(importService)
+        NavigationStack {
+            FileManagerView()
+        }
+        .dataManager(previewDataManager)
+        .importService(importService)
     } else {
         Text("Preview unavailable")
     }

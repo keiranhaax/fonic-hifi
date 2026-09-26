@@ -2,7 +2,7 @@
 //  ExpandableAlbumCard.swift
 //  Fonic HiFi
 //
-//  Album card that supports glass morphing for Home screen expansion
+//  Album card for the Home albums shelf; opens the album sheet
 //
 
 import SwiftUI
@@ -27,15 +27,12 @@ struct ExpandableAlbumCard: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                .frame(height: 34, alignment: .topLeading)
+                .frame(minHeight: 34, alignment: .topLeading)
             }
             .frame(width: 140, alignment: .leading)
             .padding(8)
             .contentShape(Rectangle())
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(.ultraThinMaterial)
-            )
+            .homeCardSurface()
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)

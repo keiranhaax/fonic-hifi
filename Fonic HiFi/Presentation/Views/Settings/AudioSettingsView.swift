@@ -14,6 +14,14 @@ struct AudioSettingsView: View {
     @AppStorage(AudioEnginePreference.storageKey)
     private var preferredAudioEngine: AudioEngineType = AudioEnginePreference.defaultEngine
 
+    /// The crossfade shown while it is being edited or committed. `nil` shows
+    /// the facade's value, so outside changes such as a reset appear at once.
+    @State private var crossfadeDraft: Double?
+    @State private var isEditingCrossfade = false
+    /// Commits run in order so the last value chosen is the one that sticks.
+    @State private var crossfadeCommit: Task<Void, Never>?
+    @State private var showingResetConfirmation = false
+
     private let logger = Log.logger(.audio)
 
     var body: some View {
@@ -42,29 +50,23 @@ struct AudioSettingsView: View {
                     HStack {
                         Text("Crossfade")
                         Spacer()
-                        Group {
-                            if audioService.crossfadeDuration == 0 {
-                                Text("Off")
-                            } else {
-                                Text(verbatim: LocalizedFormatters.crossfadeDuration(
-                                    Int(audioService.crossfadeDuration),
-                                    locale: locale
-                                ))
+                        Text(verbatim: crossfadeDescription)
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: crossfadeDurationBinding,
+                        in: 0 ... 12,
+                        step: 1,
+                        onEditingChanged: { isEditing in
+                            isEditingCrossfade = isEditing
+                            if !isEditing {
+                                commitCrossfadeDraft()
                             }
                         }
-                        .foregroundStyle(.secondary)
-                    }
-                    Slider(value: crossfadeDurationBinding, in: 0 ... 12, step: 1)
-                        .accessibilityLabel("Crossfade Duration")
-                        .accessibilityValue(
-                            audioService.crossfadeDuration == 0
-                                ? String(localized: "Off")
-                                : LocalizedFormatters.crossfadeDuration(
-                                    Int(audioService.crossfadeDuration),
-                                    locale: locale
-                                )
-                        )
-                        .accessibilityIdentifier("CrossfadeDurationSlider")
+                    )
+                    .accessibilityLabel("Crossfade Duration")
+                    .accessibilityValue(crossfadeDescription)
+                    .accessibilityIdentifier("CrossfadeDurationSlider")
                 }
 
                 Picker("Replay Gain", selection: replayGainModeBinding) {
@@ -83,19 +85,37 @@ struct AudioSettingsView: View {
             }
 
             Section {
-                Button("Reset to Defaults") {
-                    resetToDefaults()
+                Button("Reset to Defaults", role: .destructive) {
+                    showingResetConfirmation = true
                 }
-                .foregroundColor(.red)
             } header: {
                 Text("Actions")
             }
         }
         .navigationTitle("Audio Settings")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Reset audio settings?", isPresented: $showingResetConfirmation) {
+            Button("Reset Audio Settings", role: .destructive) {
+                resetToDefaults()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The audio engine, gapless playback, crossfade, and Replay Gain return to their defaults. The equalizer is not changed.")
+        }
         .task {
             normalizePersistedEnginePreference()
         }
+    }
+
+    private var displayedCrossfadeDuration: Double {
+        crossfadeDraft ?? audioService.crossfadeDuration
+    }
+
+    private var crossfadeDescription: String {
+        let seconds = Int(displayedCrossfadeDuration)
+        return seconds == 0
+            ? String(localized: "Off")
+            : LocalizedFormatters.crossfadeDuration(seconds, locale: locale)
     }
 
     private var gaplessEnabledBinding: Binding<Bool> {
@@ -109,15 +129,34 @@ struct AudioSettingsView: View {
         )
     }
 
+    /// The slider moves with local state while dragging and commits once the
+    /// drag ends, instead of round-tripping every step through the facade.
     private var crossfadeDurationBinding: Binding<Double> {
         Binding(
-            get: { audioService.crossfadeDuration },
+            get: { displayedCrossfadeDuration },
             set: { duration in
-                Task {
-                    await audioService.updateCrossfadeDuration(duration)
+                crossfadeDraft = duration
+                // VoiceOver and keyboard adjustments change the value without
+                // an editing session, so they commit right away.
+                if !isEditingCrossfade {
+                    commitCrossfadeDraft()
                 }
             }
         )
+    }
+
+    private func commitCrossfadeDraft() {
+        guard let duration = crossfadeDraft else { return }
+        let previousCommit = crossfadeCommit
+        crossfadeCommit = Task {
+            await previousCommit?.value
+            await audioService.updateCrossfadeDuration(duration)
+            // Keep showing the draft until the facade reports it, so the
+            // thumb never snaps back to the old value.
+            if crossfadeDraft == duration {
+                crossfadeDraft = nil
+            }
+        }
     }
 
     private var replayGainModeBinding: Binding<ReplayGainMode> {
@@ -158,7 +197,11 @@ struct AudioSettingsView: View {
 
     private func resetToDefaults() {
         preferredAudioEngine = AudioEnginePreference.defaultEngine
-        Task {
+        crossfadeDraft = nil
+        let pendingCrossfadeCommit = crossfadeCommit
+        crossfadeCommit = Task {
+            // A crossfade still being committed must not land after the reset.
+            await pendingCrossfadeCommit?.value
             await audioService.updateGaplessEnabled(AudioEngineConfiguration.default.enableGapless)
             await audioService.updateCrossfadeDuration(AudioEngineConfiguration.default.crossfadeDuration)
             await audioService.updateReplayGainMode(AudioEngineConfiguration.default.replayGainMode)

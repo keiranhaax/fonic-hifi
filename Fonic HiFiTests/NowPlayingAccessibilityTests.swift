@@ -196,6 +196,21 @@ final class NowPlayingAccessibilityTests: XCTestCase {
             }
     }
 
+    func testAirPlayActiveTintStaysDistinctFromWhiteIdleGlyph() {
+        let saturated = Color(red: 0.9, green: 0.3, blue: 0.1)
+        let nearlyWhite = Color(red: 0.97, green: 0.95, blue: 0.9)
+
+        XCTAssertEqual(AirPlayRouteButton.distinctActiveTint(for: saturated), saturated)
+        XCTAssertEqual(AirPlayRouteButton.distinctActiveTint(for: nearlyWhite), .accentColor)
+        XCTAssertEqual(AirPlayRouteButton.distinctActiveTint(for: .white), .accentColor)
+    }
+
+    func testLyricsDimTheImmersiveCoverAndHideItWithReducedTransparency() {
+        XCTAssertGreaterThan(NowPlayingContent.lyricsScrimOpacity(reduceTransparency: false), 0.5)
+        XCTAssertLessThan(NowPlayingContent.lyricsScrimOpacity(reduceTransparency: false), 1)
+        XCTAssertEqual(NowPlayingContent.lyricsScrimOpacity(reduceTransparency: true), 1)
+    }
+
     func testActivePlaybackModesHaveNonColorCue() {
         let active = NowPlayingContent.playbackModeVisualState(
             isActive: true,

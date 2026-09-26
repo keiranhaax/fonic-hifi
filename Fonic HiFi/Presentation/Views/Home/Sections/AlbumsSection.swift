@@ -2,22 +2,20 @@
 //  AlbumsSection.swift
 //  Fonic HiFi
 //
-//  Horizontal scrolling albums carousel with glass morph support
+//  Horizontal scrolling albums carousel
 //
 
 import SwiftUI
 
 @MainActor
 struct AlbumsSection: View {
-    let title: String
+    let title: LocalizedStringKey
     let albums: [Album]
     let onAlbumTap: (Album) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.title2.bold())
-                .padding(.horizontal)
+            HomeSectionHeader(title: title)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 16) {

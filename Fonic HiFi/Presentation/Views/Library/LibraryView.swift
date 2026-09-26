@@ -17,6 +17,15 @@ struct LibraryView: View {
         case artists = "Artists"
         case playlists = "Playlists"
 
+        var title: LocalizedStringResource {
+            switch self {
+            case .tracks: "Tracks"
+            case .albums: "Albums"
+            case .artists: "Artists"
+            case .playlists: "Playlists"
+            }
+        }
+
         var icon: String {
             switch self {
             case .tracks: "music.note"
@@ -28,10 +37,10 @@ struct LibraryView: View {
 
         var loadingDescription: String {
             switch self {
-            case .tracks: "Loading tracks…"
-            case .albums: "Loading albums…"
-            case .artists: "Loading artists…"
-            case .playlists: "Loading playlists…"
+            case .tracks: String(localized: "Loading tracks…")
+            case .albums: String(localized: "Loading albums…")
+            case .artists: String(localized: "Loading artists…")
+            case .playlists: String(localized: "Loading playlists…")
             }
         }
 
@@ -45,12 +54,20 @@ struct LibraryView: View {
         }
     }
 
+    /// What the selected section shows in place of an empty list.
+    enum ContentState: Equatable {
+        case content
+        case loading
+        case failed(message: String)
+        case noSearchResults(query: String)
+        case emptySection(LibraryTab)
+        case emptyLibrary
+    }
+
     @StateObject private var viewModel: LibraryViewModel
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
-    @Environment(\.showingNowPlaying) private var showingNowPlaying
     @Environment(\.artworkService) private var artworkService
-    @Environment(\.themePalette) private var theme
     @Environment(\.quickActions) private var quickActions
 
     @Namespace private var albumZoomNamespace
@@ -79,8 +96,10 @@ struct LibraryView: View {
     @State private var selectedAlbum: AlbumEntity?
     @State private var selectedArtist: ArtistEntity?
     @State private var selectedPlaylist: PlaylistEntity?
+    @State private var playlistRequest: AddToPlaylistRequest?
     @State private var searchTask: Task<Void, Never>?
-    @State private var showingErrorAlert = false
+
+    private let logger = Log.logger(.library)
 
     init(viewModel: LibraryViewModel) {
         _viewModel = StateObject(wrappedValue: viewModel)
@@ -94,77 +113,77 @@ struct LibraryView: View {
         return selectedTab.loadingDescription
     }
 
+    /// Chooses what an empty section shows. The whole-library empty state is
+    /// reserved for a library with no tracks at all; an empty search or an
+    /// empty section says so instead of offering to import music.
+    ///
+    /// - Parameters:
+    ///   - searchQuery: The query the section's items were loaded with.
+    ///   - libraryTrackCount: The library's track count, when statistics
+    ///     have loaded.
+    static func contentState(
+        for tab: LibraryTab,
+        phase: LibraryViewModel.LoadPhase,
+        isSectionEmpty: Bool,
+        failure: LibraryViewModelError?,
+        searchQuery: String?,
+        libraryTrackCount: Int?
+    ) -> ContentState {
+        guard isSectionEmpty else { return .content }
+        guard phase == .idle else { return .loading }
+        if let failure {
+            return .failed(message: failure.errorDescription ?? String(localized: "An unknown error occurred"))
+        }
+        if let searchQuery {
+            return .noSearchResults(query: searchQuery)
+        }
+        // Until statistics load, an unfiltered empty track list is itself
+        // proof that the library has no music.
+        let libraryIsEmpty = libraryTrackCount.map { $0 == 0 } ?? (tab == .tracks)
+        return libraryIsEmpty ? .emptyLibrary : .emptySection(tab)
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                Picker("Library View", selection: $selectedTab) {
-                    ForEach(LibraryTab.allCases, id: \.self) { tab in
-                        Label(tab.rawValue, systemImage: tab.icon)
-                            .tag(tab)
+            libraryContent
+                .navigationTitle("Library")
+                .toolbarTitleDisplayMode(.inlineLarge)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        moreMenu
                     }
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, DesignTokens.Spacing.small)
-
-                ZStack {
-                    content
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                    if shouldShowEmptyState {
-                        EmptyLibraryView {
-                            quickActions?.select(.importMusic)
-                        }
-                        .disabled(quickActions?.availability.isImportDisabled ?? true)
-                    }
+                .navigationDestination(item: $selectedAlbum) { album in
+                    AlbumDetailView(
+                        album: viewModel.albums.first(where: { $0.id == album.id }) ?? album,
+                        viewModel: viewModel,
+                        onPlayTrack: playTrack,
+                        onPlayAlbum: playAlbum
+                    )
+                    .navigationTransition(.zoom(sourceID: album.id, in: albumZoomNamespace))
                 }
-            }
-            .navigationTitle("Library")
-            .toolbarTitleDisplayMode(.inlineLarge)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    moreMenu
+                .navigationDestination(item: $selectedArtist) { artist in
+                    ArtistEntityDetailView(
+                        artist: viewModel.artists.first(where: { $0.id == artist.id }) ?? artist,
+                        viewModel: viewModel,
+                        onPlayTrack: playTrack,
+                        onPlayAlbum: playAlbum
+                    )
                 }
-            }
-            .navigationDestination(item: $selectedAlbum) { album in
-                AlbumDetailView(
-                    album: viewModel.albums.first(where: { $0.id == album.id }) ?? album,
-                    viewModel: viewModel,
-                    onPlayTrack: playTrack,
-                    onPlayAlbum: playAlbum
-                )
-                .navigationTransition(.zoom(sourceID: album.id, in: albumZoomNamespace))
-            }
+                .navigationDestination(item: $selectedPlaylist) { playlist in
+                    PlaylistEntityDetailView(playlist: playlist)
+                }
         }
-        .searchable(text: $searchText, prompt: "Search \(selectedTab.rawValue)")
+        .searchable(text: $searchText, prompt: Text("Search \(Text(selectedTab.title))"))
         .sheet(item: $selectedTrack) { track in
-            TrackEntityDetailView(track: track)
+            TrackDetailView(track: track)
         }
-        .sheet(item: $selectedArtist) { artist in
-            ArtistEntityDetailView(
-                artist: viewModel.artists.first(where: { $0.id == artist.id }) ?? artist,
-                viewModel: viewModel, onPlayTrack: playTrack, onPlayAlbum: playAlbum
-            )
+        .sheet(item: $playlistRequest) { request in
+            AddToPlaylistSheet(trackIDs: request.trackIDs)
         }
-        .sheet(item: $selectedPlaylist) { playlist in
-            PlaylistEntityDetailView(playlist: playlist)
-        }
-        .overlay(alignment: .center) {
-            if let loadingMessage {
-                LoadingOverlay(message: loadingMessage, isShowing: true)
-            }
-        }
-        .alert(
-            "Unable to Load Library",
-            isPresented: $showingErrorAlert,
-            presenting: viewModel.lastError
-        ) { _ in
-            Button("Dismiss", role: .cancel) {
-                viewModel.resetErrors()
-            }
-        } message: { error in
-            Text(error.errorDescription ?? "An unknown error occurred")
-        }
+        .environment(\.libraryPlaylistsDidChange, { [viewModel] in
+            Task { await viewModel.reload(section: .playlists) }
+        })
         .onChange(of: selectedTab) { oldValue, newValue in
             searchTask?.cancel()
             viewModel.cancelRequest(for: oldValue.section)
@@ -176,13 +195,11 @@ struct LibraryView: View {
             viewModel.cancelRequest(for: selectedTab.section)
             scheduleSearchRefresh(for: newValue)
         }
-        .onReceive(viewModel.$lastError) { error in
-            showingErrorAlert = error != nil
-        }
         .onReceive(libraryRevisionPublisher) { _ in
             searchTask?.cancel()
             Task { @MainActor in
                 await refresh(for: selectedTab, resetExisting: false)
+                await viewModel.reloadStatistics()
             }
         }
         .task {
@@ -191,6 +208,67 @@ struct LibraryView: View {
         .onDisappear {
             searchTask?.cancel()
             viewModel.cancelRequest(for: selectedTab.section)
+        }
+    }
+
+    /// The paged sections with their state overlays. The section switcher sits
+    /// in a safe-area bar, so every page scrolls under it with the system
+    /// scroll edge effect; pushed detail views cover all of it.
+    private var libraryContent: some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                contentStateView
+            }
+            .overlay {
+                LoadingOverlay(
+                    message: loadingMessage ?? selectedTab.loadingDescription,
+                    isShowing: loadingMessage != nil
+                )
+            }
+            .safeAreaBar(edge: .top) {
+                sectionPicker
+            }
+    }
+
+    private var sectionPicker: some View {
+        Picker("Library View", selection: $selectedTab) {
+            ForEach(LibraryTab.allCases, id: \.self) { tab in
+                Label(tab.title, systemImage: tab.icon)
+                    .tag(tab)
+            }
+        }
+        .pickerStyle(.tabs)
+        .padding(.horizontal)
+        .padding(.vertical, DesignTokens.Spacing.small)
+    }
+
+    @ViewBuilder
+    private var contentStateView: some View {
+        switch contentState {
+        case .content, .loading:
+            EmptyView()
+        case let .failed(message):
+            ContentUnavailableView {
+                Label("Unable to Load Library", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Try Again") {
+                    retrySelectedSection()
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("LibraryRetryButton")
+            }
+        case let .noSearchResults(query):
+            ContentUnavailableView.search(text: query)
+        case let .emptySection(tab):
+            LibrarySectionEmptyView(tab: tab, quickActions: quickActions)
+        case .emptyLibrary:
+            EmptyLibraryView {
+                quickActions?.select(.importMusic)
+            }
+            .disabled(quickActions?.availability.isImportDisabled ?? true)
         }
     }
 
@@ -298,16 +376,55 @@ struct LibraryView: View {
                     onPlay: { playTrack(track) },
                     onInfo: { selectedTrack = track }
                 )
+                .contextMenu {
+                    trackActions(for: track)
+                }
+                .swipeActions(edge: .leading) {
+                    Button {
+                        playNext(track)
+                    } label: {
+                        Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                    }
+                    .tint(.accentColor)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button {
+                        addToQueue(track)
+                    } label: {
+                        Label("Add to Queue", systemImage: "text.badge.plus")
+                    }
+                }
                 .onAppear {
                     loadNextPage(for: .tracks, index: index)
                 }
             }
 
-            if viewModel.loadPhase(for: .tracks) == .pagination {
-                LoadingListRow()
-            }
+            paginationFooter(for: .tracks)
         }
         .listStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func trackActions(for track: TrackEntity) -> some View {
+        Button("Play", systemImage: "play.fill") {
+            playTrack(track)
+        }
+        Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
+            playNext(track)
+        }
+        Button("Add to Queue", systemImage: "text.badge.plus") {
+            addToQueue(track)
+        }
+
+        Divider()
+
+        Button("Add to Playlist…", systemImage: "music.note.list") {
+            playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+        }
+        .disabled(dataManager?.mutationPolicy != .normal)
+        Button("Track Info", systemImage: "info.circle") {
+            selectedTrack = track
+        }
     }
 
     private var albumsSection: some View {
@@ -344,6 +461,11 @@ struct LibraryView: View {
             if viewModel.loadPhase(for: .albums) == .pagination {
                 ProgressView()
                     .padding(.vertical, DesignTokens.Spacing.xLarge)
+            } else if let failure = paginationFailure(for: .albums) {
+                LoadMoreFailureRow(message: failure) {
+                    retryNextPage(for: .albums)
+                }
+                .padding(.horizontal)
             }
         }
     }
@@ -364,9 +486,7 @@ struct LibraryView: View {
                     }
             }
 
-            if viewModel.loadPhase(for: .artists) == .pagination {
-                LoadingListRow()
-            }
+            paginationFooter(for: .artists)
         }
         .listStyle(.plain)
     }
@@ -387,11 +507,20 @@ struct LibraryView: View {
                     }
             }
 
-            if viewModel.loadPhase(for: .playlists) == .pagination {
-                LoadingListRow()
-            }
+            paginationFooter(for: .playlists)
         }
         .listStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func paginationFooter(for section: LibraryViewModel.Section) -> some View {
+        if viewModel.loadPhase(for: section) == .pagination {
+            LoadingListRow()
+        } else if let failure = paginationFailure(for: section) {
+            LoadMoreFailureRow(message: failure) {
+                retryNextPage(for: section)
+            }
+        }
     }
 
     private var tracksMosaicSection: some View {
@@ -414,6 +543,9 @@ struct LibraryView: View {
                 )
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                trackActions(for: track)
+            }
         }
     }
 
@@ -472,12 +604,12 @@ struct LibraryView: View {
             Button {
                 selectedPlaylist = playlist
             } label: {
-                RoundedRectangle(cornerRadius: 0, style: .continuous)
-                    .fill(Color.blue.opacity(0.2))
+                Rectangle()
+                    .fill(.tint.opacity(0.2))
                     .overlay {
                         Image(systemName: "music.note.list")
                             .font(.system(size: min(mosaicArtworkSize(size) * 0.3, 48)))
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(.tint)
                     }
             }
             .buttonStyle(.plain)
@@ -541,15 +673,31 @@ struct LibraryView: View {
         max(size.width, size.height)
     }
 
-    private var shouldShowEmptyState: Bool {
-        guard selectedLoadPhase == .idle else { return false }
+    private var contentState: ContentState {
+        Self.contentState(
+            for: selectedTab,
+            phase: selectedLoadPhase,
+            isSectionEmpty: isSectionEmpty(selectedTab.section),
+            failure: viewModel.error(for: selectedTab.section),
+            searchQuery: viewModel.query(for: selectedTab.section),
+            libraryTrackCount: viewModel.statistics?.trackCount
+        )
+    }
 
-        switch selectedTab {
-        case .tracks: return viewModel.tracks.isEmpty
-        case .albums: return viewModel.albums.isEmpty
-        case .artists: return viewModel.artists.isEmpty
-        case .playlists: return viewModel.playlists.isEmpty
+    private func isSectionEmpty(_ section: LibraryViewModel.Section) -> Bool {
+        switch section {
+        case .tracks: viewModel.tracks.isEmpty
+        case .albums: viewModel.albums.isEmpty
+        case .artists: viewModel.artists.isEmpty
+        case .playlists: viewModel.playlists.isEmpty
         }
+    }
+
+    /// A failed next page for a section that already shows items. A failed
+    /// first page is shown by the section's error state instead.
+    private func paginationFailure(for section: LibraryViewModel.Section) -> String? {
+        guard !isSectionEmpty(section), let failure = viewModel.error(for: section) else { return nil }
+        return failure.errorDescription
     }
 
     private var loadingMessage: String? {
@@ -588,6 +736,12 @@ struct LibraryView: View {
         }
     }
 
+    private func retrySelectedSection() {
+        Task { @MainActor in
+            await refresh(for: selectedTab, resetExisting: false)
+        }
+    }
+
     private func loadNextPage(for section: LibraryViewModel.Section, index: Int) {
         let query = normalized(searchText)
         Task { @MainActor in
@@ -599,8 +753,13 @@ struct LibraryView: View {
         }
     }
 
+    private func retryNextPage(for section: LibraryViewModel.Section) {
+        loadNextPage(for: section, index: .max)
+    }
+
     /// The facade replaces the queue only once the chosen track has started, so
     /// a failed start leaves the previous queue matching the audible track.
+    /// Playback starts in place; the mini player picks it up.
     private func playAlbum(_ tracks: [TrackEntity], shuffled: Bool) {
         guard let startIndex = shuffled ? tracks.indices.randomElement() : tracks.indices.first else { return }
         let first = tracks[startIndex]
@@ -608,41 +767,41 @@ struct LibraryView: View {
             let artwork = await artworkService?.artwork(for: first.id)
             var collection = tracks.map { $0.asTrackRepresentation() }
             collection[startIndex] = first.asTrackRepresentation(artwork: artwork)
-            showingNowPlaying.wrappedValue = true
             do {
                 try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
             } catch is CancellationError {
                 return
             } catch {
-                Log.logger(.library).error("Failed to play collection: \(error.localizedDescription, privacy: .private)")
+                logger.error("Failed to play collection: \(error.localizedDescription, privacy: .private)")
                 audioEngine.reportPlaybackControlError(error)
-                if audioEngine.currentTrack == nil {
-                    showingNowPlaying.wrappedValue = false
-                }
             }
         }
     }
 
     /// The facade publishes the new current track only once playback starts; a
-    /// failure keeps the prior track, so Now Playing closes only when nothing
-    /// is left to show. A superseded request leaves the UI to the newer one.
+    /// failure keeps the prior track and surfaces the error. A superseded
+    /// request leaves the transport to the newer one.
     private func playTrack(_ track: TrackEntity) {
         Task {
             let artwork = await artworkService?.artwork(for: track.id)
             let playableTrack = track.asTrackRepresentation(artwork: artwork)
-            showingNowPlaying.wrappedValue = true
             do {
                 try await audioEngine.play(track: playableTrack)
             } catch is CancellationError {
                 return
             } catch {
-                Log.logger(.library).error("Failed to play track: \(error.localizedDescription, privacy: .private)")
+                logger.error("Failed to play track: \(error.localizedDescription, privacy: .private)")
                 audioEngine.reportPlaybackControlError(error)
-                if audioEngine.currentTrack == nil {
-                    showingNowPlaying.wrappedValue = false
-                }
             }
         }
+    }
+
+    private func playNext(_ track: TrackEntity) {
+        audioEngine.enqueueNext(track.asTrackRepresentation())
+    }
+
+    private func addToQueue(_ track: TrackEntity) {
+        audioEngine.enqueue([track.asTrackRepresentation()])
     }
 
     private func scheduleSearchRefresh(for text: String) {
@@ -661,22 +820,50 @@ struct LibraryView: View {
     }
 }
 
+/// The compact quality badge on a track row; lossy files show none.
+enum LibraryTrackQuality: Equatable {
+    case hiRes
+    case lossless
+
+    init?(isLossless: Bool, sampleRate: Double, bitDepth: Int) {
+        guard isLossless else { return nil }
+        self = sampleRate > 48_000 || bitDepth > 16 ? .hiRes : .lossless
+    }
+
+    var title: LocalizedStringResource {
+        switch self {
+        case .hiRes: "Hi-Res"
+        case .lossless: "Lossless"
+        }
+    }
+}
+
 private struct TrackEntityRow: View {
     @Environment(\.locale) private var locale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let track: TrackEntity
     let onPlay: () -> Void
     let onInfo: () -> Void
 
+    private var quality: LibraryTrackQuality? {
+        LibraryTrackQuality(isLossless: track.isLossless, sampleRate: track.sampleRate, bitDepth: track.bitDepth)
+    }
+
     var body: some View {
+        let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
+        let detailsLayout = isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
+
         HStack(spacing: 12) {
             Button(action: onPlay) {
-                HStack(spacing: 12) {
-                    LazyArtworkView(trackId: track.id, size: 56, cornerRadius: 8)
+                HStack(alignment: isAccessibilitySize ? .top : .center, spacing: 12) {
+                    LazyArtworkView(trackId: track.id, size: isAccessibilitySize ? 44 : 56, cornerRadius: 8)
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(track.title)
                             .font(.headline)
-                            .lineLimit(2)
+                            .lineLimit(isAccessibilitySize ? nil : 2)
 
                         Text(verbatim: LocalizedFormatters.artistAlbum(
                             artist: track.artist,
@@ -685,24 +872,27 @@ private struct TrackEntityRow: View {
                         ))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(isAccessibilitySize ? 3 : 1)
 
-                        HStack(spacing: 12) {
-                            Label(track.qualityDescription, systemImage: "waveform")
-                            Label(track.formattedDuration, systemImage: "clock")
-                            Label(track.formattedFileSize, systemImage: "internaldrive")
+                        detailsLayout {
+                            if let quality {
+                                TrackQualityBadge(title: quality.title)
+                            }
+                            Text(verbatim: track.formattedDuration)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                         }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Play \(track.title) by \(track.artist)")
+            .accessibilityValue(accessibilityDetails)
             .accessibilityHint("Plays this track")
 
             Button {
@@ -717,6 +907,32 @@ private struct TrackEntityRow: View {
             .accessibilityLabel("Track information for \(track.title)")
         }
         .padding(.vertical, 6)
+    }
+
+    /// Quality and a spoken duration, so VoiceOver hears "3 minutes, 5
+    /// seconds" rather than the clock text.
+    private var accessibilityDetails: String {
+        let seconds = track.duration.isFinite ? max(0, track.duration) : 0
+        let duration = Duration.seconds(seconds)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+        guard let quality else { return duration }
+        return [String(localized: quality.title), duration].joined(separator: ", ")
+    }
+}
+
+private struct TrackQualityBadge: View {
+    let title: LocalizedStringResource
+
+    var body: some View {
+        Text(title)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .overlay {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(.secondary, lineWidth: 1)
+            }
     }
 }
 
@@ -794,9 +1010,10 @@ private struct ArtistEntityRow: View {
             }
 
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.forward")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
         .padding(.vertical, 6)
     }
@@ -808,13 +1025,7 @@ private struct PlaylistEntityRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color.blue.opacity(0.2))
-                .frame(width: 48, height: 48)
-                .overlay(
-                    Image(systemName: "music.note.list")
-                        .foregroundStyle(.blue)
-                )
+            PlaylistArtworkTile(size: 48, cornerRadius: DesignTokens.CornerRadius.medium)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(playlist.name)
@@ -837,9 +1048,10 @@ private struct PlaylistEntityRow: View {
             }
 
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.forward")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
         .padding(.vertical, 6)
     }
@@ -856,123 +1068,132 @@ private struct LoadingListRow: View {
     }
 }
 
-private struct TrackEntityDetailView: View {
-    let track: TrackEntity
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.locale) private var locale
+/// Shown after the last row when the next page failed to load.
+private struct LoadMoreFailureRow: View {
+    let message: String
+    let retry: () -> Void
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack {
-                        Spacer()
-                        LazyArtworkView(trackId: track.id, size: 200, cornerRadius: 12)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 40)
+        VStack(spacing: DesignTokens.Spacing.small) {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
 
-                    detailSection(title: "Info") {
-                        LibraryDetailRow(label: "Title", value: track.title)
-                        LibraryDetailRow(label: "Artist", value: track.artist)
-                        LibraryDetailRow(label: "Album", value: track.album)
-                        if let genre = track.genre {
-                        LibraryDetailRow(label: "Genre", value: genre)
-                        }
-                        if let year = track.year {
-                        LibraryDetailRow(label: "Year", value: String(year))
-                        }
-                    }
-
-                    detailSection(title: "Technical") {
-                        LibraryDetailRow(label: "Format", value: track.audioFormat)
-                        LibraryDetailRow(label: "Duration", value: track.formattedDuration)
-                        LibraryDetailRow(
-                            label: "Sample Rate",
-                            value: LocalizedFormatters.sampleRate(
-                                track.sampleRate,
-                                locale: locale
-                            )
-                        )
-                        LibraryDetailRow(label: "Bit Depth", value: "\(track.bitDepth)-bit")
-                        LibraryDetailRow(label: "Channels", value: channelDescription)
-                        LibraryDetailRow(label: "File Size", value: track.formattedFileSize)
-                    }
-                }
-                .padding(.vertical)
-            }
-            .navigationTitle("Track Details")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            Button("Try Again", action: retry)
+                .frame(minHeight: 44)
         }
-    }
-
-    @ViewBuilder
-    private func detailSection(title: String, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.headline)
-                .padding(.horizontal)
-            VStack(spacing: 12) {
-                content()
-            }
-            .padding(.horizontal)
-        }
-    }
-
-    private var channelDescription: String {
-        track.channels == 2 ? "Stereo" : "\(track.channels) channels"
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, DesignTokens.Spacing.medium)
     }
 }
 
+/// Empty states for a single section of a library that has music.
+private struct LibrarySectionEmptyView: View {
+    let tab: LibraryView.LibraryTab
+    let quickActions: QuickActionsContext?
+
+    var body: some View {
+        ContentUnavailableView {
+            Label {
+                Text(title)
+            } icon: {
+                Image(systemName: tab.icon)
+            }
+        } description: {
+            Text(description)
+        } actions: {
+            switch tab {
+            case .playlists:
+                Button("New Playlist", systemImage: "plus") {
+                    quickActions?.select(.newPlaylist)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(quickActions?.availability.isCreatePlaylistDisabled ?? true)
+                .accessibilityIdentifier("LibraryEmptyStateNewPlaylistButton")
+            case .tracks:
+                Button("Import Music", systemImage: "square.and.arrow.down") {
+                    quickActions?.select(.importMusic)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(quickActions?.availability.isImportDisabled ?? true)
+            case .albums, .artists:
+                EmptyView()
+            }
+        }
+    }
+
+    private var title: LocalizedStringResource {
+        switch tab {
+        case .tracks: "No Tracks"
+        case .albums: "No Albums"
+        case .artists: "No Artists"
+        case .playlists: "No Playlists"
+        }
+    }
+
+    private var description: LocalizedStringResource {
+        switch tab {
+        case .tracks: "Tracks you import appear here."
+        case .albums: "Albums appear here when your music includes album details."
+        case .artists: "Artists appear here when your music includes artist details."
+        case .playlists: "Create a playlist to collect the tracks you love."
+        }
+    }
+}
+
+/// A playlist pushed from the Library. Static playlists open the editor,
+/// which plays and edits them; smart playlists open the rule-driven view.
 private struct PlaylistEntityDetailView: View {
     let playlist: PlaylistEntity
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.dataManager) private var dataManager
+    @State private var destination: Destination = .resolving
+
+    private enum Destination {
+        case resolving
+        case editor(TrackDataActor)
+        case smart(Playlist)
+        case unavailable
+    }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let trackDataActor = dataManager?.trackDataActor {
-                    PlaylistEditorView(
-                        playlist: playlist,
-                        store: trackDataActor
-                    )
-                } else {
-                    ContentUnavailableView(
-                        "Playlist Unavailable",
-                        systemImage: "music.note.list",
-                        description: Text("Playlist storage is unavailable.")
-                    )
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
-                }
+        Group {
+            switch destination {
+            case .resolving:
+                Color.clear
+            case let .editor(store):
+                PlaylistEditorView(playlist: playlist, store: store)
+            case let .smart(model):
+                PlaylistDetailView(playlist: model)
+            case .unavailable:
+                ContentUnavailableView(
+                    "Playlist Unavailable",
+                    systemImage: "music.note.list",
+                    description: Text("The playlist could not be loaded.")
+                )
             }
         }
+        .navigationTitle(playlist.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: playlist.id) {
+            resolveDestination()
+        }
     }
-}
 
-private struct LibraryDetailRow: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(label)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(width: 110, alignment: .leading)
-
-            Text(value)
-                .font(.subheadline)
-                .multilineTextAlignment(.leading)
+    private func resolveDestination() {
+        guard let dataManager else {
+            destination = .unavailable
+            return
+        }
+        do {
+            guard let model = try dataManager.playlist(id: playlist.id) else {
+                destination = .unavailable
+                return
+            }
+            destination = model.isSmart ? .smart(model) : .editor(dataManager.trackDataActor)
+        } catch {
+            Log.logger(.library).error("Playlist could not be opened: \(error.localizedDescription, privacy: .private)")
+            destination = .unavailable
         }
     }
 }
@@ -986,6 +1207,18 @@ struct EmptyLibraryView: View {
     @State private var isBreathing = false
 
     var body: some View {
+        // Scrolls only when accessibility text sizes make it taller than the page.
+        ViewThatFits(in: .vertical) {
+            content
+            ScrollView {
+                content
+                    .padding(.vertical, DesignTokens.Spacing.xLarge)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var content: some View {
         VStack(spacing: 20) {
             ZStack {
                 RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.medium, style: .continuous)
@@ -1006,7 +1239,7 @@ struct EmptyLibraryView: View {
                     .overlay {
                         Image(systemName: "music.note")
                             .font(.system(size: 42, weight: .medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(ThemePalette.readableForeground(on: theme.accent))
                     }
             }
             .scaleEffect(reduceMotion ? 1 : (isBreathing ? 1.03 : 0.97))
@@ -1028,44 +1261,47 @@ struct EmptyLibraryView: View {
                 .font(.body)
                 .foregroundStyle(.secondary)
 
+            // The contrast-safe accent keeps the fill visible against the page,
+            // and the label takes whichever of black or white reads on it.
             Button("Import Music", systemImage: "square.and.arrow.down", action: onImport)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .tint(theme.accent)
+                .tint(theme.legibleAccent)
+                .foregroundStyle(ThemePalette.readableForeground(on: theme.legibleAccent))
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("LibraryEmptyStateImportButton")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal)
     }
 }
 
-/// Loading overlay for long operations
+/// A loading card over the content that fades in and out. It does not block
+/// the section switcher, so the listener can move on while a page loads.
 struct LoadingOverlay: View {
     let message: String
     let isShowing: Bool
 
-    var body: some View {
-        if isShowing {
-            ZStack {
-                Color.black.opacity(0.4)
-                    .ignoresSafeArea()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-                VStack(spacing: DesignTokens.Spacing.large) {
+    var body: some View {
+        ZStack {
+            if isShowing {
+                VStack(spacing: DesignTokens.Spacing.medium) {
                     ProgressView()
-                        .progressViewStyle(CircularProgressViewStyle())
-                        .scaleEffect(1.5)
+                        .controlSize(.large)
 
                     Text(message)
                         .font(.headline)
-                        .foregroundColor(.primary)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
                 }
                 .padding(DesignTokens.Spacing.xLarge)
-                .background(Color(UIColor.systemBackground))
-                .cornerRadius(DesignTokens.CornerRadius.medium)
-                .shadow(radius: 10)
+                .glassSurface(cornerRadius: DesignTokens.CornerRadius.large)
+                .accessibilityElement(children: .combine)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
             }
-            .transition(.opacity)
-            .animation(.easeInOut(duration: DesignTokens.Animation.standardFadeDuration), value: isShowing)
         }
+        .animation(.easeInOut(duration: DesignTokens.Animation.standardFadeDuration), value: isShowing)
     }
 }

@@ -71,6 +71,30 @@ enum ImportOverlayPhase: Equatable, Sendable {
     case cancelled
     case noFilesFound
     case rejected(ImportRejectionReason)
+
+    /// A running or cancelling import. It shows live progress with Cancel and
+    /// never blocks tabs, the mini player, or playback.
+    var isInProgress: Bool {
+        switch self {
+        case .running, .cancelling:
+            true
+        case .idle, .completed, .cancelled, .noFilesFound, .rejected:
+            false
+        }
+    }
+
+    /// An outcome that stays visible until the person acknowledges it. Only a
+    /// clean completion dismisses itself; every other ending explains why.
+    var requiresAcknowledgement: Bool {
+        switch self {
+        case let .completed(_, _, failed):
+            failed > 0
+        case .cancelled, .noFilesFound, .rejected:
+            true
+        case .idle, .running, .cancelling:
+            false
+        }
+    }
 }
 
 /// Keeps a terminal session from reappearing after the user acknowledged it.

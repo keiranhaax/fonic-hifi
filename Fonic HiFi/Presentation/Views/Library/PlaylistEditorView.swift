@@ -3,11 +3,20 @@
 //  Fonic HiFi
 //
 
+import OSLog
 import SwiftUI
 
+/// A static playlist from the Library: play it, play from any track, and
+/// remove, reorder, or add tracks in Edit mode.
 struct PlaylistEditorView: View {
     @StateObject private var viewModel: PlaylistEditorViewModel
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.dataManager) private var dataManager
+    @Environment(\.libraryPlaylistsDidChange) private var playlistsDidChange
     @State private var showingTrackPicker = false
+    private let fallbackTitle: String
+
+    private let logger = Log.logger(.library)
 
     init(playlist: PlaylistEntity, store: any PlaylistMutationStore) {
         _viewModel = StateObject(
@@ -16,6 +25,7 @@ struct PlaylistEditorView: View {
                 store: store
             )
         )
+        fallbackTitle = playlist.name
     }
 
     var body: some View {
@@ -32,7 +42,7 @@ struct PlaylistEditorView: View {
                 )
             }
         }
-        .navigationTitle(viewModel.state?.playlist.name ?? "Playlist")
+        .navigationTitle(viewModel.state?.playlist.name ?? fallbackTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if let playlist = viewModel.state?.playlist, !playlist.isSmart {
@@ -53,17 +63,27 @@ struct PlaylistEditorView: View {
         .sheet(isPresented: $showingTrackPicker) {
             PlaylistTrackPickerView(
                 tracks: viewModel.availableTracks,
-                isSaving: viewModel.isSaving
-            ) { trackID in
-                await viewModel.addTracks([trackID])
+                isSaving: viewModel.isSaving,
+                failure: $viewModel.alert
+            ) { trackIDs in
+                await viewModel.addTracks(trackIDs)
             }
         }
-        .alert(item: $viewModel.alert) { alert in
-            Alert(
-                title: Text("Unable to Update Playlist"),
-                message: Text(alert.message),
-                dismissButton: .default(Text("OK"))
-            )
+        // The picker shows its own failures while it is up.
+        .alert(
+            "Unable to Update Playlist",
+            isPresented: Binding(
+                get: { viewModel.alert != nil && !showingTrackPicker },
+                set: { if !$0 { viewModel.alert = nil } }
+            ),
+            presenting: viewModel.alert
+        ) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { alert in
+            Text(alert.message)
+        }
+        .onChange(of: viewModel.savedChangeCount) {
+            playlistsDidChange?()
         }
         .task {
             await viewModel.load()
@@ -73,9 +93,22 @@ struct PlaylistEditorView: View {
     private func playlistContent(_ playlist: PlaylistMutationSnapshot) -> some View {
         List {
             Section {
-                PlaylistEditorHeader(playlist: playlist)
-                    .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
+                VStack(spacing: DesignTokens.Spacing.large) {
+                    PlaylistEditorHeader(playlist: playlist)
+                        .frame(maxWidth: .infinity)
+
+                    if !playlist.isSmart {
+                        CollectionPlaybackButtons(
+                            isEmpty: playlist.tracks.isEmpty,
+                            play: { play(playlist, startingAt: nil, shuffled: false) },
+                            shuffle: { play(playlist, startingAt: nil, shuffled: true) },
+                            playIdentifier: "PlayPlaylist",
+                            shuffleIdentifier: "ShufflePlaylist"
+                        )
+                    }
+                }
+                .padding(.bottom, DesignTokens.Spacing.small)
+                .listRowBackground(Color.clear)
             }
 
             if playlist.isSmart {
@@ -93,7 +126,13 @@ struct PlaylistEditorView: View {
             } else {
                 Section("Tracks") {
                     ForEach(playlist.tracks) { track in
-                        PlaylistEditorTrackRow(track: track)
+                        PlaylistEditorTrackRow(
+                            track: track,
+                            isCurrent: audioEngine.currentTrack?.id == track.id,
+                            isPlaying: audioEngine.isPlaying
+                        ) {
+                            play(playlist, startingAt: track.id, shuffled: false)
+                        }
                     }
                     .onDelete { offsets in
                         Task {
@@ -116,7 +155,58 @@ struct PlaylistEditorView: View {
             if viewModel.isSaving {
                 ProgressView()
                     .padding()
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .glassSurface(cornerRadius: DesignTokens.CornerRadius.medium)
+            }
+        }
+    }
+
+    /// Plays the playlist in its saved order, from `trackID` when the listener
+    /// tapped a row. Playback goes through the facade; the mini player takes
+    /// over while the listener stays on this screen.
+    private func play(_ playlist: PlaylistMutationSnapshot, startingAt trackID: UUID?, shuffled: Bool) {
+        guard let dataManager else {
+            audioEngine.reportPlaybackControlError(PlaylistPlaybackFailure.libraryUnavailable)
+            return
+        }
+        do {
+            let tracks = try dataManager.fetchTracks(by: playlist.tracks.map(\.id))
+            PlaylistPlayback.start(
+                tracks,
+                request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: shuffled),
+                audioEngine: audioEngine
+            )
+        } catch {
+            logger.error("Playlist tracks could not be loaded for playback: \(error.localizedDescription, privacy: .private)")
+            audioEngine.reportPlaybackControlError(error)
+        }
+    }
+}
+
+/// Starts playlist playback through the facade and reports failures there.
+@MainActor
+enum PlaylistPlayback {
+    static func start(
+        _ tracks: [Track],
+        request: PlaylistPlaybackRequest,
+        audioEngine: AudioEngineFacade
+    ) {
+        let startIndex: Int
+        do {
+            startIndex = try request.startIndex(in: tracks.map(\.id))
+        } catch {
+            audioEngine.reportPlaybackControlError(error)
+            return
+        }
+
+        Task {
+            do {
+                try await audioEngine.playCollection(tracks, startIndex: startIndex, shuffled: request.shuffled)
+            } catch is CancellationError {
+                // A newer playback request owns the transport.
+                return
+            } catch {
+                Log.logger(.library).error("Failed to play playlist: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
             }
         }
     }
@@ -124,17 +214,25 @@ struct PlaylistEditorView: View {
 
 private struct PlaylistEditorHeader: View {
     let playlist: PlaylistMutationSnapshot
+    @Environment(\.locale) private var locale
 
     var body: some View {
         VStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 16)
-                .fill(playlist.isSmart ? Color.purple.opacity(0.25) : Color.accentColor.opacity(0.25))
-                .frame(width: 112, height: 112)
-                .overlay {
-                    Image(systemName: playlist.isSmart ? "gearshape.fill" : "music.note.list")
-                        .font(.system(size: 42, weight: .semibold))
-                        .foregroundStyle(playlist.isSmart ? Color.purple : Color.accentColor)
+            Group {
+                if playlist.isSmart {
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(Color.purple.opacity(0.25))
+                        .frame(width: 112, height: 112)
+                        .overlay {
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 42, weight: .semibold))
+                                .foregroundStyle(Color.purple)
+                        }
+                } else {
+                    PlaylistArtworkTile(size: 112, cornerRadius: 16)
                 }
+            }
+            .accessibilityHidden(true)
 
             Text(playlist.name)
                 .font(.title3)
@@ -148,40 +246,85 @@ private struct PlaylistEditorHeader: View {
                     .multilineTextAlignment(.center)
             }
 
-            Label("\(playlist.tracks.count) Tracks", systemImage: "music.note")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Label {
+                Text(verbatim: LocalizedFormatters.trackCount(playlist.tracks.count, locale: locale))
+            } icon: {
+                Image(systemName: "music.note")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .padding(.vertical)
     }
 }
 
+/// A playlist track that plays the playlist from here. In Edit mode taps are
+/// ignored so rows can be deleted and reordered.
 private struct PlaylistEditorTrackRow: View {
     let track: PlaylistTrackSnapshot
+    let isCurrent: Bool
+    let isPlaying: Bool
+    let play: () -> Void
+
+    @Environment(\.editMode) private var editMode
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isEditing: Bool {
+        editMode?.wrappedValue.isEditing == true
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(track.title)
-                .font(.body)
-                .lineLimit(1)
+        Button(action: play) {
+            HStack(spacing: 12) {
+                LazyArtworkView(trackId: track.id, size: 44, cornerRadius: 6)
+                    .accessibilityHidden(true)
 
-            Text(track.artist)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(track.title)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+
+                    Text(track.artist)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if isCurrent {
+                    Image(systemName: "waveform")
+                        .symbolEffect(.variableColor.iterative, isActive: isPlaying && !reduceMotion)
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .frame(minHeight: 44, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(track.title), by \(track.artist)")
+        .allowsHitTesting(!isEditing)
+        .accessibilityLabel("Play \(track.title) by \(track.artist)")
+        .accessibilityValue(isCurrent ? (isPlaying ? "Playing" : "Paused") : "")
     }
 }
 
+/// Searchable, multi-select track picker. Nothing is saved until the explicit
+/// Add confirmation, which adds every selected track in one change.
 private struct PlaylistTrackPickerView: View {
     let tracks: [PlaylistTrackSnapshot]
     let isSaving: Bool
-    let onAdd: (UUID) async -> Bool
+    @Binding var failure: PlaylistEditorAlert?
+    let onAdd: ([UUID]) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @State private var searchText = ""
+    @State private var selection = Set<UUID>()
+
+    private var visibleTracks: [PlaylistTrackSnapshot] {
+        PlaylistTrackPickerPresentation.tracks(tracks, matching: searchText)
+    }
 
     var body: some View {
         NavigationStack {
@@ -192,29 +335,20 @@ private struct PlaylistTrackPickerView: View {
                         systemImage: "checkmark.circle",
                         description: Text("Every library track is already in this playlist.")
                     )
+                } else if visibleTracks.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
                 } else {
-                    List(tracks) { track in
-                        Button {
-                            Task {
-                                if await onAdd(track.id) {
-                                    dismiss()
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                PlaylistEditorTrackRow(track: track)
-                                Spacer()
-                                Image(systemName: "plus.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isSaving)
-                        .accessibilityHint("Adds this track to the playlist")
+                    List(visibleTracks, selection: $selection) { track in
+                        PlaylistTrackPickerRow(track: track)
                     }
+                    .environment(\.editMode, .constant(.active))
                 }
             }
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: Text("Search Tracks")
+            )
             .navigationTitle("Add Tracks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -223,7 +357,75 @@ private struct PlaylistTrackPickerView: View {
                         dismiss()
                     }
                 }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add (\(selection.count))", action: addSelection)
+                        .disabled(selection.isEmpty || isSaving)
+                        .accessibilityLabel(
+                            Text("Add \(LocalizedFormatters.trackCount(selection.count, locale: locale))")
+                        )
+                        .accessibilityIdentifier("PlaylistTrackPickerAdd")
+                }
             }
         }
+        .interactiveDismissDisabled(isSaving)
+        .alert(
+            "Unable to Update Playlist",
+            isPresented: Binding(
+                get: { failure != nil },
+                set: { if !$0 { failure = nil } }
+            ),
+            presenting: failure
+        ) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { failure in
+            Text(failure.message)
+        }
+    }
+
+    private func addSelection() {
+        let trackIDs = PlaylistTrackPickerPresentation.orderedSelection(selection, in: tracks)
+        guard !trackIDs.isEmpty else { return }
+        Task {
+            if await onAdd(trackIDs) {
+                dismiss()
+            }
+        }
+    }
+}
+
+private struct PlaylistTrackPickerRow: View {
+    let track: PlaylistTrackSnapshot
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        HStack(spacing: 12) {
+            LazyArtworkView(trackId: track.id, size: 40, cornerRadius: 6)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.body)
+                    .lineLimit(2)
+
+                Text(verbatim: LocalizedFormatters.artistAlbum(
+                    artist: track.artist,
+                    album: track.album,
+                    locale: locale
+                ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Text(Duration.seconds(max(0, track.duration.isFinite ? track.duration : 0)), format: .time(pattern: .minuteSecond))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
     }
 }

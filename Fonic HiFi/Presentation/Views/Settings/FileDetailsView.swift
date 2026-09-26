@@ -14,11 +14,16 @@ struct FileDetailsView: View {
     var onImport: (() -> Void)?
     @EnvironmentObject private var importService: LibraryImportService
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppPreferenceKey.showFileExtensions) private var showsFileExtension = true
 
     @State private var audioMetadata: AudioMetadata?
     @State private var isLoadingMetadata = false
 
     private let logger = Log.logger(.presentation)
+
+    private var displayName: String {
+        file.displayName(showingExtension: showsFileExtension)
+    }
 
     var body: some View {
         NavigationStack {
@@ -28,9 +33,10 @@ struct FileDetailsView: View {
                     VStack(spacing: 12) {
                         Image(systemName: file.fileTypeIcon)
                             .font(.system(size: 60))
-                            .foregroundColor(iconColor)
+                            .foregroundStyle(iconColor)
+                            .accessibilityHidden(true)
 
-                        Text(file.name)
+                        Text(displayName)
                             .font(.title2)
                             .fontWeight(.semibold)
                             .multilineTextAlignment(.center)
@@ -55,7 +61,7 @@ struct FileDetailsView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         SectionHeaderView(title: "File Information")
 
-                        DetailRowView(label: "Name", value: file.name)
+                        DetailRowView(label: "Name", value: displayName)
                         DetailRowView(label: "Size", value: file.formattedSize)
                         DetailRowView(label: "Modified", value: DateFormatter.longDateTime.string(from: file.dateModified))
                         DetailRowView(label: "Path", value: file.url.path)
@@ -100,33 +106,21 @@ struct FileDetailsView: View {
                     if file.isAudioFile {
                         VStack(spacing: 12) {
                             Button(action: importFile) {
-                                HStack {
-                                    Image(systemName: "square.and.arrow.down")
-                                    Text("Import to Library")
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding()
-                                .background(Color.blue)
-                                .foregroundColor(.white)
-                                .cornerRadius(10)
+                                Label("Import to Library", systemImage: "square.and.arrow.down")
+                                    .frame(maxWidth: .infinity)
                             }
+                            .buttonStyle(.borderedProminent)
                             .disabled(importService.isImporting)
 
-                            Button(action: shareFile) {
-                                HStack {
-                                    Image(systemName: "square.and.arrow.up")
-                                    Text("Share File")
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding()
-                                .background(Color.green)
-                                .foregroundColor(.white)
-                                .cornerRadius(10)
+                            // ShareLink presents from this sheet; presenting a share
+                            // controller from the root would fail while the sheet is up.
+                            ShareLink(item: file.url) {
+                                Label("Share File", systemImage: "square.and.arrow.up")
+                                    .frame(maxWidth: .infinity)
                             }
+                            .buttonStyle(.bordered)
                         }
-                        .padding()
-                        .background(Color(UIColor.systemGray6))
-                        .cornerRadius(12)
+                        .controlSize(.large)
                     }
                 }
                 .padding()
@@ -134,7 +128,7 @@ struct FileDetailsView: View {
             .navigationTitle("File Details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         dismiss()
                     }
@@ -169,7 +163,7 @@ struct FileDetailsView: View {
             await MainActor.run {
                 audioMetadata = AudioMetadata(
                     duration: duration.seconds,
-                    title: file.name.replacingOccurrences(of: ".\(file.fileExtension)", with: ""),
+                    title: file.displayName(showingExtension: false),
                     artist: nil,
                     album: nil,
                     genre: nil,
@@ -181,7 +175,7 @@ struct FileDetailsView: View {
             await MainActor.run {
                 audioMetadata = AudioMetadata(
                     duration: nil,
-                    title: file.name.replacingOccurrences(of: ".\(file.fileExtension)", with: ""),
+                    title: file.displayName(showingExtension: false),
                     artist: nil,
                     album: nil,
                     genre: nil,
@@ -193,9 +187,9 @@ struct FileDetailsView: View {
 
     private func importFile() {
         if let onImport {
-            // Dismiss the sheet at the source so the root-hosted import
-            // overlay cannot be trapped behind File Details during the
-            // presentation transition.
+            // Dismiss the sheet at the source so the import status surface
+            // cannot be trapped behind File Details during the presentation
+            // transition.
             dismiss()
             Task { @MainActor in
                 // Let the sheet dismissal transaction commit before the
@@ -213,14 +207,6 @@ struct FileDetailsView: View {
         }
     }
 
-    private func shareFile() {
-        let activityVC = UIActivityViewController(activityItems: [file.url], applicationActivities: nil)
-
-        if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-           let rootViewController = windowScene.windows.first?.rootViewController {
-            rootViewController.present(activityVC, animated: true)
-        }
-    }
 }
 
 // MARK: - Supporting Views

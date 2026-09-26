@@ -7,10 +7,35 @@ struct ArtistDetailContent<TracksContent: View>: View {
     let biography: String?
     let albums: [CollectionAlbumInfo]
     let selectAlbum: (UUID) -> Void
-    @ViewBuilder let tracks: () -> TracksContent
+    /// Play and Shuffle appear only when the presenter supplies both actions.
+    let onPlay: (() -> Void)?
+    let onShuffle: (() -> Void)?
+    let tracks: () -> TracksContent
     @State private var showsTracks = false
     @ScaledMetric(relativeTo: .largeTitle) private var nameSize = 50
     @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        artistID: UUID,
+        name: String,
+        summary: String,
+        biography: String?,
+        albums: [CollectionAlbumInfo],
+        selectAlbum: @escaping (UUID) -> Void,
+        onPlay: (() -> Void)? = nil,
+        onShuffle: (() -> Void)? = nil,
+        @ViewBuilder tracks: @escaping () -> TracksContent
+    ) {
+        self.artistID = artistID
+        self.name = name
+        self.summary = summary
+        self.biography = biography
+        self.albums = albums
+        self.selectAlbum = selectAlbum
+        self.onPlay = onPlay
+        self.onShuffle = onShuffle
+        self.tracks = tracks
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -30,6 +55,15 @@ struct ArtistDetailContent<TracksContent: View>: View {
                         .padding(.top, -44)
                     }
                     VStack(alignment: .leading, spacing: 28) {
+                        if let onPlay, let onShuffle {
+                            CollectionPlaybackButtons(
+                                isEmpty: false,
+                                play: onPlay,
+                                shuffle: onShuffle,
+                                playIdentifier: "PlayArtist",
+                                shuffleIdentifier: "ShuffleArtist"
+                            )
+                        }
                         Picker("View Mode", selection: $showsTracks) {
                             Text("Albums").tag(false)
                             Text("All Tracks").tag(true)
@@ -71,9 +105,11 @@ struct ArtistDetailContent<TracksContent: View>: View {
             .background(colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground))
             .ignoresSafeArea(.container, edges: .top)
         }
+        // The title stays set for the back button and the bar's identity; the
+        // hero name already shows it, so the bar does not repeat it.
         .navigationTitle("Artist")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
+        .toolbar(removing: .title)
     }
 }

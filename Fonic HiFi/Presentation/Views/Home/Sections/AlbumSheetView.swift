@@ -70,7 +70,6 @@ struct AlbumSheetView: View {
     }
 
     @EnvironmentObject private var audioEngine: AudioEngineFacade
-    @Environment(\.showingNowPlaying) private var showingNowPlaying
     @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedDetent: PresentationDetent = .fraction(0.67)
@@ -108,7 +107,7 @@ struct AlbumSheetView: View {
                 .toolbarBackground(.hidden, for: .navigationBar)
                 .toolbar {
                     ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }
-                    ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { dismiss() }
                     }
                 }
@@ -157,13 +156,13 @@ struct AlbumSheetView: View {
 
     /// Fallback when the presenter supplies no collection callbacks: Play
     /// turns shuffle off, Shuffle turns it on with the chosen track first. The
-    /// facade replaces the queue only once the chosen track has started.
+    /// facade replaces the queue only once the chosen track has started;
+    /// playback stays in context with the mini player.
     private func startCollection(at startIndex: Int, shuffled: Bool) {
         let collection = tracks
         Task {
             do {
                 try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
-                showingNowPlaying.wrappedValue = true
             } catch is CancellationError {
                 return
             } catch {

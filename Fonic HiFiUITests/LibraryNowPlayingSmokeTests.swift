@@ -35,6 +35,18 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         }
     }
 
+    /// Playback started from browsing stays in place: the mini player takes the
+    /// new track and the full-screen player stays closed.
+    private func waitForMiniPlayer(_ title: String, in app: XCUIApplication) {
+        let open = app.buttons["Open Now Playing"]
+        let expectation = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value CONTAINS %@", title),
+            object: open
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 5), .completed)
+        XCTAssertFalse(app.buttons["DismissNowPlayingButton"].exists)
+    }
+
     private func setSwitch(_ element: XCUIElement, enabled: Bool) {
         let expectedValue = enabled ? "1" : "0"
         guard element.value as? String != expectedValue else { return }
@@ -170,7 +182,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
     func testNowPlayingSleeveAccessibleVariants() throws {
         let variants: [(String, [String])] = [
-            ("Light Library", ["-darkModeEnabled", "NO"]),
+            ("Light Library", ["-appearanceMode", "light"]),
             ("Animations Disabled", ["-showNowPlayingAnimation", "NO"]),
             ("Large Long Metadata", ["-UITestAccessibilityText", "-UITestLongNowPlayingMetadata"]),
         ]
@@ -712,7 +724,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertEqual(repeatButton.value as? String, "All")
     }
 
-    func testLyricsOverlayProvidesModalAccessibility() throws {
+    func testLyricsReplaceArtworkAndKeepTransportAvailable() throws {
         let app = launchPreviewApp()
         let miniPlayer = app.otherElements["MiniPlayer"]
         XCTAssertTrue(miniPlayer.waitForExistence(timeout: 10))
@@ -724,19 +736,23 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertTrue(lyrics.isEnabled)
         lyrics.tap()
 
-        let lyricsModal = app.descendants(matching: .any)["LyricsModal"]
-        XCTAssertTrue(lyricsModal.waitForExistence(timeout: 3))
+        let lyricsPanel = app.descendants(matching: .any)["LyricsPanel"]
+        XCTAssertTrue(lyricsPanel.waitForExistence(timeout: 3))
         let closeLyrics = app.buttons["Close lyrics"]
         XCTAssertTrue(closeLyrics.waitForExistence(timeout: 3))
         XCTAssertTrue(closeLyrics.isHittable)
         XCTAssertEqual(closeLyrics.frame.width, 44, accuracy: 0.01)
         XCTAssertEqual(closeLyrics.frame.height, 44, accuracy: 0.01)
         XCTAssertTrue(app.staticTexts["Reference lyrics for accessibility testing."].exists)
-        XCTAssertFalse(app.buttons["More options"].exists)
+        // Lyrics take the artwork's place; transport and the menu stay usable.
+        XCTAssertFalse(app.buttons["NowPlayingArtwork"].exists)
+        XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].isHittable)
+        XCTAssertTrue(app.buttons["More options: Lyrics showing"].exists)
 
         closeLyrics.tap()
-        XCTAssertFalse(lyricsModal.exists)
+        XCTAssertTrue(lyricsPanel.waitForNonExistence(timeout: 3))
         XCTAssertFalse(closeLyrics.exists)
+        XCTAssertTrue(app.buttons["NowPlayingArtwork"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["More options"].waitForExistence(timeout: 3))
     }
 
@@ -934,8 +950,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         app.buttons["Done"].tap()
 
         play.tap()
-        XCTAssertTrue(app.staticTexts["Now Playing"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Semantic Track"].exists)
+        waitForMiniPlayer("Semantic Track", in: app)
     }
 
     func testRelaunchRestoresLatestTrackInMiniPlayer() throws {
@@ -952,8 +967,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let play = app.buttons["Play Semantic Track by Semantic Artist"]
         XCTAssertTrue(play.waitForExistence(timeout: 5))
         play.tap()
-        XCTAssertTrue(app.staticTexts["Now Playing"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Semantic Track"].exists)
+        waitForMiniPlayer("Semantic Track", in: app)
 
         XCUIDevice.shared.press(.home)
         let backgrounded = XCTNSPredicateExpectation(
@@ -1018,8 +1032,10 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let artist = app.buttons["Open artist Semantic Artist"]
         XCTAssertTrue(artist.waitForExistence(timeout: 5))
         artist.tap()
-        XCTAssertTrue(app.navigationBars["Artist"].waitForExistence(timeout: 3))
-        app.buttons["Done"].tap()
+        // Library artists are pushed, like albums: return with the back button.
+        let artistNavigation = app.navigationBars["Artist"]
+        XCTAssertTrue(artistNavigation.waitForExistence(timeout: 3))
+        artistNavigation.buttons["Library"].tap()
 
         app.buttons["Playlists"].tap()
         let playlist = app.buttons["Open playlist Semantic Playlist"]
@@ -1066,7 +1082,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         }
         XCTAssertTrue(play.isHittable)
         play.tap()
-        XCTAssertTrue(app.staticTexts["Now Playing"].waitForExistence(timeout: 5))
+        waitForMiniPlayer("Semantic Track", in: app)
     }
 
     func testHomeBrowseSectionsExposeWorkingSemanticActions() throws {
@@ -1075,11 +1091,12 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let playActions = app.buttons.matching(
             NSPredicate(format: "label == %@", "Play Semantic Track by Semantic Artist")
         )
-        // The same track appears in multiple shelves; return to the spotlight,
-        // independent of the native page container's accessibility traversal order.
+        // The fixture track is both the newest addition and the latest play, so
+        // the spotlight and Recently Played each expose it; return to the
+        // spotlight, independent of the page container's traversal order.
         let play = app.buttons["HomeFeaturedTrack"]
         XCTAssertTrue(play.waitForExistence(timeout: 10))
-        XCTAssertGreaterThanOrEqual(playActions.count, 3)
+        XCTAssertGreaterThanOrEqual(playActions.count, 2)
         let artist = app.buttons["Open artist Semantic Artist"]
         let album = app.buttons.matching(
             NSPredicate(format: "label == %@", "Open album Semantic Album by Semantic Artist")
@@ -1118,7 +1135,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         }
         XCTAssertTrue(play.isHittable)
         play.tap()
-        XCTAssertTrue(app.staticTexts["Now Playing"].waitForExistence(timeout: 5))
+        waitForMiniPlayer("Semantic Track", in: app)
     }
 
     func testEmptyLibraryImportActionOpensImporter() throws {

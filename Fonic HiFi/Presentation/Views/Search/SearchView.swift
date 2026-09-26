@@ -66,7 +66,6 @@ struct SearchView: View {
     @Binding var searchText: String
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
-    @Environment(\.showingNowPlaying) private var showingNowPlaying
     @Environment(\.performanceMonitor) private var performanceMonitor
     @StateObject private var viewModel: LibraryViewModel
     @State private var searchTask: Task<Void, Never>?
@@ -96,7 +95,11 @@ struct SearchView: View {
         Group {
             if searchText.isEmpty {
                 if recentSearches.isEmpty {
-                    EmptySearchView()
+                    ContentUnavailableView(
+                        "Search your library",
+                        systemImage: "magnifyingglass",
+                        description: Text("Find tracks, albums, artists, and playlists")
+                    )
                 } else {
                     RecentSearchesView(
                         recentSearches: recentSearches,
@@ -116,8 +119,7 @@ struct SearchView: View {
                     scheduleSearch(standardSearchFailure.query)
                 }
             } else if searchResults.isEmpty, !isSearching {
-                // Show no results message
-                NoResultsView(query: searchText)
+                ContentUnavailableView.search(text: searchText)
             } else if !searchResults.isEmpty {
                 // Show search results
                 SearchResultsListView(
@@ -290,11 +292,11 @@ struct SearchView: View {
     }
 
     /// The facade replaces the queue only once the chosen track has started.
+    /// Playback stays in Search; the mini player shows the new track.
     private func playCollection(_ tracks: [Track], startIndex: Int, shuffled: Bool) {
         Task {
             do {
                 try await audioService.playCollection(tracks, startIndex: startIndex, shuffled: shuffled)
-                showingNowPlaying.wrappedValue = true
             } catch is CancellationError {
                 return
             } catch {
@@ -308,7 +310,9 @@ struct SearchView: View {
         Task {
             do {
                 try await audioService.play(track: track)
-                showingNowPlaying.wrappedValue = true
+            } catch is CancellationError {
+                // A newer playback request superseded this one.
+                return
             } catch {
                 logger.error("Search track playback failed: \(error.localizedDescription, privacy: .private)")
                 audioService.reportPlaybackControlError(error)
@@ -453,14 +457,7 @@ private struct SearchArtistRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            // Artist image placeholder
-            Circle()
-                .fill(.tint.opacity(0.15))
-                .frame(width: 50, height: 50)
-                .overlay {
-                    Image(systemName: "person.fill")
-                        .foregroundStyle(.tint)
-                }
+            LazyArtworkView(artistId: artist.id, size: 50, cornerRadius: 25)
 
             Text(artist.name)
                 .font(.body)
@@ -471,6 +468,7 @@ private struct SearchArtistRow: View {
 
 private struct PlaylistSearchRowView: View {
     let playlist: PlaylistEntity
+    @Environment(\.locale) private var locale
 
     var body: some View {
         HStack(spacing: 12) {
@@ -484,7 +482,7 @@ private struct PlaylistSearchRowView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(playlist.name)
                     .font(.body)
-                Text("\(playlist.trackCount) tracks")
+                Text(verbatim: LocalizedFormatters.trackCount(playlist.trackCount, locale: locale))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -531,49 +529,5 @@ private struct RecentSearchesView: View {
             }
         }
         .listStyle(.plain)
-    }
-}
-
-// MARK: - Empty States
-
-private struct EmptySearchView: View {
-    var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 60))
-                .foregroundStyle(.gray.opacity(0.3))
-
-            Text("Search your library")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-
-            Text("Find tracks, albums, artists, and playlists")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct NoResultsView: View {
-    let query: String
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 60))
-                .foregroundStyle(.gray.opacity(0.3))
-            Text("No results for \"\(query)\"")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            Text("Try searching for something else")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

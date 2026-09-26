@@ -21,8 +21,6 @@ enum DesignTokens {
 
     enum ImportOverlay {
         static let maxWidth: CGFloat = 360
-        static let cardPadding: CGFloat = 24
-        static let contentSpacing: CGFloat = 16
     }
 
     enum CornerRadius {

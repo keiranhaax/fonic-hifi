@@ -63,14 +63,14 @@ struct SmallWidgetView: View {
     }
 
     private var playStateIndicator: some View {
-        // Interactive play/pause button using App Intent
+        // Interactive play/pause button using App Intent. The circle is large
+        // enough to hit reliably on the Home Screen, not just to see.
         Button(intent: PlayPauseIntent()) {
             Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
-                .font(.system(size: isStandByMode ? 16 : 12, weight: .semibold))
+                .font(.system(size: isStandByMode ? 18 : 15, weight: .semibold))
                 .foregroundStyle(.white)
-                .padding(isStandByMode ? 8 : 6)
-                .background(.ultraThinMaterial)
-                .clipShape(Circle())
+                .frame(width: isStandByMode ? 44 : 36, height: isStandByMode ? 44 : 36)
+                .background(.ultraThinMaterial, in: Circle())
         }
         .buttonStyle(.plain)
     }

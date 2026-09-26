@@ -12,7 +12,7 @@ final class CollectionDetailUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = [
             "-UITestPreviewData", "-UITestQueueData", "-UITestCollectionData", "-UITestResetQueuePersistence",
-            "-darkModeEnabled", "YES",
+            "-appearanceMode", "dark",
             "-automaticMetadataEnrichment", "NO", "-musicBrainzMetadataEnrichment", "NO",
             "-musicKitMetadataEnrichment", "NO",
         ] + (artwork ? ["-UITestArtwork"] : []) + extra
@@ -102,8 +102,12 @@ final class CollectionDetailUITests: XCTestCase {
         XCTAssertTrue(enqueue.waitForExistence(timeout: 3))
         enqueue.tap()
         capture("Album - Track actions", app: app)
-        app.buttons["Play Semantic Track"].tap()
-        XCTAssertTrue(app.buttons["DismissNowPlayingButton"].waitForExistence(timeout: 5))
+        // Playback starts in place: the row reports it and the player stays closed.
+        let track = app.buttons["Play Semantic Track"]
+        track.tap()
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Playing"), object: track)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 5), .completed)
+        XCTAssertFalse(app.buttons["DismissNowPlayingButton"].exists)
     }
 
     func testLibraryArtistAlbumsAndTracksUseTheSameDesign() {
@@ -139,7 +143,7 @@ final class CollectionDetailUITests: XCTestCase {
         for (name, artwork, extra) in [
             ("Missing artwork", false, [String]()),
             ("Accessibility text", true, ["-UITestAccessibilityText"]),
-            ("Light appearance", true, ["-darkModeEnabled", "NO"]),
+            ("Light appearance", true, ["-appearanceMode", "light"]),
         ] {
             let app = launch(artwork: artwork, extra: extra)
             app.buttons["Open artist Semantic Artist"].tap()

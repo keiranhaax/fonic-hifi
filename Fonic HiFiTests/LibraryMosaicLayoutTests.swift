@@ -89,7 +89,7 @@ final class LibraryMosaicLayoutTests: XCTestCase {
         XCTAssertEqual(bands[0].featuredTile?.item.id, item.id)
     }
 
-    func testCumulativeOffsetsIncludeVariableBandHeightsAndGutters() {
+    func testLargeFeatureBandSpansThreeRowsBeforeSmallTiles() {
         let items = (0..<5).map { Item(id: $0, playCount: 0) }
         let bands = LibraryMosaicLayout.bands(
             items: items,
@@ -97,15 +97,6 @@ final class LibraryMosaicLayoutTests: XCTestCase {
             columns: 4
         )
 
-        let offsets = LibraryMosaicLayout.cumulativeBandOffsets(
-            bands: bands,
-            cellLength: 10,
-            gutter: 2
-        )
-
         XCTAssertEqual(bands.map(\.rowSpan), [3, 1])
-        XCTAssertEqual(offsets.count, 2)
-        XCTAssertEqual(offsets[0], 0, accuracy: 0.001)
-        XCTAssertEqual(offsets[1], 36, accuracy: 0.001)
     }
 }

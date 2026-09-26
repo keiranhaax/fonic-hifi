@@ -83,4 +83,84 @@ final class ThemePaletteTests: XCTestCase {
 
         XCTAssertNotNil(palette.glassTint)
     }
+
+    // MARK: - Legibility
+
+    func testLuminanceAndContrastMatchWCAGEndpoints() {
+        let white = ThemePalette.RGB(red: 1, green: 1, blue: 1)
+        let black = ThemePalette.RGB(red: 0, green: 0, blue: 0)
+
+        XCTAssertEqual(ThemePalette.relativeLuminance(white), 1, accuracy: 0.0001)
+        XCTAssertEqual(ThemePalette.relativeLuminance(black), 0, accuracy: 0.0001)
+        XCTAssertEqual(
+            ThemePalette.contrastRatio(ThemePalette.relativeLuminance(white), ThemePalette.relativeLuminance(black)),
+            21,
+            accuracy: 0.0001
+        )
+    }
+
+    func testDarkArtworkColorIsLightenedForDarkSurface() {
+        let navy = ThemePalette.RGB(red: 0.05, green: 0.07, blue: 0.20)
+        let adjusted = ThemePalette.adjusted(
+            navy,
+            backgroundLuminance: ThemePalette.darkSurfaceLuminance,
+            minimumRatio: ThemePalette.minimumControlContrast
+        )
+
+        let ratio = ThemePalette.contrastRatio(
+            ThemePalette.relativeLuminance(adjusted),
+            ThemePalette.darkSurfaceLuminance
+        )
+        XCTAssertGreaterThanOrEqual(ratio, ThemePalette.minimumControlContrast)
+        XCTAssertGreaterThan(adjusted.blue, navy.blue)
+        // The adjustment stops near the threshold instead of washing out to white.
+        XCTAssertLessThan(ratio, ThemePalette.minimumControlContrast + 0.2)
+    }
+
+    func testAlreadyLegibleColorIsUnchanged() {
+        let amber = ThemePalette.RGB(red: 0.95, green: 0.70, blue: 0.20)
+
+        XCTAssertEqual(
+            ThemePalette.adjusted(
+                amber,
+                backgroundLuminance: ThemePalette.darkSurfaceLuminance,
+                minimumRatio: ThemePalette.minimumControlContrast
+            ),
+            amber
+        )
+    }
+
+    func testPaleColorIsDarkenedForLightBackground() {
+        let pale = ThemePalette.RGB(red: 0.98, green: 0.94, blue: 0.70)
+        let adjusted = ThemePalette.adjusted(pale, backgroundLuminance: 1, minimumRatio: 3)
+
+        XCTAssertGreaterThanOrEqual(
+            ThemePalette.contrastRatio(ThemePalette.relativeLuminance(adjusted), 1),
+            3
+        )
+        XCTAssertLessThan(adjusted.red, pale.red)
+    }
+
+    func testReadableForegroundPicksTheHigherContrastExtreme() {
+        let yellowForeground = ThemePalette.readableForeground(on: Color(red: 1, green: 0.9, blue: 0.2))
+        let navyForeground = ThemePalette.readableForeground(on: Color(red: 0.05, green: 0.07, blue: 0.25))
+
+        XCTAssertEqual(ThemePalette.RGB(yellowForeground), ThemePalette.RGB(red: 0, green: 0, blue: 0))
+        XCTAssertEqual(ThemePalette.RGB(navyForeground), ThemePalette.RGB(red: 1, green: 1, blue: 1))
+    }
+
+    func testPaletteAccentsMeetContrastForDarkArtwork() throws {
+        let palette = ThemePalette(dominant: Color(red: 0.10, green: 0.02, blue: 0.04), colorScheme: .dark)
+        let onDark = try XCTUnwrap(ThemePalette.RGB(palette.accentOnDarkSurface))
+        let legible = try XCTUnwrap(ThemePalette.RGB(palette.legibleAccent))
+
+        XCTAssertGreaterThanOrEqual(
+            ThemePalette.contrastRatio(ThemePalette.relativeLuminance(onDark), 0),
+            ThemePalette.minimumControlContrast
+        )
+        XCTAssertGreaterThanOrEqual(
+            ThemePalette.contrastRatio(ThemePalette.relativeLuminance(legible), ThemePalette.darkSurfaceLuminance),
+            ThemePalette.minimumControlContrast - 0.01
+        )
+    }
 }

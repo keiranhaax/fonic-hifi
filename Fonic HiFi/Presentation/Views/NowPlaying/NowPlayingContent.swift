@@ -20,7 +20,7 @@ struct NowPlayingContent: View {
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage("showNowPlayingAnimation") private var animationEnabled = true
+    @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var animationEnabled = true
 
     let containerSize: CGSize
     let dismiss: () -> Void
@@ -31,7 +31,13 @@ struct NowPlayingContent: View {
     @State private var showSleepTimerSheet = false
     @State private var showingLyrics = false
     @State private var showingSignalPath = false
+    @State private var playlistRequest: AddToPlaylistRequest?
     @AccessibilityFocusState private var overflowMenuFocused: Bool
+
+    // Haptic triggers, advanced by the tap that performs each action.
+    @State private var favoriteFeedbackTrigger = 0
+    @State private var playPauseFeedbackTrigger = 0
+    @State private var skipFeedbackTrigger = 0
 
     #if targetEnvironment(simulator)
     /// Simulator-only volume state. The simulator has no system volume service,
@@ -39,6 +45,9 @@ struct NowPlayingContent: View {
     /// system volume control owns volume and this storage is unused.
     @AppStorage("volume") private var simulatorVolumeStorage: Double = 1.0
     #endif
+
+    /// Speeds offered by the overflow menu.
+    static let playbackSpeedOptions: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     private var sleepTimerManager: SleepTimerManager {
         audioService.sleepTimerManager
@@ -62,6 +71,11 @@ struct NowPlayingContent: View {
 
     private var signalPathEligibility: SignalPathEligibility {
         audioService.diagnosticsStatus.signalPath?.eligibility ?? .unavailable
+    }
+
+    /// Artwork accent kept legible on the always-dark listening surface.
+    private var accent: Color {
+        theme.accentOnDarkSurface
     }
 
     static func transitionAnimation(reduceMotion: Bool, animationEnabled: Bool) -> Animation? {
@@ -88,6 +102,12 @@ struct NowPlayingContent: View {
     private var usesImmersiveArtwork: Bool {
         containerSize.width < 600 && containerSize.height > containerSize.width
             && !dynamicTypeSize.isAccessibilitySize
+    }
+
+    /// Height of the artwork action region in the immersive layout, where the
+    /// cover itself is drawn behind the header.
+    private var immersiveArtworkHeight: CGFloat {
+        max(120, containerSize.height * 0.54 - 68)
     }
 
     var body: some View {
@@ -118,6 +138,14 @@ struct NowPlayingContent: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+
+                // Lyrics read on the dimmed cover instead of on a glass panel.
+                Color.black
+                    .opacity(showingLyrics ? Self.lyricsScrimOpacity(reduceTransparency: reduceTransparency) : 0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .animation(transitionAnimation, value: showingLyrics)
             } else if !reduceTransparency {
                 LinearGradient(
                     colors: [theme.dominant.opacity(0.25), .clear],
@@ -129,19 +157,13 @@ struct NowPlayingContent: View {
         }
         // The listening surface stays dark even when the surrounding library is light.
         .environment(\.colorScheme, .dark)
-        .modifier(
-            LyricsOverlayModifier(
-                lyrics: audioService.currentTrack?.lyrics,
-                isPresented: $showingLyrics
-            )
-        )
         .playbackErrorOverlay(
             audioService.playbackError,
             accessibilityIdentifier: "NowPlayingPlaybackErrorBanner",
             dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
         )
-        .animation(transitionAnimation, value: showingLyrics)
         .onChange(of: showingLyrics) { wasShowing, isShowing in
+            logger.info("Lyrics toggled: \(isShowing, privacy: .public)")
             if wasShowing, !isShowing {
                 overflowMenuFocused = true
             }
@@ -150,6 +172,9 @@ struct NowPlayingContent: View {
             NavigationStack {
                 TrackDetailView(track: item.track)
             }
+        }
+        .sheet(item: $playlistRequest) { request in
+            AddToPlaylistSheet(trackIDs: request.trackIDs)
         }
         .sheet(isPresented: $showSleepTimerSheet) {
             SleepTimerSheet(
@@ -161,7 +186,7 @@ struct NowPlayingContent: View {
                     )
                 }
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showingQueue) {
             QueueView()
@@ -170,7 +195,7 @@ struct NowPlayingContent: View {
             NavigationStack {
                 SignalPathView()
                     .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
+                        ToolbarItem(placement: .confirmationAction) {
                             Button("Done") {
                                 showingSignalPath = false
                             }
@@ -179,7 +204,12 @@ struct NowPlayingContent: View {
             }
         }
         .accessibilityAction(.escape) {
-            dismiss()
+            // Back out one level: close lyrics before leaving Now Playing.
+            if showingLyrics {
+                showingLyrics = false
+            } else {
+                dismiss()
+            }
         }
     }
 
@@ -208,6 +238,43 @@ struct NowPlayingContent: View {
         )
     }
 
+    /// How strongly the immersive cover is dimmed behind lyrics. Reduce
+    /// Transparency hides the cover completely.
+    static func lyricsScrimOpacity(reduceTransparency: Bool) -> Double {
+        reduceTransparency ? 1 : 0.72
+    }
+
+    /// Playback speed as a locale-formatted multiplier, such as "1.25×".
+    static func formatSpeed(
+        _ speed: Double,
+        locale: Locale = .current,
+        bundle: Bundle = .main
+    ) -> String {
+        let multiplier = speed.formatted(
+            .number
+                .precision(.fractionLength(0 ... 2))
+                .locale(locale)
+        )
+        return String(
+            localized: "\(multiplier)×",
+            bundle: bundle,
+            locale: locale,
+            comment: "Playback speed multiplier. The placeholder is a locale-formatted number."
+        )
+    }
+
+    /// Remaining sleep-timer time in whole minutes, rounded up so the final
+    /// minute reads "1m", with hours and minutes when longer than an hour.
+    static func formatTimerBadge(_ seconds: Int, locale: Locale = .current) -> String {
+        let minutes = (max(0, seconds) + 59) / 60
+        return Duration.seconds(minutes * 60).formatted(
+            Duration.UnitsFormatStyle(
+                allowedUnits: [.hours, .minutes],
+                width: .narrow
+            ).locale(locale)
+        )
+    }
+
     @ViewBuilder
     private var adaptivePlaybackContent: some View {
         if dynamicTypeSize.isAccessibilitySize {
@@ -232,7 +299,7 @@ struct NowPlayingContent: View {
 
     private var playbackContent: some View {
         VStack(spacing: DesignTokens.Spacing.large) {
-            albumArtworkView
+            artworkRegion
 
             VStack(spacing: DesignTokens.Spacing.small) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -318,9 +385,8 @@ struct NowPlayingContent: View {
             .contentShape([.interaction, .accessibility], .rect)
             .accessibilityLabel("Show queue")
 
-            AirPlayRouteButton()
+            AirPlayRouteButton(activeTint: accent)
                 .frame(width: 44, height: 44)
-                .tint(.white)
         }
     }
 
@@ -329,16 +395,6 @@ struct NowPlayingContent: View {
             .font(.headline)
             .fontWeight(.medium)
             .foregroundStyle(.white)
-    }
-
-    private func formatSpeed(_ speed: Double) -> String {
-        if speed == 1.0 {
-            "1×"
-        } else if speed.truncatingRemainder(dividingBy: 1.0) == 0 {
-            "\(Int(speed))×"
-        } else {
-            String(format: "%.2g×", speed)
-        }
     }
 
     // MARK: - Overflow Menu
@@ -350,15 +406,31 @@ struct NowPlayingContent: View {
     private func overflowMenuAccessibilityLabel(sleepTimerActive: Bool) -> String {
         var activeItems: [String] = []
         if sleepTimerActive {
-            activeItems.append("Sleep timer active")
+            activeItems.append(String(localized: "Sleep timer active"))
         }
         if playbackSpeed != 1.0 {
-            activeItems.append("Speed \(formatSpeed(playbackSpeed))")
+            let speed = Self.formatSpeed(playbackSpeed, locale: locale)
+            activeItems.append(String(localized: "Speed \(speed)"))
         }
         if showingLyrics {
-            activeItems.append("Lyrics showing")
+            activeItems.append(String(localized: "Lyrics showing"))
         }
-        return activeItems.isEmpty ? "More options" : "More options: \(activeItems.joined(separator: ", "))"
+        guard !activeItems.isEmpty else { return String(localized: "More options") }
+        let summary = activeItems.joined(separator: ", ")
+        return String(localized: "More options: \(summary)")
+    }
+
+    /// Selecting a speed hands it to the audio engine; the menu reflects
+    /// whatever rate the engine reports back.
+    private var playbackSpeedSelection: Binding<Double> {
+        Binding(
+            get: { playbackSpeed },
+            set: { speed in
+                Task {
+                    await audioService.updatePlaybackRate(speed)
+                }
+            }
+        )
     }
 
     /// The sleep timer is observed only by this menu, so its per-second ticks
@@ -377,54 +449,28 @@ struct NowPlayingContent: View {
         sleepTimerRemainingSeconds: Int
     ) -> some View {
         Menu {
-            // Sleep Timer
             Button {
                 showSleepTimerSheet = true
             } label: {
                 Label {
-                    HStack {
-                        Text("Sleep Timer")
-                        if sleepTimerActive {
-                            Spacer()
-                            Text(formatTimerBadge(sleepTimerRemainingSeconds))
-                                .foregroundStyle(.secondary)
-                        }
+                    Text("Sleep Timer")
+                    if sleepTimerActive {
+                        Text(Self.formatTimerBadge(sleepTimerRemainingSeconds, locale: locale))
                     }
                 } icon: {
                     Image(systemName: sleepTimerActive ? "moon.zzz.fill" : "moon.zzz")
                 }
             }
 
-            // Playback Speed Submenu
-            Menu {
-                ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0], id: \.self) { speed in
-                    Button {
-                        Task {
-                            await audioService.updatePlaybackRate(speed)
-                        }
-                    } label: {
-                        HStack {
-                            Text(formatSpeed(speed))
-                            if playbackSpeed == speed {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
+            Picker(selection: playbackSpeedSelection) {
+                ForEach(Self.playbackSpeedOptions, id: \.self) { speed in
+                    Text(Self.formatSpeed(speed, locale: locale))
+                        .tag(speed)
                 }
             } label: {
-                Label {
-                    HStack {
-                        Text("Playback Speed")
-                        if playbackSpeed != 1.0 {
-                            Spacer()
-                            Text(formatSpeed(playbackSpeed))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } icon: {
-                    Image(systemName: "speedometer")
-                }
+                Label("Playback Speed", systemImage: "speedometer")
             }
+            .pickerStyle(.menu)
 
             Divider()
 
@@ -434,26 +480,20 @@ struct NowPlayingContent: View {
                 Label("Signal Path", systemImage: "waveform.path.ecg")
             }
 
-            // Lyrics Toggle
-            Button {
-                showingLyrics.toggle()
-                logger.info("Lyrics toggled: \(showingLyrics, privacy: .public)")
-            } label: {
-                Label {
-                    HStack {
-                        Text("Lyrics")
-                        if showingLyrics {
-                            Spacer()
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                } icon: {
-                    Image(systemName: "text.quote")
-                }
+            Toggle(isOn: $showingLyrics) {
+                Label("Lyrics", systemImage: "text.quote")
             }
-            .disabled(!hasLyrics)
+            // Lyrics that are already showing can always be turned off.
+            .disabled(!hasLyrics && !showingLyrics)
 
-            // Track Info
+            Button {
+                guard let track = audioService.currentTrack else { return }
+                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+            } label: {
+                Label("Add to Playlist…", systemImage: "music.note.list")
+            }
+            .disabled(audioService.currentTrack == nil || dataManager?.mutationPolicy != .normal)
+
             Button {
                 guard let track = audioService.currentTrack else { return }
                 trackDetailItem = TrackDetailItem(track: track)
@@ -462,6 +502,7 @@ struct NowPlayingContent: View {
             }
         } label: {
             let hasActiveFeatures = hasActiveOverflowFeatures(sleepTimerActive: sleepTimerActive)
+            // The filled glyph marks active options without relying on color.
             Image(systemName: hasActiveFeatures ? "ellipsis.circle.fill" : "ellipsis.circle")
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(hasActiveFeatures ? .orange : .white)
@@ -472,7 +513,43 @@ struct NowPlayingContent: View {
         .accessibilityLabel(overflowMenuAccessibilityLabel(sleepTimerActive: sleepTimerActive))
     }
 
-    // MARK: - Album Artwork
+    // MARK: - Album Artwork and Lyrics
+
+    /// Lyrics replace the artwork in place, so the track details, transport,
+    /// and volume below keep their positions and stay available.
+    private var artworkRegion: some View {
+        ZStack {
+            // Hidden rather than removed, so the cover does not reload when lyrics close.
+            albumArtworkView
+                .opacity(showingLyrics ? 0 : 1)
+                .allowsHitTesting(!showingLyrics)
+                .accessibilityHidden(showingLyrics)
+
+            if showingLyrics {
+                LyricsView(
+                    lyrics: audioService.currentTrack?.lyrics,
+                    isPresented: $showingLyrics
+                )
+                .padding(.horizontal, usesImmersiveArtwork ? DesignTokens.Spacing.xLarge : 0)
+                .frame(width: lyricsRegionSize.width, height: lyricsRegionSize.height)
+                .transition(.opacity)
+            }
+        }
+        .animation(transitionAnimation, value: showingLyrics)
+    }
+
+    private var lyricsRegionSize: CGSize {
+        if usesImmersiveArtwork {
+            return CGSize(width: containerSize.width, height: immersiveArtworkHeight)
+        }
+        // Use the full content column for reading; accessibility text sizes
+        // scroll the whole player, so they also get more height.
+        let columnWidth = min(max(0, containerSize.width - DesignTokens.Spacing.xLarge * 2), 520)
+        let height = dynamicTypeSize.isAccessibilitySize
+            ? max(artworkSize, containerSize.height * 0.45)
+            : artworkSize
+        return CGSize(width: max(artworkSize, columnWidth), height: height)
+    }
 
     private var albumArtworkView: some View {
         Button {
@@ -482,7 +559,7 @@ struct NowPlayingContent: View {
             if usesImmersiveArtwork {
                 // The cover is behind the header; this keeps its detail action above the controls.
                 Color.clear
-                    .frame(width: containerSize.width, height: max(120, containerSize.height * 0.54 - 68))
+                    .frame(width: containerSize.width, height: immersiveArtworkHeight)
                     .contentShape(.rect)
             } else {
                 MorphableArtwork(
@@ -543,6 +620,7 @@ struct NowPlayingContent: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+                .hapticFeedback(.impact(weight: .light), trigger: favoriteFeedbackTrigger)
                 .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
 
                 overflowMenu
@@ -555,12 +633,14 @@ struct NowPlayingContent: View {
     }
 
     private func signalPathBadge() -> some View {
-        SignalPathBadge(
+        let readout = TechnicalReadout(
+            currentTrack: audioService.currentTrack.map { PlayableTrackSnapshot(track: $0) },
+            signalPath: audioService.diagnosticsStatus.signalPath
+        )
+        return SignalPathBadge(
             eligibility: signalPathEligibility,
-            technicalReadout: TechnicalReadout(
-                currentTrack: audioService.currentTrack.map { PlayableTrackSnapshot(track: $0) },
-                signalPath: audioService.diagnosticsStatus.signalPath
-            ).string(locale: locale),
+            technicalReadout: readout.string(locale: locale),
+            losslessTier: readout.losslessTier,
             action: { showingSignalPath = true }
         )
     }
@@ -610,6 +690,11 @@ struct NowPlayingContent: View {
             }
         }
         .frame(maxWidth: .infinity, minHeight: 68)
+        // Attached once here because ViewThatFits builds each button twice.
+        // Transport feedback matches the mini player: a medium impact for
+        // play/pause and a light one for skipping.
+        .hapticFeedback(.impact(weight: .medium), trigger: playPauseFeedbackTrigger)
+        .hapticFeedback(.impact(weight: .light), trigger: skipFeedbackTrigger)
     }
 
     private var shuffleButton: some View {
@@ -641,11 +726,11 @@ struct NowPlayingContent: View {
         Button(action: togglePlayPause) {
             ZStack {
                 Circle()
-                    .fill(theme.accent)
-                    .shadow(color: theme.accent.opacity(0.3), radius: 6, x: 0, y: 2)
+                    .fill(accent)
+                    .shadow(color: accent.opacity(0.3), radius: 6, x: 0, y: 2)
                 Image(systemName: audioService.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .foregroundStyle(Color.black.opacity(0.85))
+                    .foregroundStyle(ThemePalette.readableForeground(on: accent))
                     .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
                     .animation(transitionAnimation, value: audioService.isPlaying)
             }
@@ -740,14 +825,13 @@ struct NowPlayingContent: View {
                 ),
                 in: 0 ... 1
             )
-            .tint(theme.accent)
+            .tint(accent)
             .accessibilityLabel("Playback Volume")
             .accessibilityValue("\(Int((simulatorVolumeStorage * 100).rounded())) percent")
             #else
             // System volume, not the engine mixer: it tracks hardware-button
             // changes bidirectionally and keeps digital gain at unity.
-            SystemVolumeSlider()
-                .tint(theme.accent)
+            SystemVolumeSlider(tint: accent)
             #endif
 
             Image(systemName: "speaker.wave.3.fill")
@@ -795,18 +879,11 @@ struct NowPlayingContent: View {
         }
     }
 
-    private func formatTimerBadge(_ seconds: Int) -> String {
-        let minutes = seconds / 60
-        if minutes >= 60 {
-            return "\(minutes / 60)h"
-        } else {
-            return "\(minutes)m"
-        }
-    }
-
     // MARK: - Actions
 
     private func togglePlayPause() {
+        playPauseFeedbackTrigger += 1
+
         // Diagnostic logging for debugging controls issue
         let serviceID = String(describing: ObjectIdentifier(audioService))
         logger.debug("""
@@ -832,6 +909,7 @@ struct NowPlayingContent: View {
     }
 
     private func playNext() {
+        skipFeedbackTrigger += 1
         Task { @MainActor in
             do {
                 try await audioService.playNext()
@@ -843,6 +921,7 @@ struct NowPlayingContent: View {
     }
 
     private func playPrevious() {
+        skipFeedbackTrigger += 1
         Task { @MainActor in
             do {
                 try await audioService.playPrevious()
@@ -875,9 +954,7 @@ struct NowPlayingContent: View {
         guard let track = audioService.currentTrack,
               let trackDataActor = dataManager?.trackDataActor else { return }
 
-        // Haptic feedback
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.impactOccurred()
+        favoriteFeedbackTrigger += 1
 
         Task { @MainActor in
             do {
@@ -946,7 +1023,12 @@ private struct PlaybackProgressSection: View {
                 },
                 abLoopState: abLoopState,
                 duration: duration,
-                animationEnabled: !reduceMotion
+                animationEnabled: !reduceMotion,
+                onEditingCancelled: {
+                    // Nothing was committed; follow playback again.
+                    isUserDragging = false
+                    sliderProgress = playbackProgress
+                }
             )
             .onAppear {
                 sliderProgress = playbackProgress
@@ -1042,32 +1124,6 @@ private struct SleepTimerObservingView<Content: View>: View {
 
     var body: some View {
         content(timerManager)
-    }
-}
-
-private struct LyricsOverlayModifier: ViewModifier {
-    let lyrics: String?
-    @Binding var isPresented: Bool
-
-    func body(content: Content) -> some View {
-        ZStack {
-            baseLayer(content)
-
-            if isPresented {
-                LyricsView(lyrics: lyrics, isPresented: $isPresented)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func baseLayer(_ content: Content) -> some View {
-        if isPresented {
-            content
-                .accessibilityElement(children: .ignore)
-                .accessibilityHidden(true)
-        } else {
-            content
-        }
     }
 }
 

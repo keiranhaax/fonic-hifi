@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// Recent additions presented as an artwork-led, manually paged spotlight.
+/// Shows every track it is given; `HomeRecentAdditions` decides how many.
 @MainActor
 struct RecentlyAddedSection: View {
     let tracks: [Track]
@@ -10,12 +11,14 @@ struct RecentlyAddedSection: View {
     var body: some View {
         Group {
             if dynamicTypeSize.isAccessibilitySize {
-                if let track = tracks.first {
-                    featuredButton(track)
+                VStack(spacing: DesignTokens.Spacing.medium) {
+                    ForEach(tracks) { track in
+                        featuredButton(track)
+                    }
                 }
             } else {
                 TabView {
-                    ForEach(tracks.prefix(5)) { track in
+                    ForEach(tracks) { track in
                         featuredButton(track)
                     }
                 }
@@ -49,6 +52,7 @@ struct HomeFeatureCard: View {
     let eyebrow: LocalizedStringKey
     let title: String
     let subtitle: String
+    var isGeneratedOnDevice = false
     var reservesPageIndicator = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -65,6 +69,18 @@ struct HomeFeatureCard: View {
                 .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.85))
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+            if isGeneratedOnDevice {
+                Label {
+                    Text(
+                        "Generated on device",
+                        comment: "Marks Home recommendations chosen or described by the on-device model"
+                    )
+                } icon: {
+                    Image(systemName: "sparkles")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.white.opacity(0.85))
+            }
             Image(systemName: "play.fill")
                 .font(.system(size: 20, weight: .semibold))
                 .frame(width: 48, height: 48)

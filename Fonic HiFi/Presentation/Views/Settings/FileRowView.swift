@@ -9,6 +9,7 @@ import SwiftUI
 
 struct FileRowView: View {
     let item: FileItem
+    let showsFileExtension: Bool
     let isEditing: Bool
     let onTap: () -> Void
     let onLongPress: () -> Void
@@ -31,12 +32,12 @@ struct FileRowView: View {
             // File icon
             Image(systemName: item.fileTypeIcon)
                 .font(.title2)
-                .foregroundColor(iconColor)
+                .foregroundStyle(iconColor)
                 .frame(width: 24, height: 24)
 
             // File info
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.name)
+                Text(item.displayName(showingExtension: showsFileExtension))
                     .font(.headline)
                     .lineLimit(1)
 
@@ -44,16 +45,16 @@ struct FileRowView: View {
                     if !item.isDirectory {
                         Text(item.formattedSize)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
 
                         Text("•")
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
 
                     Text(item.dateModified.formatted(.relative(presentation: .numeric, unitsStyle: .wide)))
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
 
                     Spacer()
                 }
@@ -66,16 +67,15 @@ struct FileRowView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "waveform")
                         .font(.caption)
-                        .foregroundColor(.blue)
+                        .foregroundStyle(.blue)
 
                     Text(item.fileExtension.uppercased())
                         .font(.caption2)
                         .fontWeight(.medium)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.2))
-                        .foregroundColor(.blue)
-                        .cornerRadius(4)
+                        .background(Color.blue.opacity(0.2), in: .rect(cornerRadius: 4))
+                        .foregroundStyle(.blue)
                 }
             }
 
@@ -83,7 +83,7 @@ struct FileRowView: View {
             if item.isDirectory {
                 Image(systemName: "chevron.right")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 8)
@@ -112,6 +112,7 @@ struct FileRowView: View {
                 size: 3_500_000,
                 dateModified: Date(),
             ),
+            showsFileExtension: true,
             isEditing: false,
             onTap: {},
             onLongPress: {},
@@ -126,6 +127,7 @@ struct FileRowView: View {
                 size: 0,
                 dateModified: Date(),
             ),
+            showsFileExtension: true,
             isEditing: false,
             onTap: {},
             onLongPress: {},

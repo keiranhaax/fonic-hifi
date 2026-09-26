@@ -314,6 +314,47 @@ final class FileManagerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.failure?.operation, .load)
     }
 
+    func testDisplayNameHonorsFileExtensionPreference() {
+        func item(_ name: String, isDirectory: Bool = false) -> FileItem {
+            FileItem(
+                id: name,
+                name: name,
+                url: rootDirectory.appendingPathComponent(name, isDirectory: isDirectory),
+                isDirectory: isDirectory,
+                size: 0,
+                dateModified: .distantPast
+            )
+        }
+
+        XCTAssertEqual(item("Track.mp3").displayName(showingExtension: true), "Track.mp3")
+        XCTAssertEqual(item("Track.mp3").displayName(showingExtension: false), "Track")
+        XCTAssertEqual(item("Live.2024.FLAC").displayName(showingExtension: false), "Live.2024")
+        XCTAssertEqual(item("README").displayName(showingExtension: false), "README")
+        XCTAssertEqual(item(".DS_Store").displayName(showingExtension: false), ".DS_Store")
+        XCTAssertEqual(
+            item("Album.Vol.1", isDirectory: true).displayName(showingExtension: false),
+            "Album.Vol.1",
+            "Folders keep their full name"
+        )
+    }
+
+    func testCurrentFolderNameFollowsNavigation() async throws {
+        let folder = rootDirectory.appendingPathComponent("Live Sets", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+
+        let viewModel = makeViewModel()
+        await viewModel.loadDirectoryContents()
+        XCTAssertNil(viewModel.currentFolderName, "The root keeps the screen's own title")
+
+        let folderItem = try XCTUnwrap(viewModel.directoryContents.first { $0.isDirectory })
+        await viewModel.open(folderItem)
+        XCTAssertEqual(viewModel.currentFolderName, "Live Sets")
+
+        await viewModel.navigateToParent()
+        XCTAssertNil(viewModel.currentFolderName)
+        XCTAssertTrue(viewModel.isRootDirectory)
+    }
+
     func testCopyCancellationSurfacesTypedState() async {
         let viewModel = FileManagerViewModel(
             rootDirectory: rootDirectory,

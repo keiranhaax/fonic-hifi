@@ -179,31 +179,39 @@ private struct AlbumHeaderLayout: Layout {
     }
 }
 
+/// Play and Shuffle for a collection. These sit in scrolling content, so they
+/// use standard bordered styles in the app tint rather than glass.
 struct CollectionPlaybackButtons: View {
     let isEmpty: Bool
     let play: () -> Void
     let shuffle: () -> Void
+    var playIdentifier = "PlayAlbum"
+    var shuffleIdentifier = "ShuffleAlbum"
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(spacing: 12) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
             Button(action: play) {
                 Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity, minHeight: 32)
             }
-            .buttonStyle(.glassProminent)
-            .tint(.blue)
-            .accessibilityIdentifier("PlayAlbum")
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier(playIdentifier)
             Button(action: shuffle) {
                 Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 32)
             }
-            .buttonStyle(.glass)
-            .tint(.blue)
-            .accessibilityIdentifier("ShuffleAlbum")
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier(shuffleIdentifier)
         }
         .buttonBorderShape(.capsule)
         .disabled(isEmpty)
     }
 }
 
+/// A numbered collection row. The menu content appears both behind the
+/// trailing More button and on long-press, so every caller gets the same actions.
 struct CollectionTrackRow<MenuContent: View>: View {
     let number: Int
     let title: String
@@ -212,6 +220,7 @@ struct CollectionTrackRow<MenuContent: View>: View {
     let isPlaying: Bool
     let play: () -> Void
     @ViewBuilder let menu: () -> MenuContent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 4) {
@@ -219,7 +228,11 @@ struct CollectionTrackRow<MenuContent: View>: View {
                 HStack(spacing: 12) {
                     Group {
                         if isCurrent {
-                            Image(systemName: isPlaying ? "waveform" : "pause.fill").foregroundStyle(.blue)
+                            // A waveform in both states: it moves while playing
+                            // (unless Reduce Motion is on) and rests when paused.
+                            Image(systemName: "waveform")
+                                .symbolEffect(.variableColor.iterative, isActive: isPlaying && !reduceMotion)
+                                .foregroundStyle(.tint)
                         } else {
                             Text(number > 0 ? String(number) : "–").foregroundStyle(.secondary)
                         }
@@ -234,6 +247,7 @@ struct CollectionTrackRow<MenuContent: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu(menuItems: menu)
             .accessibilityLabel("Play \(title)")
             .accessibilityValue(isCurrent ? (isPlaying ? "Playing" : "Paused") : "")
             Menu(content: menu) {

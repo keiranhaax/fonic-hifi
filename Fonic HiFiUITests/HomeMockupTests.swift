@@ -12,7 +12,7 @@ final class HomeMockupTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = [
             "-UITestPreviewData", "-UITestQueueData", "-UITestResetQueuePersistence",
-            "-darkModeEnabled", "YES", "-artworkThemingEnabled", "YES",
+            "-appearanceMode", "dark", "-artworkThemingEnabled", "YES",
         ] + (artwork ? ["-UITestArtwork"] : []) + arguments
         app.launch()
         addTeardownBlock { app.terminate() }
@@ -71,18 +71,18 @@ final class HomeMockupTests: XCTestCase {
             NSPredicate(format: "identifier == %@ AND label == %@", "HomeFeaturedAddition", "Play Second Movement by Semantic Artist")
         ).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 5))
+        // Playing from Home keeps the listener on Home; the mini player follows.
         second.tap()
-        XCTAssertTrue(app.staticTexts["NowPlayingTrackTitle"].wait(for: \.label, toEqual: "Second Movement", timeout: 5))
-        app.buttons["DismissNowPlayingButton"].tap()
+        waitForMiniPlayer("Second Movement", in: app)
         let favorites = app.buttons["Play Favorites"]
         XCTAssertTrue(favorites.waitForExistence(timeout: 5))
         favorites.tap()
-        XCTAssertTrue(app.staticTexts["NowPlayingTrackTitle"].wait(for: \.label, toEqual: "Semantic Track", timeout: 5))
+        waitForMiniPlayer("Semantic Track", in: app)
     }
 
     func testHomeAppearanceAndLongTextVariants() {
         let variants: [(String, [String], Bool)] = [
-            ("Light", ["-darkModeEnabled", "NO"], true),
+            ("Light", ["-appearanceMode", "light"], true),
             ("Artwork Disabled", ["-artworkThemingEnabled", "NO"], true),
             ("Missing Artwork", [], false),
             ("Accessibility", ["-UITestAccessibilityText", "-UITestLongNowPlayingMetadata", "-showNowPlayingAnimation", "NO"], true),

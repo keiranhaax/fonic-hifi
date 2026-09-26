@@ -15,7 +15,7 @@ struct RecoveryModeBanner: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .glassSurface(style: .standard, cornerRadius: 24)
+        .glassSurface(cornerRadius: 24)
         .padding()
     }
 }

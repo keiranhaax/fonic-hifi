@@ -259,6 +259,52 @@ struct FailurePresentationStateTests {
         let newSessionID = UUID()
         #expect(acknowledgement.visibleSessionID(for: .running(sessionID: newSessionID)) == newSessionID)
     }
+
+    @Test("Running imports never ask for acknowledgement; only explained endings do")
+    func importPhaseInteractionContract() {
+        let inProgress: [ImportOverlayPhase] = [.running, .cancelling]
+        for phase in inProgress {
+            #expect(phase.isInProgress)
+            #expect(!phase.requiresAcknowledgement)
+        }
+
+        let needsAcknowledgement: [ImportOverlayPhase] = [
+            .completed(imported: 1, skipped: 0, failed: 1),
+            .cancelled,
+            .noFilesFound,
+            .rejected(.readOnly),
+        ]
+        for phase in needsAcknowledgement {
+            #expect(!phase.isInProgress)
+            #expect(phase.requiresAcknowledgement)
+        }
+
+        let dismissesItself: [ImportOverlayPhase] = [
+            .idle,
+            .completed(imported: 3, skipped: 2, failed: 0),
+        ]
+        for phase in dismissesItself {
+            #expect(!phase.isInProgress)
+            #expect(!phase.requiresAcknowledgement)
+        }
+    }
+
+    @Test("A clean completion is the only outcome that dismisses without acknowledgement")
+    func acknowledgementMatchesAutoDismissPolicy() {
+        let sessionID = UUID()
+        let outcomes: [ImportSessionOutcome] = [
+            .completed(sessionID: sessionID, imported: 2, skipped: 0, failed: 0),
+            .completed(sessionID: sessionID, imported: 1, skipped: 0, failed: 1),
+            .cancelled(sessionID: sessionID),
+            .noFilesFound(sessionID: sessionID),
+            .rejected(sessionID: sessionID, reason: .readOnly),
+        ]
+
+        for outcome in outcomes {
+            let state = ImportProgressPresentationState(outcome: outcome)
+            #expect(state.shouldAutoDismiss == !state.phase.requiresAcknowledgement)
+        }
+    }
 }
 
 private enum FailurePresentationTestError: Error {

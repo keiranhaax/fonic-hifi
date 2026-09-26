@@ -5,17 +5,22 @@ struct SleepTimerSheet: View {
     @ObservedObject var timerManager: SleepTimerManager
     let startTimer: @MainActor (_ seconds: Int, _ fadeOutDuration: Int) async -> Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
 
     // MARK: - Timer Presets
 
-    private let presets: [(label: String, seconds: Int)] = [
-        ("5 min", 5 * 60),
-        ("10 min", 10 * 60),
-        ("15 min", 15 * 60),
-        ("30 min", 30 * 60),
-        ("45 min", 45 * 60),
-        ("1 hour", 60 * 60),
-    ]
+    /// Timer lengths offered as presets. Each one starts the timer at once.
+    static let presetMinutes = [5, 10, 15, 30, 45, 60]
+
+    /// A preset's localized length, such as "5 minutes" or "1 hour".
+    static func presetTitle(minutes: Int, locale: Locale = .current) -> String {
+        Duration.seconds(minutes * 60).formatted(
+            Duration.UnitsFormatStyle(
+                allowedUnits: [.hours, .minutes],
+                width: .wide
+            ).locale(locale)
+        )
+    }
 
     // MARK: - State
 
@@ -30,14 +35,15 @@ struct SleepTimerSheet: View {
                 if timerManager.isActive {
                     activeTimerSection
                 } else {
-                    presetSection
+                    // Configure the fade first: every preset starts the timer.
                     fadeOutSection
+                    presetSection
                 }
             }
             .navigationTitle("Sleep Timer")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
@@ -81,18 +87,20 @@ struct SleepTimerSheet: View {
 
     private var presetSection: some View {
         Section {
-            ForEach(presets, id: \.seconds) { preset in
+            ForEach(Self.presetMinutes, id: \.self) { minutes in
                 Button {
-                    beginTimer(seconds: preset.seconds)
+                    beginTimer(seconds: minutes * 60)
                 } label: {
                     HStack {
-                        Text(preset.label)
+                        Text(Self.presetTitle(minutes: minutes, locale: locale))
                             .foregroundStyle(.primary)
                         Spacer()
                         Image(systemName: "moon.zzz")
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }
                 }
+                .accessibilityHint("Starts the sleep timer")
             }
         } header: {
             Text("Set Timer")

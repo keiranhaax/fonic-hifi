@@ -58,17 +58,20 @@ final class UICharacterEnhancementTests: XCTestCase {
     }
 
     func testHomeFeaturedSleeveKeepsPlaybackAction() {
-        let app = launchApp(arguments: ["-darkModeEnabled", "NO"])
+        let app = launchApp(arguments: ["-appearanceMode", "light"])
         let featured = app.buttons["HomeFeaturedTrack"]
         XCTAssertTrue(featured.waitForExistence(timeout: 10))
         XCTAssertEqual(featured.label, "Play Semantic Track by Semantic Artist")
         XCTAssertTrue(featured.isHittable)
         XCTAssertGreaterThan(featured.frame.width, app.windows.firstMatch.frame.width * 0.8)
-        XCTAssertTrue(app.scrollViews["HomeRecentTrackCarousel"].exists)
+        // The spotlight holds all four fixture additions, so no shelf repeats them.
+        XCTAssertFalse(app.scrollViews["HomeRecentTrackCarousel"].exists)
         assertTarget(featured, in: app)
         capture("Home - Featured Sleeve - Light", in: app)
 
         featured.tap()
+        XCTAssertFalse(app.buttons["DismissNowPlayingButton"].waitForExistence(timeout: 1))
+        openPlayer(in: app)
         assertPlayerTitle("Semantic Track", in: app)
         XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].isHittable)
         capture("Home - Featured Playback", in: app)
@@ -157,6 +160,7 @@ final class UICharacterEnhancementTests: XCTestCase {
         let featured = app.buttons["HomeFeaturedTrack"]
         XCTAssertTrue(featured.waitForExistence(timeout: 10))
         featured.tap()
+        openPlayer(in: app)
         assertPlayerTitle("Semantic Track", in: app)
         let transport = app.buttons["NowPlayingPlayPauseButton"]
         XCTAssertTrue(transport.wait(for: \.label, toEqual: "Pause", timeout: 5))
@@ -172,13 +176,16 @@ final class UICharacterEnhancementTests: XCTestCase {
                 forDuration: 0.1,
                 thenDragTo: progress.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
             )
+        // Scrubbing is relative: the 45% drag moves the paused position by
+        // about 27 of the fixture's 60 seconds instead of jumping to the touch.
         let updatedProgress = XCTNSPredicateExpectation(
             predicate: NSPredicate { object, _ in
                 guard let element = object as? XCUIElement,
                       let value = element.value as? String,
+                      value.hasSuffix("seconds of 1 minute"),
                       let number = value.split(separator: " ").first,
-                      let percent = Int(number) else { return false }
-                return (63...66).contains(percent)
+                      let seconds = Int(number) else { return false }
+                return (24...31).contains(seconds)
             },
             object: progress
         )

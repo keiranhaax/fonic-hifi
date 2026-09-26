@@ -1,0 +1,144 @@
+@testable import Fonic_HiFi
+import SwiftUI
+import XCTest
+
+@MainActor
+final class NowPlayingFormattingTests: XCTestCase {
+    private let english = Locale(identifier: "en_US")
+    private let french = Locale(identifier: "fr_FR")
+
+    // MARK: - Playback Speed
+
+    func testSpeedShowsUpToTwoFractionDigits() {
+        let labels = NowPlayingContent.playbackSpeedOptions.map {
+            NowPlayingContent.formatSpeed($0, locale: english)
+        }
+
+        XCTAssertEqual(labels, ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×"])
+    }
+
+    func testSpeedUsesLocaleDecimalSeparator() {
+        XCTAssertEqual(NowPlayingContent.formatSpeed(1.25, locale: french), "1,25×")
+        XCTAssertEqual(NowPlayingContent.formatSpeed(0.75, locale: french), "0,75×")
+    }
+
+    // MARK: - Sleep Timer Badge
+
+    func testTimerBadgeRoundsTheFinalMinuteUp() {
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(1, locale: english), "1m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(59, locale: english), "1m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(60, locale: english), "1m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(61, locale: english), "2m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(29 * 60 + 1, locale: english), "30m")
+    }
+
+    func testTimerBadgeKeepsMinutesPastTheHour() {
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(60 * 60, locale: english), "1h")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(90 * 60, locale: english), "1h 30m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(89 * 60 + 30, locale: english), "1h 30m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(125 * 60, locale: english), "2h 5m")
+    }
+
+    func testTimerBadgeNeverGoesNegative() {
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(0, locale: english), "0m")
+        XCTAssertEqual(NowPlayingContent.formatTimerBadge(-30, locale: english), "0m")
+    }
+
+    func testSleepTimerPresetsUseLocalizedDurations() {
+        let titles = SleepTimerSheet.presetMinutes.map {
+            SleepTimerSheet.presetTitle(minutes: $0, locale: english)
+        }
+
+        XCTAssertEqual(
+            titles,
+            ["5 minutes", "10 minutes", "15 minutes", "30 minutes", "45 minutes", "1 hour"]
+        )
+        // French separates the number and unit with a no-break space.
+        XCTAssertEqual(
+            SleepTimerSheet.presetTitle(minutes: 60, locale: french)
+                .replacingOccurrences(of: "\u{00A0}", with: " ")
+                .replacingOccurrences(of: "\u{202F}", with: " "),
+            "1 heure"
+        )
+    }
+
+    // MARK: - Progress Slider
+
+    func testProgressValueSpeaksElapsedOfTotalTime() {
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(progress: 0.5, duration: 130, locale: english),
+            "1 minute, 5 seconds of 2 minutes, 10 seconds"
+        )
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(progress: 0.25, duration: 240, locale: english),
+            "1 minute of 4 minutes"
+        )
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(progress: 0, duration: 240, locale: english),
+            "0 seconds of 4 minutes"
+        )
+    }
+
+    func testProgressValueFallsBackToPercentWithoutDuration() {
+        for duration in [nil, 0, -1, .nan, .infinity] as [TimeInterval?] {
+            XCTAssertEqual(
+                CustomProgressSlider.accessibilityValue(progress: 0.42, duration: duration, locale: english),
+                "42 percent"
+            )
+        }
+    }
+
+    func testVoiceOverStepsMoveByTenSecondsWhenDurationIsKnown() {
+        let duration: TimeInterval = 240
+        let start = 60 / duration
+
+        let forward = CustomProgressSlider.adjustedProgress(start, steps: 1, duration: duration)
+        let back = CustomProgressSlider.adjustedProgress(start, steps: -1, duration: duration)
+
+        XCTAssertEqual(forward * duration, 70, accuracy: 0.0001)
+        XCTAssertEqual(back * duration, 50, accuracy: 0.0001)
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(progress: forward, duration: duration, locale: english),
+            "1 minute, 10 seconds of 4 minutes"
+        )
+    }
+
+    func testVoiceOverStepsStayInsideTheTrack() {
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.99, steps: 1, duration: 60), 1)
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.01, steps: -1, duration: 60), 0)
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.5, steps: 1, duration: nil), 0.55, accuracy: 0.0001)
+    }
+
+    func testScrubbingIsRelativeToTheProgressAtDragStart() {
+        // A drag moves by its own length, wherever on the bar it started.
+        XCTAssertEqual(
+            CustomProgressSlider.scrubbedProgress(from: 0.1, translation: 45, trackWidth: 100),
+            0.55,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            CustomProgressSlider.scrubbedProgress(from: 0.6, translation: -30, trackWidth: 200),
+            0.45,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(CustomProgressSlider.scrubbedProgress(from: 0.3, translation: 0, trackWidth: 100), 0.3)
+    }
+
+    func testOnlyMostlyHorizontalDragsBeginScrubbing() {
+        XCTAssertTrue(CustomProgressSlider.beginsScrub(translation: CGPoint(x: 12, y: 3), velocity: .zero))
+        XCTAssertTrue(CustomProgressSlider.beginsScrub(translation: CGPoint(x: -12, y: 3), velocity: .zero))
+        // Swipe-to-dismiss and scrolling keep vertical and diagonal drags.
+        XCTAssertFalse(CustomProgressSlider.beginsScrub(translation: CGPoint(x: 3, y: 12), velocity: .zero))
+        XCTAssertFalse(CustomProgressSlider.beginsScrub(translation: CGPoint(x: 8, y: -8), velocity: .zero))
+        // Before movement registers, the velocity decides.
+        XCTAssertTrue(CustomProgressSlider.beginsScrub(translation: .zero, velocity: CGPoint(x: 400, y: 50)))
+        XCTAssertFalse(CustomProgressSlider.beginsScrub(translation: .zero, velocity: CGPoint(x: 50, y: 400)))
+    }
+
+    func testScrubbingClampsToTheTrackAndIgnoresInvalidGeometry() {
+        XCTAssertEqual(CustomProgressSlider.scrubbedProgress(from: 0.9, translation: 50, trackWidth: 100), 1)
+        XCTAssertEqual(CustomProgressSlider.scrubbedProgress(from: 0.1, translation: -50, trackWidth: 100), 0)
+        XCTAssertEqual(CustomProgressSlider.scrubbedProgress(from: 0.4, translation: 20, trackWidth: 0), 0.4)
+        XCTAssertEqual(CustomProgressSlider.scrubbedProgress(from: 0.4, translation: .nan, trackWidth: 100), 0.4)
+    }
+}

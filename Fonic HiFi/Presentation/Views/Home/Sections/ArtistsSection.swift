@@ -14,9 +14,7 @@ struct ArtistsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Your Artists")
-                .font(.headline)
-                .padding(.horizontal)
+            HomeSectionHeader(title: "Your Artists")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 16) {

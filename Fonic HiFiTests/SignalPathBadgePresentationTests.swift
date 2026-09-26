@@ -89,6 +89,72 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         XCTAssertEqual(readout.string(locale: Locale(identifier: "en_US")), "Lossless · 192 kHz / 24-bit")
     }
 
+    func testLossyAndUnknownSourcesShowNoLosslessBadge() {
+        XCTAssertNil(TechnicalReadout(format: "MP3", sampleRate: 96_000, bitDepth: 24).losslessTier)
+        XCTAssertNil(TechnicalReadout(format: nil, sampleRate: nil, bitDepth: nil).losslessTier)
+    }
+
+    func testCDQualityLosslessShowsLosslessBadge() {
+        let readout = TechnicalReadout(format: "FLAC", sampleRate: 44_100, bitDepth: 16, isLossless: true)
+        let fortyEight = TechnicalReadout(format: "ALAC", sampleRate: 48_000, bitDepth: 16, isLossless: true)
+        let unknownDetails = TechnicalReadout(format: "WAV", sampleRate: nil, bitDepth: nil, isLossless: true)
+
+        XCTAssertEqual(readout.losslessTier, .lossless)
+        XCTAssertEqual(fortyEight.losslessTier, .lossless)
+        XCTAssertEqual(unknownDetails.losslessTier, .lossless)
+        XCTAssertEqual(LosslessTier.lossless.title, "Lossless")
+    }
+
+    func testHighRateOrDepthLosslessShowsHiResBadge() {
+        let highRate = TechnicalReadout(format: "FLAC", sampleRate: 96_000, bitDepth: 16, isLossless: true)
+        let highDepth = TechnicalReadout(format: "FLAC", sampleRate: 48_000, bitDepth: 24, isLossless: true)
+
+        XCTAssertEqual(highRate.losslessTier, .hiResLossless)
+        XCTAssertEqual(highDepth.losslessTier, .hiResLossless)
+        XCTAssertEqual(LosslessTier.hiResLossless.title, "Hi-Res Lossless")
+    }
+
+    func testHiResBadgeUsesSignalPathFallbackFields() {
+        let track = PlayableTrackSnapshot(
+            id: UUID(),
+            resolvedURL: URL(fileURLWithPath: "/tmp/fallback.flac"),
+            title: "Fallback",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC",
+            duration: 1,
+            sampleRate: .nan,
+            bitDepth: 0,
+            isLossless: true
+        )
+        let readout = TechnicalReadout(
+            currentTrack: track,
+            signalPath: makeSignalPath(codec: "FLAC", sampleRate: 192_000, bitDepth: 24)
+        )
+
+        XCTAssertEqual(readout.losslessTier, .hiResLossless)
+    }
+
+    func testAccessibilityValueSpeaksTierReadoutAndEligibility() {
+        XCTAssertEqual(
+            SignalPathBadge.accessibilityValue(
+                eligibility: .eligible,
+                technicalReadout: "FLAC · 96 kHz / 24-bit",
+                losslessTier: .hiResLossless
+            ),
+            "Hi-Res Lossless. FLAC · 96 kHz / 24-bit. "
+                + "Eligible based on measured engine evidence. Physical output is not measured."
+        )
+        XCTAssertEqual(
+            SignalPathBadge.accessibilityValue(
+                eligibility: .unavailable,
+                technicalReadout: nil,
+                losslessTier: nil
+            ),
+            "Signal path has not been verified for the loaded track."
+        )
+    }
+
     func testTechnicalReadoutOmitsAllInvalidSegments() {
         let readout = TechnicalReadout(
             format: "Unknown",

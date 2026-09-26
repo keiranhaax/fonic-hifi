@@ -102,6 +102,17 @@ struct TechnicalReadout: Equatable {
 
     var text: String? { string() }
 
+    /// Lossless tier for the visible quality badge, or `nil` for lossy or
+    /// unknown sources. Hi-Res matches the library's quality labels: lossless
+    /// above 48 kHz or deeper than 16 bits.
+    var losslessTier: LosslessTier? {
+        guard isLossless else { return nil }
+        if (sampleRate ?? 0) > 48_000 || (bitDepth ?? 0) > 16 {
+            return .hiResLossless
+        }
+        return .lossless
+    }
+
     private static func specificFormat(_ value: String?) -> String? {
         guard let value else { return nil }
         let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,7 +128,21 @@ struct TechnicalReadout: Equatable {
     }
 }
 
-/// Quiet technical readout that opens the current playback path.
+/// Quality tier shown as a badge next to the technical readout.
+enum LosslessTier: Equatable {
+    case lossless
+    case hiResLossless
+
+    var title: String {
+        switch self {
+        case .lossless: String(localized: "Lossless")
+        case .hiResLossless: String(localized: "Hi-Res Lossless")
+        }
+    }
+}
+
+/// Quiet technical readout that opens the current playback path. A quality
+/// badge and the eligibility symbol keep the verdict visible, not only spoken.
 struct SignalPathBadge: View {
     struct Presentation: Equatable {
         let title: String
@@ -127,15 +152,20 @@ struct SignalPathBadge: View {
 
     let eligibility: SignalPathEligibility
     var technicalReadout: String?
+    var losslessTier: LosslessTier?
     let action: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         eligibility: SignalPathEligibility,
         technicalReadout: String? = nil,
+        losslessTier: LosslessTier? = nil,
         action: @escaping () -> Void
     ) {
         self.eligibility = eligibility
         self.technicalReadout = technicalReadout
+        self.losslessTier = losslessTier
         self.action = action
     }
 
@@ -162,33 +192,92 @@ struct SignalPathBadge: View {
         }
     }
 
+    /// Spoken value: the quality tier, the readout, then the eligibility.
+    static func accessibilityValue(
+        eligibility: SignalPathEligibility,
+        technicalReadout: String?,
+        losslessTier: LosslessTier?
+    ) -> String {
+        [
+            losslessTier?.title,
+            technicalReadout,
+            presentation(for: eligibility).accessibilityValue,
+        ]
+        .compactMap { $0 }
+        .joined(separator: ". ")
+    }
+
     var body: some View {
         let presentation = Self.presentation(for: eligibility)
 
         Button(action: action) {
-            Text(technicalReadout ?? String(localized: "Signal Path"))
+            badgeContent(presentation)
                 .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                 .foregroundStyle(.secondary)
+                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Playback signal path")
         .accessibilityValue(
-            [technicalReadout, presentation.accessibilityValue].compactMap { $0 }.joined(separator: ". ")
+            Self.accessibilityValue(
+                eligibility: eligibility,
+                technicalReadout: technicalReadout,
+                losslessTier: losslessTier
+            )
         )
         .accessibilityHint("Opens technical playback details")
         .accessibilityIdentifier("SignalPathBadge")
     }
 
+    private func badgeContent(_ presentation: Presentation) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.xSmall))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.small))
+
+        return layout {
+            if let losslessTier {
+                // Content-layer label, not glass: it annotates the track.
+                // It keeps its full width; the readout wraps instead.
+                Text(losslessTier.title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.quaternary, in: .capsule)
+                    .layoutPriority(1)
+            }
+
+            Label {
+                Text(technicalReadout ?? String(localized: "Signal Path"))
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                // The symbol shape carries the verdict, so it never depends on color.
+                Image(systemName: presentation.systemImage)
+            }
+            .labelStyle(.titleAndIcon)
+        }
+    }
 }
 
 #Preview {
-    VStack(spacing: DesignTokens.Spacing.medium) {
-        SignalPathBadge(eligibility: .eligible, action: {})
-        SignalPathBadge(eligibility: .ineligible, action: {})
-        SignalPathBadge(eligibility: .unavailable, action: {})
+    VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
+        SignalPathBadge(
+            eligibility: .eligible,
+            technicalReadout: "FLAC · 96 kHz / 24-bit",
+            losslessTier: .hiResLossless,
+            action: {}
+        )
+        SignalPathBadge(
+            eligibility: .ineligible,
+            technicalReadout: "ALAC · 44.1 kHz / 16-bit",
+            losslessTier: .lossless,
+            action: {}
+        )
+        SignalPathBadge(eligibility: .unavailable, technicalReadout: "MP3 · 44.1 kHz", action: {})
     }
     .padding()
+    .background(Color.black)
+    .preferredColorScheme(.dark)
 }
