@@ -1,0 +1,71 @@
+name: Bug report
+description: Something in Fonic HiFi doesn't work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. For security issues, do not use this form; see [SECURITY.md](https://github.com/keiranhaax/fonic-hifi/blob/main/SECURITY.md).
+        Please don't attach copyrighted audio or share personal library details. Describe the file's format, sample rate, and bit depth instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Import a folder of 24-bit/96 kHz FLAC files
+        2. Play the first album
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Playback / audio engine
+        - Library / import
+        - Now Playing / queue
+        - Equalizer / audio settings
+        - Widgets / Shortcuts / App Intents
+        - Metadata enrichment
+        - Home recommendations
+        - Build / tooling
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Where did it happen?
+      options:
+        - Simulator
+        - Physical device
+        - Both
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Xcode version, iOS version, device or simulator model, and the commit you built.
+      placeholder: Xcode 27.0, iOS 27.0, iPhone Air simulator, main @ abc1234
+    validations:
+      required: true
+  - type: input
+    id: output
+    attributes:
+      label: Audio output (device only)
+      description: Built-in speaker, wired headphones, Bluetooth, AirPlay, or a USB DAC (with model).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant, redacted console output. Remove file paths and library metadata.
+      render: text
