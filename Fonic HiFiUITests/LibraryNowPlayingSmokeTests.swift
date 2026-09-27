@@ -608,23 +608,90 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         )
     }
 
-    func testEqualizerBandHasAccessibleAdjustmentTarget() throws {
-        let app = launchPreviewApp()
-
+    /// Opens the equalizer and returns the 32 Hz band slider.
+    private func openEqualizerBand(in app: XCUIApplication) -> XCUIElement {
         app.buttons["Settings"].tap()
         let equalizerLink = app.staticTexts["Equalizer"]
         XCTAssertTrue(equalizerLink.waitForExistence(timeout: 5), "Equalizer setting not found")
         equalizerLink.tap()
 
-        let enableSwitch = app.switches["Enable Equalizer"]
-        XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5), "Equalizer enable switch not found")
-        if enableSwitch.value as? String == "0" { enableSwitch.tap() }
-
         let band = app.descendants(matching: .any)["32 Hz"]
         XCTAssertTrue(band.waitForExistence(timeout: 5), "32 Hz band is not an adjustable control")
-        XCTAssertGreaterThanOrEqual(band.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(band.frame.height, 44)
+        return band
+    }
+
+    /// The band's gain in decibels, read from its VoiceOver value.
+    private func equalizerGain(of band: XCUIElement) -> Double? {
+        guard let value = band.value as? String,
+              let number = value.split(separator: " ").first else { return nil }
+        return Double(number.replacingOccurrences(of: "\u{2212}", with: "-"))
+    }
+
+    /// The thumb's center as a fraction of the slider's height. It travels
+    /// between one thumb radius (10 pt) from each end of the track.
+    private func equalizerThumbFraction(forGain gain: Double, sliderHeight: CGFloat) -> CGFloat {
+        let travel = sliderHeight - 20
+        return (10 + travel * CGFloat(1 - (gain + 12) / 24)) / sliderHeight
+    }
+
+    func testEqualizerBandHasAccessibleAdjustmentTarget() throws {
+        let app = launchPreviewApp()
+        let band = openEqualizerBand(in: app)
+
+        assertMinimumTouchTarget(band)
         XCTAssertTrue((band.value as? String)?.contains("decibels") == true)
+    }
+
+    func testEqualizerBandAdjustsFromTheThumbAndLeavesOtherSwipesToScrolling() throws {
+        let app = launchPreviewApp()
+        let band = openEqualizerBand(in: app)
+        // The equalizer persists between launches, so start from whatever
+        // gain the band has. Reset to Flat afterwards restores the default,
+        // which is flat and off, for the tests that follow.
+        addTeardownBlock {
+            let reset = app.buttons["Reset to Flat"]
+            if reset.exists { reset.tap() }
+        }
+        let enableSwitch = app.switches["Enable Equalizer"]
+        XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5), "Equalizer enable switch not found")
+        setSwitch(enableSwitch, enabled: true)
+
+        // Scroll from the section header, which belongs to no slider, until
+        // the band is clear of the tab bar.
+        let header = app.staticTexts["Frequency Response"]
+        XCTAssertTrue(header.waitForExistence(timeout: 5), "Frequency Response header not found")
+        let headerCenter = header.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        headerCenter.press(forDuration: 0.05, thenDragTo: headerCenter.withOffset(CGVector(dx: 0, dy: -250)))
+        XCTAssertLessThan(
+            band.frame.maxY,
+            app.windows.firstMatch.frame.height * 0.75,
+            "The band is not clear of the tab bar"
+        )
+
+        let startGain = try XCTUnwrap(equalizerGain(of: band), "Band value is not a gain in decibels")
+
+        // Dragging the thumb moves the gain toward the middle of the range.
+        let direction: CGFloat = startGain > 0 ? 1 : -1
+        let thumb = band.coordinate(withNormalizedOffset: CGVector(
+            dx: 0.5,
+            dy: equalizerThumbFraction(forGain: startGain, sliderHeight: band.frame.height)
+        ))
+        thumb.press(forDuration: 0.05, thenDragTo: thumb.withOffset(CGVector(dx: 0, dy: 30 * direction)))
+        let movedGain = try XCTUnwrap(equalizerGain(of: band))
+        XCTAssertNotEqual(movedGain, startGain, "Dragging the thumb did not change the gain")
+        XCTAssertEqual(movedGain > startGain, direction < 0, "Dragging the thumb moved the gain the wrong way")
+
+        // A downward swipe that starts on the track away from the thumb
+        // scrolls the list back toward the top and leaves the gain alone.
+        let thumbFraction = equalizerThumbFraction(forGain: movedGain, sliderHeight: band.frame.height)
+        let startMinY = band.frame.minY
+        band.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: thumbFraction > 0.5 ? 0.1 : 0.9))
+            .press(
+                forDuration: 0.05,
+                thenDragTo: app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+            )
+        XCTAssertEqual(equalizerGain(of: band), movedGain, "A swipe off the thumb changed the gain")
+        XCTAssertGreaterThan(band.frame.minY, startMinY + 20, "A swipe on the bands did not scroll the list")
     }
 
     func testAudioSettingsExposeOnlyAppliedPlaybackControls() throws {

@@ -56,4 +56,18 @@ struct EqualizerSliderPresentationTests {
     func degenerateTrack() {
         #expect(EqualizerBandSliderMetrics.gain(afterDragging: -50, from: 2, trackHeight: 10) == 2)
     }
+
+    @Test("A mostly vertical drag on the thumb adjusts the gain; a sideways one is left to scrolling")
+    func onlyVerticalDragsAdjust() {
+        #expect(EqualizerBandSliderMetrics.beginsAdjustment(translation: CGPoint(x: 1, y: -12), velocity: .zero))
+        #expect(EqualizerBandSliderMetrics.beginsAdjustment(translation: CGPoint(x: -3, y: 8), velocity: .zero))
+        #expect(!EqualizerBandSliderMetrics.beginsAdjustment(translation: CGPoint(x: 12, y: 3), velocity: .zero))
+        #expect(!EqualizerBandSliderMetrics.beginsAdjustment(translation: CGPoint(x: 5, y: -5), velocity: .zero))
+    }
+
+    @Test("Before any movement registers, the velocity decides")
+    func velocityDecidesWithoutMovement() {
+        #expect(EqualizerBandSliderMetrics.beginsAdjustment(translation: .zero, velocity: CGPoint(x: 50, y: -400)))
+        #expect(!EqualizerBandSliderMetrics.beginsAdjustment(translation: .zero, velocity: CGPoint(x: 400, y: 50)))
+    }
 }

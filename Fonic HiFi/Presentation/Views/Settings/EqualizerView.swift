@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 struct EqualizerView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
@@ -180,9 +181,6 @@ struct EqualizerView: View {
             VerticalSlider(
                 value: $configuration.bands[index].gain,
                 accessibilityLabel: LocalizedFormatters.frequency(frequency, locale: locale),
-                onValueChanged: {
-                    selectedPreset = "Custom"
-                },
                 onEditingEnded: { gain in
                     commitBandEdit(index: index, gain: gain)
                 },
@@ -304,6 +302,19 @@ enum EqualizerBandSliderMetrics {
     static let gainStep: Float = 0.5
     static let thumbDiameter: CGFloat = 20
     static let minimumTargetWidth: CGFloat = 44
+    /// Side of the square grab area centered on the thumb. A drag has to start
+    /// there, so a swipe elsewhere on the bands scrolls the list.
+    static let thumbTargetSize: CGFloat = 44
+
+    /// Whether a drag that starts on a band's thumb adjusts its gain: its
+    /// movement so far or, before any movement registers, its velocity is
+    /// mostly vertical. A sideways swipe is left to scrolling.
+    static func beginsAdjustment(translation: CGPoint, velocity: CGPoint) -> Bool {
+        if translation != .zero {
+            return abs(translation.y) > abs(translation.x)
+        }
+        return abs(velocity.y) > abs(velocity.x)
+    }
 
     /// Distance from the top of a track to the thumb's center for `gain`. The
     /// thumb travels between one radius from the top and one from the bottom,
@@ -351,13 +362,12 @@ private struct VerticalSlider: View {
     @Environment(\.isEnabled) private var isEnabled
     @Binding var value: Float
     let accessibilityLabel: String
-    let onValueChanged: () -> Void
+    /// Called once when a drag that changed the gain ends.
     let onEditingEnded: (Float) -> Void
     let onAccessibilityAdjustment: (Float) -> Void
 
-    /// The gain when the current drag began; reset automatically when the
-    /// drag ends or is cancelled.
-    @GestureState private var dragStartGain: Float?
+    /// The gain when the current drag began, or `nil` between drags.
+    @State private var dragStartGain: Float?
 
     var body: some View {
         GeometryReader { geometry in
@@ -392,10 +402,23 @@ private struct VerticalSlider: View {
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     .shadow(color: .black.opacity(isEnabled ? 0.2 : 0), radius: 2, y: 1)
                     .position(x: centerX, y: thumbY)
+
+                // Grab area around the thumb. Only a drag that starts here
+                // adjusts the gain; a swipe elsewhere on the bands scrolls.
+                // It takes no touches while the equalizer is off.
+                Color.clear
+                    .frame(
+                        width: EqualizerBandSliderMetrics.thumbTargetSize,
+                        height: EqualizerBandSliderMetrics.thumbTargetSize
+                    )
+                    .contentShape(Rectangle())
+                    .gesture(BandAdjustmentGesture { phase in
+                        handleAdjustment(phase, trackHeight: height)
+                    })
+                    .allowsHitTesting(isEnabled)
+                    .position(x: centerX, y: thumbY)
             }
             .opacity(isEnabled ? 1 : 0.5)
-            .contentShape(Rectangle())
-            .gesture(dragGesture(trackHeight: height))
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
@@ -422,25 +445,32 @@ private struct VerticalSlider: View {
         return value >= 0 ? .orange : .blue
     }
 
-    /// A short minimum distance lets a tap or a scroll that starts on the
-    /// slider pass without changing the gain.
-    private func dragGesture(trackHeight: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 4)
-            .updating($dragStartGain) { _, startGain, _ in
-                if startGain == nil {
-                    startGain = value
-                }
+    /// A drag moves the gain relative to where it started. Only a drag that
+    /// changed the gain is committed; a cancelled drag restores the starting
+    /// gain, so the sliders never show a curve the engine did not receive.
+    private func handleAdjustment(_ phase: BandAdjustmentGesture.Phase, trackHeight: CGFloat) {
+        switch phase {
+        case let .changed(translation):
+            let start = dragStartGain ?? value
+            if dragStartGain == nil {
+                dragStartGain = start
             }
-            .onChanged { drag in
-                setValue(EqualizerBandSliderMetrics.gain(
-                    afterDragging: drag.translation.height,
-                    from: dragStartGain ?? value,
-                    trackHeight: trackHeight
-                ))
-            }
-            .onEnded { _ in
+            setValue(EqualizerBandSliderMetrics.gain(
+                afterDragging: translation,
+                from: start,
+                trackHeight: trackHeight
+            ))
+        case .ended:
+            guard let start = dragStartGain else { return }
+            dragStartGain = nil
+            if value != start {
                 onEditingEnded(value)
             }
+        case .cancelled:
+            guard let start = dragStartGain else { return }
+            dragStartGain = nil
+            value = start
+        }
     }
 
     @discardableResult
@@ -448,8 +478,67 @@ private struct VerticalSlider: View {
         let nextValue = EqualizerBandSliderMetrics.snapped(proposedValue)
         guard nextValue != value else { return false }
         value = nextValue
-        onValueChanged()
         return true
+    }
+}
+
+// MARK: - Band Adjustment Gesture
+
+/// A one-finger pan that begins only for mostly vertical movement. A swipe
+/// that fails it goes to the scrolling list or the navigation back swipe.
+private struct BandAdjustmentGesture: UIGestureRecognizerRepresentable {
+    enum Phase {
+        /// Vertical translation in points since the drag began.
+        case changed(translation: CGFloat)
+        case ended
+        case cancelled
+    }
+
+    let onPhase: (Phase) -> Void
+
+    func makeCoordinator(converter _: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let recognizer = UIPanGestureRecognizer()
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        switch recognizer.state {
+        case .began, .changed:
+            onPhase(.changed(translation: context.converter.localTranslation?.y ?? 0))
+        case .ended:
+            onPhase(.ended)
+        case .cancelled, .failed:
+            onPhase(.cancelled)
+        default:
+            break
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+            return EqualizerBandSliderMetrics.beginsAdjustment(
+                translation: pan.translation(in: pan.view),
+                velocity: pan.velocity(in: pan.view)
+            )
+        }
+
+        /// Scrolling and back-swipe pans that start on the thumb wait for this
+        /// gesture to fail, which it does at once for a sideways swipe, so a
+        /// band drag is never taken over by the list.
+        func gestureRecognizer(
+            _: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer is UIPanGestureRecognizer
+        }
     }
 }
 
