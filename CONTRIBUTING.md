@@ -11,8 +11,8 @@ Thanks for your interest in contributing! Fonic HiFi is a local-library iOS musi
 
 ## Requirements
 
-- Xcode 27+ with an iOS 27 runtime and an iPhone 17 Pro simulator
-- SwiftLint and SwiftFormat (installable via `make install-deps`)
+- Xcode 27+ with an iOS 27 simulator runtime
+- SwiftLint and SwiftFormat (installable with Homebrew via `make install-deps`)
 - Python 3 (used by repository scripts)
 
 Verify your environment before starting:
@@ -20,6 +20,18 @@ Verify your environment before starting:
 ```bash
 make check-deps
 ```
+
+The Makefile targets an iPhone 17 Pro simulator by default. If you don't have one, pass any installed iOS 27 simulator to every lane, for example `make check-deps SIMULATOR_NAME='iPhone Air'`.
+
+### Building for a Device
+
+Simulator builds are unsigned and need no Apple Developer account. A device build needs your own signing setup, because the bundle identifiers (`ai.keiranlabs.*`), App Group (`group.ai.keiranlabs.Fonic-HiFi`), and development team in the project belong to the maintainer. For local device testing:
+
+1. Pick your team in Xcode's **Signing & Capabilities** tab for the app and widget targets.
+2. Change the bundle identifiers to a prefix you own.
+3. Change the App Group in both `.entitlements` files and in both copies of `WidgetConstants.appGroupIdentifier` (`Fonic HiFi/Shared/` and `Fonic HiFi Widget/Shared/`).
+
+Keep these signing changes out of your pull requests.
 
 ## Development Workflow
 
@@ -68,9 +80,9 @@ Build artifacts live under the ignored `build/` directory (`build/DerivedData`, 
 ## Project Structure
 
 - `Fonic HiFi/Core/Audio/` — playback facade, engines, queue, session, DSP, diagnostics
-- `Fonic HiFi/Core/AI/` — on-device recommendations and smart search
+- `Fonic HiFi/Core/AI/` — on-device Home recommendations (Foundation Models)
 - `Fonic HiFi/Data/` — SwiftData models, schemas, actors, repositories, import
-- `Fonic HiFi/Domain/` — entities, repository protocols, use cases
+- `Fonic HiFi/Domain/` — `Sendable` entities and repository protocols
 - `Fonic HiFi/Presentation/` — SwiftUI screens, view models, design tokens
 - `Fonic HiFi Widget/` — WidgetKit extension
 - `Fonic HiFiTests/`, `Fonic HiFiUITests/` — unit/integration and UI tests
@@ -91,11 +103,26 @@ AudioKit is the only third-party dependency, pinned in `Package.resolved`. Exhau
 
 ## Commits and Pull Requests
 
-1. Fork the repository and create a feature branch (`git checkout -b feature/amazing-feature`).
+1. Fork the repository and create a feature branch (`git checkout -b fix/short-description`).
 2. Keep each commit to one logical change, using [Conventional Commits](https://www.conventionalcommits.org/) with an imperative summary (e.g., `fix(audio): rebuild EQ chain after route change`).
 3. Describe in the PR what you changed, how you validated it (commands and outcomes), and anything left unverified.
 4. Do not include generated artifacts, result bundles, logs, or scratch files in the diff.
 
+The pull request template lists what to include. Small, focused PRs are reviewed fastest; for larger features or anything touching playback, persistence, or networking, open an issue first so the approach can be agreed before you invest time.
+
+## Where to Start
+
+Good first contributions:
+
+- Bugs you hit while building or running the app, with a failing test when possible
+- Test coverage for existing behavior
+- Accessibility improvements (VoiceOver labels, Dynamic Type, contrast)
+- Documentation fixes
+
+Real-device reports are especially valuable: gapless transitions, Bluetooth, AirPlay, USB DACs, and high-resolution output cannot be verified on the simulator.
+
 ## Reporting Bugs
 
-This snapshot has not been published to a new repository. Once a public issue tracker exists, report your Xcode and iOS versions, device or simulator model, reproduction steps, and redacted logs there. For security issues, arrange a private channel with the maintainer as described in [SECURITY.md](SECURITY.md).
+[Open an issue](https://github.com/keiranhaax/fonic-hifi/issues/new/choose) with your Xcode and iOS versions, device or simulator model, reproduction steps, and redacted logs. Don't attach copyrighted audio; describe the file's format, sample rate, and bit depth instead.
+
+For security issues, do not open a public issue. Use private vulnerability reporting as described in [SECURITY.md](SECURITY.md).

@@ -10,8 +10,8 @@ Correct playback, user-data safety, and existing work take priority over speed o
 - Before editing, inspect `git status --short`, `HEAD`, the current branch, overlapping diffs, relevant source/call sites, nearby tests, and the nearest comparable implementation. Preserve pre-existing work. Read only the named plan and instructions needed for the affected paths; reuse unchanged evidence.
 - Read-only reviews require inspection and evidence, not implementation or build/test runs unless requested. For code changes, implement the smallest complete path and apply the Validation Policy below. Swift code changes require `make lint`; use focused tests and builds when the changed behavior requires them.
 - Current source and `Fonic HiFi.xcodeproj/project.pbxproj` govern implementation and project settings; `Package.resolved` governs dependency pins. The [Makefile](Makefile) governs commands, destinations, artifacts, and side effects. Read the relevant recipe before first use and again if it changes.
-- This snapshot excludes private audits, historical plans, tracked logs, archived inputs, and local agent configuration. Use current source and tests as implementation evidence; do not reintroduce private records to fill those omissions.
-- Requested durable plans belong under `docs/plans/` and must be revalidated before reuse. Transient tracking and learning follow the global guidance; no repository scratch or lessons files.
+- This repository excludes private audits, plans, tracked logs, archived inputs, and local agent configuration. Use current source and tests as implementation evidence; do not reintroduce private records to fill those omissions.
+- Requested durable plans belong under `docs/plans/`, which is gitignored and never published, and must be revalidated before reuse. Transient tracking and learning follow the global guidance; no repository scratch or lessons files.
 - Git mutations and publication require an explicit request. If a commit is requested, follow the repository's Conventional Commit style with one logical change and an imperative summary.
 
 ## Hard Stop Conditions
@@ -45,7 +45,7 @@ Stop the affected operation and report the condition below; continue independent
 
 - Follow `.swiftlint.yml` and the SwiftFormat behavior configured by the Makefile. Do not disable lint, compiler, test, or concurrency checks to make a change pass.
 - `print()` is prohibited by lint. Route logs through `Log.logger(_:)`; never log raw paths, bookmarks, lyrics, prompts, transcripts, library metadata, user exports, secrets, credentials, or bearer-like identifiers. Use `LogPrivacy` and appropriate OSLog privacy.
-- Treat `.claude/settings.local.json`, `.kilocode/mcp.json`, auth files, environment files, and local tool configuration as sensitive. Do not inspect values unnecessarily or copy them into source or documentation.
+- Treat agent and editor settings (for example `.claude/`), MCP server configuration, auth files, environment files, and local tool configuration as sensitive. Do not inspect values unnecessarily or copy them into source or documentation.
 - Do not edit generated build products, result bundles, traces, caches, `xcuserdata`, tracked logs, or backup files as source.
 - Do not leave placeholders, fake production implementations, commented-out code, or TODO-based fixes. Controlled doubles, generated media, and in-memory stores are valid in tests when they exercise the real contract.
 

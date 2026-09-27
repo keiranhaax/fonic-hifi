@@ -4,7 +4,7 @@ Fonic HiFi stores imported audio and its library locally, but supports optional 
 
 ## Supported Versions
 
-The project is currently an unreleased technical preview.
+Fonic HiFi is in active development and has no tagged releases yet.
 
 | Version | Supported |
 | --- | --- |
@@ -18,14 +18,14 @@ Until a stable 1.0 release exists, security fixes land on `main` only. After tag
 
 **Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
 
-This snapshot has no new public repository or configured private reporting endpoint.
-Arrange a private channel with the maintainer before sharing details. Before publication,
-the maintainer must configure and verify a private reporting route. Do not send secrets,
-exploit details, or proof-of-concept files through a public channel.
+Report privately through GitHub's private vulnerability reporting:
+[open a security advisory](https://github.com/keiranhaax/fonic-hifi/security/advisories/new)
+(also reachable from the repository's **Security** tab via **Report a vulnerability**).
+Only the maintainers can see the report.
 
-In that private follow-up, include a description of the issue, reproduction steps or a
-proof-of-concept file, the affected component (e.g., import pipeline, metadata parsing,
-bookmark handling), and the impact you believe it has.
+Include a description of the issue, reproduction steps or a proof-of-concept file, the
+affected component (e.g., import pipeline, metadata parsing, bookmark handling), and the
+impact you believe it has. Do not include secrets or personal data.
 
 If a sample media file triggers the issue, describe how to construct it rather than attaching copyrighted material.
 

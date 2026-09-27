@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Fonic HiFi is an unreleased technical preview. It targets iOS 27 and Xcode 27
-and has no tagged releases yet; everything on `main` should be considered
+Fonic HiFi is in active development. It targets iOS 27 and Xcode 27 and has
+no tagged releases yet; everything on `main` should be considered
 in-development. Current functionality includes:
 
 - Multi-engine audio playback (AVAudioEngine and AudioKit) for supported
@@ -24,9 +24,8 @@ in-development. Current functionality includes:
   local fallback; Surprise Me remains entirely local
 - Home Screen and Lock Screen widgets
 - Equalizer with DSP processing
-
 - Optional online metadata and artwork enrichment through TheAudioDB,
   MusicBrainz/Cover Art Archive, and Apple Music, disabled by default
 
-This source-only snapshot preserves existing development work without carrying
-forward the original repository history. It has not been published as a new release.
+The public repository starts from a fresh history; earlier development history
+is not included.
