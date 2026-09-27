@@ -143,3 +143,6 @@ audits-1/
 .agents/
 .delta/
 .DS_Store
+
+# Local plans and plan-related notes (never published)
+/docs/plans/
