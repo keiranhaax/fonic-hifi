@@ -4,15 +4,15 @@ Fonic HiFi stores imported audio and its library locally, but supports optional 
 
 ## Supported Versions
 
-Fonic HiFi is in active development and has no tagged releases yet.
+Fonic HiFi is in active development and publishes source-only pre-releases (for example `v1.0.0-alpha.1`).
 
 | Version | Supported |
 | --- | --- |
 | Latest `main` | ✅ |
-| Tagged pre-releases (once published) | Latest tag only |
-| Anything older | ❌ |
+| Latest pre-release tag | ✅ (fixed in the next pre-release) |
+| Older tags | ❌ |
 
-Until a stable 1.0 release exists, security fixes land on `main` only. After tagged releases begin, only the most recent release receives fixes.
+Until a stable 1.0 release exists, security fixes land on `main` and ship in the next pre-release; older tags are not patched.
 
 ## Reporting a Vulnerability
 
