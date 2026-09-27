@@ -1,4 +1,5 @@
 import Foundation
+import struct MusicKit.MusicAuthorization
 import SwiftData
 import UIKit
 import XCTest
@@ -595,6 +596,75 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(service.revision, 0)
     }
 
+    func testAppleConnectionFinishesWhenAuthorizationPromptDeactivatesScene() async throws {
+        let fixture = try makeFixture()
+        let shown = expectation(description: "Authorization prompt shown")
+        let prompt = AppleAuthorizationPrompt(shown: shown)
+        let service = appleConnectionService(fixture, prompt: prompt)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let connection = Task { await service.connectMusicKit() }
+        await fulfillment(of: [shown], timeout: 3)
+        service.setActive(false)
+        await prompt.answer(.authorized)
+        let connected = await connection.value
+        XCTAssertTrue(connected)
+        XCTAssertEqual(service.musicKitStatus, String(localized: "Apple Music catalog connection verified."))
+        let checks = await prompt.accessChecks
+        XCTAssertEqual(checks, 1)
+    }
+
+    func testTurningOffEnrichmentDuringApplePromptEndsConnectionWithoutCatalogRequest() async throws {
+        let fixture = try makeFixture()
+        let shown = expectation(description: "Authorization prompt shown")
+        let prompt = AppleAuthorizationPrompt(shown: shown)
+        let service = appleConnectionService(fixture, prompt: prompt)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let connection = Task { await service.connectMusicKit() }
+        await fulfillment(of: [shown], timeout: 3)
+        service.setEnabled(false)
+        await prompt.answer(.authorized)
+        let connected = await connection.value
+        XCTAssertFalse(connected)
+        XCTAssertEqual(service.musicKitStatus, "")
+        XCTAssertFalse(service.isConnectingMusicKit)
+        let checks = await prompt.accessChecks
+        XCTAssertEqual(checks, 0)
+    }
+
+    func testDeniedAppleAuthorizationExplainsHowToAllowAccess() async throws {
+        let fixture = try makeFixture()
+        let shown = expectation(description: "Authorization prompt shown")
+        let prompt = AppleAuthorizationPrompt(shown: shown)
+        let service = appleConnectionService(fixture, prompt: prompt)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let connection = Task { await service.connectMusicKit() }
+        await fulfillment(of: [shown], timeout: 3)
+        await prompt.answer(.denied)
+        let connected = await connection.value
+        XCTAssertFalse(connected)
+        XCTAssertEqual(service.musicKitStatus, MusicKitClient.connectionMessage(MusicKitClient.Failure.authorizationRequired))
+        let checks = await prompt.accessChecks
+        XCTAssertEqual(checks, 0)
+    }
+
+    private func appleConnectionService(_ fixture: Fixture, prompt: AppleAuthorizationPrompt) -> MetadataEnrichmentService {
+        MetadataEnrichmentService(
+            dataActor: fixture.actor,
+            client: client(fixture, transport: FixtureTransport(image: Data(), failure: URLError(.notConnectedToInternet))),
+            musicKit: MusicKitClient(
+                lookup: { _ in [] },
+                authorize: { await prompt.request() },
+                accessCheck: { await prompt.checkAccess() }
+            )
+        )
+    }
+
     private func appleProbe(_ fixture: Fixture, started: XCTestExpectation? = nil) throws -> AppleServiceProbe {
         let context = ModelContext(fixture.container)
         for state in try context.fetch(FetchDescriptor<MetadataEnrichmentState>()) where state.key.hasPrefix("album:") {
@@ -701,6 +771,21 @@ private actor AppleServiceProbe {
         return [result]
     }
     func release() { continuation?.resume(); continuation = nil }
+}
+
+private actor AppleAuthorizationPrompt {
+    let shown: XCTestExpectation
+    var accessChecks = 0
+    private var continuation: CheckedContinuation<MusicAuthorization.Status, Never>?
+    init(shown: XCTestExpectation) { self.shown = shown }
+    func request() async -> MusicAuthorization.Status {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            shown.fulfill()
+        }
+    }
+    func answer(_ status: MusicAuthorization.Status) { continuation?.resume(returning: status); continuation = nil }
+    func checkAccess() { accessChecks += 1 }
 }
 
 private actor FixtureTransport {

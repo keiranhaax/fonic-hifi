@@ -111,15 +111,22 @@ final class MetadataEnrichmentService: ObservableObject {
         isConnectingMusicKit = true
         defer { isConnectingMusicKit = false }
         musicKitStatus = String(localized: "Connecting to Apple Music…")
-        guard await MusicAuthorization.request() == .authorized else {
+        guard await musicKit.requestAuthorization() == .authorized else {
             musicKitStatus = MusicKitClient.connectionMessage(MusicKitClient.Failure.authorizationRequired)
             return false
         }
         do {
             try Task.checkCancellation()
-            guard enabled, active else { return false }
-            try await MusicKitClient.checkAccess()
-            guard enabled, active else { return false }
+            // The system authorization prompt deactivates the scene, so only the enrichment switch ends the attempt.
+            guard enabled else {
+                musicKitStatus = ""
+                return false
+            }
+            try await musicKit.verifyAccess()
+            guard enabled else {
+                musicKitStatus = ""
+                return false
+            }
             musicKitStatus = String(localized: "Apple Music catalog connection verified.")
             return true
         } catch {

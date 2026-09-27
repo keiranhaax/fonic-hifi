@@ -1,4 +1,5 @@
 import Foundation
+import enum MusicKit.MusicTokenRequestError
 import XCTest
 @testable import Fonic_HiFi
 
@@ -89,6 +90,20 @@ final class MusicKitClientTests: XCTestCase {
         } catch is CancellationError {
             // Expected: no result is returned to persistence.
         }
+    }
+
+    func testConnectionMessagesNameTheFailingRequirement() {
+        let authorization = MusicKitClient.connectionMessage(MusicKitClient.Failure.authorizationRequired)
+        let unavailable = MusicKitClient.connectionMessage(URLError(.notConnectedToInternet))
+        XCTAssertEqual(MusicKitClient.connectionMessage(MusicTokenRequestError.permissionDenied), authorization)
+        let developerToken = MusicKitClient.connectionMessage(MusicTokenRequestError.developerTokenRequestFailed)
+        XCTAssertEqual(
+            developerToken,
+            String(localized: "Apple Music could not authenticate this build. Check that MusicKit is enabled for Fonic’s App ID.")
+        )
+        let privacy = MusicKitClient.connectionMessage(MusicTokenRequestError.privacyAcknowledgementRequired)
+        XCTAssertEqual(privacy, String(localized: "Open the Music app to accept Apple Music’s privacy terms, then try again."))
+        XCTAssertEqual(MusicKitClient.connectionMessage(MusicTokenRequestError.unknown), unavailable)
     }
 
     func testArtworkURLsStayOnAppleCDN() throws {

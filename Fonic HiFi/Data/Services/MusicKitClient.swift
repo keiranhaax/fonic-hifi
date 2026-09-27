@@ -6,15 +6,26 @@ import MusicKit
 actor MusicKitClient {
     static let source = "Apple Music"
     typealias Lookup = @Sendable (MetadataEnrichmentTarget) async throws -> [MetadataEnrichmentResult]
+    typealias Authorization = @Sendable () async -> MusicAuthorization.Status
+    typealias AccessCheck = @Sendable () async throws -> Void
     enum Failure: Error { case authorizationRequired }
 
     private let lookup: Lookup
     private let imageTransport: AudioDBClient.Transport
+    private let authorize: Authorization
+    private let accessCheck: AccessCheck
     private var retryNotBefore: Date?
     private var artworkRetryNotBefore: Date?
 
-    init(lookup: Lookup? = nil, imageTransport: AudioDBClient.Transport? = nil) {
+    init(
+        lookup: Lookup? = nil,
+        imageTransport: AudioDBClient.Transport? = nil,
+        authorize: Authorization? = nil,
+        accessCheck: AccessCheck? = nil
+    ) {
         self.lookup = lookup ?? Self.lookupCatalog
+        self.authorize = authorize ?? { await MusicAuthorization.request() }
+        self.accessCheck = accessCheck ?? Self.checkAccess
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
@@ -94,8 +105,16 @@ actor MusicKitClient {
         return result
     }
 
+    func requestAuthorization() async -> MusicAuthorization.Status {
+        await authorize()
+    }
+
+    func verifyAccess() async throws {
+        try await accessCheck()
+    }
+
     /// Explicit connection check uses a public catalog query, never library metadata.
-    static func checkAccess() async throws {
+    private static func checkAccess() async throws {
         var request = MusicCatalogSearchRequest(term: "Johann Sebastian Bach", types: [MusicKit.Artist.self])
         request.limit = 1
         _ = try await request.response()
@@ -103,10 +122,19 @@ actor MusicKitClient {
     }
 
     static func connectionMessage(_ error: any Error) -> String {
-        if case Failure.authorizationRequired = error { return String(localized: "Allow Apple Music access in Settings to use this fallback.") }
-        if let error = error as? MusicDataRequest.Error, error.status == 401 || error.status == 403 {
-            return String(localized: "Apple Music could not authenticate this build. Check that MusicKit is enabled for Fonic’s App ID.")
+        let authorizationRequired = String(localized: "Allow Apple Music access in Settings to use this fallback.")
+        let buildNotAuthenticated = String(localized: "Apple Music could not authenticate this build. Check that MusicKit is enabled for Fonic’s App ID.")
+        if case Failure.authorizationRequired = error { return authorizationRequired }
+        // MusicKit reports token failures separately from HTTP responses.
+        if let error = error as? MusicTokenRequestError {
+            switch error {
+            case .permissionDenied: return authorizationRequired
+            case .developerTokenRequestFailed: return buildNotAuthenticated
+            case .privacyAcknowledgementRequired: return String(localized: "Open the Music app to accept Apple Music’s privacy terms, then try again.")
+            default: break
+            }
         }
+        if let error = error as? MusicDataRequest.Error, error.status == 401 || error.status == 403 { return buildNotAuthenticated }
         return String(localized: "Apple Music is unavailable. Check your connection and try again.")
     }
 
