@@ -1,0 +1,109 @@
+import Foundation
+import SwiftData
+
+/// A track the coordinator should analyze: it has no analysis yet, or the
+/// stored one no longer matches the file.
+public struct LoudnessAnalysisCandidate: Sendable, Equatable {
+    public let trackID: UUID
+    public let url: URL
+    public let fileSize: Int64
+    public let dateModified: Date
+
+    public init(trackID: UUID, url: URL, fileSize: Int64, dateModified: Date) {
+        self.trackID = trackID
+        self.url = url
+        self.fileSize = fileSize
+        self.dateModified = dateModified
+    }
+}
+
+/// Owns every write to `TrackLoudnessAnalysis` and serves Sendable profiles.
+/// Analysis runs elsewhere; only identifiers and value types cross into here.
+@ModelActor
+public actor LoudnessAnalysisStore: LoudnessProfileProviding {
+    private var mutationPolicy: DataMutationPolicy = .normal
+
+    public init(modelContainer: ModelContainer, mutationPolicy: DataMutationPolicy) {
+        let modelContext = ModelContext(modelContainer)
+        self.modelExecutor = DefaultSerialModelExecutor(modelContext: modelContext)
+        self.modelContainer = modelContainer
+        self.mutationPolicy = mutationPolicy
+    }
+
+    // MARK: - LoudnessProfileProviding
+
+    public func loudnessProfile(forTrack id: UUID) async -> TrackLoudnessProfile? {
+        (try? fetchRow(trackID: id))?.profile
+    }
+
+    // MARK: - Writes
+
+    public func save(_ profile: TrackLoudnessProfile) throws {
+        try requireMutationAllowed()
+        if let row = try fetchRow(trackID: profile.trackID) {
+            row.apply(profile)
+        } else {
+            modelContext.insert(TrackLoudnessAnalysis(profile: profile))
+        }
+        try modelContext.save()
+    }
+
+    public func deleteProfile(forTrack id: UUID) throws {
+        try requireMutationAllowed()
+        guard let row = try fetchRow(trackID: id) else { return }
+        modelContext.delete(row)
+        try modelContext.save()
+    }
+
+    // MARK: - Reads
+
+    public func analyzedCount() throws -> Int {
+        try modelContext.fetchCount(FetchDescriptor<TrackLoudnessAnalysis>())
+    }
+
+    /// Tracks with no current analysis, oldest-added first, at most `limit`.
+    public func pendingCandidates(limit: Int) throws -> [LoudnessAnalysisCandidate] {
+        guard limit > 0 else { return [] }
+        var rowsByTrack: [UUID: TrackLoudnessAnalysis] = [:]
+        for row in try modelContext.fetch(FetchDescriptor<TrackLoudnessAnalysis>()) {
+            rowsByTrack[row.trackID] = row
+        }
+
+        let tracks = try modelContext.fetch(
+            FetchDescriptor<Track>(sortBy: [SortDescriptor(\.dateAdded)])
+        )
+        var candidates: [LoudnessAnalysisCandidate] = []
+        for track in tracks {
+            if let row = rowsByTrack[track.id],
+               row.isCurrent(fileSize: track.fileSize, dateModified: track.dateModified) {
+                continue
+            }
+            candidates.append(
+                LoudnessAnalysisCandidate(
+                    trackID: track.id,
+                    url: ManagedMediaURLResolver.resolveAvailableURL(track.url) ?? track.url,
+                    fileSize: track.fileSize,
+                    dateModified: track.dateModified
+                )
+            )
+            if candidates.count >= limit { break }
+        }
+        return candidates
+    }
+
+    // MARK: - Helpers
+
+    private func fetchRow(trackID: UUID) throws -> TrackLoudnessAnalysis? {
+        var descriptor = FetchDescriptor<TrackLoudnessAnalysis>(
+            predicate: #Predicate { $0.trackID == trackID }
+        )
+        descriptor.fetchLimit = 1
+        return try modelContext.fetch(descriptor).first
+    }
+
+    private func requireMutationAllowed() throws {
+        guard mutationPolicy == .normal else {
+            throw DataMutationError.readOnly
+        }
+    }
+}

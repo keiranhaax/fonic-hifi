@@ -59,12 +59,18 @@ public struct SignalPathProcessingSnapshot: Sendable, Equatable {
     public let applicationVolume: Float
     public let stages: [AudioProcessingStage]
 
+    /// The worst grade in the chain; an empty chain is lossless.
+    public var worstQuality: StageQuality {
+        stages.map(\.quality).max() ?? .lossless
+    }
+
     /// A true bypass requires both application state and measured engine graph
-    /// state to report no processing.
+    /// state to report no processing, and no stage graded below lossless.
     public var isBypassed: Bool {
         !applicationDSPActive &&
             engineProcessingActive == false &&
-            !stages.contains(where: \.affectsBitPerfect)
+            !stages.contains(where: \.affectsBitPerfect) &&
+            worstQuality == .lossless
     }
 
     public init(
@@ -94,6 +100,13 @@ public struct SignalPathSnapshot: Sendable, Equatable {
     public let engineDisplayName: String
     public let processing: SignalPathProcessingSnapshot
     public let outputFormat: SignalPathFormatSnapshot
+    /// Grade of the system output stage. On iOS CoreAudio mixes the app's
+    /// output with the system's, and no loopback measurement has proved
+    /// sample identity on any route, so this is `high`, never `lossless`.
+    public let outputQuality: StageQuality
+    /// Session state verified at track start, when the controller negotiated
+    /// one. Shown in the diagnostics detail, never in the badge.
+    public let outputNegotiation: OutputNegotiationResult?
     public let device: AudioDevice?
     public let eligibility: SignalPathEligibility
     public let mismatchReason: BitPerfectMismatchReason?
@@ -149,14 +162,19 @@ public struct SignalPathSnapshot: Sendable, Equatable {
 
         let hasMeasuredRate = loadedEvidence?.engineOutputSampleRate != nil
         let hasMeasuredChannels = loadedEvidence?.engineOutputChannelCount != nil
+        // A verified negotiation reports the session's rate and channels; it
+        // is not a measurement of the engine graph, so it ranks below one.
+        let negotiationReportsFormat = context.negotiation?.isVerified == true
+        outputNegotiation = context.negotiation
+        outputQuality = .high
         outputFormat = SignalPathFormatSnapshot(
             codec: "PCM",
             sampleRate: loadedEvidence?.engineOutputSampleRate ?? Double(validationResult.actualSampleRate),
-            sampleRateEvidence: hasMeasuredRate ? .measured : .estimated,
+            sampleRateEvidence: hasMeasuredRate ? .measured : (negotiationReportsFormat ? .reported : .estimated),
             bitDepth: validationResult.actualBitDepth,
             bitDepthEvidence: validationResult.actualBitDepthIsEstimated ? .estimated : .measured,
             channels: loadedEvidence?.engineOutputChannelCount ?? validationResult.actualChannels,
-            channelEvidence: hasMeasuredChannels ? .measured : .estimated
+            channelEvidence: hasMeasuredChannels ? .measured : (negotiationReportsFormat ? .reported : .estimated)
         )
 
         self.device = device

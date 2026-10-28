@@ -58,6 +58,15 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     private var crossfadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
+    /// Identity of the transport fade in progress. A play, pause, seek, load,
+    /// stop, or crossfade replaces it, which stops the superseded ramp.
+    private var transportFadeGeneration: UUID?
+    private var transportFadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+    /// Weight of the transport fade on the active chain: 0 after a faded
+    /// pause, 1 while playing. Folded into the player volume with the gain.
+    private var transportFadeWeight: AUValue = 1
     private var currentPlaybackRate: Double = 1.0
     private var currentGainDB: Float = 0
 
@@ -129,7 +138,9 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             loadedChannelCount: currentFile.map { Int($0.processingFormat.channelCount) },
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
-            hasEngineProcessing: currentPlaybackRate != 1 || abs(currentGainDB) >= .ulpOfOne
+            hasEngineProcessing: currentPlaybackRate != 1 || abs(currentGainDB) >= .ulpOfOne,
+            appliedGainDB: currentGainDB,
+            crossfadeActive: crossfadeGeneration != nil
         )
     }
 
@@ -154,6 +165,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         } catch {
             Log.logger(.audioEngine).error("AudioKit initialization failed: \(error.localizedDescription, privacy: .private)")
         }
+        updateTimePitchBypass(rate: currentPlaybackRate)
         observeConfigurationChanges()
     }
 
@@ -184,6 +196,8 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         activePlayer.stop()
         inactivePlayer.stop()
         _isPlaying = false
+        transportFadeGeneration = nil
+        transportFadeWeight = 1
 
         do {
             let avFile = try AVAudioFile(forReading: url)
@@ -202,6 +216,19 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         try checkInitialization()
         guard currentFile != nil else {
             throw AudioError.playbackFailed(reason: "No file loaded")
+        }
+
+        // A play that lands during a pause fade (a fast pause/play tap)
+        // supersedes the pause: the player never stopped, so bring the chain
+        // back instead of restarting it.
+        if transportFadeGeneration != nil, _isPlaying {
+            let generation = UUID()
+            transportFadeGeneration = generation
+            await rampTransportFade(to: 1, generation: generation)
+            if transportFadeGeneration == generation {
+                transportFadeGeneration = nil
+            }
+            return
         }
 
         if pendingConfigurationRecovery != nil {
@@ -227,15 +254,34 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             setTransportPosition(resumePosition)
         }
 
+        // A chain left silent by a faded pause fades back in; a fresh start
+        // plays at its gain from the first frame.
+        let resumesFromFade = transportFadeWeight < 1
+        let fadeGeneration = UUID()
+        transportFadeGeneration = fadeGeneration
         applyPlaybackRate(currentPlaybackRate)
         applyChainVolumes()
         armPlaybackCompletion(for: activePlayerSlot)
         activePlayer.play()
         _isPlaying = true
+        if resumesFromFade {
+            await rampTransportFade(to: 1, generation: fadeGeneration)
+        }
+        if transportFadeGeneration == fadeGeneration {
+            transportFadeGeneration = nil
+        }
     }
 
     public func pause() async {
         cancelCrossfade(rearmSourceCompletion: false)
+        // Fade the chain out before the player stops, so the pause lands on
+        // silence. A play, seek, load, stop, or crossfade during the fade
+        // supersedes the pause, which then stands down.
+        let fadeGeneration = UUID()
+        transportFadeGeneration = fadeGeneration
+        let faded = await rampTransportFade(to: 0, generation: fadeGeneration)
+        guard faded, transportFadeGeneration == fadeGeneration else { return }
+        transportFadeGeneration = nil
         // While a configuration recovery is pending the stopped player has no
         // render time; the captured position is authoritative and the rebuild
         // must not resume playback the user paused.
@@ -250,6 +296,8 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     public func stop() async {
         cancelPendingConfigurationRecovery()
         cancelCrossfade(rearmSourceCompletion: false)
+        transportFadeGeneration = nil
+        transportFadeWeight = 1
         invalidatePlaybackCompletion()
         activePlayer.stop()
         inactivePlayer.stop()
@@ -262,6 +310,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     public func seek(to time: TimeInterval) async throws {
+        transportFadeGeneration = nil
         guard currentFile != nil else {
             throw AudioError.playbackFailed(reason: "No file loaded")
         }
@@ -306,6 +355,15 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     public func configure(with configuration: AudioEngineConfiguration) async throws {
         self.configuration = configuration
+    }
+
+    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB _: Float) async {
+        if overlap > 0 {
+            Log.logger(.audioEngine).info(
+                "An overlap of \(overlap, privacy: .public)s is not rendered by this engine; preparing the stop/start fallback"
+            )
+        }
+        await prepareNext(url: url)
     }
 
     public func prepareNext(url: URL) async {
@@ -393,6 +451,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     public func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainDB: Float) async throws {
+        transportFadeGeneration = nil
         try Task.checkCancellation()
         try checkInitialization()
         cancelCrossfade(rearmSourceCompletion: true)
@@ -699,12 +758,30 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         let value = AUValue(rate)
         activePitch.rate = value
         inactivePitch.rate = value
+        updateTimePitchBypass(rate: rate)
+    }
+
+    /// At unity rate a time-pitch unit passes samples through unchanged, so
+    /// bypassing it makes the graph agree with the processing evidence. The
+    /// node stays connected; only the effect is switched off.
+    private func updateTimePitchBypass(rate: Double) {
+        if rate == 1 {
+            primaryPitch.bypass()
+            secondaryPitch.bypass()
+        } else {
+            primaryPitch.start()
+            secondaryPitch.start()
+        }
+    }
+
+    var timePitchBypassForTesting: (primary: Bool, secondary: Bool) {
+        (!primaryPitch.isStarted, !secondaryPitch.isStarted)
     }
 
     /// Fold user volume, each chain's ReplayGain and the crossfade weights
     /// into the player volumes. Outside a crossfade the inactive weight is 0.
     private func applyChainVolumes() {
-        activePlayer.volume = chainVolume(gainDB: currentGainDB, weight: activeChainWeight)
+        activePlayer.volume = chainVolume(gainDB: currentGainDB, weight: activeChainWeight) * transportFadeWeight
         inactivePlayer.volume = chainVolume(
             gainDB: crossfadeTargetGainDB ?? currentGainDB,
             weight: inactiveChainWeight
@@ -809,6 +886,40 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         } else {
             invalidatePlaybackCompletion()
         }
+    }
+
+    /// Ramp the transport weight over a few main-actor steps. Returns `false`
+    /// when superseded (the fade generation moved on) or cancelled; a
+    /// cancelled ramp restores the starting weight.
+    @discardableResult
+    private func rampTransportFade(to target: AUValue, generation: UUID) async -> Bool {
+        let start = transportFadeWeight
+        guard start != target else { return true }
+        for step in 1 ... TransportFade.steps {
+            do {
+                try await transportFadeSleeper(TransportFade.stepDuration)
+            } catch {
+                if transportFadeGeneration == generation {
+                    transportFadeWeight = start
+                    applyChainVolumes()
+                }
+                return false
+            }
+            guard transportFadeGeneration == generation else { return false }
+            transportFadeWeight = TransportFade.value(
+                from: start,
+                to: target,
+                progress: Float(step) / Float(TransportFade.steps)
+            )
+            applyChainVolumes()
+        }
+        return true
+    }
+
+    func setTransportFadeSleeperForTesting(
+        _ sleeper: @escaping @MainActor (Swift.Duration) async throws -> Void
+    ) {
+        transportFadeSleeper = sleeper
     }
 
     var activePlayerCountForTesting: Int {

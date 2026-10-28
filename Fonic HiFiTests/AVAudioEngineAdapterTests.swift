@@ -296,6 +296,128 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertEqual(processingEvidence?.hasEngineProcessing, true)
     }
 
+    func testScheduleTransitionArmsTheOverlapAndCommitsAtTheBoundary() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        await adapter.applyReplayGain(-6)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainDB: 0)
+
+        XCTAssertTrue(adapter.hasNextPrepared)
+        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.3, accuracy: 0.001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.0001, "the armed chain starts silent")
+
+        var sawBothChains = false
+        let clock = ContinuousClock()
+        let overlapDeadline = clock.now + .seconds(2)
+        while clock.now < overlapDeadline {
+            let volumes = adapter.chainVolumesForTesting
+            if adapter.activePlayerCountForTesting == 2, volumes.primary > 0, volumes.secondary > 0 {
+                sawBothChains = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(sawBothChains, "both chains render while the overlap ramp runs")
+
+        let commitDeadline = clock.now + .seconds(2)
+        while adapter.currentFileURLForTesting != targetURL, clock.now < commitDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL, "the source boundary committed the armed chain")
+        XCTAssertFalse(adapter.hasNextPrepared)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 1, accuracy: 0.001, "the incoming track plays at its own gain")
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 0, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testOverlapWeightsSumToUnityPower() {
+        let start = AVAudioEngineAdapter.overlapWeights(progress: 0)
+        XCTAssertEqual(start.source, 1, accuracy: 0.0001)
+        XCTAssertEqual(start.target, 0, accuracy: 0.0001)
+        let mid = AVAudioEngineAdapter.overlapWeights(progress: 0.5)
+        XCTAssertEqual(mid.source * mid.source + mid.target * mid.target, 1, accuracy: 0.0001)
+        XCTAssertEqual(mid.source, mid.target, accuracy: 0.0001)
+        let end = AVAudioEngineAdapter.overlapWeights(progress: 1)
+        XCTAssertEqual(end.source, 0, accuracy: 0.0001)
+        XCTAssertEqual(end.target, 1, accuracy: 0.0001)
+    }
+
+    func testPauseFadesOutBeforePausingAndResumeFadesBackToGain() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let sleeps = FadeSleepLog()
+        adapter.setTransportFadeSleeperForTesting { duration in sleeps.record(duration) }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        await adapter.applyReplayGain(-6)
+        try await adapter.play()
+        let gain = Float(pow(10.0, -6.0 / 20.0))
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, gain, accuracy: 0.001)
+
+        await adapter.pause()
+
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 0, accuracy: 0.0001)
+        XCTAssertEqual(sleeps.durations.count, TransportFade.steps)
+        XCTAssertEqual(sleeps.durations.first, TransportFade.stepDuration)
+        let pausedPlaying = await adapter.isPlaying
+        XCTAssertFalse(pausedPlaying)
+
+        try await adapter.play()
+
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, gain, accuracy: 0.001, "resume ends at the gain, not unity")
+        XCTAssertEqual(sleeps.durations.count, TransportFade.steps * 2)
+        let resumedPlaying = await adapter.isPlaying
+        XCTAssertTrue(resumedPlaying)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+    }
+
+    func testPlayDuringPauseFadeSupersedesThePause() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            // The first fade step hands control to a resume, as a fast
+            // pause/play tap does; the pause must then stand down.
+            try await interrupter.interruptOnce { try await adapter.play() }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await adapter.pause()
+
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing, "the play that landed mid-fade owns the transport")
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1, "no second schedule was started")
+    }
+
+    func testTransportFadeIsLinearInDecibelsWithASilenceFloor() {
+        XCTAssertEqual(TransportFade.value(from: 1, to: 0, progress: 0), 1)
+        XCTAssertEqual(TransportFade.value(from: 1, to: 0, progress: 1), 0)
+        XCTAssertEqual(TransportFade.value(from: 1, to: 0, progress: 0.5), pow(10, -1.5), accuracy: 0.0001)
+        XCTAssertEqual(TransportFade.value(from: 0, to: 0.5, progress: 0.5), 0.5 * pow(10, -1.5), accuracy: 0.0001)
+        XCTAssertEqual(TransportFade.value(from: 0, to: 0.5, progress: 1), 0.5)
+        XCTAssertEqual(TransportFade.value(from: 0, to: 0, progress: 0.5), 0)
+        XCTAssertEqual(TransportFade.stepDuration, .milliseconds(25))
+    }
+
+    func testTimePitchBypassFollowsPlaybackRate() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        XCTAssertEqual(adapter.timePitchBypassForTesting.primary, true)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.secondary, true)
+
+        await adapter.setPlaybackRate(1.25)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.primary, false)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.secondary, false)
+
+        await adapter.setPlaybackRate(1.0)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.primary, true)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.secondary, true)
+    }
+
     func testReplayGainUsesIndependentPerChainStageAndAffectsEligibility() async throws {
         let url = try makePCMTestAudioFile(testCase: self)
         let adapter = try AVAudioEngineAdapter()
@@ -997,5 +1119,25 @@ private struct StubProcessMetricsProvider: ProcessMetricsProviding {
 
     func currentProcessMetrics() -> ProcessMetricsSnapshot {
         snapshot
+    }
+}
+
+@MainActor
+private final class FadeSleepLog {
+    private(set) var durations: [Duration] = []
+
+    func record(_ duration: Duration) {
+        durations.append(duration)
+    }
+}
+
+@MainActor
+private final class FadeInterrupter {
+    private var fired = false
+
+    func interruptOnce(_ action: @MainActor () async throws -> Void) async throws {
+        guard !fired else { return }
+        fired = true
+        try await action()
     }
 }

@@ -57,22 +57,32 @@ public final class QueueCoordinator {
     public func playNext() async throws -> Bool {
         try await playNext(
             queueManager.peekNextManually(),
-            navigationMode: queueManager.repeatMode.manualNavigationMode
+            navigationMode: queueManager.repeatMode.manualNavigationMode,
+            allowsCrossfade: allowsManualCrossfade
         )
     }
 
-    /// Play the repeat-aware next track after natural completion.
+    /// Play the repeat-aware next track after natural completion. Whether it
+    /// crossfades is the controller's call: an armed gapless or overlap
+    /// transition is adopted instead.
     @discardableResult
     func playNextAfterCompletion() async throws -> Bool {
         try await playNext(
             queueManager.peekNextAfterCompletion(),
-            navigationMode: queueManager.repeatMode
+            navigationMode: queueManager.repeatMode,
+            allowsCrossfade: playbackController.shouldCrossfadeAtCompletion
         )
+    }
+
+    /// Manual skips keep the immediate crossfade unless transitions are off.
+    private var allowsManualCrossfade: Bool {
+        engineManager.configuration.transitionMode != .off
     }
 
     private func playNext(
         _ candidate: AudioTrack?,
-        navigationMode: QueueRepeatMode
+        navigationMode: QueueRepeatMode,
+        allowsCrossfade: Bool
     ) async throws -> Bool {
         let generation = UUID()
         navigationGeneration = generation
@@ -95,7 +105,7 @@ public final class QueueCoordinator {
         try await startNavigation(
             to: nextTrack,
             commit: .next(expectedCurrentID: expectedCurrentID),
-            allowsCrossfade: true,
+            allowsCrossfade: allowsCrossfade,
             generation: generation
         )
         return true
@@ -117,7 +127,7 @@ public final class QueueCoordinator {
         try await startNavigation(
             to: previousTrack,
             commit: .previous(expectedCurrentID: expectedCurrentID),
-            allowsCrossfade: true,
+            allowsCrossfade: allowsManualCrossfade,
             generation: generation
         )
         return true

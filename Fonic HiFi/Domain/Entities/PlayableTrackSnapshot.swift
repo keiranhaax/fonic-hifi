@@ -32,6 +32,10 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
     public let bitDepth: Int
     public let channels: Int
     public let isLossless: Bool
+    /// Album position when the library knows it; keeps consecutive album
+    /// tracks gapless under smart transitions.
+    public let trackNumber: Int?
+    public let discNumber: Int?
 
     public init(
         id: UUID,
@@ -49,6 +53,8 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
         bitDepth: Int = 16,
         channels: Int = 2,
         isLossless: Bool = false,
+        trackNumber: Int? = nil,
+        discNumber: Int? = nil,
     ) {
         self.id = id
         self.resolvedURL = resolvedURL
@@ -65,6 +71,8 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
         self.bitDepth = bitDepth
         self.channels = channels
         self.isLossless = isLossless
+        self.trackNumber = trackNumber
+        self.discNumber = discNumber
     }
 
     /// Captures all playback-relevant values before a model leaves its owner.
@@ -85,6 +93,8 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
             bitDepth: track.bitDepth,
             channels: track.channels,
             isLossless: track.isLossless,
+            trackNumber: track.trackNumber,
+            discNumber: track.discNumber,
         )
     }
 
@@ -109,6 +119,8 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
             bitDepth: track.bitDepth,
             channels: track.channels,
             isLossless: track.isLossless,
+            trackNumber: queueEntry.trackNumber ?? track.trackNumber,
+            discNumber: queueEntry.discNumber ?? track.discNumber,
         )
     }
 
@@ -126,6 +138,8 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
             album: audioTrack.album,
             audioFormat: audioTrack.audioFormat,
             duration: audioTrack.duration,
+            trackNumber: audioTrack.trackNumber,
+            discNumber: audioTrack.discNumber,
         )
     }
 
@@ -143,6 +157,8 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
         track.replayGainAlbum = replayGainAlbum.map(Float.init)
         track.isFavorite = isFavorite
         track.isAvailable = isAvailable
+        track.trackNumber = trackNumber
+        track.discNumber = discNumber
         return track
     }
 

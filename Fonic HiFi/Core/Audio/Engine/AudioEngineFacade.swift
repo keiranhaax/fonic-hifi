@@ -64,6 +64,7 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public var crossfadeDuration: TimeInterval { engineManager.configuration.crossfadeDuration }
+    public var transitionMode: TransitionMode { engineManager.configuration.transitionMode }
     public var replayGainMode: ReplayGainMode { engineManager.configuration.replayGainMode }
     public var playbackRate: Double { engineManager.configuration.playbackRate }
     public var isGaplessEnabled: Bool { engineManager.configuration.enableGapless }
@@ -366,6 +367,7 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     private func releaseAudioSessionAfterPlaybackEnded() async {
+        await playbackController.releaseOutputNegotiation()
         do {
             try await sessionManager.deactivateAudioSession()
         } catch {
@@ -382,6 +384,16 @@ public final class AudioEngineFacade: ObservableObject {
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setCrossfadeDuration(duration)
         // Crossfade and an armed gapless successor are mutually exclusive.
+        await playbackController.refreshPreparedTransition()
+        objectWillChange.send()
+    }
+
+    public func updateTransitionMode(_ mode: TransitionMode) async {
+        let updated = engineManager.configuration.with(transitionMode: mode)
+        await engineManager.updateConfiguration(updated)
+        await playbackSettingsStore.setTransitionMode(mode)
+        // The mode decides whether completion is armed in the engine or
+        // crossfaded; re-plan the successor under the new rule.
         await playbackController.refreshPreparedTransition()
         objectWillChange.send()
     }
@@ -645,6 +657,7 @@ public final class AudioEngineFacade: ObservableObject {
         )
         await playbackController.stop()
         await engineManager.cleanupCurrentEngine()
+        await playbackController.releaseOutputNegotiation()
         do {
             try await sessionManager.deactivateAudioSession()
         } catch {
@@ -844,6 +857,7 @@ public final class AudioEngineFacade: ObservableObject {
         await queueManager.saveState(playbackPosition: 0)
 
         await playbackController.stop()
+        await playbackController.releaseOutputNegotiation()
 
         do {
             try await sessionManager.deactivateAudioSession()
@@ -879,11 +893,18 @@ public final class AudioEngineFacade: ObservableObject {
         await playbackController.setVolume(volume)
     }
 
+    /// Wire the library's loudness analyses into playback once the store
+    /// exists. Untagged tracks then normalize to the transition target and
+    /// smart transitions can plan overlaps.
+    public func setLoudnessProfileProvider(_ provider: any LoudnessProfileProviding) {
+        playbackController.setLoudnessProfileProvider(provider)
+    }
+
     /// Narrow route-recovery forwarding seam for StateCoordinator. Keep the
-    /// controller private while allowing the coordinator to re-assert the
-    /// active source rate on a MainActor-owned facade.
-    func renegotiatePreferredSampleRateForRoute() async {
-        await playbackController.renegotiatePreferredSampleRate()
+    /// controller private while allowing the coordinator to re-negotiate the
+    /// active output request on a MainActor-owned facade.
+    func renegotiateOutputForRoute() async {
+        await playbackController.renegotiateOutput()
     }
 
     @discardableResult
@@ -1080,7 +1101,9 @@ public final class AudioEngineFacade: ObservableObject {
             return await validator.validateBitPerfectPlayback(
                 sourceFormat: info,
                 outputDevice: nil,
-                context: await engineManager.bitPerfectEligibilityContext()
+                context: await engineManager.bitPerfectEligibilityContext(
+                    negotiation: playbackController.lastOutputNegotiation
+                )
             )
         } catch {
             logger.error("Validation failed: \(error.localizedDescription, privacy: .private)")
@@ -1099,7 +1122,9 @@ public final class AudioEngineFacade: ObservableObject {
             } else {
                 try await formatDetectionManager.detectFormat(at: track.url)
             }
-            let eligibilityContext = await engineManager.bitPerfectEligibilityContext()
+            let eligibilityContext = await engineManager.bitPerfectEligibilityContext(
+                negotiation: playbackController.lastOutputNegotiation
+            )
             let validation = await validator.validateBitPerfectPlayback(
                 sourceFormat: info,
                 outputDevice: nil,
@@ -1519,7 +1544,6 @@ extension AudioEngineFacade: AudioSessionDelegate {
                 max(0, preservedPosition),
                 max(0, info.duration)
             )
-            await sessionManager.setPreferredSampleRate(info.sampleRate)
             try await playbackController.recoverAfterMediaServicesReset(
                 track: track,
                 queueEntry: queueEntry,

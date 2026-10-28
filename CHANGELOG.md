@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Output negotiation at every track start: Fonic requests the source sample
+  rate, I/O buffer, and channel count, waits a bounded settle window on routes
+  whose clock can follow the request (USB, HDMI, DisplayPort, line out), tries
+  integer multiples within the same rate family, and reports the rate and
+  channels the audio session actually settled on
+- Per-stage quality grades (lossless, high, lossy) with their evidence in the
+  signal path diagnostics, including the system mixer, volume, spatial audio,
+  and Bluetooth codec stages
+- Short fades on pause and resume, so the transport stops and starts on
+  silence instead of a click
+- Optional on-device loudness analysis (EBU R128), off by default; it runs
+  only while the app is open, reads files locally, and sends nothing anywhere
+- A Transitions setting (Off, Crossfade, Smart) that replaces the crossfade
+  row; Smart overlaps each pair of tracks by its own fade-out and fade-in from
+  loudness analysis and keeps consecutive album tracks gapless. Smart is not
+  the default and still needs listening validation on real hardware
+
+### Changed
+
+- Bit-perfect eligibility follows the gain and crossfade actually applied
+  rather than settings flags, and the diagnostics list one stage per active
+  cause: ReplayGain at 0 dB or a configured but idle crossfade no longer marks
+  a track ineligible
+- In Track mode, ReplayGain falls back to a loudness-derived gain for untagged
+  tracks that have been analyzed
+- The time-pitch stage is bypassed at 1.0x playback speed
+- The library store moves to schema version 5, which adds a table for
+  loudness analysis results
+
 ## [1.0.0-alpha.1] - 2026-09-27
 
 First public pre-release. Fonic HiFi targets iOS 27 and Xcode 27 and is

@@ -121,7 +121,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     func playNext() async throws {}
     func playPrevious() async throws {}
     func seek(to _: TimeInterval) async throws {}
-    func renegotiatePreferredSampleRate() async {}
+    func renegotiateOutput() async {}
     func reportPlaybackControlError(_: Error) {}
 }
 

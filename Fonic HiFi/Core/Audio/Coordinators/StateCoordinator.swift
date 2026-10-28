@@ -21,7 +21,7 @@ protocol AudioStateCoordinatorOwner: AnyObject {
     func playNext() async throws
     func playPrevious() async throws
     func seek(to time: TimeInterval) async throws
-    func renegotiatePreferredSampleRate() async
+    func renegotiateOutput() async
     func reportPlaybackControlError(_ error: Error)
 }
 
@@ -246,12 +246,12 @@ public final class StateCoordinator {
         case .newDeviceAvailable:
             // New device connected
             logger.info("New output device available")
-            await facade?.renegotiatePreferredSampleRate()
+            await facade?.renegotiateOutput()
         case .routeConfigurationChange:
             // The route may have retained the track while changing the
             // hardware clock. Re-assert the active source rate without
             // deactivating the session or changing transport state.
-            await facade?.renegotiatePreferredSampleRate()
+            await facade?.renegotiateOutput()
         default:
             break
         }
@@ -318,7 +318,7 @@ extension AudioEngineFacade: AudioStateCoordinatorOwner {
         monitor
     }
 
-    func renegotiatePreferredSampleRate() async {
-        await renegotiatePreferredSampleRateForRoute()
+    func renegotiateOutput() async {
+        await renegotiateOutputForRoute()
     }
 }

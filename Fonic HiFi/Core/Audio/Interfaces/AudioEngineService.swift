@@ -47,13 +47,22 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
     /// stages). Engine volume is reported separately through `volume`.
     public let hasEngineProcessing: Bool
 
+    /// Gain the active chain applies to the loaded track, in dB. `nil` when
+    /// the engine does not expose its gain stage.
+    public let appliedGainDB: Float?
+
+    /// Whether a crossfade transition is rendering right now.
+    public let crossfadeActive: Bool
+
     public init(
         isTrackLoaded: Bool,
         loadedSampleRate: Double?,
         loadedChannelCount: Int?,
         engineOutputSampleRate: Double?,
         engineOutputChannelCount: Int?,
-        hasEngineProcessing: Bool
+        hasEngineProcessing: Bool,
+        appliedGainDB: Float? = nil,
+        crossfadeActive: Bool = false
     ) {
         self.isTrackLoaded = isTrackLoaded
         self.loadedSampleRate = loadedSampleRate
@@ -61,6 +70,8 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
         self.engineOutputSampleRate = engineOutputSampleRate
         self.engineOutputChannelCount = engineOutputChannelCount
         self.hasEngineProcessing = hasEngineProcessing
+        self.appliedGainDB = appliedGainDB
+        self.crossfadeActive = crossfadeActive
     }
 }
 
@@ -148,6 +159,13 @@ public protocol AudioEngineService: Sendable {
     /// - Parameter url: The file URL of the next track
     func prepareNext(url: URL) async
 
+    /// Arm the next track to start `overlap` seconds before the current one
+    /// ends and fade across that window with equal-power weights. An overlap
+    /// of zero is the gapless render-boundary preparation. `gainDB` is the
+    /// incoming track's gain. An engine that cannot render the overlap
+    /// prepares its honest fallback instead.
+    func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float) async
+
     /// Invalidate any next-track preparation after the queue changes.
     func invalidatePreparedTransition() async
 
@@ -219,6 +237,11 @@ public extension AudioEngineService {
     /// Default implementation does nothing for prepareNext
     func prepareNext(url _: URL) async {
         // Optional implementation
+    }
+
+    /// Engines without overlap rendering fall back to their preparation path.
+    func scheduleTransition(to url: URL, overlap _: TimeInterval, gainDB _: Float) async {
+        await prepareNext(url: url)
     }
 
     func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {

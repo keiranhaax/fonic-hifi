@@ -155,6 +155,28 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         )
     }
 
+    func testBadgeStaysEligibleWhenReplayGainIsOnButResolvesToUnity() {
+        let untagged = makeSignalPath(
+            codec: "FLAC",
+            sampleRate: 96_000,
+            bitDepth: 24,
+            replayGainEnabled: true,
+            appliedGainDB: 0
+        )
+        XCTAssertEqual(untagged.eligibility, .eligible)
+        XCTAssertEqual(SignalPathBadge.presentation(for: untagged.eligibility).title, "Eligible")
+
+        let tagged = makeSignalPath(
+            codec: "FLAC",
+            sampleRate: 96_000,
+            bitDepth: 24,
+            replayGainEnabled: true,
+            appliedGainDB: -4
+        )
+        XCTAssertEqual(tagged.eligibility, .ineligible)
+        XCTAssertEqual(SignalPathBadge.presentation(for: tagged.eligibility).title, "Needs Changes")
+    }
+
     func testTechnicalReadoutOmitsAllInvalidSegments() {
         let readout = TechnicalReadout(
             format: "Unknown",
@@ -171,7 +193,9 @@ final class SignalPathBadgePresentationTests: XCTestCase {
     private func makeSignalPath(
         codec: String,
         sampleRate: Double,
-        bitDepth: Int
+        bitDepth: Int,
+        replayGainEnabled: Bool = false,
+        appliedGainDB: Float = 0
     ) -> SignalPathSnapshot {
         let evidence = AudioEngineFormatEvidence(
             isTrackLoaded: true,
@@ -195,9 +219,10 @@ final class SignalPathBadgePresentationTests: XCTestCase {
             engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
             applicationVolume: 1,
             playbackRate: 1,
-            replayGainEnabled: false,
+            replayGainEnabled: replayGainEnabled,
             equalizerEnabled: false,
             crossfadeEnabled: false,
+            appliedGainDB: appliedGainDB,
             engineEvidence: evidence
         )
         let result = BitPerfectValidationResult(

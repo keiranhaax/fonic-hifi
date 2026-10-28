@@ -35,6 +35,34 @@ final class AudioPlaybackSettingsStoreTests: XCTestCase {
         XCTAssertFalse(merged.enableGapless)
     }
 
+    func testTransitionModePersistsAndOlderStoresKeepCrossfading() async {
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Unable to create UserDefaults suite")
+            return
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        let store = AudioPlaybackSettingsStore(defaults: defaults)
+
+        // A store written before the setting existed behaves as before: the
+        // crossfade duration decides.
+        await store.setCrossfadeDuration(3)
+        let older = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertEqual(older.transitionMode, .crossfade)
+        XCTAssertEqual(older.effectiveCrossfadeDuration, 3, accuracy: 0.0001)
+
+        await store.setTransitionMode(.smart)
+        let smart = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertEqual(smart.transitionMode, .smart)
+        let stored = await store.transitionMode()
+        XCTAssertEqual(stored, .smart)
+
+        await store.setTransitionMode(.off)
+        let off = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertEqual(off.transitionMode, .off)
+        XCTAssertEqual(off.crossfadeDuration, 3, accuracy: 0.0001, "the slider value is kept for when transitions return")
+        XCTAssertEqual(off.effectiveCrossfadeDuration, 0, accuracy: 0.0001)
+    }
+
     func testDefaultsWhenNoValuesStored() async {
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Unable to create UserDefaults suite")

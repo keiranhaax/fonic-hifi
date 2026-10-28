@@ -20,6 +20,8 @@ enum LogCategory: String, CaseIterable {
     case audioEngineFactory = "audio.engine.factory"
     case audioEngineSwitch = "audio.engine.switch"
     case audioSession = "audio.session"
+    case audioOutputNegotiation = "audio.output.negotiation"
+    case loudnessAnalysis = "audio.loudness.analysis"
     case audioQueue = "audio.queue"
     case audioQueueCoordinator = "audio.queue.coordinator"
     case audioQueueManager = "audio.queue.manager"

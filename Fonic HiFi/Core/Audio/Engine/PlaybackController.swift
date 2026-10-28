@@ -24,6 +24,9 @@ protocol PlaybackQueueHandling: AnyObject {
     /// track as a stopped, position-zero surface that play can restart.
     func finishQueuePlayback() async
     func prepareUpcomingTrackForCurrentPlayback() async
+    /// Whether natural completion should start the configured crossfade
+    /// rather than adopt what the engine has armed.
+    var shouldCrossfadeAtCompletion: Bool { get }
 }
 
 /// Snapshot overloads keep queue orchestration on Sendable values. The
@@ -79,7 +82,7 @@ final class PlaybackController {
 
     private let sessionManager: any AudioSessionService
     private let formatDetectionManager: any FormatDetectionService
-    private let validator: BitPerfectValidator
+    private let validator: any BitPerfectValidatorService
     private let stateManager: PlaybackStateManager
     private let queueManager: AudioQueueManager
     private let engineManager: AudioEngineManager
@@ -95,10 +98,20 @@ final class PlaybackController {
     /// Artwork cache keys ordered from least to most recently used.
     private var nowPlayingArtworkRecency: [UUID] = []
     private let maxNowPlayingArtworkCacheEntries: Int
-    /// Source rate for the track currently owning transport. Route changes
-    /// must re-assert this preference without re-detecting or replacing the
+    /// Output request negotiated for the track currently owning transport.
+    /// Route changes re-negotiate it without re-detecting or replacing the
     /// track, and a stop clears it so focus/session teardown cannot renegotiate.
-    private var activeSourceSampleRate: Double?
+    private var activeOutputRequest: OutputRequest?
+    /// The session state last verified for the track owning transport. Read
+    /// by diagnostics snapshots; never a measurement of the engine graph.
+    private(set) var lastOutputNegotiation: OutputNegotiationResult?
+    private let negotiator: any OutputNegotiating
+    /// On-device loudness analyses, wired once the library store exists.
+    private var loudnessProfileProvider: (any LoudnessProfileProviding)?
+    /// The analysis of the track owning transport, fetched when it starts so
+    /// every later gain resolution for it (resume, settings change, recovery)
+    /// sees the same value.
+    private var activeLoudnessProfile: TrackLoudnessProfile?
     private var crossfadeGeneration: UUID?
     private var pendingCrossfadeCompletion = false
     private var preparedSuccessor: PreparedSuccessor?
@@ -117,7 +130,7 @@ final class PlaybackController {
     init(
         sessionManager: any AudioSessionService,
         formatDetectionManager: any FormatDetectionService,
-        validator: BitPerfectValidator,
+        validator: any BitPerfectValidatorService,
         stateManager: PlaybackStateManager,
         queueManager: AudioQueueManager,
         engineManager: AudioEngineManager,
@@ -125,6 +138,7 @@ final class PlaybackController {
         uiState: AudioUIState,
         diagnosticsHandler: @escaping DiagnosticsHandler,
         artworkDataProvider: PlaybackArtworkDataProvider? = nil,
+        negotiator: (any OutputNegotiating)? = nil,
         nowProvider: @escaping @Sendable () -> Date = Date.init,
         nowPlayingSyncInterval: TimeInterval = 5.0,
         nowPlayingArtworkCacheLimit: Int = 32,
@@ -139,6 +153,7 @@ final class PlaybackController {
         self.uiState = uiState
         self.diagnosticsHandler = diagnosticsHandler
         self.artworkDataProvider = artworkDataProvider
+        self.negotiator = negotiator ?? OutputNegotiator(sessionManager: sessionManager)
         self.nowProvider = nowProvider
         self.nowPlayingSyncInterval = max(0, nowPlayingSyncInterval)
         maxNowPlayingArtworkCacheEntries = max(1, nowPlayingArtworkCacheLimit)
@@ -152,6 +167,10 @@ final class PlaybackController {
         isApplicationActive || isLoopMonitoringActive
             ? Self.foregroundProgressPollInterval
             : Self.backgroundProgressPollInterval
+    }
+
+    func setLoudnessProfileProvider(_ provider: any LoudnessProfileProviding) {
+        loudnessProfileProvider = provider
     }
 
     func setApplicationActive(_ isActive: Bool) {
@@ -212,8 +231,8 @@ final class PlaybackController {
         pendingCrossfadeCompletion = false
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
-        let previousSourceSampleRate = activeSourceSampleRate
-        var requestedSourceSampleRate = false
+        let previousOutputRequest = activeOutputRequest
+        var requestedOutput = false
         // Everything before the engine is touched (format detection and
         // session activation) leaves the current transport audible. A failure
         // there keeps the prior playback; after it, the engine is stopped.
@@ -223,8 +242,9 @@ final class PlaybackController {
         do {
             let info = try await formatDetectionManager.detectFormat(at: audioTrack.url)
             try Task.checkCancellation()
-            requestedSourceSampleRate = true
-            await sessionManager.setPreferredSampleRate(info.sampleRate)
+            let request = OutputRequest(info: info, performanceMode: engineManager.configuration.performanceMode)
+            requestedOutput = true
+            await negotiator.prepare(request)
             try Task.checkCancellation()
             try await sessionManager.activateAudioSession()
             try Task.checkCancellation()
@@ -253,11 +273,26 @@ final class PlaybackController {
             activeEngine = engine
             try Task.checkCancellation()
 
+            // Verify what the session gave before anything is loaded. An
+            // adopted gapless transition already renders at this rate, so it
+            // takes the session as it is instead of waiting out settle windows.
+            let negotiation = await negotiator.verify(request, allowSettling: !adoptedPreparedTransition)
+            lastOutputNegotiation = negotiation
+            try Task.checkCancellation()
+
+            activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
+            try Task.checkCancellation()
+            // The gain validated here is the gain applied below, so the
+            // eligibility verdict and the rendered chain cannot disagree.
+            let replayGain = replayGainValue(for: audioTrack, mode: engineManager.configuration.replayGainMode)
             if engineManager.configuration.performanceMode == .quality {
                 let validation = await validator.validateBitPerfectPlayback(
                     sourceFormat: info,
                     outputDevice: nil,
-                    context: await engineManager.bitPerfectEligibilityContext()
+                    context: await engineManager.bitPerfectEligibilityContext(
+                        pendingGainDB: replayGain,
+                        negotiation: negotiation
+                    )
                 )
                 try Task.checkCancellation()
                 if !validation.isValid {
@@ -271,7 +306,7 @@ final class PlaybackController {
                 try await engine.load(url: audioTrack.url)
                 try Task.checkCancellation()
             }
-            await applyPlaybackParameters(for: audioTrack, engine: engine)
+            await applyPlaybackParameters(for: audioTrack, engine: engine, gainDB: replayGain)
             try Task.checkCancellation()
 
             // Set completion handler for auto-advance.
@@ -296,7 +331,7 @@ final class PlaybackController {
                 startingTime = 0
             }
 
-            activeSourceSampleRate = info.sampleRate
+            activeOutputRequest = request
 
             let displayTrack = snapshot.makeDisplayTrack()
             uiState.setCurrentTrack(displayTrack)
@@ -317,13 +352,13 @@ final class PlaybackController {
         } catch {
             guard engineTouched else {
                 await keepPriorTransportAfterUntouchedFailure(
-                    reassertingSampleRate: requestedSourceSampleRate ? previousSourceSampleRate : nil
+                    reasserting: requestedOutput ? previousOutputRequest : nil
                 )
                 throw error
             }
 
             progressTimer.stop()
-            activeSourceSampleRate = nil
+            activeOutputRequest = nil
             preparedSuccessor = nil
             if let engine = activeEngine ?? engineManager.currentEngine {
                 await engine.stop()
@@ -348,10 +383,10 @@ final class PlaybackController {
     /// engine, and route negotiation stay coherent. Callers still receive the
     /// error to report it.
     private func keepPriorTransportAfterUntouchedFailure(
-        reassertingSampleRate sampleRate: Double?
+        reasserting request: OutputRequest?
     ) async {
-        if let sampleRate, sampleRate > 0, sampleRate.isFinite {
-            await sessionManager.setPreferredSampleRate(sampleRate)
+        if let request, request.sampleRate > 0, request.sampleRate.isFinite {
+            await negotiator.prepare(request)
         }
         if stateManager.currentState.isPlaying,
            !progressTimer.isRunning,
@@ -407,6 +442,17 @@ final class PlaybackController {
         preparedSuccessor = nil
         await engine.pause()
 
+        // A resume, seek, or load that landed during the engine's pause fade
+        // superseded this pause: the engine kept playing and that command
+        // owns the transport state. Keep progress tracking alive for it.
+        if await engine.isPlaying {
+            logger.info("Pause superseded during the engine's fade; transport stays playing")
+            if !progressTimer.isRunning {
+                startProgressTracking(engine: engine)
+            }
+            return
+        }
+
         let currentTime = await engine.currentTime
         let duration = await engine.duration
         stateManager.updateState(.paused(currentTime: currentTime, duration: duration))
@@ -427,7 +473,7 @@ final class PlaybackController {
 
         stateManager.updateState(.stopped)
         uiState.reset()
-        activeSourceSampleRate = nil
+        activeOutputRequest = nil
         await sessionManager.clearNowPlayingInfo()
         lastNowPlayingSyncDate = nil
     }
@@ -452,7 +498,7 @@ final class PlaybackController {
             await engine.stop()
         }
 
-        activeSourceSampleRate = nil
+        activeOutputRequest = nil
         // Stopped is the engine's truth even from idle (a restored launch
         // surface that was never loaded), so it must not be rejected.
         publishTransportState(.stopped)
@@ -464,17 +510,23 @@ final class PlaybackController {
         )
     }
 
-    /// Re-assert the source track's preferred sample rate after the system
-    /// changes output hardware. This intentionally does not activate or
-    /// deactivate the session and is a no-op when no track owns transport.
-    func renegotiatePreferredSampleRate() async {
-        guard let activeSourceSampleRate,
-              activeSourceSampleRate > 0,
-              activeSourceSampleRate.isFinite
+    /// Re-negotiate the active output request after the system changes
+    /// output hardware. This intentionally does not activate or deactivate
+    /// the session and is a no-op when no track owns transport.
+    func renegotiateOutput() async {
+        guard let request = activeOutputRequest,
+              request.sampleRate > 0,
+              request.sampleRate.isFinite
         else {
             return
         }
-        await sessionManager.setPreferredSampleRate(activeSourceSampleRate)
+        await negotiator.prepare(request)
+        lastOutputNegotiation = await negotiator.verify(request)
+    }
+
+    /// Real teardown only: hands back the session values negotiation changed.
+    func releaseOutputNegotiation() async {
+        await negotiator.release()
     }
 
     func seek(to time: TimeInterval) async throws {
@@ -577,6 +629,8 @@ final class PlaybackController {
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
         do {
+            activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
+            guard crossfadeGeneration == generation else { throw CancellationError() }
             let gain = replayGainValue(for: audioTrack, mode: engineManager.configuration.replayGainMode)
             try await engine.crossfade(
                 to: audioTrack.url,
@@ -591,7 +645,17 @@ final class PlaybackController {
 
             let displayTrack = snapshot.makeDisplayTrack()
             if snapshot.sampleRate > 0, snapshot.sampleRate.isFinite {
-                activeSourceSampleRate = snapshot.sampleRate
+                // A crossfade does not re-prepare the session; it reports the
+                // session as it is so diagnostics describe the target track.
+                let request = OutputRequest(
+                    sampleRate: snapshot.sampleRate,
+                    channelCount: max(1, snapshot.channels),
+                    bitDepth: snapshot.bitDepth,
+                    performanceMode: engineManager.configuration.performanceMode
+                )
+                activeOutputRequest = request
+                lastOutputNegotiation = await negotiator.verify(request, allowSettling: false)
+                guard crossfadeGeneration == generation else { throw CancellationError() }
             }
             uiState.setCurrentTrack(displayTrack)
             let time = await engine.currentTime
@@ -646,12 +710,16 @@ final class PlaybackController {
         progressTimer.stop()
         preparedSuccessor = nil
 
+        let request = OutputRequest(info: info, performanceMode: engineManager.configuration.performanceMode)
+        await negotiator.prepare(request)
         let engine = try await engineManager.rebuildEngineAfterMediaServicesReset(for: info)
         let audioTrack = queueEntry ?? track.toAudioTrack()
         let duration = info.duration > 0 ? info.duration : audioTrack.duration
         let position = min(max(0, preservedPosition), max(0, duration))
 
         try await engine.load(url: audioTrack.url)
+        lastOutputNegotiation = await negotiator.verify(request)
+        activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
         await applyPlaybackParameters(for: audioTrack, engine: engine)
         engine.setCompletionHandler(Self.makeCompletionHandler(owner: self))
 
@@ -661,7 +729,7 @@ final class PlaybackController {
         await engine.pause()
 
         uiState.setCurrentTrack(track)
-        activeSourceSampleRate = info.sampleRate
+        activeOutputRequest = request
         stateManager.forceUpdateState(.paused(currentTime: position, duration: duration))
         await updateNowPlayingInfo(
             track: track,
@@ -684,28 +752,86 @@ final class PlaybackController {
         }
     }
 
-    private func applyPlaybackParameters(for track: any TrackProtocol, engine: AudioEngineService) async {
+    /// `gainDB` lets a caller that already resolved the track's gain (for
+    /// validation) apply exactly that value.
+    private func applyPlaybackParameters(
+        for track: any TrackProtocol,
+        engine: AudioEngineService,
+        gainDB: Float? = nil
+    ) async {
         await engine.setPlaybackRate(engineManager.configuration.playbackRate)
-        let gain = replayGainValue(for: track, mode: engineManager.configuration.replayGainMode)
+        let gain = gainDB ?? replayGainValue(for: track, mode: engineManager.configuration.replayGainMode)
         await engine.applyReplayGain(gain)
     }
 
     private func replayGainValue(for track: any TrackProtocol, mode: ReplayGainMode) -> Float {
+        replayGainValue(for: track, mode: mode, profile: activeLoudnessProfile)
+    }
+
+    private func replayGainValue(
+        for track: any TrackProtocol,
+        mode: ReplayGainMode,
+        profile: TrackLoudnessProfile?
+    ) -> Float {
         switch mode {
         case .off:
             0
         case .track:
-            track.replayGainTrack ?? 0
+            track.replayGainTrack ?? loudnessDerivedGain(for: track, profile: profile) ?? 0
         case .album:
+            // Album mode keeps its tag-only behavior: a true album loudness
+            // needs gating across the whole album, which no analysis does yet.
             track.replayGainAlbum ?? track.replayGainTrack ?? 0
         }
     }
 
-    /// Gapless preparation is only valid when enabled and crossfade is off;
-    /// crossfade owns the inactive player otherwise.
+    /// Gain that brings an untagged track's integrated loudness to the
+    /// transition target, when an on-device analysis exists for it. Clamped to
+    /// the range tags are trusted over; positive gain is still capped by the
+    /// engine's unity ceiling.
+    private func loudnessDerivedGain(for track: any TrackProtocol, profile: TrackLoudnessProfile?) -> Float? {
+        guard let profile,
+              profile.trackID == track.id,
+              profile.integratedLoudnessLUFS.isFinite,
+              profile.integratedLoudnessLUFS > LoudnessRamps.silenceLUFS
+        else {
+            return nil
+        }
+        return Self.clampedLoudnessGain(TransitionPlanner.targetLUFS - profile.integratedLoudnessLUFS)
+    }
+
+    static func clampedLoudnessGain(_ gainDB: Float) -> Float {
+        max(-24, min(12, gainDB))
+    }
+
+    private func loudnessProfile(for trackID: UUID) async -> TrackLoudnessProfile? {
+        guard let loudnessProfileProvider else { return nil }
+        return await loudnessProfileProvider.loudnessProfile(forTrack: trackID)
+    }
+
+    /// Preparation arms the engine for the successor whenever gapless is on
+    /// and a crossfade will not own the inactive player at completion: with
+    /// transitions off, with the crossfade slider at zero, or under smart
+    /// transitions, where the plan decides per pair.
     private var isGaplessPreparationEligible: Bool {
-        engineManager.configuration.enableGapless
-            && engineManager.configuration.crossfadeDuration == 0
+        let configuration = engineManager.configuration
+        return configuration.enableGapless
+            && (configuration.transitionMode != .crossfade || configuration.crossfadeDuration == 0)
+    }
+
+    /// Natural completion crossfades only when nothing is armed for it: the
+    /// crossfade mode with a duration, or a smart plan that fell back to the
+    /// configured crossfade because an analysis was missing.
+    var shouldCrossfadeAtCompletion: Bool {
+        let configuration = engineManager.configuration
+        switch configuration.transitionMode {
+        case .off:
+            return false
+        case .crossfade:
+            return configuration.crossfadeDuration > 0
+        case .smart:
+            return preparedSuccessor == nil && configuration.crossfadeDuration > 0
+        }
     }
 
     private func prepareUpcomingTrack(
@@ -720,8 +846,63 @@ final class PlaybackController {
             return
         }
 
-        await engine.prepareNext(url: nextTrack.url)
+        let transition = await transitionPlan(from: ownerID, to: nextTrack)
+        switch transition.plan {
+        case .crossfade:
+            // Completion starts the configured crossfade; nothing is armed.
+            preparedSuccessor = nil
+            return
+        case .gapless:
+            await engine.scheduleTransition(to: nextTrack.url, overlap: 0, gainDB: transition.nextGainDB)
+        case let .overlap(seconds):
+            await engine.scheduleTransition(to: nextTrack.url, overlap: seconds, gainDB: transition.nextGainDB)
+        }
         preparedSuccessor = PreparedSuccessor(ownerID: ownerID, nextID: nextTrack.id)
+    }
+
+    /// Plan the handover from the track owning transport to `next`, with the
+    /// gain each will play at, so the engine can be armed with both.
+    private func transitionPlan(
+        from ownerID: UUID,
+        to next: AudioTrack
+    ) async -> (plan: TransitionPlan, nextGainDB: Float) {
+        let configuration = engineManager.configuration
+        let current = queueManager.currentTrack.flatMap { $0.id == ownerID ? $0 : nil }
+        let currentProfile: TrackLoudnessProfile? = if let active = activeLoudnessProfile, active.trackID == ownerID {
+            active
+        } else {
+            await loudnessProfile(for: ownerID)
+        }
+        let nextProfile = await loudnessProfile(for: next.id)
+        let currentGain = current.map { replayGainValue(for: $0, mode: configuration.replayGainMode, profile: currentProfile) } ?? 0
+        let nextGain = replayGainValue(for: next, mode: configuration.replayGainMode, profile: nextProfile)
+        let plan = TransitionPlanner.plan(
+            from: TransitionPlanner.Endpoint(
+                albumKey: current.flatMap(Self.albumKey(for:)),
+                discNumber: current?.discNumber,
+                trackNumber: current?.trackNumber,
+                profile: currentProfile,
+                gainDB: currentGain
+            ),
+            to: TransitionPlanner.Endpoint(
+                albumKey: Self.albumKey(for: next),
+                discNumber: next.discNumber,
+                trackNumber: next.trackNumber,
+                profile: nextProfile,
+                gainDB: nextGain
+            ),
+            mode: configuration.transitionMode,
+            crossfadeDuration: configuration.crossfadeDuration
+        )
+        return (plan, nextGain)
+    }
+
+    /// Album identity available on the transport entry: the title, unless
+    /// it is the placeholder for untagged files.
+    static func albumKey(for track: AudioTrack) -> String? {
+        let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !album.isEmpty, album.caseInsensitiveCompare("Unknown Album") != .orderedSame else { return nil }
+        return album.lowercased()
     }
 
     func prepareUpcomingTrackForCurrentPlayback() async {

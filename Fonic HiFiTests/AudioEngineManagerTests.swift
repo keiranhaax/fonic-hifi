@@ -262,6 +262,70 @@ final class AudioEngineManagerTests: XCTestCase {
 
     // MARK: - Helpers
 
+    func testEligibilityContextGradesAppliedGainAndActiveCrossfadeNotSettings() async throws {
+        let factory = RecordingEngineFactory(typeForFormat: [.flac: .avAudioEngine])
+        let manager = AudioEngineManager(
+            configuration: AudioEngineConfiguration.default
+                .with(crossfadeDuration: 4)
+                .with(replayGainMode: .track),
+            engineFactory: factory,
+            monitor: AudioMonitor(),
+        )
+        let created = try await manager.ensureEngine(for: makeInfo(format: .flac))
+        let engine = try XCTUnwrap(created as? RecordingAudioEngine)
+
+        // Replay Gain on and a crossfade configured, but the chain sits at unity.
+        engine.formatEvidence = makeEvidence(appliedGainDB: 0, crossfadeActive: false)
+        let idle = await manager.bitPerfectEligibilityContext()
+        XCTAssertTrue(idle.replayGainEnabled)
+        XCTAssertTrue(idle.crossfadeEnabled)
+        XCTAssertEqual(idle.appliedGainDB, 0)
+        XCTAssertFalse(idle.replayGainActive)
+        XCTAssertFalse(idle.crossfadeActive)
+        XCTAssertFalse(idle.hasDSP)
+
+        // The engine reports a non-zero gain for the loaded track.
+        engine.formatEvidence = makeEvidence(appliedGainDB: -3.2, crossfadeActive: false)
+        let attenuated = await manager.bitPerfectEligibilityContext()
+        XCTAssertEqual(attenuated.appliedGainDB, -3.2, accuracy: 0.0001)
+        XCTAssertTrue(attenuated.replayGainActive)
+        XCTAssertTrue(attenuated.hasDSP)
+
+        // A pending gain for the starting track overrides the previous track's reported gain.
+        let pendingUnity = await manager.bitPerfectEligibilityContext(pendingGainDB: 0)
+        XCTAssertEqual(pendingUnity.appliedGainDB, 0)
+        XCTAssertFalse(pendingUnity.hasDSP)
+        let pendingAttenuated = await manager.bitPerfectEligibilityContext(pendingGainDB: -1.5)
+        XCTAssertEqual(pendingAttenuated.appliedGainDB, -1.5, accuracy: 0.0001)
+        XCTAssertTrue(pendingAttenuated.hasDSP)
+
+        // A rendering transition counts; the configured duration alone does not.
+        engine.formatEvidence = makeEvidence(appliedGainDB: 0, crossfadeActive: true)
+        let fading = await manager.bitPerfectEligibilityContext()
+        XCTAssertTrue(fading.crossfadeActive)
+        XCTAssertTrue(fading.hasDSP)
+
+        // Without engine evidence the context reports unity and no transition.
+        engine.formatEvidence = nil
+        let unknown = await manager.bitPerfectEligibilityContext()
+        XCTAssertEqual(unknown.appliedGainDB, 0)
+        XCTAssertFalse(unknown.crossfadeActive)
+        XCTAssertFalse(unknown.hasDSP)
+    }
+
+    private func makeEvidence(appliedGainDB: Float, crossfadeActive: Bool) -> AudioEngineFormatEvidence {
+        AudioEngineFormatEvidence(
+            isTrackLoaded: true,
+            loadedSampleRate: 44100,
+            loadedChannelCount: 2,
+            engineOutputSampleRate: 44100,
+            engineOutputChannelCount: 2,
+            hasEngineProcessing: abs(appliedGainDB) >= .ulpOfOne || crossfadeActive,
+            appliedGainDB: appliedGainDB,
+            crossfadeActive: crossfadeActive
+        )
+    }
+
     private func makeInfo(format: AudioFormat) -> AudioFileInfo {
         AudioFileInfo(
             url: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
@@ -357,6 +421,11 @@ private final class RecordingAudioEngine: AudioEngineService {
     }
     var volume: Float { get async { 1 } }
     var audioFormat: AudioFormat? { get async { nil } }
+    var formatEvidence: AudioEngineFormatEvidence?
+
+    func playbackFormatEvidence() async -> AudioEngineFormatEvidence? {
+        formatEvidence
+    }
 
     func load(url _: URL) async throws {}
     func play() async throws {}

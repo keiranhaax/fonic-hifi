@@ -14,9 +14,27 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
     public let engineIdentifier: String
     public let applicationVolume: Float
     public let playbackRate: Double
+    /// Replay Gain is switched on in Settings. A setting, not evidence that
+    /// gain is being applied; `replayGainActive` grades eligibility.
     public let replayGainEnabled: Bool
     public let equalizerEnabled: Bool
+    /// A crossfade duration is configured. A setting; `crossfadeActive`
+    /// grades eligibility.
     public let crossfadeEnabled: Bool
+
+    /// Gain the active chain applies to the current (or about-to-start)
+    /// track, in dB. An untagged track or a 0 dB tag leaves the gain node at
+    /// unity, which is passthrough.
+    public let appliedGainDB: Float
+
+    /// A crossfade transition is rendering right now. A configured crossfade
+    /// between transitions leaves the chain untouched.
+    public let crossfadeActive: Bool
+
+    /// Session state verified by `OutputNegotiator` for the track that owns
+    /// transport. Supplies the session rate and channels when the engine has
+    /// not measured its output yet.
+    public let negotiation: OutputNegotiationResult?
 
     /// Measured engine graph evidence, populated once an engine exists. Its
     /// load state and formats distinguish pre-load from post-load validation.
@@ -29,6 +47,9 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
         replayGainEnabled: Bool,
         equalizerEnabled: Bool,
         crossfadeEnabled: Bool = false,
+        appliedGainDB: Float = 0,
+        crossfadeActive: Bool = false,
+        negotiation: OutputNegotiationResult? = nil,
         engineEvidence: AudioEngineFormatEvidence? = nil
     ) {
         self.engineIdentifier = engineIdentifier
@@ -37,6 +58,9 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
         self.replayGainEnabled = replayGainEnabled
         self.equalizerEnabled = equalizerEnabled
         self.crossfadeEnabled = crossfadeEnabled
+        self.appliedGainDB = appliedGainDB.isFinite ? appliedGainDB : 0
+        self.crossfadeActive = crossfadeActive
+        self.negotiation = negotiation
         self.engineEvidence = engineEvidence
     }
 
@@ -49,8 +73,16 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
         crossfadeEnabled: false
     )
 
+    /// The gain stage changes samples only when the applied gain is not 0 dB.
+    public var replayGainActive: Bool {
+        abs(appliedGainDB) >= .ulpOfOne
+    }
+
+    /// Application-side processing that is changing samples right now.
+    /// Settings that are on but idle (Replay Gain at 0 dB, a configured
+    /// crossfade with no transition rendering) do not count.
     public var hasDSP: Bool {
-        playbackRate != 1 || replayGainEnabled || equalizerEnabled || crossfadeEnabled
+        playbackRate != 1 || replayGainActive || equalizerEnabled || crossfadeActive
     }
 }
 
@@ -263,6 +295,30 @@ public struct AudioPathAnalysis: Sendable {
 }
 
 /// Detected audio processing stage in the signal path
+/// How a stage treats the samples that pass through it. The chain's grade is
+/// its worst stage, so one lossy stage grades the whole path lossy.
+public enum StageQuality: String, Sendable, CaseIterable, Comparable {
+    /// Bit-transparent: a bypassed node, a 0 dB gain stage, passthrough.
+    case lossless
+    /// Mathematically lossy but high quality: gain, EQ, sample-rate
+    /// conversion, or the shared system mixer.
+    case high
+    /// A perceptual codec sits in the path, such as a Bluetooth A2DP codec.
+    case lossy
+
+    private var severity: Int {
+        switch self {
+        case .lossless: 0
+        case .high: 1
+        case .lossy: 2
+        }
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.severity < rhs.severity
+    }
+}
+
 public struct AudioProcessingStage: Sendable, Equatable {
     /// Type of processing
     public let type: ProcessingType
@@ -276,11 +332,23 @@ public struct AudioProcessingStage: Sendable, Equatable {
     /// Performance impact (0.0 to 1.0)
     public let performanceImpact: Double
 
-    public init(type: ProcessingType, description: String, affectsBitPerfect: Bool, performanceImpact: Double) {
+    /// Grade of this stage. Defaults from `affectsBitPerfect`: a stage that
+    /// changes samples is `high` unless graded otherwise, one that does not
+    /// is `lossless`.
+    public let quality: StageQuality
+
+    public init(
+        type: ProcessingType,
+        description: String,
+        affectsBitPerfect: Bool,
+        performanceImpact: Double,
+        quality: StageQuality? = nil
+    ) {
         self.type = type
         self.description = description
         self.affectsBitPerfect = affectsBitPerfect
         self.performanceImpact = performanceImpact
+        self.quality = quality ?? (affectsBitPerfect ? .high : .lossless)
     }
 }
 
@@ -298,6 +366,8 @@ public enum ProcessingType: String, Sendable {
     case voiceProcessing = "voice_processing"
     case spokenAudioMode = "spoken_audio_mode"
     case bluetoothCodec = "bluetooth_codec"
+    case replayGain = "replay_gain"
+    case crossfade
 }
 
 /// Limitations detected in the audio path

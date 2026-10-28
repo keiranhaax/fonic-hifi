@@ -495,6 +495,32 @@ private final class ContractSessionServiceStub: AudioSessionService {
         eventLog.append("setPreferredSampleRate")
     }
 
+    func setPreferredIOBufferDuration(_: TimeInterval) async {
+        eventLog.append("setPreferredIOBufferDuration")
+    }
+
+    func setPreferredOutputChannels(_: Int) async {
+        eventLog.append("setPreferredOutputChannels")
+    }
+
+    var currentIOBufferDuration: TimeInterval { get async { 0.0116 } }
+
+    /// Reports the last preferred rate as settled, so negotiation matches
+    /// without settle windows and the contracts stay about the controller.
+    func outputSnapshot() async -> AudioSessionOutputSnapshot {
+        eventLog.append("outputSnapshot")
+        return AudioSessionOutputSnapshot(
+            isActive: sessionActive,
+            sampleRate: preferredSampleRates.last ?? 48_000,
+            channels: 2,
+            ioBufferDuration: 0.0116,
+            outputLatency: 0.01,
+            otherAudioPlaying: false,
+            secondaryAudioShouldBeSilenced: false,
+            routePortType: "USBAudio"
+        )
+    }
+
     func deactivateAudioSession() async throws {
         sessionActive = false
         eventLog.append("deactivateAudioSession")

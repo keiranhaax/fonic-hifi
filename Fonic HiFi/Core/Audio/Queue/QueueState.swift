@@ -437,6 +437,8 @@ private extension LegacyTrack {
         resolvedTrack.replayGainAlbum = replayGainAlbum
         resolvedTrack.isFavorite = isFavorite
         resolvedTrack.isAvailable = isAvailable
+        resolvedTrack.trackNumber = trackNumber
+        resolvedTrack.discNumber = discNumber
         return resolvedTrack
     }
 }

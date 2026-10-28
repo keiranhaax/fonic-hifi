@@ -49,6 +49,9 @@ public struct AudioEngineConfiguration: Sendable {
     /// The retained band configuration remains owned by AudioEngineManager.
     public let equalizerEnabled: Bool
 
+    /// How one track hands over to the next on automatic advance.
+    public let transitionMode: TransitionMode
+
     /// Default initializer with sensible defaults
     public init(
         bufferSize: Int = 512,
@@ -64,6 +67,7 @@ public struct AudioEngineConfiguration: Sendable {
         replayGainMode: ReplayGainMode = .off,
         playbackRate: Double = 1.0,
         equalizerEnabled: Bool = false,
+        transitionMode: TransitionMode = .crossfade,
     ) {
         self.bufferSize = bufferSize
         self.sampleRate = sampleRate
@@ -78,6 +82,13 @@ public struct AudioEngineConfiguration: Sendable {
         self.replayGainMode = replayGainMode
         self.playbackRate = playbackRate
         self.equalizerEnabled = equalizerEnabled
+        self.transitionMode = transitionMode
+    }
+
+    /// Crossfade duration that applies under the transition mode: the slider
+    /// value in crossfade and smart modes, none when transitions are off.
+    public var effectiveCrossfadeDuration: TimeInterval {
+        transitionMode == .off ? 0 : crossfadeDuration
     }
 
     /// Default configuration with balanced settings
@@ -122,6 +133,7 @@ public struct AudioEngineConfiguration: Sendable {
             replayGainMode: replayGainMode,
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
         )
     }
 
@@ -141,6 +153,7 @@ public struct AudioEngineConfiguration: Sendable {
             replayGainMode: replayGainMode,
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
         )
     }
 
@@ -160,6 +173,7 @@ public struct AudioEngineConfiguration: Sendable {
             replayGainMode: replayGainMode,
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
         )
     }
 
@@ -179,6 +193,7 @@ public struct AudioEngineConfiguration: Sendable {
             replayGainMode: replayGainMode,
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
         )
     }
 
@@ -198,6 +213,7 @@ public struct AudioEngineConfiguration: Sendable {
             replayGainMode: replayGainMode,
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
         )
     }
 
@@ -217,8 +233,42 @@ public struct AudioEngineConfiguration: Sendable {
             replayGainMode: replayGainMode,
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
         )
     }
+}
+
+public extension AudioEngineConfiguration {
+    /// Create a copy with a modified transition mode.
+    func with(transitionMode: TransitionMode) -> AudioEngineConfiguration {
+        AudioEngineConfiguration(
+            bufferSize: bufferSize,
+            sampleRate: sampleRate,
+            bitDepth: bitDepth,
+            enableBitPerfect: enableBitPerfect,
+            enableGapless: enableGapless,
+            performanceMode: performanceMode,
+            maxBufferMemoryMB: maxBufferMemoryMB,
+            enableHardwareAcceleration: enableHardwareAcceleration,
+            fadeDuration: fadeDuration,
+            crossfadeDuration: crossfadeDuration,
+            replayGainMode: replayGainMode,
+            playbackRate: playbackRate,
+            equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
+        )
+    }
+}
+
+/// How one track hands over to the next on automatic advance.
+public enum TransitionMode: String, CaseIterable, Sendable {
+    /// Gapless at the render boundary; no crossfade on any transition.
+    case off
+    /// Fade over the configured duration.
+    case crossfade
+    /// Loudness-aware: overlap the outgoing fade-out and the incoming fade-in
+    /// from on-device analysis, gapless within an album.
+    case smart
 }
 
 /// Replay gain configuration options

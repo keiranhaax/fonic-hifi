@@ -268,7 +268,7 @@ struct StateCoordinatorTests {
             AudioRouteChange(reason: .routeConfigurationChange, previousRoute: "Headphones", currentRoute: "USB")
         )
 
-        #expect(owner.renegotiatePreferredSampleRateCount == 2)
+        #expect(owner.renegotiateOutputCount == 2)
     }
 
 }
@@ -278,7 +278,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     private let stateManager: PlaybackStateManager
     private(set) var pauseCount = 0
     private(set) var resumeCount = 0
-    private(set) var renegotiatePreferredSampleRateCount = 0
+    private(set) var renegotiateOutputCount = 0
 
     init(stateManager: PlaybackStateManager) {
         self.stateManager = stateManager
@@ -302,8 +302,8 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     func seek(to _: TimeInterval) async throws {}
     func reportPlaybackControlError(_: Error) {}
 
-    func renegotiatePreferredSampleRate() async {
-        renegotiatePreferredSampleRateCount += 1
+    func renegotiateOutput() async {
+        renegotiateOutputCount += 1
     }
 }
 

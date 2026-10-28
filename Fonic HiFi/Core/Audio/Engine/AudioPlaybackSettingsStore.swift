@@ -9,6 +9,7 @@ public actor AudioPlaybackSettingsStore {
         static let playbackRate = "audio.playbackRate"
         static let enableGapless = "enableGaplessPlayback"
         static let equalizerConfiguration = "audio.equalizerConfiguration"
+        static let transitionMode = "audio.transitionMode"
     }
 
     private let defaults: UserDefaults
@@ -39,6 +40,10 @@ public actor AudioPlaybackSettingsStore {
         if let storedRate = defaults.object(forKey: Keys.playbackRate) as? Double {
             config = config.with(playbackRate: storedRate)
         }
+
+        // Stores written before the transition mode existed keep crossfading
+        // by the stored duration, which is the default mode.
+        config = config.with(transitionMode: transitionMode())
 
         // Apply gapless setting (defaults to true if not explicitly set)
         config = config.with(enableGapless: isGaplessEnabled())
@@ -77,6 +82,18 @@ public actor AudioPlaybackSettingsStore {
 
     public func playbackRate() -> Double {
         defaults.object(forKey: Keys.playbackRate) as? Double ?? AudioEngineConfiguration.default.playbackRate
+    }
+
+    public func setTransitionMode(_ mode: TransitionMode) {
+        defaults.set(mode.rawValue, forKey: Keys.transitionMode)
+    }
+
+    public func transitionMode() -> TransitionMode {
+        if let stored = defaults.string(forKey: Keys.transitionMode),
+           let mode = TransitionMode(rawValue: stored) {
+            return mode
+        }
+        return AudioEngineConfiguration.default.transitionMode
     }
 
     public func setGaplessEnabled(_ enabled: Bool) {

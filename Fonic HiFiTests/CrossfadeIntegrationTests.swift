@@ -72,6 +72,35 @@ final class CrossfadeIntegrationTests: XCTestCase {
         }
     }
 
+    func testEvidenceReportsCrossfadeOnlyWhileTheTransitionRenders() async throws {
+        for type in AudioEngineType.allCases {
+            let harness = try await makeHarness(type)
+            let clock = ControlledTestClock()
+            harness.setSleeper { try await clock.sleep(for: $0) }
+            let steps = type == .avAudioEngine ? 4 : 10
+
+            let before = await harness.engine.playbackFormatEvidence()
+            XCTAssertEqual(before?.crossfadeActive, false, "\(type)")
+
+            let transition = Task { try await harness.facade.playNext() }
+            for step in 0 ..< steps {
+                try await clock.waitUntilSleeperCount()
+                if step == 0 {
+                    let during = await harness.engine.playbackFormatEvidence()
+                    XCTAssertEqual(during?.crossfadeActive, true, "\(type)")
+                }
+                clock.advance(by: type == .avAudioEngine ? .milliseconds(50) : .milliseconds(20))
+            }
+            try await transition.value
+            await assertCoherent(harness, track: harness.tracks[1], playing: true)
+
+            let after = await harness.engine.playbackFormatEvidence()
+            XCTAssertEqual(after?.crossfadeActive, false, "\(type)")
+            XCTAssertEqual(after?.appliedGainDB, 0, "\(type)")
+            await harness.facade.shutdown()
+        }
+    }
+
     private func exerciseCancellation(engineType: AudioEngineType, steps: Int) async throws {
         for stage in [0, steps / 2, steps - 1] {
             for action in ["pause", "seek", "replace", "next"] {

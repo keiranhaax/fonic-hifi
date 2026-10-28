@@ -55,6 +55,41 @@ public struct AudioRouteChange: Sendable {
     public let currentRoute: String
 }
 
+/// What the audio session reports about its output right now. Captured by
+/// `OutputNegotiator` after activation and after each settle window.
+public struct AudioSessionOutputSnapshot: Sendable, Equatable {
+    /// The manager's own activation state, not a hardware fact.
+    public let isActive: Bool
+    public let sampleRate: Double
+    public let channels: Int
+    public let ioBufferDuration: TimeInterval
+    public let outputLatency: TimeInterval
+    public let otherAudioPlaying: Bool
+    public let secondaryAudioShouldBeSilenced: Bool
+    /// `AVAudioSession.Port` raw value of the first output, when any.
+    public let routePortType: String?
+
+    public init(
+        isActive: Bool,
+        sampleRate: Double,
+        channels: Int,
+        ioBufferDuration: TimeInterval,
+        outputLatency: TimeInterval,
+        otherAudioPlaying: Bool,
+        secondaryAudioShouldBeSilenced: Bool,
+        routePortType: String?
+    ) {
+        self.isActive = isActive
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.ioBufferDuration = ioBufferDuration
+        self.outputLatency = outputLatency
+        self.otherAudioPlaying = otherAudioPlaying
+        self.secondaryAudioShouldBeSilenced = secondaryAudioShouldBeSilenced
+        self.routePortType = routePortType
+    }
+}
+
 /// Protocol defining audio session management capabilities
 @MainActor
 public protocol AudioSessionService: Sendable {
@@ -72,6 +107,19 @@ public protocol AudioSessionService: Sendable {
     /// The system may choose a different active sample rate depending on route capabilities.
     /// - Parameter sampleRate: Preferred sample rate in Hz.
     func setPreferredSampleRate(_ sampleRate: Double) async
+
+    /// Set the preferred I/O buffer duration. iOS clamps the value to the
+    /// route's supported range when the session activates.
+    func setPreferredIOBufferDuration(_ duration: TimeInterval) async
+
+    /// Set the preferred number of output channels.
+    func setPreferredOutputChannels(_ count: Int) async
+
+    /// The I/O buffer duration the session currently uses.
+    var currentIOBufferDuration: TimeInterval { get async }
+
+    /// The session's current output state.
+    func outputSnapshot() async -> AudioSessionOutputSnapshot
 
     /// Deactivate the audio session
     /// - Throws: AudioError if deactivation fails

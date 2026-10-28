@@ -170,6 +170,68 @@ public final class AudioSessionManager: NSObject, AudioSessionService, AudioSess
         }
     }
 
+    public func setPreferredIOBufferDuration(_ duration: TimeInterval) async {
+        guard duration.isFinite, duration > 0 else {
+            logger.warning("Ignoring invalid preferred I/O buffer duration: \(duration, privacy: .public)")
+            return
+        }
+
+        do {
+            try session.setPreferredIOBufferDuration(duration)
+            logger.info(
+                """
+                Requested preferred I/O buffer duration:
+                requested=\(duration, privacy: .public)
+                actualPreferred=\(self.session.preferredIOBufferDuration, privacy: .public)
+                active=\(self.session.ioBufferDuration, privacy: .public)
+                """
+            )
+        } catch {
+            logger.warning(
+                "Failed to set preferred I/O buffer duration: \(error.localizedDescription, privacy: .private)"
+            )
+        }
+    }
+
+    public func setPreferredOutputChannels(_ count: Int) async {
+        guard count > 0 else {
+            logger.warning("Ignoring invalid preferred output channel count: \(count, privacy: .public)")
+            return
+        }
+
+        do {
+            try session.setPreferredOutputNumberOfChannels(count)
+            logger.info(
+                """
+                Requested preferred output channels:
+                requested=\(count, privacy: .public)
+                active=\(self.session.outputNumberOfChannels, privacy: .public)
+                """
+            )
+        } catch {
+            logger.warning(
+                "Failed to set preferred output channels: \(error.localizedDescription, privacy: .private)"
+            )
+        }
+    }
+
+    public var currentIOBufferDuration: TimeInterval {
+        get async { session.ioBufferDuration }
+    }
+
+    public func outputSnapshot() async -> AudioSessionOutputSnapshot {
+        AudioSessionOutputSnapshot(
+            isActive: _isSessionActive,
+            sampleRate: session.sampleRate,
+            channels: Int(session.outputNumberOfChannels),
+            ioBufferDuration: session.ioBufferDuration,
+            outputLatency: session.outputLatency,
+            otherAudioPlaying: session.isOtherAudioPlaying,
+            secondaryAudioShouldBeSilenced: session.secondaryAudioShouldBeSilencedHint,
+            routePortType: session.currentRoute.outputs.first?.portType.rawValue
+        )
+    }
+
     // MARK: - Session State
 
     public var isSessionActive: Bool {

@@ -100,7 +100,16 @@ public final class AudioEngineManager {
         }
     }
 
-    func bitPerfectEligibilityContext() async -> BitPerfectEligibilityContext {
+    /// Eligibility is graded on what the chain applies, not on what Settings
+    /// enables. `pendingGainDB` is the gain a caller is about to apply to a
+    /// track that is starting, when the engine still reports the previous
+    /// track's gain. Without it the engine's reported gain is used, which is
+    /// the confirmation once the track plays. `negotiation` is the session
+    /// state the controller verified for the track that owns transport.
+    func bitPerfectEligibilityContext(
+        pendingGainDB: Float? = nil,
+        negotiation: OutputNegotiationResult? = nil
+    ) async -> BitPerfectEligibilityContext {
         let applicationVolume: Float
         let engineEvidence: AudioEngineFormatEvidence?
         if let currentEngine {
@@ -117,7 +126,10 @@ public final class AudioEngineManager {
             playbackRate: configuration.playbackRate,
             replayGainEnabled: configuration.replayGainMode != .off,
             equalizerEnabled: equalizerConfiguration.isEnabled,
-            crossfadeEnabled: configuration.crossfadeDuration > 0,
+            crossfadeEnabled: configuration.effectiveCrossfadeDuration > 0,
+            appliedGainDB: pendingGainDB ?? engineEvidence?.appliedGainDB ?? 0,
+            crossfadeActive: engineEvidence?.crossfadeActive ?? false,
+            negotiation: negotiation,
             engineEvidence: engineEvidence
         )
     }

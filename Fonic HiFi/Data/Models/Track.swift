@@ -412,6 +412,8 @@ public extension Track {
         track.replayGainAlbum = replayGainAlbum
         track.isFavorite = isFavorite
         track.isAvailable = isAvailable
+        track.trackNumber = trackNumber
+        track.discNumber = discNumber
         return track
     }
 }

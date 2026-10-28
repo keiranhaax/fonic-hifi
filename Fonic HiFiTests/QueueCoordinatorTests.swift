@@ -46,6 +46,87 @@ final class QueueCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordination.playback.crossfadeCalls.isEmpty)
     }
 
+    func testCompletionAdoptsAnArmedTransitionWhenTheControllerDeclinesACrossfade() async throws {
+        let queueManager = AudioQueueManager()
+        let stateManager = PlaybackStateManager()
+        stateManager.forceUpdateState(.playing(currentTime: 0, duration: 180))
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: stateManager,
+            crossfadeDuration: 1.5,
+        )
+        coordination.playback.shouldCrossfadeAtCompletion = false
+        let tracks = makeQueue()
+        queueManager.enqueue(tracks: tracks)
+        _ = queueManager.setCurrentTrack(tracks[0])
+
+        try await coordination.coordinator.playNextAfterCompletion()
+
+        XCTAssertEqual(coordination.playback.playCalls.count, 1)
+        XCTAssertTrue(coordination.playback.crossfadeCalls.isEmpty)
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
+    }
+
+    func testCompletionCrossfadesWhenTheControllerAsksForIt() async throws {
+        let queueManager = AudioQueueManager()
+        let stateManager = PlaybackStateManager()
+        stateManager.forceUpdateState(.playing(currentTime: 0, duration: 180))
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: stateManager,
+            crossfadeDuration: 1.5,
+        )
+        coordination.playback.shouldCrossfadeAtCompletion = true
+        let tracks = makeQueue()
+        queueManager.enqueue(tracks: tracks)
+        _ = queueManager.setCurrentTrack(tracks[0])
+
+        try await coordination.coordinator.playNextAfterCompletion()
+
+        XCTAssertEqual(coordination.playback.crossfadeCalls.count, 1)
+        XCTAssertTrue(coordination.playback.playCalls.isEmpty)
+    }
+
+    func testManualSkipsNeverCrossfadeWhenTransitionsAreOff() async throws {
+        let queueManager = AudioQueueManager()
+        let stateManager = PlaybackStateManager()
+        stateManager.forceUpdateState(.playing(currentTime: 0, duration: 180))
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: stateManager,
+            crossfadeDuration: 1.5,
+            transitionMode: .off,
+        )
+        let tracks = makeQueue()
+        queueManager.enqueue(tracks: tracks)
+        _ = queueManager.setCurrentTrack(tracks[0])
+
+        try await coordination.coordinator.playNext()
+
+        XCTAssertEqual(coordination.playback.playCalls.count, 1)
+        XCTAssertTrue(coordination.playback.crossfadeCalls.isEmpty)
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
+    }
+
+    func testManualSkipsKeepTheCrossfadeUnderSmartTransitions() async throws {
+        let queueManager = AudioQueueManager()
+        let stateManager = PlaybackStateManager()
+        stateManager.forceUpdateState(.playing(currentTime: 0, duration: 180))
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: stateManager,
+            crossfadeDuration: 1.5,
+            transitionMode: .smart,
+        )
+        let tracks = makeQueue()
+        queueManager.enqueue(tracks: tracks)
+        _ = queueManager.setCurrentTrack(tracks[0])
+
+        try await coordination.coordinator.playNext()
+
+        XCTAssertEqual(coordination.playback.crossfadeCalls.count, 1)
+    }
+
     func testPlayNextAdvancesUnderRepeatOne() async throws {
         let queueManager = AudioQueueManager()
         let stateManager = PlaybackStateManager()
@@ -342,11 +423,14 @@ final class QueueCoordinatorTests: XCTestCase {
         queueManager: AudioQueueManager,
         stateManager: PlaybackStateManager,
         crossfadeDuration: TimeInterval,
+        transitionMode: TransitionMode = .crossfade,
     ) -> (coordinator: QueueCoordinator, playback: MockPlaybackQueueHandler) {
         let playback = MockPlaybackQueueHandler()
         let factory = AudioEngineFactory()
         let monitor = AudioMonitor()
-        let configuration = AudioEngineConfiguration.default.with(crossfadeDuration: crossfadeDuration)
+        let configuration = AudioEngineConfiguration.default
+            .with(crossfadeDuration: crossfadeDuration)
+            .with(transitionMode: transitionMode)
         let engineManager = AudioEngineManager(
             configuration: configuration,
             engineFactory: factory,
@@ -417,6 +501,7 @@ private final class MockPlaybackQueueHandler: PlaybackQueueHandling {
     private(set) var crossfadeCalls: [CrossfadeCall] = []
     private(set) var stopCalls = 0
     private(set) var finishQueueCalls = 0
+    var shouldCrossfadeAtCompletion = true
     var playError: (any Error)?
     var playErrorsByURL: [URL: any Error] = [:]
     var crossfadeError: (any Error)?

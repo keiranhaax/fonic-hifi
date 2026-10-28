@@ -211,8 +211,8 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertEqual(result.mismatchReason, .sampleRateMismatch)
     }
 
-    func testCrossfadeConfigurationDisablesEligibility() {
-        let context = BitPerfectEligibilityContext(
+    func testCrossfadeSettingAloneKeepsEligibilityUntilATransitionRenders() {
+        let configured = BitPerfectEligibilityContext(
             engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
             applicationVolume: 1,
             playbackRate: 1,
@@ -220,8 +220,262 @@ final class BitPerfectValidatorTests: XCTestCase {
             equalizerEnabled: false,
             crossfadeEnabled: true
         )
+        XCTAssertTrue(configured.crossfadeEnabled)
+        XCTAssertFalse(configured.crossfadeActive)
+        XCTAssertFalse(configured.hasDSP)
 
-        XCTAssertTrue(context.hasDSP)
+        let rendering = BitPerfectEligibilityContext(
+            engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+            applicationVolume: 1,
+            playbackRate: 1,
+            replayGainEnabled: false,
+            equalizerEnabled: false,
+            crossfadeEnabled: true,
+            crossfadeActive: true
+        )
+        XCTAssertTrue(rendering.hasDSP)
+    }
+
+    func testReplayGainSettingAtUnityGainKeepsEligibility() {
+        let untagged = BitPerfectEligibilityContext(
+            engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+            applicationVolume: 1,
+            playbackRate: 1,
+            replayGainEnabled: true,
+            equalizerEnabled: false,
+            appliedGainDB: 0
+        )
+        XCTAssertTrue(untagged.replayGainEnabled)
+        XCTAssertFalse(untagged.replayGainActive)
+        XCTAssertFalse(untagged.hasDSP)
+
+        let tagged = BitPerfectEligibilityContext(
+            engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+            applicationVolume: 1,
+            playbackRate: 1,
+            replayGainEnabled: true,
+            equalizerEnabled: false,
+            appliedGainDB: -4
+        )
+        XCTAssertTrue(tagged.replayGainActive)
+        XCTAssertTrue(tagged.hasDSP)
+    }
+
+    func testReplayGainStageFollowsAppliedGainNotTheSetting() async {
+        let sourceFormat = makeHiResSourceFormat()
+        let evidence = makeLoadedEvidence()
+
+        let unity = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(evidence: evidence, replayGainEnabled: true, appliedGainDB: 0)
+        )
+        XCTAssertFalse(unity.hasAudioProcessing)
+        XCTAssertFalse(unity.processingStages.contains { $0.type == .replayGain })
+        XCTAssertFalse(unity.validationIssues.contains { $0.type == .processingDetected })
+
+        let attenuated = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(evidence: evidence, replayGainEnabled: true, appliedGainDB: -4)
+        )
+        XCTAssertTrue(attenuated.hasAudioProcessing)
+        XCTAssertFalse(attenuated.isValid)
+        XCTAssertEqual(
+            attenuated.processingStages.first { $0.type == .replayGain }?.description,
+            "Replay Gain -4.0 dB"
+        )
+        XCTAssertFalse(attenuated.processingStages.contains { $0.type == .equalization || $0.type == .crossfade })
+        XCTAssertEqual(
+            attenuated.validationIssues.first { $0.type == .processingDetected }?.suggestedResolution,
+            "Set Replay Gain to Off"
+        )
+    }
+
+    func testCrossfadeStageAppearsOnlyWhileATransitionRenders() async {
+        let sourceFormat = makeHiResSourceFormat()
+        let evidence = makeLoadedEvidence()
+
+        let idle = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(evidence: evidence, crossfadeEnabled: true)
+        )
+        XCTAssertFalse(idle.hasAudioProcessing)
+        XCTAssertFalse(idle.processingStages.contains { $0.type == .crossfade })
+
+        let rendering = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(evidence: evidence, crossfadeEnabled: true, crossfadeActive: true)
+        )
+        XCTAssertTrue(rendering.hasAudioProcessing)
+        XCTAssertFalse(rendering.isValid)
+        XCTAssertEqual(
+            rendering.processingStages.first { $0.type == .crossfade }?.description,
+            "Crossfade in progress"
+        )
+        XCTAssertEqual(
+            rendering.validationIssues.first { $0.type == .processingDetected }?.suggestedResolution,
+            "Let the crossfade finish"
+        )
+    }
+
+    func testStageQualityDefaultsFromBitPerfectEffectAndOrdersBySeverity() {
+        let transparent = AudioProcessingStage(type: .movieMode, description: "mode", affectsBitPerfect: false, performanceImpact: 0)
+        let changing = AudioProcessingStage(type: .equalization, description: "eq", affectsBitPerfect: true, performanceImpact: 0.2)
+        let codec = AudioProcessingStage(
+            type: .bluetoothCodec, description: "bt", affectsBitPerfect: true, performanceImpact: 0.2, quality: .lossy
+        )
+
+        XCTAssertEqual(transparent.quality, .lossless)
+        XCTAssertEqual(changing.quality, .high)
+        XCTAssertEqual(codec.quality, .lossy)
+        XCTAssertTrue(StageQuality.lossless < .high)
+        XCTAssertTrue(StageQuality.high < .lossy)
+        XCTAssertEqual([codec, transparent, changing].map(\.quality).max(), .lossy)
+    }
+
+    func testApplicationProcessingStagesAreGradedHigh() {
+        let context = BitPerfectEligibilityContext(
+            engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+            applicationVolume: 1,
+            playbackRate: 1.25,
+            replayGainEnabled: true,
+            equalizerEnabled: true,
+            crossfadeEnabled: true,
+            appliedGainDB: -2,
+            crossfadeActive: true
+        )
+
+        let stages = BitPerfectValidationEngine.applicationProcessingStages(for: context)
+
+        XCTAssertEqual(stages.map(\.type), [.equalization, .replayGain, .sampleRateConversion, .crossfade])
+        XCTAssertEqual(Set(stages.map(\.quality)), [.high])
+        XCTAssertEqual(
+            BitPerfectValidationEngine.applicationProcessingResolution(for: context),
+            "Disable EQ, set Replay Gain to Off, set the playback rate to 1.00x, let the crossfade finish"
+        )
+    }
+
+    func testNegotiatedSessionRateIsUsedUntilTheEngineMeasuresItsOutput() async {
+        let sourceFormat = makeHiResSourceFormat()
+        let preLoad = AudioEngineFormatEvidence(
+            isTrackLoaded: false,
+            loadedSampleRate: nil,
+            loadedChannelCount: nil,
+            engineOutputSampleRate: nil,
+            engineOutputChannelCount: nil,
+            hasEngineProcessing: false
+        )
+
+        let matched = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(
+                evidence: preLoad,
+                negotiation: makeNegotiation(outcome: .matched, sessionSampleRate: 96000)
+            )
+        )
+        XCTAssertEqual(matched.actualSampleRate, 96000)
+        XCTAssertTrue(matched.sampleRateMatches)
+        XCTAssertFalse(matched.validationIssues.contains { $0.description == "Another app is playing audio" })
+
+        let resampled = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(
+                evidence: preLoad,
+                negotiation: makeNegotiation(outcome: .resampled(sessionRate: 48000), sessionSampleRate: 48000)
+            )
+        )
+        XCTAssertEqual(resampled.actualSampleRate, 48000)
+        XCTAssertFalse(resampled.sampleRateMatches)
+        XCTAssertEqual(resampled.mismatchReason, .sampleRateMismatch)
+
+        let shared = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(
+                evidence: preLoad,
+                negotiation: makeNegotiation(outcome: .matched, sessionSampleRate: 96000, otherAudioPlaying: true)
+            )
+        )
+        XCTAssertTrue(shared.validationIssues.contains { $0.description == "Another app is playing audio" })
+
+        let measured = await makeStandardValidator().validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: nil,
+            context: makeEvidenceContext(
+                evidence: makeLoadedEvidence(),
+                negotiation: makeNegotiation(outcome: .resampled(sessionRate: 48000), sessionSampleRate: 48000)
+            )
+        )
+        XCTAssertEqual(measured.actualSampleRate, 96000, "measured engine output outranks the negotiation")
+    }
+
+    private func makeNegotiation(
+        outcome: OutputNegotiationResult.Outcome,
+        sessionSampleRate: Double,
+        otherAudioPlaying: Bool = false
+    ) -> OutputNegotiationResult {
+        OutputNegotiationResult(
+            outcome: outcome,
+            sessionSampleRate: sessionSampleRate,
+            sessionChannels: 2,
+            ioBufferDuration: 0.0107,
+            otherAudioPlaying: otherAudioPlaying,
+            attempts: 1,
+            settledAfter: 0.5,
+            failureReasons: []
+        )
+    }
+
+    private func makeStandardValidator() -> BitPerfectValidator {
+        BitPerfectValidator(
+            audioSession: AVAudioSession.sharedInstance(),
+            deviceManager: MockDeviceManager(
+                capabilities: DeviceCapabilities(
+                    supportedSampleRates: [44100, 48000, 96000],
+                    maxBitDepth: 24,
+                    maxChannels: 2
+                ),
+                deviceInfo: nil,
+                bitDepthEstimate: 24
+            ),
+            processingAnalyzer: MockProcessingAnalyzer(
+                detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
+            ),
+            recommendationEngine: MockRecommendationEngine(
+                recommendedSettings: BitPerfectSettings(),
+                alternatives: [],
+                performanceImpact: .low,
+                confidence: 0.9
+            )
+        )
+    }
+
+    private func makeHiResSourceFormat() -> AudioFileInfo {
+        AudioFileInfo(
+            url: URL(fileURLWithPath: "/music/hires.flac"),
+            format: .flac,
+            duration: 180,
+            bitDepth: 24,
+            sampleRate: 96000,
+            channels: 2,
+            fileSize: 42_000_000
+        )
+    }
+
+    private func makeLoadedEvidence() -> AudioEngineFormatEvidence {
+        AudioEngineFormatEvidence(
+            isTrackLoaded: true,
+            loadedSampleRate: 96000,
+            loadedChannelCount: 2,
+            engineOutputSampleRate: 96000,
+            engineOutputChannelCount: 2,
+            hasEngineProcessing: false
+        )
     }
 
     func testPostLoadEngineEvidenceInvalidatesValidationCache() async {
@@ -421,15 +675,23 @@ final class BitPerfectValidatorTests: XCTestCase {
     }
 
     private func makeEvidenceContext(
-        evidence: AudioEngineFormatEvidence
+        evidence: AudioEngineFormatEvidence,
+        replayGainEnabled: Bool = false,
+        appliedGainDB: Float = 0,
+        crossfadeEnabled: Bool = false,
+        crossfadeActive: Bool = false,
+        negotiation: OutputNegotiationResult? = nil
     ) -> BitPerfectEligibilityContext {
         BitPerfectEligibilityContext(
             engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
             applicationVolume: 1,
             playbackRate: 1,
-            replayGainEnabled: false,
+            replayGainEnabled: replayGainEnabled,
             equalizerEnabled: false,
-            crossfadeEnabled: false,
+            crossfadeEnabled: crossfadeEnabled,
+            appliedGainDB: appliedGainDB,
+            crossfadeActive: crossfadeActive,
+            negotiation: negotiation,
             engineEvidence: evidence
         )
     }

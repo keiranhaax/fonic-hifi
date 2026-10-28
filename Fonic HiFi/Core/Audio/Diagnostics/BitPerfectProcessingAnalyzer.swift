@@ -106,11 +106,14 @@ public final class BitPerfectProcessingAnalyzer: BitPerfectProcessingAnalyzing {
         }
 
         if context.hasBluetoothOutput {
+            // The only perceptual codec in the chain: it grades the whole
+            // path lossy, where every other stage is at worst high.
             stages.append(AudioProcessingStage(
                 type: .bluetoothCodec,
                 description: "Bluetooth audio codec compression (AAC/SBC)",
                 affectsBitPerfect: true,
                 performanceImpact: 0.2,
+                quality: .lossy,
             ))
         }
 

@@ -44,6 +44,10 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
     public var replayGainAlbum: Float?
     public var isFavorite: Bool
     public var isAvailable: Bool
+    /// Album position when the library knows it, so consecutive album tracks
+    /// stay gapless under smart transitions. Absent in older stored queues.
+    public var trackNumber: Int?
+    public var discNumber: Int?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -57,6 +61,8 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         case replayGainAlbum
         case isFavorite
         case isAvailable
+        case trackNumber
+        case discNumber
     }
 
     public init(from decoder: Decoder) throws {
@@ -72,6 +78,8 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         replayGainAlbum = try container.decodeIfPresent(Float.self, forKey: .replayGainAlbum)
         isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
         isAvailable = try container.decodeIfPresent(Bool.self, forKey: .isAvailable) ?? true
+        trackNumber = try container.decodeIfPresent(Int.self, forKey: .trackNumber)
+        discNumber = try container.decodeIfPresent(Int.self, forKey: .discNumber)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -87,6 +95,8 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         try container.encodeIfPresent(replayGainAlbum, forKey: .replayGainAlbum)
         try container.encode(isFavorite, forKey: .isFavorite)
         try container.encode(isAvailable, forKey: .isAvailable)
+        try container.encodeIfPresent(trackNumber, forKey: .trackNumber)
+        try container.encodeIfPresent(discNumber, forKey: .discNumber)
     }
 
     /// Legacy format property for existing code
@@ -114,6 +124,8 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         replayGainAlbum = nil
         isFavorite = false
         isAvailable = true
+        trackNumber = nil
+        discNumber = nil
     }
 
     public init(
@@ -136,6 +148,8 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         replayGainAlbum = nil
         isFavorite = false
         isAvailable = true
+        trackNumber = nil
+        discNumber = nil
     }
 }
 

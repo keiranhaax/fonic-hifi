@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 import MediaPlayer
@@ -20,6 +21,23 @@ struct PlaybackControllerTests {
 
         #expect(harness.engine.pauseCallCount == 1)
         #expect(harness.stateManager.currentState == .paused(currentTime: 12, duration: 180))
+    }
+
+    @Test("a pause the engine's fade handed to a resume leaves the transport playing")
+    @MainActor
+    func supersededPauseKeepsPlayingState() async throws {
+        let harness = makeHarness()
+        harness.engine.currentTimeValue = 12
+        harness.engine.durationValue = 180
+        harness.engine.isPlayingValue = true
+        harness.engine.pauseKeepsPlaying = true
+        harness.stateManager.forceUpdateState(.playing(currentTime: 12, duration: 180))
+
+        await harness.controller.pause()
+
+        #expect(harness.engine.pauseCallCount == 1)
+        #expect(harness.stateManager.currentState == .playing(currentTime: 12, duration: 180))
+        await harness.controller.stop()
     }
 
     @Test("stop routes to engine, stops state, and clears UI track")
@@ -209,6 +227,200 @@ struct PlaybackControllerTests {
         #expect(harness.engine.preparedURLs == [second.url])
     }
 
+    @Test("quality mode validates the gain that is then applied, for every Replay Gain mode")
+    @MainActor
+    func qualityModeValidatesTheAppliedGain() async throws {
+        let expectations: [(mode: ReplayGainMode, gain: Float)] = [(.off, 0), (.track, -4), (.album, -2.5)]
+        for expectation in expectations {
+            var track = makeAudioTrack(name: "gain-\(expectation.mode)", duration: 180)
+            track.replayGainTrack = -4
+            track.replayGainAlbum = -2.5
+            let info = AudioFileInfo(
+                url: track.url,
+                format: .flac,
+                duration: track.duration,
+                bitDepth: 24,
+                sampleRate: 48_000,
+                channels: 2,
+                fileSize: 1_024
+            )
+            let validator = PlaybackControllerValidatorSpy()
+            let harness = makeHarness(
+                configuration: AudioEngineConfiguration.default
+                    .with(performanceMode: .quality)
+                    .with(replayGainMode: expectation.mode),
+                sessionManager: PlaybackControllerSessionServiceStub(),
+                formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+                validator: validator
+            )
+            harness.queueManager.enqueue(tracks: [track])
+            _ = harness.queueManager.setCurrentTrack(track)
+
+            try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+
+            let context = try #require(validator.validatedContexts.last, "\(expectation.mode)")
+            #expect(context.appliedGainDB == expectation.gain, "\(expectation.mode)")
+            #expect(harness.engine.appliedGains == [expectation.gain], "\(expectation.mode)")
+            #expect(context.replayGainEnabled == (expectation.mode != .off), "\(expectation.mode)")
+            #expect(context.replayGainActive == (expectation.gain != 0), "\(expectation.mode)")
+        }
+    }
+
+    @Test("an untagged track normalizes to the target from its analysis; a tag wins; album mode stays tag-only")
+    @MainActor
+    func untaggedTrackUsesLoudnessDerivedGain() async throws {
+        struct Expectation {
+            let name: String
+            let mode: ReplayGainMode
+            let tag: Float?
+            let loudness: Float?
+            let gain: Float
+        }
+        let expectations = [
+            Expectation(name: "untagged-analyzed", mode: .track, tag: nil, loudness: -20, gain: 4),
+            Expectation(name: "tagged-analyzed", mode: .track, tag: -4, loudness: -20, gain: -4),
+            Expectation(name: "untagged-unanalyzed", mode: .track, tag: nil, loudness: nil, gain: 0),
+            Expectation(name: "clamped-quiet", mode: .track, tag: nil, loudness: -50, gain: 12),
+            Expectation(name: "clamped-loud", mode: .track, tag: nil, loudness: 20, gain: -24),
+            Expectation(name: "album-untagged", mode: .album, tag: nil, loudness: -20, gain: 0),
+            Expectation(name: "off", mode: .off, tag: nil, loudness: -20, gain: 0),
+        ]
+        for expectation in expectations {
+            var track = makeAudioTrack(name: expectation.name, duration: 180)
+            track.replayGainTrack = expectation.tag
+            let info = AudioFileInfo(
+                url: track.url, format: .flac, duration: track.duration,
+                bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+            )
+            let profiles = PlaybackControllerLoudnessProfileStub()
+            if let loudness = expectation.loudness {
+                profiles.profiles[track.id] = makeLoudnessProfile(trackID: track.id, loudness: loudness)
+            }
+            let harness = makeHarness(
+                configuration: AudioEngineConfiguration.default.with(replayGainMode: expectation.mode),
+                sessionManager: PlaybackControllerSessionServiceStub(),
+                formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+            )
+            harness.controller.setLoudnessProfileProvider(profiles)
+            harness.queueManager.enqueue(tracks: [track])
+            _ = harness.queueManager.setCurrentTrack(track)
+
+            try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+            #expect(harness.engine.appliedGains == [expectation.gain], Comment(rawValue: expectation.name))
+
+            // A settings-driven reapply resolves the same gain for the same track.
+            await harness.controller.reapplyPlaybackParameters()
+            #expect(
+                harness.engine.appliedGains == [expectation.gain, expectation.gain],
+                Comment(rawValue: expectation.name)
+            )
+        }
+    }
+
+    @Test("smart transitions arm an overlap from both analyses and never crossfade at completion")
+    @MainActor
+    func smartTransitionsArmAnOverlap() async throws {
+        let first = makeAudioTrack(name: "smart-first", duration: 180)
+        let second = makeAudioTrack(name: "smart-second", duration: 200)
+        let profiles = PlaybackControllerLoudnessProfileStub()
+        profiles.profiles[first.id] = makeLoudnessProfile(trackID: first.id, loudness: -16, fadeOutSeconds: 3)
+        profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -16, fadeInSeconds: 2)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        harness.controller.setLoudnessProfileProvider(profiles)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        let scheduled = try #require(harness.engine.scheduledTransitions.last)
+        #expect(scheduled.url == second.url)
+        #expect(abs(scheduled.overlap - 5) < 0.001)
+        #expect(scheduled.gainDB == 0)
+        #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("smart transitions fall back to the configured crossfade when an analysis is missing")
+    @MainActor
+    func smartTransitionsFallBackWithoutAnalyses() async throws {
+        let first = makeAudioTrack(name: "fallback-first", duration: 180)
+        let second = makeAudioTrack(name: "fallback-second", duration: 200)
+
+        let crossfading = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        try await crossfading.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(crossfading.engine.scheduledTransitions.isEmpty)
+        #expect(crossfading.controller.shouldCrossfadeAtCompletion == true)
+
+        let gapless = makeSmartHarness(tracks: [first, second], crossfadeDuration: 0)
+        try await gapless.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(gapless.engine.scheduledTransitions.map(\.overlap) == [0])
+        #expect(gapless.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("smart transitions keep consecutive album tracks gapless")
+    @MainActor
+    func smartTransitionsKeepAlbumNeighborsGapless() async throws {
+        var first = makeAudioTrack(name: "album-3", duration: 180)
+        first.trackNumber = 3
+        first.discNumber = 1
+        var second = makeAudioTrack(name: "album-4", duration: 200)
+        second.trackNumber = 4
+        second.discNumber = 1
+        let profiles = PlaybackControllerLoudnessProfileStub()
+        profiles.profiles[first.id] = makeLoudnessProfile(trackID: first.id, loudness: -16, fadeOutSeconds: 3)
+        profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -16, fadeInSeconds: 2)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        harness.controller.setLoudnessProfileProvider(profiles)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        #expect(harness.engine.scheduledTransitions.map(\.overlap) == [0])
+        #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("transitions off arm a gapless boundary and never crossfade")
+    @MainActor
+    func transitionsOffArmGapless() async throws {
+        let first = makeAudioTrack(name: "off-first", duration: 180)
+        let second = makeAudioTrack(name: "off-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .off)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        #expect(harness.engine.scheduledTransitions.map(\.overlap) == [0])
+        #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("crossfade mode with a duration leaves the engine unarmed and crossfades at completion")
+    @MainActor
+    func crossfadeModeLeavesEngineUnarmed() async throws {
+        let first = makeAudioTrack(name: "xf-first", duration: 180)
+        let second = makeAudioTrack(name: "xf-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        #expect(harness.engine.scheduledTransitions.isEmpty)
+        #expect(harness.controller.shouldCrossfadeAtCompletion == true)
+    }
+
+    @Test("queue entries carry album position and still decode older payloads")
+    func queueEntriesRoundTripAlbumPosition() throws {
+        var track = makeAudioTrack(name: "codable", duration: 180)
+        track.trackNumber = 7
+        track.discNumber = 2
+        let data = try JSONEncoder().encode(track)
+        let decoded = try JSONDecoder().decode(LegacyTrack.self, from: data)
+        #expect(decoded.trackNumber == 7)
+        #expect(decoded.discNumber == 2)
+
+        var legacy = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        legacy.removeValue(forKey: "trackNumber")
+        legacy.removeValue(forKey: "discNumber")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacy)
+        let older = try JSONDecoder().decode(LegacyTrack.self, from: legacyData)
+        #expect(older.id == track.id)
+        #expect(older.trackNumber == nil)
+        #expect(older.discNumber == nil)
+    }
+
     @Test("gapless repeat one prepares the current track")
     @MainActor
     func gaplessRepeatOnePreparesCurrentTrack() async throws {
@@ -296,16 +508,19 @@ struct PlaybackControllerTests {
         #expect(detectedURLs == [track.url])
         #expect(sessionManager.preferredSampleRates == [96_000])
         #expect(
-            Array(sessionManager.eventLog.prefix(2)) == [
+            Array(sessionManager.eventLog.prefix(5)) == [
                 "setPreferredSampleRate",
+                "setPreferredIOBufferDuration",
+                "setPreferredOutputChannels",
                 "activateAudioSession",
+                "outputSnapshot",
             ]
         )
     }
 
-    @Test("Route renegotiation reuses the active source sample rate")
+    @Test("Route renegotiation reuses the active output request")
     @MainActor
-    func renegotiatePreferredSampleRateUsesActiveSourceRate() async throws {
+    func renegotiateOutputUsesActiveSourceRate() async throws {
         let track = makeDisplayTrack(name: "route-renegotiation")
         let sessionManager = PlaybackControllerSessionServiceStub()
         let detectedInfo = AudioFileInfo(
@@ -323,9 +538,117 @@ struct PlaybackControllerTests {
         )
 
         try await harness.controller.play(track: track)
-        await harness.controller.renegotiatePreferredSampleRate()
+        await harness.controller.renegotiateOutput()
 
         #expect(sessionManager.preferredSampleRates == [96_000, 96_000])
+        #expect(harness.controller.lastOutputNegotiation?.outcome == .matched)
+        #expect(harness.controller.lastOutputNegotiation?.sessionSampleRate == 96_000)
+    }
+
+    @Test("every performance mode verifies the output and keeps the result")
+    @MainActor
+    func everyPerformanceModeVerifiesOutput() async throws {
+        for mode in PerformanceMode.allCases {
+            let track = makeAudioTrack(name: "verify-\(mode.rawValue)", duration: 180)
+            let info = AudioFileInfo(
+                url: track.url,
+                format: .flac,
+                duration: track.duration,
+                bitDepth: 24,
+                sampleRate: 48_000,
+                channels: 2,
+                fileSize: 1_024
+            )
+            let negotiator = PlaybackControllerNegotiatorSpy()
+            let harness = makeHarness(
+                configuration: AudioEngineConfiguration.default.with(performanceMode: mode),
+                sessionManager: PlaybackControllerSessionServiceStub(),
+                formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+                negotiator: negotiator
+            )
+            harness.queueManager.enqueue(tracks: [track])
+            _ = harness.queueManager.setCurrentTrack(track)
+
+            try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+
+            #expect(negotiator.preparedRequests.map(\.sampleRate) == [48_000], "\(mode)")
+            #expect(negotiator.preparedRequests.first?.performanceMode == mode, "\(mode)")
+            #expect(negotiator.verifyCalls.map(\.allowSettling) == [true], "\(mode)")
+            #expect(harness.controller.lastOutputNegotiation == negotiator.result, "\(mode)")
+        }
+    }
+
+    @Test("an adopted gapless transition re-prepares without a settle window and still verifies")
+    @MainActor
+    func adoptedTransitionVerifiesWithoutSettling() async throws {
+        let first = makeAudioTrack(name: "adopt-first", duration: 180)
+        let second = makeAudioTrack(name: "adopt-second", duration: 200)
+        let info = AudioFileInfo(
+            url: first.url,
+            format: .flac,
+            duration: first.duration,
+            bitDepth: 24,
+            sampleRate: 48_000,
+            channels: 2,
+            fileSize: 1_024
+        )
+        let negotiator = PlaybackControllerNegotiatorSpy()
+        let harness = makeHarness(
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            negotiator: negotiator
+        )
+        harness.queueManager.enqueue(tracks: [first, second])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(negotiator.verifyCalls.map(\.allowSettling) == [true])
+
+        harness.engine.preparedTransitionToConsume = .renderBoundary
+        _ = harness.queueManager.setCurrentTrack(second)
+        try await harness.controller.play(track: makeDisplayTrack(from: second), queueEntry: second)
+
+        #expect(negotiator.preparedRequests.count == 2)
+        #expect(negotiator.verifyCalls.map(\.allowSettling) == [true, false])
+        #expect(harness.engine.loadedURLs == [first.url])
+    }
+
+    @Test("a route change re-prepares and re-verifies the active request")
+    @MainActor
+    func routeChangeRenegotiatesActiveRequest() async throws {
+        let track = makeAudioTrack(name: "route-request", duration: 180)
+        let info = AudioFileInfo(
+            url: track.url,
+            format: .flac,
+            duration: track.duration,
+            bitDepth: 24,
+            sampleRate: 96_000,
+            channels: 2,
+            fileSize: 1_024
+        )
+        let negotiator = PlaybackControllerNegotiatorSpy()
+        let harness = makeHarness(
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            negotiator: negotiator
+        )
+        await harness.controller.renegotiateOutput()
+        #expect(negotiator.preparedRequests.isEmpty, "nothing owns transport yet")
+
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+        await harness.controller.renegotiateOutput()
+
+        #expect(negotiator.preparedRequests.count == 2)
+        #expect(negotiator.preparedRequests.last == negotiator.preparedRequests.first)
+        #expect(negotiator.verifyCalls.count == 2)
+
+        await harness.controller.stop()
+        await harness.controller.renegotiateOutput()
+        #expect(negotiator.preparedRequests.count == 2, "a stop clears the active request")
+
+        await harness.controller.releaseOutputNegotiation()
+        #expect(negotiator.releaseCount == 1)
     }
 
     @Test("restored playback detects format from the resolved queue URL")
@@ -627,7 +950,9 @@ struct PlaybackControllerTests {
         sessionManager: (any AudioSessionService)? = nil,
         formatDetectionManager: (any FormatDetectionService)? = nil,
         replacementEngine: AudioEngineService? = nil,
-        artworkDataProvider: PlaybackArtworkDataProvider? = nil
+        artworkDataProvider: PlaybackArtworkDataProvider? = nil,
+        validator: (any BitPerfectValidatorService)? = nil,
+        negotiator: (any OutputNegotiating)? = nil
     ) -> PlaybackControllerHarness {
         let stateManager = PlaybackStateManager(enableTransitionValidation: false)
         let queueManager = AudioQueueManager()
@@ -648,14 +973,15 @@ struct PlaybackControllerTests {
         let controller = PlaybackController(
             sessionManager: resolvedSessionManager,
             formatDetectionManager: formatDetectionManager ?? AudioFormatDetectionManager(),
-            validator: BitPerfectValidator(),
+            validator: validator ?? BitPerfectValidator(),
             stateManager: stateManager,
             queueManager: queueManager,
             engineManager: manager,
             progressTimer: ProgressTimerManager(),
             uiState: uiState,
             diagnosticsHandler: { _, _ in },
-            artworkDataProvider: artworkDataProvider
+            artworkDataProvider: artworkDataProvider,
+            negotiator: negotiator
         )
 
         return PlaybackControllerHarness(
@@ -695,6 +1021,55 @@ struct PlaybackControllerTests {
         track.replayGainTrack = audioTrack.replayGainTrack
         track.replayGainAlbum = audioTrack.replayGainAlbum
         return track
+    }
+
+    private func makeLoudnessProfile(
+        trackID: UUID,
+        loudness: Float,
+        fadeOutSeconds: Float = 0,
+        fadeInSeconds: Float = 0
+    ) -> TrackLoudnessProfile {
+        TrackLoudnessProfile(
+            trackID: trackID,
+            integratedLoudnessLUFS: loudness,
+            startRamp: [
+                LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
+                LoudnessRampPoint(seconds: fadeInSeconds, loudnessLUFS: -16),
+                LoudnessRampPoint(seconds: fadeInSeconds + 0.5, loudnessLUFS: -12),
+            ],
+            endRamp: [
+                LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
+                LoudnessRampPoint(seconds: fadeOutSeconds, loudnessLUFS: -16),
+                LoudnessRampPoint(seconds: fadeOutSeconds + 0.5, loudnessLUFS: -12),
+            ],
+            analyzedAt: Date(),
+            sourceFileSize: 1_024,
+            sourceDateModified: Date()
+        )
+    }
+
+    /// A playing harness with two queued tracks under the given transition
+    /// settings; format detection answers for any URL.
+    @MainActor
+    private func makeSmartHarness(
+        tracks: [AudioTrack],
+        crossfadeDuration: TimeInterval,
+        mode: TransitionMode = .smart
+    ) -> PlaybackControllerHarness {
+        let info = AudioFileInfo(
+            url: tracks[0].url, format: .flac, duration: tracks[0].duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default
+                .with(transitionMode: mode)
+                .with(crossfadeDuration: crossfadeDuration),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.queueManager.enqueue(tracks: tracks)
+        _ = harness.queueManager.setCurrentTrack(tracks[0])
+        return harness
     }
 
     private func makeAudioTrack(name: String, duration: TimeInterval) -> AudioTrack {
@@ -768,6 +1143,32 @@ private final class PlaybackControllerSessionServiceStub: AudioSessionService {
         eventLog.append("setPreferredSampleRate")
     }
 
+    func setPreferredIOBufferDuration(_: TimeInterval) async {
+        eventLog.append("setPreferredIOBufferDuration")
+    }
+
+    func setPreferredOutputChannels(_: Int) async {
+        eventLog.append("setPreferredOutputChannels")
+    }
+
+    var currentIOBufferDuration: TimeInterval { get async { 0.0116 } }
+
+    /// Reports the last preferred rate as settled, so negotiation matches
+    /// without settle windows and the tests stay about the controller.
+    func outputSnapshot() async -> AudioSessionOutputSnapshot {
+        eventLog.append("outputSnapshot")
+        return AudioSessionOutputSnapshot(
+            isActive: sessionActive,
+            sampleRate: preferredSampleRates.last ?? 48_000,
+            channels: 2,
+            ioBufferDuration: 0.0116,
+            outputLatency: 0.01,
+            otherAudioPlaying: false,
+            secondaryAudioShouldBeSilenced: false,
+            routePortType: "USBAudio"
+        )
+    }
+
     func deactivateAudioSession() async throws {
         sessionActive = false
         eventLog.append("deactivateAudioSession")
@@ -794,6 +1195,137 @@ private final class PlaybackControllerSessionServiceStub: AudioSessionService {
 
     func getAvailableOutputs() async -> [AudioDevice] { [] }
     func setPreferredOutput(_: AudioDevice) async throws {}
+}
+
+@MainActor
+private final class PlaybackControllerLoudnessProfileStub: LoudnessProfileProviding {
+    var profiles: [UUID: TrackLoudnessProfile] = [:]
+
+    func loudnessProfile(forTrack id: UUID) async -> TrackLoudnessProfile? {
+        profiles[id]
+    }
+}
+
+/// Records what the controller asks of output negotiation and answers with a
+/// fixed matched result, so the ordering contract is observable without
+/// settle windows.
+@MainActor
+private final class PlaybackControllerNegotiatorSpy: OutputNegotiating {
+    struct VerifyCall: Equatable {
+        let request: OutputRequest
+        let allowSettling: Bool
+    }
+
+    private(set) var preparedRequests: [OutputRequest] = []
+    private(set) var verifyCalls: [VerifyCall] = []
+    private(set) var releaseCount = 0
+    let result = OutputNegotiationResult(
+        outcome: .matched,
+        sessionSampleRate: 48_000,
+        sessionChannels: 2,
+        ioBufferDuration: 0.0107,
+        otherAudioPlaying: false,
+        attempts: 0,
+        settledAfter: 0,
+        failureReasons: []
+    )
+
+    func prepare(_ request: OutputRequest) async {
+        preparedRequests.append(request)
+    }
+
+    func verify(_ request: OutputRequest, allowSettling: Bool) async -> OutputNegotiationResult {
+        verifyCalls.append(VerifyCall(request: request, allowSettling: allowSettling))
+        return result
+    }
+
+    func release() async {
+        releaseCount += 1
+    }
+}
+
+/// Records the eligibility context handed to validation and forwards every
+/// call to the real validator, so the controller exercises the real contract.
+@MainActor
+private final class PlaybackControllerValidatorSpy: BitPerfectValidatorService {
+    private let wrapped = BitPerfectValidator()
+    private(set) var validatedContexts: [BitPerfectEligibilityContext] = []
+
+    func validateBitPerfectPlayback(
+        sourceFormat: AudioFileInfo,
+        outputDevice: AudioDevice?,
+        context: BitPerfectEligibilityContext
+    ) async -> BitPerfectValidationResult {
+        validatedContexts.append(context)
+        return await wrapped.validateBitPerfectPlayback(
+            sourceFormat: sourceFormat,
+            outputDevice: outputDevice,
+            context: context
+        )
+    }
+
+    func validateFormat(
+        _ format: AudioFormat,
+        sampleRate: Int,
+        bitDepth: Int,
+        outputDevice: AudioDevice?
+    ) async -> BitPerfectValidationResult {
+        await wrapped.validateFormat(format, sampleRate: sampleRate, bitDepth: bitDepth, outputDevice: outputDevice)
+    }
+
+    func validateRealTime(
+        audioSession: AVAudioSession,
+        sourceFormat: AudioFileInfo
+    ) async -> BitPerfectValidationResult {
+        await wrapped.validateRealTime(audioSession: audioSession, sourceFormat: sourceFormat)
+    }
+
+    func getCurrentDeviceCapabilities() async -> DeviceCapabilities {
+        await wrapped.getCurrentDeviceCapabilities()
+    }
+
+    func getAvailableDevicesWithCapabilities() async -> [DeviceWithCapabilities] {
+        await wrapped.getAvailableDevicesWithCapabilities()
+    }
+
+    func supportseBitPerfectPlayback(device: AudioDevice) async -> Bool {
+        await wrapped.supportseBitPerfectPlayback(device: device)
+    }
+
+    func updateDACCompatibility(_ dacInfo: DACCompatibilityInfo) async {
+        await wrapped.updateDACCompatibility(dacInfo)
+    }
+
+    func getDACCompatibility(for deviceIdentifier: String) async -> DACCompatibilityInfo? {
+        await wrapped.getDACCompatibility(for: deviceIdentifier)
+    }
+
+    func clearDACCompatibilityCache() async {
+        await wrapped.clearDACCompatibilityCache()
+    }
+
+    func analyzeAudioPath() async -> AudioPathAnalysis {
+        await wrapped.analyzeAudioPath()
+    }
+
+    func getOptimalConfiguration(for sourceFormat: AudioFileInfo) async -> BitPerfectRecommendations {
+        await wrapped.getOptimalConfiguration(for: sourceFormat)
+    }
+
+    func analyzeAudioSession() async -> AudioSessionAnalysis {
+        await wrapped.analyzeAudioSession()
+    }
+
+    func analyzeRequiredConversion(
+        sourceFormat: AudioFileInfo,
+        outputCapabilities: DeviceCapabilities
+    ) async -> ConversionAnalysis {
+        await wrapped.analyzeRequiredConversion(sourceFormat: sourceFormat, outputCapabilities: outputCapabilities)
+    }
+
+    func getSupportedOutputFormats() async -> [AudioOutputFormat] {
+        await wrapped.getSupportedOutputFormats()
+    }
 }
 
 private actor PlaybackControllerFormatDetectionServiceStub: FormatDetectionService {
@@ -905,9 +1437,21 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
     var volumeValue: Float = 1
     var stopCallCount = 0
     var pauseCallCount = 0
+    /// Simulates a pause the engine stood down from because a resume landed
+    /// during its fade: the engine reports that it is still playing.
+    var pauseKeepsPlaying = false
     var loadedURLs: [URL] = []
     var seekPositions: [TimeInterval] = []
+    struct ScheduledTransition: Sendable {
+        let url: URL
+        let overlap: TimeInterval
+        let gainDB: Float
+    }
+
     var preparedURLs: [URL] = []
+    var scheduledTransitions: [ScheduledTransition] = []
+    var appliedGains: [Float] = []
+    var preparedTransitionToConsume: PreparedTrackTransition = .none
     var crossfadeCalls: [CrossfadeCall] = []
     var seekError: (any Error)?
     var playError: (any Error)?
@@ -931,7 +1475,9 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
 
     func pause() async {
         pauseCallCount += 1
-        isPlayingValue = false
+        if !pauseKeepsPlaying {
+            isPlayingValue = false
+        }
     }
 
     func stop() async {
@@ -952,11 +1498,25 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
     }
 
     func setPlaybackRate(_: Double) async {}
-    func applyReplayGain(_: Float) async {}
+
+    func applyReplayGain(_ gainDB: Float) async {
+        appliedGains.append(gainDB)
+    }
+
     func configure(with _: AudioEngineConfiguration) async throws {}
 
     func prepareNext(url: URL) async {
         preparedURLs.append(url)
+    }
+
+    func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float) async {
+        preparedURLs.append(url)
+        scheduledTransitions.append(ScheduledTransition(url: url, overlap: overlap, gainDB: gainDB))
+    }
+
+    func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {
+        defer { preparedTransitionToConsume = .none }
+        return preparedTransitionToConsume
     }
 
     func invalidatePreparedTransition() async {}

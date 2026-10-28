@@ -220,6 +220,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let nextGeneration: UUID
         let nextPlayerIsPrimary: Bool
         let boundaryHostTime: UInt64
+        /// Seconds before the boundary at which the armed chain starts and
+        /// the equal-power ramp runs; zero for a plain gapless boundary.
+        let overlap: TimeInterval
+        /// Gain of the incoming track, applied to the armed chain.
+        let targetGainDB: Float
     }
 
     private var playbackGeneration: UUID?
@@ -235,6 +240,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private var crossfadeTargetGainDB: Float = 0
     private var crossfadeTargetCompleted = false
     private var crossfadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+
+    /// Main-actor task that waits for an armed overlap window to open and
+    /// then runs the equal-power ramp across it.
+    private var overlapRampTask: Task<Void, Never>?
+    private var overlapSleeper: @MainActor (Swift.Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+
+    /// Identity of the transport fade in progress. A play, pause, seek, load,
+    /// stop, or crossfade replaces it, which stops the superseded ramp.
+    private var transportFadeGeneration: UUID?
+    private var transportFadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
 
@@ -390,7 +409,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             loadedChannelCount: audioFile.map { Int($0.processingFormat.channelCount) },
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
-            hasEngineProcessing: hasAudioProcessing()
+            hasEngineProcessing: hasAudioProcessing(),
+            appliedGainDB: currentGainDB,
+            crossfadeActive: crossfadeGeneration != nil
         )
     }
 
@@ -435,6 +456,19 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
 
+        // A play that lands during a pause fade (a fast pause/play tap)
+        // supersedes the pause: the node never stopped, so bring the gain
+        // back instead of scheduling the file a second time.
+        if transportFadeGeneration != nil, activePlayer.isPlaying {
+            let generation = UUID()
+            transportFadeGeneration = generation
+            await rampActiveGain(to: linearGain(for: currentGainDB), generation: generation)
+            if transportFadeGeneration == generation {
+                transportFadeGeneration = nil
+            }
+            return
+        }
+
         // Audio session is managed by AudioSessionManager, not here
 
         // Start playback
@@ -448,11 +482,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if isSuspendedWithPendingSchedule,
            playbackGeneration != nil,
            scheduledStartFrame <= totalFrames {
+            // Resume fades the chain back in from the silence the pause left.
+            let fadeGeneration = UUID()
+            transportFadeGeneration = fadeGeneration
+            activeGainNode.outputVolume = 0
             try activePlayer.playAudio()
-            activeGainNode.outputVolume = linearGain(for: currentGainDB)
             isSuspendedWithPendingSchedule = false
             playbackState = await .playing(currentTime: currentTime, duration: duration)
             metricsStartTime = Date()
+            await rampActiveGain(to: linearGain(for: currentGainDB), generation: fadeGeneration)
+            if transportFadeGeneration == fadeGeneration {
+                transportFadeGeneration = nil
+            }
             return
         }
 
@@ -461,6 +502,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeTask?.cancel()
         crossfadeTask = nil
         crossfadeGeneration = nil
+        transportFadeGeneration = nil
         invalidateArmedInactivePlayer()
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
@@ -486,6 +528,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     public func pause() async {
         cancelCrossfade(rearmSourceCompletion: true)
+        cancelOverlapRamp()
+        // Fade the chain out before the node stops rendering, so the pause
+        // lands on silence. A play, seek, load, stop, or crossfade during the
+        // fade supersedes the pause, which then stands down.
+        let fadeGeneration = UUID()
+        transportFadeGeneration = fadeGeneration
+        let faded = await rampActiveGain(to: 0, generation: fadeGeneration)
+        guard faded, transportFadeGeneration == fadeGeneration else { return }
+        transportFadeGeneration = nil
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
         let hasPendingSchedule = audioFile != nil && playbackGeneration != nil
         let pausedFrame = suspendedPlaybackFrame ?? currentAbsolutePlaybackFrame()
@@ -511,6 +562,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private func unloadTrack() async {
         cancelCrossfade(rearmSourceCompletion: false)
+        transportFadeGeneration = nil
         // Stop both players
         primaryPlayerNode.stop()
         secondaryPlayerNode.stop()
@@ -537,6 +589,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     public func seek(to time: TimeInterval) async throws {
+        transportFadeGeneration = nil
         guard let file = audioFile else {
             throw AudioError.invalidSeekPosition(time)
         }
@@ -614,6 +667,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     public func prepareNext(url: URL) async {
+        await armTransition(url: url, overlap: 0, gainDB: currentGainDB)
+    }
+
+    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float) async {
+        await armTransition(url: url, overlap: overlap, gainDB: gainDB)
+    }
+
+    /// Arm the inactive chain to start at the render boundary (gapless) or
+    /// `overlap` seconds before it. With an overlap the armed chain starts
+    /// silent and a main-actor ramp fades the two chains with equal power
+    /// across the window; the source's completion then commits the chain
+    /// swap exactly as a gapless boundary does.
+    private func armTransition(url: URL, overlap: TimeInterval, gainDB: Float) async {
+        cancelOverlapRamp()
         // Get the inactive player for gapless preparation
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
 
@@ -660,8 +727,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 sampleRate: sourceFile.processingFormat.sampleRate,
                 playbackRate: currentPlaybackRate
             )
+            let overlapSeconds = min(max(0, overlap), max(0, delay))
+            let startDelay = delay - overlapSeconds
             let boundaryHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: delay)
+            let startHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: startDelay)
             let nextGeneration = UUID()
+            let targetGainDB = gainDB.isFinite ? gainDB : 0
 
             inactivePlayer.scheduleFile(
                 file,
@@ -672,8 +743,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                     generation: nextGeneration
                 )
             )
-            inactiveGainNode.outputVolume = linearGain(for: currentGainDB)
-            try inactivePlayer.playAudio(at: AVAudioTime(hostTime: boundaryHostTime))
+            inactiveGainNode.outputVolume = overlapSeconds > 0 ? 0 : linearGain(for: targetGainDB)
+            try inactivePlayer.playAudio(at: AVAudioTime(hostTime: startHostTime))
 
             preparedTransition = PreparedGaplessTransition(
                 url: url,
@@ -681,9 +752,19 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 sourceGeneration: sourceGeneration,
                 nextGeneration: nextGeneration,
                 nextPlayerIsPrimary: !isPrimaryActive,
-                boundaryHostTime: boundaryHostTime
+                boundaryHostTime: boundaryHostTime,
+                overlap: overlapSeconds,
+                targetGainDB: targetGainDB
             )
-            logger.debug("Prepared next track for gapless playback: \(url.lastPathComponent, privacy: .private(mask: .hash))")
+            if overlapSeconds > 0 {
+                startOverlapRamp(generation: nextGeneration, startDelay: startDelay, duration: overlapSeconds)
+            }
+            logger.debug(
+                """
+                Armed next track: overlap=\(overlapSeconds, privacy: .public) \
+                file=\(url.lastPathComponent, privacy: .private(mask: .hash))
+                """
+            )
         } catch {
             logger.error("Failed to prepare next track: \(error.localizedDescription, privacy: .private)")
             preparedFile = nil
@@ -762,6 +843,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         engine.attach(primaryGainNode)
         engine.attach(secondaryGainNode)
+        updateTimePitchBypass()
 
         // Attach EQ and submix nodes
         engine.attach(submixNode)
@@ -865,10 +947,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// an absolute host-time schedule is not cancelled by pausing the active
     /// node alone.
     private func invalidateArmedInactivePlayer() {
+        let hadOverlap = (preparedTransition?.overlap ?? 0) > 0
+        cancelOverlapRamp()
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
         inactivePlayer.volume = primaryPlayerNode.volume
         inactiveGainNode.outputVolume = 0
+        if hadOverlap, transportFadeGeneration == nil {
+            activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        }
         preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
@@ -1282,6 +1369,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         primaryTimePitchNode.rate = Float(clampedRate)
         secondaryTimePitchNode.rate = Float(clampedRate)
         currentPlaybackRate = clampedRate
+        updateTimePitchBypass()
+    }
+
+    /// At unity rate a time-pitch unit passes samples through unchanged, so
+    /// bypassing it makes the graph agree with `hasAudioProcessing()`. The
+    /// node stays attached: topology and gapless scheduling are untouched.
+    private func updateTimePitchBypass() {
+        let transparent = currentPlaybackRate == 1.0
+        primaryTimePitchNode.bypass = transparent
+        secondaryTimePitchNode.bypass = transparent
+    }
+
+    var timePitchBypassForTesting: (primary: Bool, secondary: Bool) {
+        (primaryTimePitchNode.bypass, secondaryTimePitchNode.bypass)
     }
 
     public func applyReplayGain(_ gainDB: Float) async {
@@ -1310,6 +1411,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
 
         cancelCrossfade(rearmSourceCompletion: true)
+        transportFadeGeneration = nil
 
         let targetFile = try AVAudioFile(forReading: url)
         guard !formatsDiffer(sourceFile.processingFormat, targetFile.processingFormat) else {
@@ -1342,6 +1444,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         currentPlaybackRate = max(0.5, min(2.0, playbackRate))
         primaryTimePitchNode.rate = Float(currentPlaybackRate)
         secondaryTimePitchNode.rate = Float(currentPlaybackRate)
+        updateTimePitchBypass()
         let targetGainDB = gainDB.isFinite ? gainDB : 0
         activeGainNode.outputVolume = linearGain(for: currentGainDB)
         inactiveGainNode.outputVolume = 0
@@ -1507,6 +1610,99 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         completionHandler = handler
     }
 
+    private func startOverlapRamp(generation: UUID, startDelay: TimeInterval, duration: TimeInterval) {
+        overlapRampTask?.cancel()
+        overlapRampTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await overlapSleeper(.milliseconds(Int((max(0, startDelay) * 1_000).rounded())))
+            } catch {
+                return
+            }
+            await performOverlapRamp(generation: generation, duration: duration)
+        }
+    }
+
+    private func cancelOverlapRamp() {
+        overlapRampTask?.cancel()
+        overlapRampTask = nil
+    }
+
+    /// Equal-power weights across a transition window: the source follows a
+    /// cosine, the incoming chain a sine, so their powers sum to one.
+    static func overlapWeights(progress: Double) -> (source: Float, target: Float) {
+        let clamped = max(0, min(1, progress))
+        return (Float(cos(clamped * .pi / 2)), Float(sin(clamped * .pi / 2)))
+    }
+
+    /// Fade the two chains across the armed overlap. The ramp stands down the
+    /// moment the armed transition is dropped or a transport fade starts, so
+    /// no two ramps ever write the same gain node.
+    private func performOverlapRamp(generation: UUID, duration: TimeInterval) async {
+        let stepDuration = min(0.05, max(duration, 0.001))
+        let steps = max(1, Int(ceil(duration / stepDuration)))
+        for step in 1 ... steps {
+            guard !Task.isCancelled,
+                  let transition = preparedTransition,
+                  transition.nextGeneration == generation,
+                  transportFadeGeneration == nil
+            else {
+                return
+            }
+            let weights = Self.overlapWeights(progress: Double(step) / Double(steps))
+            activeGainNode.outputVolume = linearGain(for: currentGainDB) * weights.source
+            inactiveGainNode.outputVolume = linearGain(for: transition.targetGainDB) * weights.target
+            do {
+                try await overlapSleeper(.milliseconds(Int(stepDuration * 1_000)))
+            } catch {
+                return
+            }
+        }
+    }
+
+    var preparedOverlapForTesting: TimeInterval? {
+        preparedTransition?.overlap
+    }
+
+    func setOverlapSleeperForTesting(
+        _ sleeper: @escaping @MainActor (Swift.Duration) async throws -> Void
+    ) {
+        overlapSleeper = sleeper
+    }
+
+    /// Ramp the active chain's gain over a few main-actor steps. Returns
+    /// `false` when the ramp was superseded (the fade generation moved on)
+    /// or its task was cancelled; a cancelled ramp puts the gain back where
+    /// it started, a superseded one leaves it to the superseding command.
+    @discardableResult
+    private func rampActiveGain(to target: Float, generation: UUID) async -> Bool {
+        let start = activeGainNode.outputVolume
+        guard start != target else { return true }
+        for step in 1 ... TransportFade.steps {
+            do {
+                try await transportFadeSleeper(TransportFade.stepDuration)
+            } catch {
+                if transportFadeGeneration == generation {
+                    activeGainNode.outputVolume = start
+                }
+                return false
+            }
+            guard transportFadeGeneration == generation else { return false }
+            activeGainNode.outputVolume = TransportFade.value(
+                from: start,
+                to: target,
+                progress: Float(step) / Float(TransportFade.steps)
+            )
+        }
+        return true
+    }
+
+    func setTransportFadeSleeperForTesting(
+        _ sleeper: @escaping @MainActor (Swift.Duration) async throws -> Void
+    ) {
+        transportFadeSleeper = sleeper
+    }
+
     var chainVolumesForTesting: (primary: Float, secondary: Float) {
         (primaryGainNode.outputVolume, secondaryGainNode.outputVolume)
     }
@@ -1569,7 +1765,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             ? secondaryPlayerNode
             : primaryPlayerNode
         sourcePlayer.stop()
+        cancelOverlapRamp()
         isPrimaryActive = transition.nextPlayerIsPrimary
+        currentGainDB = transition.targetGainDB
         activeGainNode.outputVolume = linearGain(for: currentGainDB)
         inactiveGainNode.outputVolume = 0
         audioFile = transition.file
@@ -1585,6 +1783,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     @MainActor deinit {
         crossfadeTask?.cancel()
+        overlapRampTask?.cancel()
         configurationRecoveryScheduler?.cancel()
         removeMonitoringTap()
         engine.stop()

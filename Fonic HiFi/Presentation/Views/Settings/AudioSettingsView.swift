@@ -13,6 +13,8 @@ struct AudioSettingsView: View {
     @Environment(\.locale) private var locale
     @AppStorage(AudioEnginePreference.storageKey)
     private var preferredAudioEngine: AudioEngineType = AudioEnginePreference.defaultEngine
+    @AppStorage(LoudnessAnalysisCoordinator.preferenceKey)
+    private var loudnessAnalysisEnabled = false
 
     /// The crossfade shown while it is being edited or committed. `nil` shows
     /// the facade's value, so outside changes such as a reset appear at once.
@@ -46,27 +48,36 @@ struct AudioSettingsView: View {
             Section {
                 Toggle("Gapless Playback", isOn: gaplessEnabledBinding)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Crossfade")
-                        Spacer()
-                        Text(verbatim: crossfadeDescription)
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(
-                        value: crossfadeDurationBinding,
-                        in: 0 ... 12,
-                        step: 1,
-                        onEditingChanged: { isEditing in
-                            isEditingCrossfade = isEditing
-                            if !isEditing {
-                                commitCrossfadeDraft()
-                            }
+                Picker("Transitions", selection: transitionModeBinding) {
+                    Text("Off").tag(TransitionMode.off)
+                    Text("Crossfade").tag(TransitionMode.crossfade)
+                    Text("Smart").tag(TransitionMode.smart)
+                }
+                .accessibilityIdentifier("TransitionModePicker")
+
+                if audioService.transitionMode != .off {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Crossfade")
+                            Spacer()
+                            Text(verbatim: crossfadeDescription)
+                                .foregroundStyle(.secondary)
                         }
-                    )
-                    .accessibilityLabel("Crossfade Duration")
-                    .accessibilityValue(crossfadeDescription)
-                    .accessibilityIdentifier("CrossfadeDurationSlider")
+                        Slider(
+                            value: crossfadeDurationBinding,
+                            in: 0 ... 12,
+                            step: 1,
+                            onEditingChanged: { isEditing in
+                                isEditingCrossfade = isEditing
+                                if !isEditing {
+                                    commitCrossfadeDraft()
+                                }
+                            }
+                        )
+                        .accessibilityLabel("Crossfade Duration")
+                        .accessibilityValue(crossfadeDescription)
+                        .accessibilityIdentifier("CrossfadeDurationSlider")
+                    }
                 }
 
                 Picker("Replay Gain", selection: replayGainModeBinding) {
@@ -79,8 +90,23 @@ struct AudioSettingsView: View {
             } footer: {
                 Text("""
                 Gapless uses native boundary scheduling for compatible tracks; AudioKit uses a preloaded stop/start fallback. \
-                Crossfade overlaps compatible tracks, with a normal transition when unsupported. \
-                Replay Gain adjusts volume when gain metadata is available. Audible continuity depends on the device and route.
+                Crossfade overlaps compatible tracks for the chosen duration, with a normal transition when unsupported. \
+                Smart transitions overlap each pair by its own fade-out and fade-in from loudness analysis, keep album tracks \
+                gapless, and use the crossfade duration when a track has not been analyzed or is skipped by hand. \
+                Replay Gain adjusts volume from gain metadata, or from loudness analysis when a track has none. \
+                Audible continuity depends on the device and route.
+                """)
+            }
+
+            Section {
+                Toggle("Loudness Analysis", isOn: $loudnessAnalysisEnabled)
+                    .accessibilityIdentifier("LoudnessAnalysisToggle")
+            } header: {
+                Text("Loudness Analysis")
+            } footer: {
+                Text("""
+                Measures each track's loudness on this device while the app is open, for smart transitions and for \
+                normalizing tracks without Replay Gain tags. The analysis reads your files locally; nothing is sent anywhere.
                 """)
             }
 
@@ -100,7 +126,7 @@ struct AudioSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The audio engine, gapless playback, crossfade, and Replay Gain return to their defaults. The equalizer is not changed.")
+            Text("The audio engine, gapless playback, transitions, crossfade, and Replay Gain return to their defaults. The equalizer and loudness analysis are not changed.")
         }
         .task {
             normalizePersistedEnginePreference()
@@ -159,6 +185,17 @@ struct AudioSettingsView: View {
         }
     }
 
+    private var transitionModeBinding: Binding<TransitionMode> {
+        Binding(
+            get: { audioService.transitionMode },
+            set: { mode in
+                Task {
+                    await audioService.updateTransitionMode(mode)
+                }
+            }
+        )
+    }
+
     private var replayGainModeBinding: Binding<ReplayGainMode> {
         Binding(
             get: { audioService.replayGainMode },
@@ -203,6 +240,7 @@ struct AudioSettingsView: View {
             // A crossfade still being committed must not land after the reset.
             await pendingCrossfadeCommit?.value
             await audioService.updateGaplessEnabled(AudioEngineConfiguration.default.enableGapless)
+            await audioService.updateTransitionMode(AudioEngineConfiguration.default.transitionMode)
             await audioService.updateCrossfadeDuration(AudioEngineConfiguration.default.crossfadeDuration)
             await audioService.updateReplayGainMode(AudioEngineConfiguration.default.replayGainMode)
         }

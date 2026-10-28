@@ -92,7 +92,7 @@ struct SignalPathTimelineModel: Equatable {
                 ] + processing.stages.enumerated().map { index, stage in
                     SignalPathTimelineEvidence(
                         id: "stage-\(index)",
-                        value: stage.description,
+                        value: "\(stage.description) · \(Self.qualityLabel(stage.quality))",
                         level: stage.affectsBitPerfect ? .measured : .reported
                     )
                 },
@@ -105,7 +105,9 @@ struct SignalPathTimelineModel: Equatable {
                 title: String(localized: "Engine Output"),
                 summary: Self.formatSummary(output),
                 systemImage: "waveform.path",
-                evidence: Self.evidence(for: output),
+                evidence: Self.evidence(for: output)
+                    + Self.outputGradeEvidence(snapshot.outputQuality)
+                    + Self.negotiationEvidence(snapshot.outputNegotiation),
                 issues: ownership[.engineOutput] ?? [],
                 isProblem: !(ownership[.engineOutput] ?? []).isEmpty
             ),
@@ -198,6 +200,37 @@ struct SignalPathTimelineModel: Equatable {
         ]
     }
 
+    /// The session negotiation is shown as one evidence row in the diagnostics
+    /// detail: what the session settled on, how many settle windows it took,
+    /// and how long that was. It is reported session state, not a measurement.
+    private static func negotiationEvidence(_ negotiation: OutputNegotiationResult?) -> [SignalPathTimelineEvidence] {
+        guard let negotiation else { return [] }
+        return [
+            SignalPathTimelineEvidence(
+                id: "negotiation",
+                value: negotiationSummary(negotiation),
+                level: negotiation.isVerified ? .reported : .unavailable
+            ),
+        ]
+    }
+
+    static func negotiationSummary(_ negotiation: OutputNegotiationResult) -> String {
+        let outcome: String
+        switch negotiation.outcome {
+        case .matched:
+            outcome = String(localized: "Session rate matched")
+        case let .resampled(sessionRate):
+            outcome = String(localized: "Session resampled to \(LocalizedFormatters.sampleRateKilohertz(sessionRate))")
+        case let .channelsReduced(sessionChannels):
+            outcome = String(localized: "Session reduced to \(channelDescription(sessionChannels))")
+        case let .unverified(reason):
+            return String(localized: "Session unverified: \(reason)")
+        }
+        let attempts = String(localized: "Settle attempts: \(negotiation.attempts)")
+        let settled = String(localized: "Settled in \(negotiation.settledAfter.formatted(.number.precision(.fractionLength(2)))) s")
+        return "\(outcome) · \(attempts) · \(settled)"
+    }
+
     private static func sampleRateValue(_ sampleRate: Double?) -> String {
         guard isValidSampleRate(sampleRate), let sampleRate else { return String(localized: "Not available") }
         return LocalizedFormatters.sampleRateKilohertz(sampleRate)
@@ -230,9 +263,34 @@ struct SignalPathTimelineModel: Equatable {
 
     private static func processingSummary(_ processing: SignalPathProcessingSnapshot) -> String {
         let state = processingDescription(processing)
+        let grade = qualityLabel(processing.worstQuality)
         let system = String(localized: "System volume \(Int((processing.systemVolume * 100).rounded()))%")
         let app = String(localized: "App volume \(Int((processing.applicationVolume * 100).rounded()))%")
-        return "\(state) · \(system) · \(app)"
+        return "\(state) · \(grade) · \(system) · \(app)"
+    }
+
+    /// Grade words are spoken and shown as text, never conveyed by color.
+    static func qualityLabel(_ quality: StageQuality) -> String {
+        switch quality {
+        case .lossless:
+            String(localized: "Lossless")
+        case .high:
+            String(localized: "High")
+        case .lossy:
+            String(localized: "Lossy")
+        }
+    }
+
+    /// The shared system output is a graded stage of its own: the grade is a
+    /// fact about iOS, not a measurement of this route.
+    private static func outputGradeEvidence(_ quality: StageQuality) -> [SignalPathTimelineEvidence] {
+        [
+            SignalPathTimelineEvidence(
+                id: "output-grade",
+                value: String(localized: "Shared system output · \(qualityLabel(quality))"),
+                level: .estimated
+            ),
+        ]
     }
 
     private static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
@@ -507,7 +565,7 @@ struct SignalPathTimelineView: View {
                         }
                     Text(item.value)
                         .font(.caption)
-                    Text(evidenceDescription(item.level))
+                    Text(evidenceDescription(item.level, in: node.kind))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -555,12 +613,14 @@ struct SignalPathTimelineView: View {
         }
     }
 
-    private func evidenceDescription(_ level: SignalPathEvidenceLevel) -> String {
+    /// Reported evidence is file metadata on the source node; on every other
+    /// node it is state another layer reported (the session, a stage).
+    private func evidenceDescription(_ level: SignalPathEvidenceLevel, in kind: SignalPathTimelineNodeKind) -> String {
         switch level {
         case .measured:
             String(localized: "Measured")
         case .reported:
-            String(localized: "File metadata")
+            kind == .source ? String(localized: "File metadata") : String(localized: "Reported")
         case .estimated:
             String(localized: "Estimated")
         case .unavailable:

@@ -40,7 +40,7 @@ public extension DataManager {
         let dirDuration = String(format: "%.3f", CFAbsoluteTimeGetCurrent() - dirStart)
         Self.initLogger.info("Directory setup: \(dirDuration, privacy: .public)s")
 
-        let schema = Schema(versionedSchema: SchemaV4.self)
+        let schema = Schema(versionedSchema: SchemaV5.self)
         let modelConfiguration = ModelConfiguration(
             isStoredInMemoryOnly: false,
             allowsSave: true,
@@ -173,7 +173,7 @@ public extension DataManager {
     }
 
     private static func previewContainerWithPolicy() -> (container: ModelContainer, policy: DataMutationPolicy)? {
-        let schema = Schema(versionedSchema: SchemaV4.self)
+        let schema = Schema(versionedSchema: SchemaV5.self)
         let modelConfiguration = ModelConfiguration(
             isStoredInMemoryOnly: true,
             allowsSave: true,
@@ -223,7 +223,7 @@ public extension DataManager {
     }
 
     static func makeFallbackDataManager() -> DataManager? {
-        let schema = Schema(versionedSchema: SchemaV4.self)
+        let schema = Schema(versionedSchema: SchemaV5.self)
         let configuration = ModelConfiguration(
             isStoredInMemoryOnly: true,
             allowsSave: true,
@@ -248,7 +248,7 @@ public extension DataManager {
             return fallback
         }
 
-        let schema = Schema(versionedSchema: SchemaV4.self)
+        let schema = Schema(versionedSchema: SchemaV5.self)
         let inMemoryConfiguration = ModelConfiguration(
             isStoredInMemoryOnly: true,
             allowsSave: false,

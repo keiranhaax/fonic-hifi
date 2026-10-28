@@ -69,6 +69,34 @@ final class AudioSessionServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testOutputSnapshotAndPreferredOutputValuesReportFiniteSessionState() async throws {
+        let manager = AudioSessionManager()
+        try await manager.configureAudioSession()
+
+        await manager.setPreferredIOBufferDuration(0.01)
+        await manager.setPreferredOutputChannels(2)
+        await manager.setPreferredIOBufferDuration(-1)
+        await manager.setPreferredOutputChannels(0)
+
+        let session = AVAudioSession.sharedInstance()
+        XCTAssertEqual(session.preferredIOBufferDuration, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(session.preferredOutputNumberOfChannels, 2)
+
+        let bufferDuration = await manager.currentIOBufferDuration
+        XCTAssertTrue(bufferDuration.isFinite)
+        XCTAssertGreaterThanOrEqual(bufferDuration, 0)
+
+        let isActive = await manager.isSessionActive
+        let snapshot = await manager.outputSnapshot()
+        XCTAssertEqual(snapshot.isActive, isActive)
+        XCTAssertTrue(snapshot.sampleRate.isFinite)
+        XCTAssertGreaterThanOrEqual(snapshot.channels, 0)
+        XCTAssertTrue(snapshot.ioBufferDuration.isFinite)
+        XCTAssertTrue(snapshot.outputLatency.isFinite)
+        XCTAssertEqual(snapshot.routePortType, session.currentRoute.outputs.first?.portType.rawValue)
+    }
+
+    @MainActor
     func testPlaybackConfigurationDoesNotUsePlayAndRecordOnlyAirPlayOption() async throws {
         let manager = AudioSessionManager()
 

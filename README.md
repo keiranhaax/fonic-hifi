@@ -44,9 +44,9 @@ Most music apps on iOS are built around streaming. Fonic HiFi is for people who 
 - **Formats:** MP3, AAC, ALAC, FLAC, WAV, and AIFF, including high-resolution sources.
 - **Two engines:** a native `AVAudioEngine` path by default, with AudioKit as an explicit choice or format fallback.
 - **10-band equalizer** from 32 Hz to 16 kHz.
-- **Gapless playback**, crossfade, and ReplayGain (track or album).
+- **Gapless playback**, crossfade, and ReplayGain (track or album). Smart transitions overlap each pair of tracks by its own fade-out and fade-in, keep album tracks gapless, and normalize untagged tracks, all from an optional on-device loudness analysis (EBU R128) that reads your files locally and sends nothing anywhere.
 - Playback speed, sleep timer, shuffle and repeat, and a persistent queue.
-- **Signal path diagnostics** that show which processing stages (EQ, ReplayGain, speed, crossfade) keep the output from being bit-perfect. This is a software assessment, not a hardware measurement.
+- **Signal path diagnostics** that show which processing stages (EQ, ReplayGain, speed, crossfade, the system mixer, Bluetooth codecs) keep the output from being bit-perfect, grade each stage lossless, high, or lossy, and report the sample rate and channels the audio session settled on at track start. This is a software assessment, not a hardware measurement.
 - Background audio, lock screen and Control Center controls, and AirPlay route selection.
 
 Gapless transitions, Bluetooth, AirPlay, USB DAC, and high-resolution output are implemented but still need validation on real hardware. The source file's sample rate and bit depth don't guarantee the format the hardware outputs.

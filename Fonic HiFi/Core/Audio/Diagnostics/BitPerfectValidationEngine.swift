@@ -17,6 +17,77 @@ final class BitPerfectValidationEngine {
         self.recommendationEngine = recommendationEngine
     }
 
+    /// One stage per application-side cause that is changing samples, in
+    /// chain order: EQ, gain, time-pitch, then the crossfade mix. A setting
+    /// that is on but idle (Replay Gain resolving to 0 dB, a configured
+    /// crossfade with no transition rendering) leaves its node at unity and
+    /// emits nothing.
+    static func applicationProcessingStages(for context: BitPerfectEligibilityContext) -> [AudioProcessingStage] {
+        var stages: [AudioProcessingStage] = []
+        if context.equalizerEnabled {
+            stages.append(
+                AudioProcessingStage(
+                    type: .equalization,
+                    description: "Equalizer",
+                    affectsBitPerfect: true,
+                    performanceImpact: 0.2
+                )
+            )
+        }
+        if context.replayGainActive {
+            let gain = String(format: "%.1f", context.appliedGainDB)
+            stages.append(
+                AudioProcessingStage(
+                    type: .replayGain,
+                    description: "Replay Gain \(gain) dB",
+                    affectsBitPerfect: true,
+                    performanceImpact: 0.05
+                )
+            )
+        }
+        if context.playbackRate != 1 {
+            let rate = String(format: "%.2f", context.playbackRate)
+            stages.append(
+                AudioProcessingStage(
+                    type: .sampleRateConversion,
+                    description: "Playback rate \(rate)x",
+                    affectsBitPerfect: true,
+                    performanceImpact: 0.2
+                )
+            )
+        }
+        if context.crossfadeActive {
+            stages.append(
+                AudioProcessingStage(
+                    type: .crossfade,
+                    description: "Crossfade in progress",
+                    affectsBitPerfect: true,
+                    performanceImpact: 0.1
+                )
+            )
+        }
+        return stages
+    }
+
+    /// Names only the actions that would clear the active causes.
+    static func applicationProcessingResolution(for context: BitPerfectEligibilityContext) -> String {
+        var actions: [String] = []
+        if context.equalizerEnabled {
+            actions.append("disable EQ")
+        }
+        if context.replayGainActive {
+            actions.append("set Replay Gain to Off")
+        }
+        if context.playbackRate != 1 {
+            actions.append("set the playback rate to 1.00x")
+        }
+        if context.crossfadeActive {
+            actions.append("let the crossfade finish")
+        }
+        let joined = actions.joined(separator: ", ")
+        return joined.prefix(1).uppercased() + joined.dropFirst()
+    }
+
     func validate(
         session: AVAudioSession,
         sourceFormat: AudioFileInfo,
@@ -51,28 +122,29 @@ final class BitPerfectValidationEngine {
             )
         }
 
-        if context.hasDSP {
-            let stageDescription = [
-                context.equalizerEnabled ? "equalizer" : nil,
-                context.replayGainEnabled ? "Replay Gain" : nil,
-                context.playbackRate != 1 ? "playback-rate conversion" : nil,
-                context.crossfadeEnabled ? "crossfade" : nil
-            ].compactMap { $0 }.joined(separator: ", ")
-            processingStages.append(
-                AudioProcessingStage(
-                    type: context.equalizerEnabled ? .equalization : .dynamicsProcessing,
-                    description: "Application DSP active: \(stageDescription)",
-                    affectsBitPerfect: true,
-                    performanceImpact: 0.2
+        if context.negotiation?.otherAudioPlaying == true {
+            validationIssues.append(
+                ValidationIssue(
+                    type: .systemLimitation,
+                    description: "Another app is playing audio",
+                    technicalDetails: "The audio session reported other audio when output was negotiated",
+                    severity: .warning,
+                    suggestedResolution: "Pause other audio apps before judging the output",
+                    canAutoResolve: false
                 )
             )
+        }
+
+        let applicationStages = Self.applicationProcessingStages(for: context)
+        if !applicationStages.isEmpty {
+            processingStages.append(contentsOf: applicationStages)
             validationIssues.append(
                 ValidationIssue(
                     type: .processingDetected,
-                    description: "Application audio processing is enabled",
-                    technicalDetails: stageDescription,
+                    description: "Application audio processing is active",
+                    technicalDetails: applicationStages.map(\.description).joined(separator: ", "),
                     severity: .warning,
-                    suggestedResolution: "Disable EQ, Replay Gain, crossfade, and playback-rate conversion",
+                    suggestedResolution: Self.applicationProcessingResolution(for: context),
                     canAutoResolve: true
                 )
             )
@@ -99,7 +171,12 @@ final class BitPerfectValidationEngine {
             )
         }
 
+        // Measured engine output outranks the negotiated session state, which
+        // outranks a bare session read: the negotiation was verified for the
+        // track that owns transport, after its settle window.
+        let negotiatedSession = context.negotiation.flatMap { $0.isVerified ? $0 : nil }
         let actualSampleRate = (measuredEngineOutput?.engineOutputSampleRate).map(Int.init)
+            ?? negotiatedSession.map { Int($0.sessionSampleRate) }
             ?? Int(session.sampleRate)
         let targetSampleRate = Int(sourceFormat.sampleRate)
         let sampleRateMatches = actualSampleRate == targetSampleRate
@@ -146,7 +223,9 @@ final class BitPerfectValidationEngine {
         let sessionChannels = session.outputNumberOfChannels > 0
             ? Int(session.outputNumberOfChannels)
             : routeChannels
-        let actualChannels = measuredEngineOutput?.engineOutputChannelCount ?? sessionChannels
+        let actualChannels = measuredEngineOutput?.engineOutputChannelCount
+            ?? negotiatedSession.flatMap { $0.sessionChannels > 0 ? $0.sessionChannels : nil }
+            ?? sessionChannels
         let sourceChannels = Int(sourceFormat.channels)
         let channelCountMatches = sourceChannels == actualChannels
 

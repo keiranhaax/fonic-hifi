@@ -18,6 +18,7 @@ struct FonicHiFiApp: App {
     @AppStorage(MetadataEnrichmentService.preferenceKey) private var automaticMetadataEnrichment = false
     @AppStorage(MetadataEnrichmentService.musicBrainzPreferenceKey) private var musicBrainzMetadataEnrichment = false
     @AppStorage(MetadataEnrichmentService.musicKitPreferenceKey) private var musicKitMetadataEnrichment = false
+    @AppStorage(LoudnessAnalysisCoordinator.preferenceKey) private var loudnessAnalysisEnabled = false
     @State private var artworkRevision: UInt64 = 0
 
     private let dataManager: DataManager?
@@ -58,6 +59,7 @@ struct FonicHiFiApp: App {
             resolution.audioService.configureSessionTracking(
                 dataActor: resolvedDataManager.trackDataActor
             )
+            resolution.audioService.setLoudnessProfileProvider(resolvedDataManager.loudnessAnalysisStore)
         }
         if let resolvedDataManager = resolution.dataManager, resolution.importService != nil {
             // Widget and Live Activity intents can launch the app in the background
@@ -151,6 +153,10 @@ struct FonicHiFiApp: App {
             .task {
                 await initializeApp()
                 dataManager.metadataEnrichmentService.requestRun()
+                dataManager.loudnessAnalysisCoordinator.requestRun()
+            }
+            .onChange(of: loudnessAnalysisEnabled, initial: true) { _, enabled in
+                dataManager.loudnessAnalysisCoordinator.setEnabled(enabled)
             }
             .onChange(of: automaticMetadataEnrichment, initial: true) { _, enabled in
                 dataManager.metadataEnrichmentService.setEnabled(enabled)
@@ -163,11 +169,15 @@ struct FonicHiFiApp: App {
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 dataManager.metadataEnrichmentService.setActive(phase == .active)
+                dataManager.loudnessAnalysisCoordinator.setActive(phase == .active)
             }
             .onReceive(importService.$importOutcome) { outcome in
                 switch outcome {
                 case .completed, .cancelled:
-                    if !importService.recentlyImported.isEmpty { dataManager.metadataEnrichmentService.requestRun() }
+                    if !importService.recentlyImported.isEmpty {
+                        dataManager.metadataEnrichmentService.requestRun()
+                        dataManager.loudnessAnalysisCoordinator.requestRun()
+                    }
                 default: break
                 }
             }

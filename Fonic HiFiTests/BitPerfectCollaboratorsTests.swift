@@ -23,6 +23,23 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         XCTAssertTrue(detectedTypes.contains(.voiceProcessing))
         XCTAssertTrue(detectedTypes.contains(.spatialAudio))
         XCTAssertEqual(detection.stages.count, 4)
+        XCTAssertEqual(Set(detection.stages.map(\.quality)), [.high], "processing stages are high, never lossy")
+    }
+
+    func testProcessingAnalyzerGradesSessionModesWithoutSampleChangesLossless() {
+        let analyzer = BitPerfectProcessingAnalyzer()
+        for mode in [AVAudioSession.Mode.moviePlayback, .spokenAudio] {
+            let detection = analyzer.detectProcessing(context: AudioSessionProcessingContext(
+                isOtherAudioPlaying: false,
+                outputVolume: 1.0,
+                mode: mode,
+                hasSpatialAudioEnabled: false,
+                hasBluetoothOutput: false,
+            ))
+            XCTAssertEqual(detection.stages.count, 1, "\(mode.rawValue)")
+            XCTAssertEqual(detection.stages.first?.affectsBitPerfect, false, "\(mode.rawValue)")
+            XCTAssertEqual(detection.stages.first?.quality, .lossless, "\(mode.rawValue)")
+        }
     }
 
     func testProcessingAnalyzerDetectsBluetoothCodec() {
@@ -39,6 +56,7 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
 
         XCTAssertTrue(detection.hasProcessing)
         XCTAssertEqual(detection.stages.map(\.type), [.bluetoothCodec])
+        XCTAssertEqual(detection.stages.map(\.quality), [.lossy])
     }
 
     func testDeviceManagerCachesDACCompatibility() async {

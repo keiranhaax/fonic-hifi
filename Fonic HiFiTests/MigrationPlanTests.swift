@@ -29,8 +29,44 @@ final class MigrationPlanTests: XCTestCase {
         XCTAssertEqual(SchemaV2.versionIdentifier, Schema.Version(2, 0, 0))
         XCTAssertEqual(SchemaV3.versionIdentifier, Schema.Version(3, 0, 0))
         XCTAssertEqual(SchemaV4.versionIdentifier, Schema.Version(4, 0, 0))
-        XCTAssertEqual(FonicHiFiMigrationPlan.schemas.count, 4)
-        XCTAssertEqual(FonicHiFiMigrationPlan.stages.count, 3)
+        XCTAssertEqual(SchemaV5.versionIdentifier, Schema.Version(5, 0, 0))
+        XCTAssertEqual(FonicHiFiMigrationPlan.schemas.count, 5)
+        XCTAssertEqual(FonicHiFiMigrationPlan.stages.count, 4)
+    }
+
+    func testV4DiskStoreAddsLoudnessAnalysisWithoutChangingExistingLibrary() throws {
+        let storeURL = try makeStoreURL(testName: #function)
+        try createV3Store(at: storeURL, versionedSchema: SchemaV4.self, includingProvenance: true)
+        let profile = TrackLoudnessProfile(
+            trackID: Fixture.trackID,
+            integratedLoudnessLUFS: -18.5,
+            startRamp: [
+                LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
+                LoudnessRampPoint(seconds: 2.5, loudnessLUFS: -15),
+            ],
+            endRamp: [
+                LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
+                LoudnessRampPoint(seconds: 4, loudnessLUFS: -15),
+            ],
+            analyzedAt: Fixture.addedAt,
+            sourceFileSize: 1_024,
+            sourceDateModified: Fixture.addedAt
+        )
+        do {
+            let container = try openCurrentStore(at: storeURL)
+            try assertV3Fixture(in: container.mainContext)
+            let states = try container.mainContext.fetch(FetchDescriptor<MetadataEnrichmentState>())
+            XCTAssertEqual(states.count, 1)
+            XCTAssertEqual(states.first?.writtenValues["notes"], "Downloaded notes")
+            XCTAssertTrue(try container.mainContext.fetch(FetchDescriptor<TrackLoudnessAnalysis>()).isEmpty)
+            container.mainContext.insert(TrackLoudnessAnalysis(profile: profile))
+            try container.mainContext.save()
+        }
+        let reopened = try openCurrentStore(at: storeURL)
+        try assertV3Fixture(in: reopened.mainContext)
+        let analysis = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<TrackLoudnessAnalysis>()).first)
+        XCTAssertEqual(analysis.trackID, Fixture.trackID)
+        XCTAssertEqual(analysis.profile, profile)
     }
 
     func testV2DiskStoreMigratesLibraryRelationshipsAndAcceptsSessions() throws {
@@ -225,8 +261,14 @@ final class MigrationPlanTests: XCTestCase {
         try context.save()
     }
 
-    private func createV3Store(at storeURL: URL) throws {
-        let schema = Schema(versionedSchema: SchemaV3.self)
+    /// The live model types are top-level from V3 on, so a V3 or V4 store is
+    /// built from the same fixture; V4 only adds the provenance row.
+    private func createV3Store(
+        at storeURL: URL,
+        versionedSchema: any VersionedSchema.Type = SchemaV3.self,
+        includingProvenance: Bool = false
+    ) throws {
+        let schema = Schema(versionedSchema: versionedSchema)
         let container = try ModelContainer(
             for: schema,
             configurations: [configuration(for: schema, at: storeURL)]
@@ -308,6 +350,13 @@ final class MigrationPlanTests: XCTestCase {
         playlist.tracks = [track]
         album.artistRelation = artist
 
+        if includingProvenance {
+            let state = MetadataEnrichmentState(key: "album:" + Fixture.albumID.uuidString)
+            state.providerIDs = ["TheAudioDB": "123"]
+            state.writtenValues = ["notes": "Downloaded notes"]
+            context.insert(state)
+        }
+
         try context.save()
     }
 
@@ -371,7 +420,7 @@ final class MigrationPlanTests: XCTestCase {
     }
 
     private func openCurrentStore(at storeURL: URL) throws -> ModelContainer {
-        let schema = Schema(versionedSchema: SchemaV4.self)
+        let schema = Schema(versionedSchema: SchemaV5.self)
         return try ModelContainer(
             for: schema,
             migrationPlan: FonicHiFiMigrationPlan.self,

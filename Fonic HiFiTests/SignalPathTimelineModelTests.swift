@@ -74,6 +74,76 @@ final class SignalPathTimelineModelTests: XCTestCase {
         )
     }
 
+    func testDSPAndOutputNodesCarryGradeWords() throws {
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(
+            issues: [],
+            stages: [
+                AudioProcessingStage(
+                    type: .bluetoothCodec, description: "Bluetooth codec", affectsBitPerfect: true,
+                    performanceImpact: 0.2, quality: .lossy
+                ),
+                AudioProcessingStage(
+                    type: .movieMode, description: "Movie mode", affectsBitPerfect: false, performanceImpact: 0.05
+                ),
+            ]
+        ))
+        let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
+        XCTAssertTrue(dsp.summary.contains("Lossy"), dsp.summary)
+        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-0" }?.value, "Bluetooth codec · Lossy")
+        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-1" }?.value, "Movie mode · Lossless")
+        XCTAssertTrue(dsp.isProblem)
+
+        let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
+        let grade = try XCTUnwrap(output.evidence.first { $0.id == "output-grade" })
+        XCTAssertEqual(grade.value, "Shared system output · High")
+        XCTAssertEqual(grade.level, .estimated)
+
+        let bypassed = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
+        let cleanDSP = try XCTUnwrap(bypassed.nodes.first { $0.kind == .dsp })
+        XCTAssertTrue(cleanDSP.summary.hasPrefix("Bypassed · Lossless"), cleanDSP.summary)
+    }
+
+    func testEngineOutputNodeCarriesTheNegotiationRowOnlyWhenPresent() throws {
+        let without = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
+        let plainOutput = try XCTUnwrap(without.nodes.first { $0.kind == .engineOutput })
+        XCTAssertFalse(plainOutput.evidence.contains { $0.id == "negotiation" })
+
+        let resampled = OutputNegotiationResult(
+            outcome: .resampled(sessionRate: 48_000),
+            sessionSampleRate: 48_000,
+            sessionChannels: 2,
+            ioBufferDuration: 0.0107,
+            otherAudioPlaying: false,
+            attempts: 2,
+            settledAfter: 1.004,
+            failureReasons: [.sampleRateMismatch(source: 96_000, output: 48_000)]
+        )
+        let with = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], negotiation: resampled))
+        let output = try XCTUnwrap(with.nodes.first { $0.kind == .engineOutput })
+        let row = try XCTUnwrap(output.evidence.first { $0.id == "negotiation" })
+        XCTAssertEqual(row.level, .reported)
+        XCTAssertEqual(row.value, SignalPathTimelineModel.negotiationSummary(resampled))
+        XCTAssertTrue(row.value.contains("48 kHz"))
+        XCTAssertTrue(row.value.contains("2"))
+
+        let unverified = OutputNegotiationResult(
+            outcome: .unverified(reason: "Audio session is not active"),
+            sessionSampleRate: 0,
+            sessionChannels: 0,
+            ioBufferDuration: 0,
+            otherAudioPlaying: false,
+            attempts: 0,
+            settledAfter: 0,
+            failureReasons: []
+        )
+        let unverifiedModel = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], negotiation: unverified))
+        let unverifiedRow = try XCTUnwrap(
+            unverifiedModel.nodes.first { $0.kind == .engineOutput }?.evidence.first { $0.id == "negotiation" }
+        )
+        XCTAssertEqual(unverifiedRow.level, .unavailable)
+        XCTAssertTrue(unverifiedRow.value.contains("not active"))
+    }
+
     private func descriptions(
         in kind: SignalPathTimelineNodeKind,
         model: SignalPathTimelineModel
@@ -81,7 +151,11 @@ final class SignalPathTimelineModelTests: XCTestCase {
         model.nodes.first { $0.kind == kind }?.issues.map(\.description) ?? []
     }
 
-    private func makeSnapshot(issues: [ValidationIssue]) -> SignalPathSnapshot {
+    private func makeSnapshot(
+        issues: [ValidationIssue],
+        negotiation: OutputNegotiationResult? = nil,
+        stages: [AudioProcessingStage] = []
+    ) -> SignalPathSnapshot {
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/timeline.flac"),
             format: .flac,
@@ -107,6 +181,7 @@ final class SignalPathTimelineModelTests: XCTestCase {
             replayGainEnabled: false,
             equalizerEnabled: false,
             crossfadeEnabled: false,
+            negotiation: negotiation,
             engineEvidence: evidence
         )
         let validation = BitPerfectValidationResult(
@@ -123,7 +198,8 @@ final class SignalPathTimelineModelTests: XCTestCase {
             validationIssues: issues,
             deviceSupportsFormat: true,
             deviceCapabilitiesAreEstimated: true,
-            hasAudioProcessing: false,
+            hasAudioProcessing: !stages.isEmpty,
+            processingStages: stages,
             systemVolume: 1,
             applicationVolume: 1
         )

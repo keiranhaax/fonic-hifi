@@ -66,6 +66,62 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         XCTAssertFalse(notBitPerfect)
     }
 
+    func testPauseFadesOutBeforePausingAndResumeFadesBackToGain() async throws {
+        let adapter = AudioKitEngineAdapter()
+        let sleeps = AudioKitFadeSleepLog()
+        adapter.setTransportFadeSleeperForTesting { duration in sleeps.record(duration) }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        await adapter.applyReplayGain(-6)
+        try await adapter.play()
+        let gain = Float(pow(10.0, -6.0 / 20.0))
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, gain, accuracy: 0.001)
+
+        await adapter.pause()
+
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, 0, accuracy: 0.0001)
+        XCTAssertEqual(sleeps.durations.count, TransportFade.steps)
+        let pausedPlaying = await adapter.isPlaying
+        XCTAssertFalse(pausedPlaying)
+
+        try await adapter.play()
+
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, gain, accuracy: 0.001, "resume ends at the gain, not unity")
+        XCTAssertEqual(sleeps.durations.count, TransportFade.steps * 2)
+        let resumedPlaying = await adapter.isPlaying
+        XCTAssertTrue(resumedPlaying)
+    }
+
+    func testPlayDuringPauseFadeSupersedesThePause() async throws {
+        let adapter = AudioKitEngineAdapter()
+        let interrupter = AudioKitFadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            try await interrupter.interruptOnce { try await adapter.play() }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await adapter.pause()
+
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing, "the play that landed mid-fade owns the transport")
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, 1, accuracy: 0.001)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+    }
+
+    func testTimePitchBypassFollowsPlaybackRate() async {
+        let adapter = AudioKitEngineAdapter()
+        XCTAssertEqual(adapter.timePitchBypassForTesting.primary, true)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.secondary, true)
+
+        await adapter.setPlaybackRate(1.25)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.primary, false)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.secondary, false)
+
+        await adapter.setPlaybackRate(1.0)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.primary, true)
+        XCTAssertEqual(adapter.timePitchBypassForTesting.secondary, true)
+    }
+
     func testPlaybackFormatEvidenceReportsLoadedFormat() async throws {
         let adapter = AudioKitEngineAdapter()
         XCTAssertTrue(adapter.isInitialized, "AudioKit engine should initialize in the standard test environment")
@@ -467,10 +523,18 @@ final class AudioKitEngineAdapterTests: XCTestCase {
 
         XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
         XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL)
-        XCTAssertEqual(adapter.playerVolumesForTesting.active, 1, accuracy: 0.001)
+        // A pause fades the source chain to silence; the gain comes back on resume.
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, 0, accuracy: 0.001)
         XCTAssertEqual(adapter.playerVolumesForTesting.inactive, 0, accuracy: 0.001)
         let isPlaying = await adapter.isPlaying
         XCTAssertFalse(isPlaying)
+
+        try await adapter.play()
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL)
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, 1, accuracy: 0.001)
+        XCTAssertEqual(adapter.playerVolumesForTesting.inactive, 0, accuracy: 0.001)
+        let resumed = await adapter.isPlaying
+        XCTAssertTrue(resumed)
     }
 
     func testCrossfadeCancelledMidFadeBySeekReconcilesToPlayingSource() async throws {
@@ -927,5 +991,25 @@ final class AudioKitEngineAdapterTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
         return url
+    }
+}
+
+@MainActor
+private final class AudioKitFadeSleepLog {
+    private(set) var durations: [Duration] = []
+
+    func record(_ duration: Duration) {
+        durations.append(duration)
+    }
+}
+
+@MainActor
+private final class AudioKitFadeInterrupter {
+    private var fired = false
+
+    func interruptOnce(_ action: @MainActor () async throws -> Void) async throws {
+        guard !fired else { return }
+        fired = true
+        try await action()
     }
 }

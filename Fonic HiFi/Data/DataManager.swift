@@ -62,6 +62,19 @@ public final class DataManager: ObservableObject {
         didChangeLibrary: { [weak self] in self?.invalidateLibrary() }
     )
 
+    /// On-device loudness analyses: the store owns every write, and the
+    /// coordinator runs the analysis in the foreground when the user turns
+    /// it on.
+    public private(set) lazy var loudnessAnalysisStore = LoudnessAnalysisStore(
+        modelContainer: container,
+        mutationPolicy: mutationPolicy
+    )
+
+    lazy var loudnessAnalysisCoordinator = LoudnessAnalysisCoordinator(
+        store: loudnessAnalysisStore,
+        allowsChanges: mutationPolicy == .normal
+    )
+
     /// Library import service
     public private(set) lazy var importService: LibraryImportService = {
         LibraryImportService(
