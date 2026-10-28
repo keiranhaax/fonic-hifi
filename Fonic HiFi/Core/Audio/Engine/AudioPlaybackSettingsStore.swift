@@ -12,6 +12,8 @@ public actor AudioPlaybackSettingsStore {
         static let transitionMode = "audio.transitionMode"
         static let outputSampleRatePolicy = "audio.outputSampleRatePolicy"
         static let fixedOutputSampleRate = "audio.fixedOutputSampleRate"
+        static let positiveGainEnabled = "audio.positiveGainEnabled"
+        static let headroomEnabled = "audio.headroomEnabled"
     }
 
     private let defaults: UserDefaults
@@ -52,6 +54,11 @@ public actor AudioPlaybackSettingsStore {
         config = config
             .with(outputSampleRatePolicy: outputSampleRatePolicy())
             .with(fixedOutputSampleRate: fixedOutputSampleRate())
+
+        // Stores written before these settings existed keep both off.
+        config = config
+            .with(positiveGainEnabled: isPositiveGainEnabled())
+            .with(headroomEnabled: isHeadroomEnabled())
 
         // Apply gapless setting (defaults to true if not explicitly set)
         config = config.with(enableGapless: isGaplessEnabled())
@@ -128,6 +135,24 @@ public actor AudioPlaybackSettingsStore {
             return stored
         }
         return AudioEngineConfiguration.default.fixedOutputSampleRate
+    }
+
+    public func setPositiveGainEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Keys.positiveGainEnabled)
+    }
+
+    public func isPositiveGainEnabled() -> Bool {
+        defaults.object(forKey: Keys.positiveGainEnabled) as? Bool
+            ?? AudioEngineConfiguration.default.positiveGainEnabled
+    }
+
+    public func setHeadroomEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Keys.headroomEnabled)
+    }
+
+    public func isHeadroomEnabled() -> Bool {
+        defaults.object(forKey: Keys.headroomEnabled) as? Bool
+            ?? AudioEngineConfiguration.default.headroomEnabled
     }
 
     public func setGaplessEnabled(_ enabled: Bool) {
