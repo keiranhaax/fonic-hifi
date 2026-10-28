@@ -242,7 +242,7 @@ final class PlaybackController {
         do {
             let info = try await formatDetectionManager.detectFormat(at: audioTrack.url)
             try Task.checkCancellation()
-            let request = OutputRequest(info: info, performanceMode: engineManager.configuration.performanceMode)
+            let request = outputRequest(for: info)
             requestedOutput = true
             await negotiator.prepare(request)
             try Task.checkCancellation()
@@ -514,14 +514,27 @@ final class PlaybackController {
     /// output hardware. This intentionally does not activate or deactivate
     /// the session and is a no-op when no track owns transport.
     func renegotiateOutput() async {
-        guard let request = activeOutputRequest,
-              request.sampleRate > 0,
-              request.sampleRate.isFinite
+        guard let activeRequest = activeOutputRequest,
+              activeRequest.sampleRate > 0,
+              activeRequest.sampleRate.isFinite
         else {
             return
         }
+        // The sample-rate policy may have changed since the track started;
+        // the new route gets the current one.
+        let request = activeRequest.with(fixedSampleRate: engineManager.configuration.heldOutputSampleRate)
+        activeOutputRequest = request
         await negotiator.prepare(request)
         lastOutputNegotiation = await negotiator.verify(request)
+    }
+
+    /// The output request for a source under the current sample-rate policy.
+    private func outputRequest(for info: AudioFileInfo) -> OutputRequest {
+        OutputRequest(
+            info: info,
+            performanceMode: engineManager.configuration.performanceMode,
+            fixedSampleRate: engineManager.configuration.heldOutputSampleRate
+        )
     }
 
     /// Real teardown only: hands back the session values negotiation changed.
@@ -651,7 +664,8 @@ final class PlaybackController {
                     sampleRate: snapshot.sampleRate,
                     channelCount: max(1, snapshot.channels),
                     bitDepth: snapshot.bitDepth,
-                    performanceMode: engineManager.configuration.performanceMode
+                    performanceMode: engineManager.configuration.performanceMode,
+                    fixedSampleRate: engineManager.configuration.heldOutputSampleRate
                 )
                 activeOutputRequest = request
                 lastOutputNegotiation = await negotiator.verify(request, allowSettling: false)
@@ -710,7 +724,7 @@ final class PlaybackController {
         progressTimer.stop()
         preparedSuccessor = nil
 
-        let request = OutputRequest(info: info, performanceMode: engineManager.configuration.performanceMode)
+        let request = outputRequest(for: info)
         await negotiator.prepare(request)
         let engine = try await engineManager.rebuildEngineAfterMediaServicesReset(for: info)
         let audioTrack = queueEntry ?? track.toAudioTrack()

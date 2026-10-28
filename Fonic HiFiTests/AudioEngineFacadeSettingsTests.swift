@@ -209,6 +209,37 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
         withExtendedLifetime(cancellable) {}
     }
 
+    func testUpdateOutputSampleRatePolicyPersistsAndConfiguresActiveEngine() async {
+        let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults("output-rate-update"))
+        let facade = AudioEngineFacade(
+            playbackSettingsStore: store,
+        )
+        let engine = MockAudioEngineService()
+        facade.setCurrentEngine(engine)
+        await Task.yield()
+        var policiesAtInvalidation: [OutputSampleRatePolicy] = []
+        let cancellable = facade.objectWillChange.sink {
+            policiesAtInvalidation.append(facade.outputSampleRatePolicy)
+        }
+        XCTAssertEqual(facade.outputSampleRatePolicy, .matchSource)
+        XCTAssertEqual(facade.fixedOutputSampleRate, 44_100)
+
+        await facade.updateOutputSampleRatePolicy(.fixed)
+        await facade.updateFixedOutputSampleRate(96_000)
+        // Settings offers only the listed rates; anything else is ignored.
+        await facade.updateFixedOutputSampleRate(12_345)
+
+        let storedPolicy = await store.outputSampleRatePolicy()
+        let storedRate = await store.fixedOutputSampleRate()
+        XCTAssertEqual(facade.outputSampleRatePolicy, .fixed)
+        XCTAssertEqual(facade.fixedOutputSampleRate, 96_000)
+        XCTAssertEqual(storedPolicy, .fixed)
+        XCTAssertEqual(storedRate, 96_000)
+        XCTAssertEqual(engine.configurations.last?.heldOutputSampleRate, 96_000)
+        XCTAssertEqual(policiesAtInvalidation.last, .fixed)
+        withExtendedLifetime(cancellable) {}
+    }
+
     func testRefreshDiagnosticsUpdatesStatus() async {
         let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults())
         let facade = AudioEngineFacade(

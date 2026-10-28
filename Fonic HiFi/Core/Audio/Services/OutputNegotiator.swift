@@ -7,39 +7,73 @@ public struct OutputRequest: Sendable, Equatable {
     /// Upper bound for integer-multiple rate attempts.
     public static let maximumSampleRate: Double = 192_000
 
+    /// The source rate. The outcome is graded against it, so a session held
+    /// at another rate still reports the resampling.
     public let sampleRate: Double
     public let channelCount: Int
     public let bitDepth: Int
     public let performanceMode: PerformanceMode
+    /// The rate the fixed output policy holds across tracks; `nil` requests
+    /// the source rate.
+    public let fixedSampleRate: Double?
 
-    public init(sampleRate: Double, channelCount: Int, bitDepth: Int, performanceMode: PerformanceMode) {
+    public init(
+        sampleRate: Double,
+        channelCount: Int,
+        bitDepth: Int,
+        performanceMode: PerformanceMode,
+        fixedSampleRate: Double? = nil
+    ) {
         self.sampleRate = sampleRate
         self.channelCount = channelCount
         self.bitDepth = bitDepth
         self.performanceMode = performanceMode
+        self.fixedSampleRate = fixedSampleRate.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
-    public init(info: AudioFileInfo, performanceMode: PerformanceMode) {
+    public init(info: AudioFileInfo, performanceMode: PerformanceMode, fixedSampleRate: Double? = nil) {
         self.init(
             sampleRate: info.sampleRate,
             channelCount: Int(info.channels),
             bitDepth: Int(info.bitDepth),
-            performanceMode: performanceMode
+            performanceMode: performanceMode,
+            fixedSampleRate: fixedSampleRate
         )
+    }
+
+    /// The same source under another sample-rate policy.
+    public func with(fixedSampleRate: Double?) -> OutputRequest {
+        OutputRequest(
+            sampleRate: sampleRate,
+            channelCount: channelCount,
+            bitDepth: bitDepth,
+            performanceMode: performanceMode,
+            fixedSampleRate: fixedSampleRate
+        )
+    }
+
+    /// The rate asked of the session: the fixed rate when one is held,
+    /// otherwise the source rate.
+    public var requestedSampleRate: Double {
+        fixedSampleRate ?? sampleRate
     }
 
     /// Preferred I/O buffer duration: the performance mode's frame count at
     /// the requested rate.
     public var ioBufferDuration: TimeInterval {
-        guard sampleRate.isFinite, sampleRate > 0 else { return 0 }
-        return Double(AVAudioEngineConfig.optimalBufferSize(for: performanceMode)) / sampleRate
+        let rate = requestedSampleRate
+        guard rate.isFinite, rate > 0 else { return 0 }
+        return Double(AVAudioEngineConfig.optimalBufferSize(for: performanceMode)) / rate
     }
 
-    /// Rates to request, in order: the source rate, then its integer
-    /// multiples up to `maximumSampleRate`. The 44.1 kHz family never maps to
-    /// the 48 kHz family; a route that supports neither keeps its own rate.
-    /// The negotiator's attempt limit decides how many of these are tried.
+    /// Rates to request, in order. A fixed rate is the only candidate: the
+    /// policy exists to keep the route's clock from changing between tracks.
+    /// Otherwise the source rate, then its integer multiples up to
+    /// `maximumSampleRate`. The 44.1 kHz family never maps to the 48 kHz
+    /// family; a route that supports neither keeps its own rate. The
+    /// negotiator's attempt limit decides how many of these are tried.
     public var sampleRateCandidates: [Double] {
+        if let fixedSampleRate { return [fixedSampleRate] }
         guard sampleRate.isFinite, sampleRate > 0 else { return [] }
         var candidates = [sampleRate]
         var multiple = sampleRate * 2
@@ -174,13 +208,15 @@ public final class OutputNegotiator: OutputNegotiating {
         if previousIOBufferDuration == nil {
             previousIOBufferDuration = await sessionManager.currentIOBufferDuration
         }
-        await sessionManager.setPreferredSampleRate(request.sampleRate)
+        await sessionManager.setPreferredSampleRate(request.requestedSampleRate)
         await sessionManager.setPreferredIOBufferDuration(request.ioBufferDuration)
         await sessionManager.setPreferredOutputChannels(request.channelCount)
         logger.info(
             """
             Prepared output request:
-            sampleRate=\(request.sampleRate, privacy: .public)
+            sampleRate=\(request.requestedSampleRate, privacy: .public)
+            sourceSampleRate=\(request.sampleRate, privacy: .public)
+            fixed=\(request.fixedSampleRate != nil, privacy: .public)
             channels=\(request.channelCount, privacy: .public)
             ioBufferDuration=\(request.ioBufferDuration, privacy: .public)
             """
@@ -192,7 +228,7 @@ public final class OutputNegotiator: OutputNegotiating {
         var attempts = 0
         var snapshot = await sessionManager.outputSnapshot()
         let candidates = request.sampleRateCandidates
-        var requestedRate = request.sampleRate
+        var requestedRate = request.requestedSampleRate
 
         while allowSettling,
               snapshot.isActive,
@@ -200,9 +236,10 @@ public final class OutputNegotiator: OutputNegotiating {
               !candidates.isEmpty,
               !Self.rateMatches(snapshot.sampleRate, requestedRate),
               routeCanFollowRate(snapshot.routePortType) {
-            // Attempt 1 repeats the source rate so the route gets one settle
-            // window; each later attempt requests the next integer multiple,
-            // as far as `maxAttempts` allows.
+            // Attempt 1 repeats the requested rate so the route gets one
+            // settle window; each later attempt requests the next integer
+            // multiple, as far as `maxAttempts` allows. A fixed rate has no
+            // multiples, so every window repeats it.
             requestedRate = candidates[min(attempts, candidates.count - 1)]
             attempts += 1
             await sessionManager.setPreferredSampleRate(requestedRate)
@@ -299,6 +336,8 @@ public final class OutputNegotiator: OutputNegotiating {
         } else if !(snapshot.sampleRate.isFinite && snapshot.sampleRate > 0) {
             outcome = .unverified(reason: "Audio session reported no sample rate")
         } else if !rateMatches(snapshot.sampleRate, request.sampleRate) {
+            // Graded against the source rate, not the requested one: a
+            // session held at a fixed rate still resamples other tracks.
             outcome = .resampled(sessionRate: snapshot.sampleRate)
             failureReasons.append(.sampleRateMismatch(source: request.sampleRate, output: snapshot.sampleRate))
         } else if snapshot.channels < request.channelCount {

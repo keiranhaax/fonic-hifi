@@ -10,6 +10,8 @@ public actor AudioPlaybackSettingsStore {
         static let enableGapless = "enableGaplessPlayback"
         static let equalizerConfiguration = "audio.equalizerConfiguration"
         static let transitionMode = "audio.transitionMode"
+        static let outputSampleRatePolicy = "audio.outputSampleRatePolicy"
+        static let fixedOutputSampleRate = "audio.fixedOutputSampleRate"
     }
 
     private let defaults: UserDefaults
@@ -44,6 +46,12 @@ public actor AudioPlaybackSettingsStore {
         // Stores written before the transition mode existed keep crossfading
         // by the stored duration, which is the default mode.
         config = config.with(transitionMode: transitionMode())
+
+        // Stores written before the sample-rate policy existed keep matching
+        // each track's rate.
+        config = config
+            .with(outputSampleRatePolicy: outputSampleRatePolicy())
+            .with(fixedOutputSampleRate: fixedOutputSampleRate())
 
         // Apply gapless setting (defaults to true if not explicitly set)
         config = config.with(enableGapless: isGaplessEnabled())
@@ -94,6 +102,32 @@ public actor AudioPlaybackSettingsStore {
             return mode
         }
         return AudioEngineConfiguration.default.transitionMode
+    }
+
+    public func setOutputSampleRatePolicy(_ policy: OutputSampleRatePolicy) {
+        defaults.set(policy.rawValue, forKey: Keys.outputSampleRatePolicy)
+    }
+
+    public func outputSampleRatePolicy() -> OutputSampleRatePolicy {
+        if let stored = defaults.string(forKey: Keys.outputSampleRatePolicy),
+           let policy = OutputSampleRatePolicy(rawValue: stored) {
+            return policy
+        }
+        return AudioEngineConfiguration.default.outputSampleRatePolicy
+    }
+
+    public func setFixedOutputSampleRate(_ rate: Double) {
+        defaults.set(rate, forKey: Keys.fixedOutputSampleRate)
+    }
+
+    /// The stored fixed rate when it is one Settings offers, otherwise the
+    /// default.
+    public func fixedOutputSampleRate() -> Double {
+        if let stored = defaults.object(forKey: Keys.fixedOutputSampleRate) as? Double,
+           OutputSampleRatePolicy.fixedRateChoices.contains(stored) {
+            return stored
+        }
+        return AudioEngineConfiguration.default.fixedOutputSampleRate
     }
 
     public func setGaplessEnabled(_ enabled: Bool) {

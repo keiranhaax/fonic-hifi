@@ -63,6 +63,60 @@ final class AudioPlaybackSettingsStoreTests: XCTestCase {
         XCTAssertEqual(off.effectiveCrossfadeDuration, 0, accuracy: 0.0001)
     }
 
+    func testOutputSampleRatePolicyDefaultsToMatchSourceAndRoundTrips() async {
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Unable to create UserDefaults suite")
+            return
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        let store = AudioPlaybackSettingsStore(defaults: defaults)
+
+        // A store written before the setting existed keeps matching each
+        // track's rate.
+        await store.setTransitionMode(.smart)
+        let older = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertEqual(older.outputSampleRatePolicy, .matchSource)
+        XCTAssertEqual(older.fixedOutputSampleRate, 44_100)
+        XCTAssertNil(older.heldOutputSampleRate)
+
+        await store.setOutputSampleRatePolicy(.fixed)
+        await store.setFixedOutputSampleRate(96_000)
+        let fixed = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertEqual(fixed.outputSampleRatePolicy, .fixed)
+        XCTAssertEqual(fixed.fixedOutputSampleRate, 96_000)
+        XCTAssertEqual(fixed.heldOutputSampleRate, 96_000)
+        let storedPolicy = await store.outputSampleRatePolicy()
+        let storedRate = await store.fixedOutputSampleRate()
+        XCTAssertEqual(storedPolicy, .fixed)
+        XCTAssertEqual(storedRate, 96_000)
+
+        // A store reopened on the same suite reads the same values.
+        let reopened = await AudioPlaybackSettingsStore(suiteName: suiteName)
+            .configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertEqual(reopened.heldOutputSampleRate, 96_000)
+
+        await store.setOutputSampleRatePolicy(.matchSource)
+        let matching = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertNil(matching.heldOutputSampleRate)
+        XCTAssertEqual(matching.fixedOutputSampleRate, 96_000, "the chosen rate is kept for when Fixed returns")
+    }
+
+    func testUnknownStoredOutputSampleRateValuesFallBackToDefaults() async {
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Unable to create UserDefaults suite")
+            return
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set("sometimes", forKey: "audio.outputSampleRatePolicy")
+        defaults.set(12_345.0, forKey: "audio.fixedOutputSampleRate")
+        let store = AudioPlaybackSettingsStore(defaults: defaults)
+
+        let merged = await store.configuration(merging: AudioEngineConfiguration.default)
+
+        XCTAssertEqual(merged.outputSampleRatePolicy, .matchSource)
+        XCTAssertEqual(merged.fixedOutputSampleRate, OutputSampleRatePolicy.defaultFixedRate)
+    }
+
     func testDefaultsWhenNoValuesStored() async {
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Unable to create UserDefaults suite")
