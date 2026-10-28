@@ -177,6 +177,36 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         XCTAssertEqual(SignalPathBadge.presentation(for: tagged.eligibility).title, "Needs Changes")
     }
 
+    func testOverRowsLeaveTheBadgeUnchangedAndNeverClaimPrevention() {
+        let states: [(overs: OutputOverSummary?, row: String)] = [
+            (nil, "Overs not measured"),
+            (OutputOverSummary(sampleCount: 0, peakDBFS: -0.5, isCounting: true), "No overs detected this track"),
+            (
+                OutputOverSummary(sampleCount: 12, peakDBFS: 0.8, isCounting: true),
+                "Overs detected: 12 samples above full scale, highest +0.8 dBFS"
+            ),
+        ]
+        let baseline = makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24)
+        let baselineBadge = SignalPathBadge.presentation(for: baseline.eligibility)
+
+        for state in states {
+            let signalPath = makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24, overs: state.overs)
+            let badge = SignalPathBadge.presentation(for: signalPath.eligibility)
+            XCTAssertEqual(signalPath.eligibility, baseline.eligibility, "Overs are not a stage: \(state.row)")
+            XCTAssertEqual(badge.title, baselineBadge.title)
+            XCTAssertEqual(badge.accessibilityValue, baselineBadge.accessibilityValue)
+
+            let row = SignalPathTimelineModel.outputOversSummary(signalPath.outputOvers)
+            XCTAssertEqual(row, state.row)
+            for text in [row, SignalPathTimelineModel.outputOversFootnote, badge.accessibilityValue] {
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("prevent"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("no clipping"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("peaks limited"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("limiter active"), text)
+            }
+        }
+    }
+
     func testTechnicalReadoutOmitsAllInvalidSegments() {
         let readout = TechnicalReadout(
             format: "Unknown",
@@ -195,7 +225,8 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         sampleRate: Double,
         bitDepth: Int,
         replayGainEnabled: Bool = false,
-        appliedGainDB: Float = 0
+        appliedGainDB: Float = 0,
+        overs: OutputOverSummary? = nil
     ) -> SignalPathSnapshot {
         let evidence = AudioEngineFormatEvidence(
             isTrackLoaded: true,
@@ -203,7 +234,8 @@ final class SignalPathBadgePresentationTests: XCTestCase {
             loadedChannelCount: 2,
             engineOutputSampleRate: sampleRate,
             engineOutputChannelCount: 2,
-            hasEngineProcessing: false
+            hasEngineProcessing: false,
+            outputOvers: overs
         )
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/source.flac"),
