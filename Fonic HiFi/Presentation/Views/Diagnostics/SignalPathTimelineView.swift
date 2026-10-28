@@ -574,8 +574,18 @@ struct SignalPathTimelineView: View {
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title)
-        .accessibilityValue(node.summary)
+        .accessibilityValue(accessibilityValue(for: node))
         .accessibilityHint("Double tap for evidence details")
+    }
+
+    /// The card is one element whose label and value replace its children's,
+    /// so expanded details are spoken through the value: the summary, then
+    /// each evidence row with its level, the issues, and the footnote.
+    private func accessibilityValue(for node: SignalPathTimelineNode) -> String {
+        guard expandedNodes.contains(node.kind) else { return node.summary }
+        let evidence = node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
+        let details = [node.summary] + evidence + node.issues.map(\.description) + [node.footnote].compactMap(\.self)
+        return details.joined(separator: ". ")
     }
 
     private func nodeIcon(_ node: SignalPathTimelineNode) -> some View {
