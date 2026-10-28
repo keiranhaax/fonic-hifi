@@ -88,6 +88,19 @@ final class OutputNegotiatorTests: XCTestCase {
         XCTAssertEqual(sleeps.durations.count, 3)
     }
 
+    func testDefaultAttemptLimitTriesTheSourceRateThenItsDouble() async {
+        let session = NegotiatorSessionStub(snapshots: [.active(rate: 48_000)])
+        let sleeps = SleepRecorder()
+        let negotiator = makeNegotiator(session: session, sleeps: sleeps)
+
+        let result = await negotiator.verify(makeRequest(sampleRate: 44_100))
+
+        XCTAssertEqual(result.outcome, .resampled(sessionRate: 48_000))
+        XCTAssertEqual(result.attempts, 2)
+        XCTAssertEqual(session.preferredSampleRates, [44_100, 88_200])
+        XCTAssertEqual(sleeps.durations, [0.5, 0.5])
+    }
+
     func testFixedRateRouteReportsMismatchWithoutWaiting() async {
         let session = NegotiatorSessionStub(snapshots: [
             .active(rate: 48_000, port: AVAudioSession.Port.bluetoothA2DP.rawValue),

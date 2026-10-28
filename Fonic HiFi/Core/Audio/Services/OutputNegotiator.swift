@@ -38,6 +38,7 @@ public struct OutputRequest: Sendable, Equatable {
     /// Rates to request, in order: the source rate, then its integer
     /// multiples up to `maximumSampleRate`. The 44.1 kHz family never maps to
     /// the 48 kHz family; a route that supports neither keeps its own rate.
+    /// The negotiator's attempt limit decides how many of these are tried.
     public var sampleRateCandidates: [Double] {
         guard sampleRate.isFinite, sampleRate > 0 else { return [] }
         var candidates = [sampleRate]
@@ -131,6 +132,9 @@ public final class OutputNegotiator: OutputNegotiating {
     public typealias Sleeper = @MainActor (TimeInterval) async throws -> Void
 
     public static let defaultSettleTimeout: TimeInterval = 0.5
+    /// Two settle windows: the source rate, then its double. Each window
+    /// delays the start of playback, and a route that refuses both rarely
+    /// accepts 4x, so the default stops before the remaining candidates.
     public static let defaultMaxAttempts = 2
 
     /// Routes whose hardware clock can follow a rate request. Fixed-rate
@@ -197,7 +201,8 @@ public final class OutputNegotiator: OutputNegotiating {
               !Self.rateMatches(snapshot.sampleRate, requestedRate),
               routeCanFollowRate(snapshot.routePortType) {
             // Attempt 1 repeats the source rate so the route gets one settle
-            // window; later attempts advance through the integer multiples.
+            // window; each later attempt requests the next integer multiple,
+            // as far as `maxAttempts` allows.
             requestedRate = candidates[min(attempts, candidates.count - 1)]
             attempts += 1
             await sessionManager.setPreferredSampleRate(requestedRate)
