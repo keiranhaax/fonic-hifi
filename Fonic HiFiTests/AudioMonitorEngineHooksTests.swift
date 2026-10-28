@@ -184,11 +184,11 @@ private final class StubEngine: AudioEngineService {
     func seek(to _: TimeInterval) async throws {}
     func setVolume(_: Float) async {}
     func setPlaybackRate(_: Double) async {}
-    func applyReplayGain(_: Float) async {}
+    func applyGainStage(_: GainStagePlan) async {}
     func configure(with _: AudioEngineConfiguration) async throws {}
     func prepareNext(url _: URL) async {}
     func invalidatePreparedTransition() async {}
-    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainDB _: Float) async throws {}
+    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainStage _: GainStagePlan) async throws {}
 
     func availableMetrics() async -> AudioMetrics? {
         AudioMetrics(cpuUsage: 0, memoryUsage: 0, bufferUnderruns: 0, decodingLatency: 0, bufferFillLevel: 1, droppedFrames: 0, renderLatency: 0)

@@ -691,7 +691,7 @@ private final class TransportEngineStub: AudioEngineService {
 
     func setVolume(_: Float) async {}
     func setPlaybackRate(_: Double) async {}
-    func applyReplayGain(_: Float) async {}
+    func applyGainStage(_: GainStagePlan) async {}
     func configure(with _: AudioEngineConfiguration) async throws {}
 
     func prepareNext(url: URL) async {
@@ -704,7 +704,7 @@ private final class TransportEngineStub: AudioEngineService {
         armedURL = nil
     }
 
-    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainDB _: Float) async throws {}
+    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainStage _: GainStagePlan) async throws {}
 
     func setCompletionHandler(_ handler: @escaping () -> Void) {
         completionHandler = handler
