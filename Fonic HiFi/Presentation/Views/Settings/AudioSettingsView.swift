@@ -46,6 +46,34 @@ struct AudioSettingsView: View {
             }
 
             Section {
+                Picker("Output Rate", selection: outputSampleRatePolicyBinding) {
+                    ForEach(OutputSampleRatePolicy.allCases, id: \.self) { policy in
+                        Text(outputSampleRatePolicyDisplayName(policy)).tag(policy)
+                    }
+                }
+                // The menu picker announces its label and the current choice.
+                .accessibilityIdentifier("OutputSampleRatePolicyPicker")
+
+                if audioService.outputSampleRatePolicy == .fixed {
+                    Picker("Fixed Rate", selection: fixedOutputSampleRateBinding) {
+                        ForEach(OutputSampleRatePolicy.fixedRateChoices, id: \.self) { rate in
+                            Text(verbatim: LocalizedFormatters.sampleRateKilohertz(rate, locale: locale)).tag(rate)
+                        }
+                    }
+                    .accessibilityIdentifier("FixedOutputSampleRatePicker")
+                }
+            } header: {
+                Text("Output Sample Rate")
+            } footer: {
+                Text("""
+                Match Source asks the output for each track's own rate, so a USB DAC may click or drop audio \
+                for a moment while it re-locks between tracks at different rates. Fixed keeps the output at one rate, \
+                so the DAC stays locked, but the system resamples tracks recorded at any other rate. \
+                Changes apply from the next track. Built-in speakers, Bluetooth, and AirPlay usually keep their own rate either way.
+                """)
+            }
+
+            Section {
                 Toggle("Gapless Playback", isOn: gaplessEnabledBinding)
 
                 Picker("Transitions", selection: transitionModeBinding) {
@@ -126,7 +154,10 @@ struct AudioSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The audio engine, gapless playback, transitions, crossfade, and Replay Gain return to their defaults. The equalizer and loudness analysis are not changed.")
+            Text("""
+            The audio engine, output sample rate, gapless playback, transitions, crossfade, and Replay Gain \
+            return to their defaults. The equalizer and loudness analysis are not changed.
+            """)
         }
         .task {
             normalizePersistedEnginePreference()
@@ -196,6 +227,39 @@ struct AudioSettingsView: View {
         )
     }
 
+    private var outputSampleRatePolicyBinding: Binding<OutputSampleRatePolicy> {
+        Binding(
+            get: { audioService.outputSampleRatePolicy },
+            set: { policy in
+                Task {
+                    await audioService.updateOutputSampleRatePolicy(policy)
+                }
+            }
+        )
+    }
+
+    private var fixedOutputSampleRateBinding: Binding<Double> {
+        Binding(
+            get: { audioService.fixedOutputSampleRate },
+            set: { rate in
+                Task {
+                    await audioService.updateFixedOutputSampleRate(rate)
+                }
+            }
+        )
+    }
+
+    private func outputSampleRatePolicyDisplayName(
+        _ policy: OutputSampleRatePolicy
+    ) -> LocalizedStringResource {
+        switch policy {
+        case .matchSource:
+            "Match Source"
+        case .fixed:
+            "Fixed"
+        }
+    }
+
     private var replayGainModeBinding: Binding<ReplayGainMode> {
         Binding(
             get: { audioService.replayGainMode },
@@ -239,6 +303,8 @@ struct AudioSettingsView: View {
         crossfadeCommit = Task {
             // A crossfade still being committed must not land after the reset.
             await pendingCrossfadeCommit?.value
+            await audioService.updateOutputSampleRatePolicy(AudioEngineConfiguration.default.outputSampleRatePolicy)
+            await audioService.updateFixedOutputSampleRate(AudioEngineConfiguration.default.fixedOutputSampleRate)
             await audioService.updateGaplessEnabled(AudioEngineConfiguration.default.enableGapless)
             await audioService.updateTransitionMode(AudioEngineConfiguration.default.transitionMode)
             await audioService.updateCrossfadeDuration(AudioEngineConfiguration.default.crossfadeDuration)
