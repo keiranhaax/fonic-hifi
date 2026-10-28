@@ -986,6 +986,264 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertTrue(supportsEQ, "AVAudioEngineAdapter should support EQ")
     }
 
+    // MARK: - Peak Limiter
+
+    func testEachChainHasABypassedPeakLimiterBetweenTimePitchAndGain() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        assertLimitersAreBypassedWithTheChosenParameters(adapter)
+
+        for sampleRate in [96_000.0, 44_100.0] {
+            let url = try makePCMTestAudioFile(sampleRate: sampleRate, testCase: self)
+            let format = try AVAudioFile(forReading: url).processingFormat
+            try await adapter.load(url: url)
+            assertProcessingTopology(adapter.processingChainTopologyForTesting, eqInGraph: true)
+            assertProcessingChain(adapter.processingChainFormatsForTesting, matches: format)
+            assertLimitersAreBypassedWithTheChosenParameters(adapter)
+        }
+
+        try await adapter.play()
+        assertLimitersAreBypassedWithTheChosenParameters(adapter)
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.hasEngineProcessing, false, "Bypassed limiters are not processing")
+        XCTAssertEqual(adapter.chainLatency(primary: true), 0)
+        XCTAssertEqual(adapter.chainLatency(primary: false), 0)
+        await adapter.stop()
+    }
+
+    func testLimiterBoostOnASilentChainEngagesWithoutAFade() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let sleeps = FadeSleepLog()
+        adapter.setTransportFadeSleeperForTesting { duration in sleeps.record(duration) }
+        try await adapter.load(url: makePCMTestAudioFile(testCase: self))
+        let resetsBefore = adapter.limiterResetCountsForTesting.primary
+
+        await adapter.applyLimiterBoost(4.5)
+
+        let states = adapter.limiterStatesForTesting
+        XCTAssertFalse(states.primary.isBypassed)
+        XCTAssertEqual(states.primary.preGainDB, 4.5, accuracy: 0.0001)
+        XCTAssertEqual(states.primary.attackTime, PeakLimiter.attackTime, accuracy: 1e-6)
+        XCTAssertTrue(states.secondary.isBypassed, "Only the active chain changes")
+        XCTAssertEqual(adapter.limiterResetCountsForTesting.primary, resetsBefore + 1, "Engaging clears the lookahead")
+        XCTAssertTrue(sleeps.durations.isEmpty, "A silent chain toggles without a fade")
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.0001, "The boost lives in the limiter")
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.hasEngineProcessing, true, "An engaged limiter is processing")
+        let bitPerfect = await adapter.isBitPerfect
+        XCTAssertFalse(bitPerfect)
+
+        for request: Float in [0, -3, .nan, .infinity] {
+            await adapter.applyLimiterBoost(6)
+            await adapter.applyLimiterBoost(request)
+            XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "\(request) dB renders no boost")
+            XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 0)
+        }
+        XCTAssertTrue(sleeps.durations.isEmpty)
+    }
+
+    func testLimiterEngagementChangeOnASoundingChainHappensAtSilence() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let probe = LimiterFadeProbe()
+        adapter.setTransportFadeSleeperForTesting { [weak adapter] _ in
+            guard let adapter else { return }
+            probe.record(
+                volume: adapter.chainVolumesForTesting.primary,
+                bypassed: adapter.limiterStatesForTesting.primary.isBypassed
+            )
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        await adapter.applyReplayGain(-6)
+        try await adapter.play()
+        let trim = Float(pow(10.0, -6.0 / 20.0))
+        let resetsBefore = adapter.limiterResetCountsForTesting.primary
+
+        await adapter.applyLimiterBoost(6)
+
+        guard probe.samples.count == TransportFade.steps * 2 else {
+            return XCTFail("Fade out, toggle, fade back; saw \(probe.samples.count) fade steps")
+        }
+        XCTAssertTrue(probe.samples[..<TransportFade.steps].allSatisfy(\.bypassed), "No toggle while fading out")
+        XCTAssertTrue(probe.samples[TransportFade.steps...].allSatisfy { !$0.bypassed })
+        XCTAssertEqual(probe.samples[TransportFade.steps].volume, 0, "The toggle lands at zero volume")
+        XCTAssertEqual(adapter.limiterResetCountsForTesting.primary, resetsBefore + 1)
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, trim, accuracy: 0.001, "The fade returns to the trim")
+
+        await adapter.applyLimiterBoost(3)
+        XCTAssertEqual(probe.samples.count, TransportFade.steps * 2, "A Pre-Gain change while engaged is a level step")
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 3, accuracy: 0.0001)
+
+        await adapter.applyLimiterBoost(0)
+        guard probe.samples.count == TransportFade.steps * 4 else {
+            return XCTFail("Returning to bypass fades too; saw \(probe.samples.count) fade steps")
+        }
+        XCTAssertTrue(probe.samples[(TransportFade.steps * 2) ..< (TransportFade.steps * 3)].allSatisfy { !$0.bypassed })
+        XCTAssertTrue(probe.samples[(TransportFade.steps * 3)...].allSatisfy(\.bypassed))
+        XCTAssertEqual(probe.samples[TransportFade.steps * 3].volume, 0)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, trim, accuracy: 0.001)
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing)
+        await adapter.stop()
+    }
+
+    func testEngagementChangeDuringACrossfadeWaitsForThePause() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        adapter.setTransportFadeSleeperForTesting { _ in }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        let clock = ControlledTestClock()
+        adapter.setCrossfadeSleeperForTesting { duration in
+            try await clock.sleep(for: duration)
+        }
+        let transition = Task {
+            try await adapter.crossfade(to: targetURL, duration: 0.1, playbackRate: 1, gainDB: 0)
+        }
+        try await clock.waitUntilSleeperCount()
+
+        await adapter.applyLimiterBoost(6)
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "The crossfade owns the sounding chain")
+
+        await adapter.pause()
+        _ = await transition.result
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "The change lands once the chain is silent")
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
+        await adapter.stop()
+    }
+
+    func testSeekClearsBothLimitersAndKeepsTheBoost() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: makePCMTestAudioFile(duration: 1, testCase: self))
+        await adapter.applyLimiterBoost(6)
+        try await adapter.play()
+        let before = adapter.limiterResetCountsForTesting
+
+        try await adapter.seek(to: 0.5)
+
+        let after = adapter.limiterResetCountsForTesting
+        XCTAssertEqual(after.primary, before.primary + 1, "A seek never replays the lookahead before it")
+        XCTAssertEqual(after.secondary, before.secondary + 1)
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "A seek keeps the track's boost")
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
+        await adapter.stop()
+    }
+
+    func testLoadAndStopReturnBothLimitersToBypass() async throws {
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+        await adapter.applyLimiterBoost(6)
+        let before = adapter.limiterResetCountsForTesting.primary
+
+        try await adapter.load(url: url)
+
+        XCTAssertGreaterThan(adapter.limiterResetCountsForTesting.primary, before)
+        assertLimitersAreBypassedWithTheChosenParameters(adapter)
+
+        await adapter.applyLimiterBoost(6)
+        await adapter.stop()
+        assertLimitersAreBypassedWithTheChosenParameters(adapter)
+    }
+
+    func testFilesWithMoreThanTwoChannelsRefuseBoost() async throws {
+        let surroundURL = try makeSurroundTestAudioFile()
+        let adapter = try AVAudioEngineAdapter()
+
+        try await adapter.load(url: surroundURL)
+        await adapter.applyLimiterBoost(6)
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "A 5.1 file renders no boost")
+
+        await adapter.scheduleTransition(to: surroundURL, overlap: 0, gainDB: 0, limiterBoostDB: 6)
+        XCTAssertTrue(adapter.limiterStatesForTesting.secondary.isBypassed, "An armed 5.1 file renders no boost")
+
+        try await adapter.load(url: makePCMTestAudioFile(channels: 1, testCase: self))
+        await adapter.applyLimiterBoost(6)
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "Mono may be boosted")
+    }
+
+    func testChainLatencyCountsOnlyEngagedLimiters() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: makePCMTestAudioFile(testCase: self))
+
+        await adapter.applyLimiterBoost(6)
+        let attack = TimeInterval(PeakLimiter.attackTime)
+        XCTAssertEqual(adapter.chainLatency(primary: true), attack, accuracy: 1 / 44_100)
+        XCTAssertEqual(adapter.chainLatency(primary: false), 0, "A bypassed limiter counts as zero")
+
+        await adapter.setPlaybackRate(1.5)
+        let difference = adapter.chainLatency(primary: true) - adapter.chainLatency(primary: false)
+        XCTAssertEqual(difference, attack, accuracy: 1 / 44_100, "Shared time-pitch latency cancels between chains")
+    }
+
+    func testLatencyAlignedStartDelayShiftsByTheChainLatencyDifference() {
+        let latency = 0.005
+        let aligned = AVAudioEngineAdapter.latencyAlignedStartDelay
+        XCTAssertEqual(aligned(1, latency, 0) ?? -1, 1.005, accuracy: 1e-12, "Boosted to unity starts later")
+        XCTAssertEqual(aligned(1, 0, latency) ?? -1, 0.995, accuracy: 1e-12, "Unity to boosted starts earlier")
+        XCTAssertEqual(aligned(1, latency, latency) ?? -1, 1, accuracy: 1e-12, "Equal latencies cancel")
+        XCTAssertEqual(aligned(0, 0, 0), 0)
+        XCTAssertNil(aligned(0.003, 0, latency), "A start already in the past keeps the non-gapless fallback")
+    }
+
+    func testArmingConfiguresTheIncomingLimiterAndCommitKeepsAnEngagedOutgoingTail() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.4, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.4, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        await adapter.applyLimiterBoost(6)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        let resetsBefore = adapter.limiterResetCountsForTesting.secondary
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0, gainDB: 0, limiterBoostDB: 3)
+
+        XCTAssertNotNil(adapter.preparedOverlapForTesting, "Armed at the render boundary")
+        XCTAssertFalse(adapter.limiterStatesForTesting.secondary.isBypassed)
+        XCTAssertEqual(adapter.limiterStatesForTesting.secondary.preGainDB, 3, accuracy: 0.0001)
+        XCTAssertEqual(adapter.limiterResetCountsForTesting.secondary, resetsBefore + 1)
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while adapter.currentFileURLForTesting != targetURL, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL)
+        XCTAssertEqual(
+            adapter.chainVolumesForTesting.primary,
+            1,
+            accuracy: 0.0001,
+            "The outgoing chain keeps its gain so its lookahead's last samples pass"
+        )
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 1, accuracy: 0.0001)
+        XCTAssertFalse(adapter.limiterStatesForTesting.secondary.isBypassed, "The incoming boost survives the swap")
+        await adapter.stop()
+    }
+
+    func testRecoveryReappliesLimiterStateTheNodeLost() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: makePCMTestAudioFile(duration: 0.6, testCase: self))
+        await adapter.applyLimiterBoost(6)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+        let limiter = try limiterNodes(from: adapter).primary
+        limiter.bypass = true
+        PeakLimiter.parameter(kLimiterParam_AttackTime, of: limiter)?.value = 0.012
+        PeakLimiter.setPreGain(of: limiter, dB: 0)
+        let resetsBefore = adapter.limiterResetCountsForTesting.primary
+
+        adapter.recoverAfterConfigurationChange()
+
+        let state = adapter.limiterStatesForTesting.primary
+        XCTAssertFalse(state.isBypassed)
+        XCTAssertEqual(state.preGainDB, 6, accuracy: 0.0001)
+        XCTAssertEqual(state.attackTime, PeakLimiter.attackTime, accuracy: 1e-6)
+        XCTAssertGreaterThan(adapter.limiterResetCountsForTesting.primary, resetsBefore)
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing)
+        await adapter.stop()
+    }
+
     private func waitForCurrentTime(
         _ adapter: AVAudioEngineAdapter,
         atLeast target: TimeInterval
@@ -1026,6 +1284,54 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         )
     }
 
+    private func limiterNodes(
+        from adapter: AVAudioEngineAdapter
+    ) throws -> (primary: AVAudioUnitEffect, secondary: AVAudioUnitEffect) {
+        let children = Mirror(reflecting: adapter).children
+        func node(_ label: String) throws -> AVAudioUnitEffect {
+            try XCTUnwrap(children.first(where: { $0.label == label })?.value as? AVAudioUnitEffect)
+        }
+        return try (node("primaryLimiterNode"), node("secondaryLimiterNode"))
+    }
+
+    private func assertLimitersAreBypassedWithTheChosenParameters(
+        _ adapter: AVAudioEngineAdapter,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let states = adapter.limiterStatesForTesting
+        for state in [states.primary, states.secondary] {
+            XCTAssertTrue(state.isBypassed, file: file, line: line)
+            XCTAssertEqual(state.attackTime, PeakLimiter.attackTime, accuracy: 1e-6, file: file, line: line)
+            XCTAssertEqual(state.releaseTime, state.maximumReleaseTime, accuracy: 1e-6, file: file, line: line)
+            XCTAssertEqual(state.preGainDB, 0, file: file, line: line)
+        }
+    }
+
+    /// A 5.1 linear PCM file, since the shared fixture helper builds only
+    /// layout-free mono and stereo formats.
+    private func makeSurroundTestAudioFile() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_MPEG_5_1_A))
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: layout)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 12_000))
+        buffer.frameLength = 12_000
+        let channelData = try XCTUnwrap(buffer.floatChannelData)
+        for channel in 0 ..< Int(format.channelCount) {
+            for frame in 0 ..< Int(buffer.frameLength) {
+                channelData[channel][frame] = 0.1 * sinf(2 * .pi * 440 * Float(frame) / 48_000)
+            }
+        }
+        let url = directory.appendingPathComponent("surround.caf")
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+        return url
+    }
+
     private func assertProcessingChain(
         _ formats: AudioChainFormatsForTesting,
         matches expected: AVAudioFormat,
@@ -1035,8 +1341,10 @@ final class AVAudioEngineAdapterTests: XCTestCase {
     ) {
         var actualFormats = [
             formats.primaryTimePitchInput,
+            formats.primaryLimiterInput,
             formats.primaryGainInput,
             formats.secondaryTimePitchInput,
+            formats.secondaryLimiterInput,
             formats.secondaryGainInput,
             formats.submixPrimaryInput,
             formats.submixSecondaryInput,
@@ -1073,6 +1381,12 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         )
         XCTAssertEqual(
             topology.primaryTimePitchOutputs,
+            [connection(to: topology.primaryLimiterNode, bus: 0)],
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            topology.primaryLimiterOutputs,
             [connection(to: topology.primaryGainNode, bus: 0)],
             file: file,
             line: line
@@ -1091,6 +1405,12 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         )
         XCTAssertEqual(
             topology.secondaryTimePitchOutputs,
+            [connection(to: topology.secondaryLimiterNode, bus: 0)],
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            topology.secondaryLimiterOutputs,
             [connection(to: topology.secondaryGainNode, bus: 0)],
             file: file,
             line: line
@@ -1141,6 +1461,21 @@ private final class FadeSleepLog {
 
     func record(_ duration: Duration) {
         durations.append(duration)
+    }
+}
+
+/// Chain state seen at each transport-fade step, before that step's write.
+@MainActor
+private final class LimiterFadeProbe {
+    struct Sample {
+        let volume: Float
+        let bypassed: Bool
+    }
+
+    private(set) var samples: [Sample] = []
+
+    func record(volume: Float, bypassed: Bool) {
+        samples.append(Sample(volume: volume, bypassed: bypassed))
     }
 }
 
