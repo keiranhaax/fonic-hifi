@@ -17,11 +17,12 @@ final class BitPerfectValidationEngine {
         self.recommendationEngine = recommendationEngine
     }
 
-    /// One stage per application-side cause that is changing samples, in
-    /// chain order: EQ, gain, time-pitch, then the crossfade mix. A setting
-    /// that is on but idle (Replay Gain resolving to 0 dB, a configured
-    /// crossfade with no transition rendering) leaves its node at unity and
-    /// emits nothing.
+    /// One stage per application-side cause that is changing samples: EQ,
+    /// gain with its limiter and headroom, time-pitch, then the crossfade
+    /// mix. A setting that is on but idle (Replay Gain resolving to 0 dB, a
+    /// configured crossfade with no transition rendering, a bypassed limiter)
+    /// leaves its node at unity and emits nothing. Limiting is processing,
+    /// not a perceptual codec, so it grades `high`.
     static func applicationProcessingStages(for context: BitPerfectEligibilityContext) -> [AudioProcessingStage] {
         var stages: [AudioProcessingStage] = []
         if context.equalizerEnabled {
@@ -35,13 +36,46 @@ final class BitPerfectValidationEngine {
             )
         }
         if context.replayGainActive {
-            let gain = String(format: "%.1f", context.appliedGainDB)
+            let gain = String(format: "%+.1f", context.appliedGainDB)
+            let cap = if case .truePeak = context.gainLimit, context.appliedGainDB > 0 {
+                " (capped at true peak)"
+            } else {
+                ""
+            }
             stages.append(
                 AudioProcessingStage(
                     type: .replayGain,
-                    description: "Replay Gain \(gain) dB",
+                    description: "Replay Gain \(gain) dB\(cap)",
                     affectsBitPerfect: true,
                     performanceImpact: 0.05
+                )
+            )
+        }
+        if context.limiterEngaged {
+            let description = if case .unknownPeak = context.gainLimit {
+                "Peak limiter engaged (peak level unknown)"
+            } else {
+                "Peak limiter in path (measured peak stays below full scale)"
+            }
+            stages.append(
+                AudioProcessingStage(
+                    type: .peakLimiter,
+                    description: description,
+                    affectsBitPerfect: true,
+                    performanceImpact: 0.05,
+                    quality: .high
+                )
+            )
+        }
+        if context.headroomActive {
+            let headroom = String(format: "%.1f", context.headroomDB)
+            stages.append(
+                AudioProcessingStage(
+                    type: .headroom,
+                    description: "Headroom \(headroom) dB",
+                    affectsBitPerfect: true,
+                    performanceImpact: 0,
+                    quality: .high
                 )
             )
         }
@@ -77,6 +111,10 @@ final class BitPerfectValidationEngine {
         }
         if context.replayGainActive {
             actions.append("set Replay Gain to Off")
+        }
+        // Headroom has no action of its own: it disappears with its cause.
+        if context.limiterEngaged {
+            actions.append("turn off Raise Quiet Tracks")
         }
         if context.playbackRate != 1 {
             actions.append("set the playback rate to 1.00x")
