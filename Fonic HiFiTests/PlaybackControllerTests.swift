@@ -700,6 +700,127 @@ struct PlaybackControllerTests {
         #expect(negotiator.releaseCount == 1)
     }
 
+    @Test("a fixed sample-rate policy holds the session rate on start and renegotiation")
+    @MainActor
+    func fixedPolicyHoldsSessionRateOnStartAndRenegotiation() async throws {
+        let track = makeAudioTrack(name: "fixed-rate-start", duration: 180)
+        let info = AudioFileInfo(
+            url: track.url,
+            format: .flac,
+            duration: track.duration,
+            bitDepth: 24,
+            sampleRate: 96_000,
+            channels: 2,
+            fileSize: 1_024
+        )
+        let sessionManager = PlaybackControllerSessionServiceStub()
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default
+                .with(outputSampleRatePolicy: .fixed)
+                .with(fixedOutputSampleRate: 48_000),
+            sessionManager: sessionManager,
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+
+        #expect(sessionManager.preferredSampleRates == [48_000])
+        #expect(harness.controller.lastOutputNegotiation?.sessionSampleRate == 48_000)
+        #expect(
+            harness.controller.lastOutputNegotiation?.outcome == .resampled(sessionRate: 48_000),
+            "a 96 kHz source on a 48 kHz session is still graded as resampled"
+        )
+
+        await harness.controller.renegotiateOutput()
+
+        #expect(sessionManager.preferredSampleRates == [48_000, 48_000])
+        #expect(harness.controller.lastOutputNegotiation?.outcome == .resampled(sessionRate: 48_000))
+    }
+
+    @Test("renegotiation follows a sample-rate policy changed while a track plays")
+    @MainActor
+    func renegotiationFollowsTheCurrentPolicy() async throws {
+        let track = makeAudioTrack(name: "policy-change", duration: 180)
+        let info = AudioFileInfo(
+            url: track.url,
+            format: .flac,
+            duration: track.duration,
+            bitDepth: 24,
+            sampleRate: 96_000,
+            channels: 2,
+            fileSize: 1_024
+        )
+        let negotiator = PlaybackControllerNegotiatorSpy()
+        let harness = makeHarness(
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            negotiator: negotiator
+        )
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+        #expect(negotiator.preparedRequests.map(\.requestedSampleRate) == [96_000], "Match Source is the default")
+        #expect(negotiator.preparedRequests.first?.fixedSampleRate == nil)
+
+        let fixed = harness.engineManager.configuration
+            .with(outputSampleRatePolicy: .fixed)
+            .with(fixedOutputSampleRate: 44_100)
+        await harness.engineManager.updateConfiguration(fixed)
+        #expect(negotiator.preparedRequests.count == 1, "a policy change does not renegotiate the rendering track")
+
+        await harness.controller.renegotiateOutput()
+        let held = try #require(negotiator.preparedRequests.last)
+        #expect(held.requestedSampleRate == 44_100)
+        #expect(held.sampleRate == 96_000, "the source rate stays the grading reference")
+        #expect(negotiator.verifyCalls.last?.request == held)
+
+        await harness.engineManager.updateConfiguration(fixed.with(outputSampleRatePolicy: .matchSource))
+        await harness.controller.renegotiateOutput()
+        #expect(negotiator.preparedRequests.map(\.requestedSampleRate) == [96_000, 44_100, 96_000])
+        #expect(negotiator.verifyCalls.map(\.request.requestedSampleRate) == [96_000, 44_100, 96_000])
+    }
+
+    @Test("media-services recovery requests the fixed rate")
+    @MainActor
+    func mediaServicesRecoveryRequestsTheFixedRate() async throws {
+        let negotiator = PlaybackControllerNegotiatorSpy()
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default
+                .with(outputSampleRatePolicy: .fixed)
+                .with(fixedOutputSampleRate: 44_100),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            replacementEngine: PlaybackControllerEngineStub(),
+            negotiator: negotiator
+        )
+        let track = makeDisplayTrack(name: "fixed-rate-recovery")
+        let queueEntry = track.toAudioTrack()
+        harness.queueManager.enqueue(tracks: [queueEntry])
+        _ = harness.queueManager.setCurrentTrack(queueEntry)
+        let info = AudioFileInfo(
+            url: track.url,
+            format: .flac,
+            duration: 120,
+            bitDepth: 24,
+            sampleRate: 48_000,
+            channels: 2,
+            fileSize: 1_024
+        )
+
+        try await harness.controller.recoverAfterMediaServicesReset(
+            track: track,
+            queueEntry: queueEntry,
+            info: info,
+            preservedPosition: 0
+        )
+
+        #expect(negotiator.preparedRequests.map(\.requestedSampleRate) == [44_100])
+        #expect(negotiator.preparedRequests.map(\.sampleRate) == [48_000])
+        #expect(negotiator.verifyCalls.map(\.request.requestedSampleRate) == [44_100])
+    }
+
     @Test("restored playback detects format from the resolved queue URL")
     @MainActor
     func restoredPlaybackUsesResolvedQueueURL() async throws {
@@ -1038,7 +1159,8 @@ struct PlaybackControllerTests {
             stateManager: stateManager,
             queueManager: queueManager,
             uiState: uiState,
-            engine: engine
+            engine: engine,
+            engineManager: manager
         )
     }
 
@@ -1419,6 +1541,7 @@ private struct PlaybackControllerHarness {
     let queueManager: AudioQueueManager
     let uiState: AudioUIState
     let engine: PlaybackControllerEngineStub
+    let engineManager: AudioEngineManager
 }
 
 @MainActor

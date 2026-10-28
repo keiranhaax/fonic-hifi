@@ -65,6 +65,8 @@ public final class AudioEngineFacade: ObservableObject {
 
     public var crossfadeDuration: TimeInterval { engineManager.configuration.crossfadeDuration }
     public var transitionMode: TransitionMode { engineManager.configuration.transitionMode }
+    public var outputSampleRatePolicy: OutputSampleRatePolicy { engineManager.configuration.outputSampleRatePolicy }
+    public var fixedOutputSampleRate: Double { engineManager.configuration.fixedOutputSampleRate }
     public var replayGainMode: ReplayGainMode { engineManager.configuration.replayGainMode }
     public var playbackRate: Double { engineManager.configuration.playbackRate }
     public var isGaplessEnabled: Bool { engineManager.configuration.enableGapless }
@@ -395,6 +397,24 @@ public final class AudioEngineFacade: ObservableObject {
         // The mode decides whether completion is armed in the engine or
         // crossfaded; re-plan the successor under the new rule.
         await playbackController.refreshPreparedTransition()
+        objectWillChange.send()
+    }
+
+    /// Takes effect the next time output is negotiated (a track start or a
+    /// route change), not under the track already rendering.
+    public func updateOutputSampleRatePolicy(_ policy: OutputSampleRatePolicy) async {
+        let updated = engineManager.configuration.with(outputSampleRatePolicy: policy)
+        await engineManager.updateConfiguration(updated)
+        await playbackSettingsStore.setOutputSampleRatePolicy(policy)
+        objectWillChange.send()
+    }
+
+    /// Takes effect the next time output is negotiated, like the policy.
+    public func updateFixedOutputSampleRate(_ rate: Double) async {
+        guard OutputSampleRatePolicy.fixedRateChoices.contains(rate) else { return }
+        let updated = engineManager.configuration.with(fixedOutputSampleRate: rate)
+        await engineManager.updateConfiguration(updated)
+        await playbackSettingsStore.setFixedOutputSampleRate(rate)
         objectWillChange.send()
     }
 

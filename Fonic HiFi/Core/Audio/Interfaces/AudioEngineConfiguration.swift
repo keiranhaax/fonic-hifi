@@ -52,6 +52,13 @@ public struct AudioEngineConfiguration: Sendable {
     /// How one track hands over to the next on automatic advance.
     public let transitionMode: TransitionMode
 
+    /// Which rate the output session is asked to run at.
+    public let outputSampleRatePolicy: OutputSampleRatePolicy
+
+    /// Rate held under the fixed policy. Kept while the policy matches the
+    /// source, so the chosen rate returns with the fixed policy.
+    public let fixedOutputSampleRate: Double
+
     /// Default initializer with sensible defaults
     public init(
         bufferSize: Int = 512,
@@ -68,6 +75,8 @@ public struct AudioEngineConfiguration: Sendable {
         playbackRate: Double = 1.0,
         equalizerEnabled: Bool = false,
         transitionMode: TransitionMode = .crossfade,
+        outputSampleRatePolicy: OutputSampleRatePolicy = .matchSource,
+        fixedOutputSampleRate: Double = OutputSampleRatePolicy.defaultFixedRate,
     ) {
         self.bufferSize = bufferSize
         self.sampleRate = sampleRate
@@ -83,12 +92,20 @@ public struct AudioEngineConfiguration: Sendable {
         self.playbackRate = playbackRate
         self.equalizerEnabled = equalizerEnabled
         self.transitionMode = transitionMode
+        self.outputSampleRatePolicy = outputSampleRatePolicy
+        self.fixedOutputSampleRate = fixedOutputSampleRate
     }
 
     /// Crossfade duration that applies under the transition mode: the slider
     /// value in crossfade and smart modes, none when transitions are off.
     public var effectiveCrossfadeDuration: TimeInterval {
         transitionMode == .off ? 0 : crossfadeDuration
+    }
+
+    /// The rate the session is held at across tracks, or `nil` when each
+    /// track requests its own rate.
+    public var heldOutputSampleRate: Double? {
+        outputSampleRatePolicy == .fixed ? fixedOutputSampleRate : nil
     }
 
     /// Default configuration with balanced settings
@@ -134,6 +151,8 @@ public struct AudioEngineConfiguration: Sendable {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
 
@@ -154,6 +173,8 @@ public struct AudioEngineConfiguration: Sendable {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
 
@@ -174,6 +195,8 @@ public struct AudioEngineConfiguration: Sendable {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
 
@@ -194,6 +217,8 @@ public struct AudioEngineConfiguration: Sendable {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
 
@@ -214,6 +239,8 @@ public struct AudioEngineConfiguration: Sendable {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
 
@@ -234,6 +261,8 @@ public struct AudioEngineConfiguration: Sendable {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
 }
@@ -256,8 +285,72 @@ public extension AudioEngineConfiguration {
             playbackRate: playbackRate,
             equalizerEnabled: equalizerEnabled,
             transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
         )
     }
+
+    /// Create a copy with a modified output sample-rate policy.
+    func with(outputSampleRatePolicy: OutputSampleRatePolicy) -> AudioEngineConfiguration {
+        AudioEngineConfiguration(
+            bufferSize: bufferSize,
+            sampleRate: sampleRate,
+            bitDepth: bitDepth,
+            enableBitPerfect: enableBitPerfect,
+            enableGapless: enableGapless,
+            performanceMode: performanceMode,
+            maxBufferMemoryMB: maxBufferMemoryMB,
+            enableHardwareAcceleration: enableHardwareAcceleration,
+            fadeDuration: fadeDuration,
+            crossfadeDuration: crossfadeDuration,
+            replayGainMode: replayGainMode,
+            playbackRate: playbackRate,
+            equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
+        )
+    }
+
+    /// Create a copy with a modified fixed output sample rate.
+    func with(fixedOutputSampleRate: Double) -> AudioEngineConfiguration {
+        AudioEngineConfiguration(
+            bufferSize: bufferSize,
+            sampleRate: sampleRate,
+            bitDepth: bitDepth,
+            enableBitPerfect: enableBitPerfect,
+            enableGapless: enableGapless,
+            performanceMode: performanceMode,
+            maxBufferMemoryMB: maxBufferMemoryMB,
+            enableHardwareAcceleration: enableHardwareAcceleration,
+            fadeDuration: fadeDuration,
+            crossfadeDuration: crossfadeDuration,
+            replayGainMode: replayGainMode,
+            playbackRate: playbackRate,
+            equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
+        )
+    }
+}
+
+/// Which rate the output session is asked to run at.
+public enum OutputSampleRatePolicy: String, CaseIterable, Sendable {
+    /// Request each track's own rate, falling back to an integer multiple
+    /// within its rate family.
+    case matchSource
+    /// Hold the session at one chosen rate across tracks, so a route that
+    /// follows the request does not re-lock between tracks. The system
+    /// resamples tracks at other rates.
+    case fixed
+
+    /// Rates Settings offers for the fixed policy.
+    public static let fixedRateChoices: [Double] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000]
+
+    /// The fixed rate until the user picks another: the rate of most
+    /// CD-sourced libraries.
+    public static let defaultFixedRate: Double = 44_100
 }
 
 /// How one track hands over to the next on automatic advance.

@@ -171,6 +171,107 @@ final class OutputNegotiatorTests: XCTestCase {
         XCTAssertEqual(sleeps.durations, [0.5])
     }
 
+    // MARK: - Fixed sample-rate policy
+
+    func testFixedPolicyPreparesAndSettlesOnTheFixedRateInOrder() async {
+        let session = NegotiatorSessionStub(snapshots: [
+            .active(rate: 48_000),
+            .active(rate: 44_100),
+        ])
+        let sleeps = SleepRecorder()
+        let negotiator = makeNegotiator(session: session, sleeps: sleeps)
+        let request = makeRequest(sampleRate: 44_100, performanceMode: .quality, fixedSampleRate: 44_100)
+
+        await negotiator.prepare(request)
+        let result = await negotiator.verify(request)
+
+        XCTAssertEqual(
+            session.eventLog,
+            [
+                "currentIOBufferDuration",
+                "setPreferredSampleRate", "setPreferredIOBufferDuration", "setPreferredOutputChannels",
+                "outputSnapshot",
+                "setPreferredSampleRate",
+                "outputSnapshot",
+            ]
+        )
+        XCTAssertEqual(session.preferredSampleRates, [44_100, 44_100])
+        XCTAssertEqual(session.preferredIOBufferDurations.first ?? 0, 2_048 / 44_100, accuracy: 1e-9)
+        XCTAssertEqual(sleeps.durations, [0.5])
+        XCTAssertEqual(result.outcome, .matched)
+        XCTAssertEqual(result.attempts, 1)
+        XCTAssertTrue(result.failureReasons.isEmpty)
+    }
+
+    func testFixedPolicyHoldsTheSessionAndStillReportsResamplingForOtherSources() async {
+        let session = NegotiatorSessionStub(snapshots: [.active(rate: 44_100)])
+        let sleeps = SleepRecorder()
+        let negotiator = makeNegotiator(session: session, sleeps: sleeps)
+        let request = makeRequest(sampleRate: 96_000, performanceMode: .quality, fixedSampleRate: 44_100)
+
+        await negotiator.prepare(request)
+        let result = await negotiator.verify(request)
+
+        // The session already runs at the held rate, so nothing re-locks, but
+        // the 96 kHz source is still graded as resampled.
+        XCTAssertEqual(session.preferredSampleRates, [44_100])
+        XCTAssertEqual(session.preferredIOBufferDurations.first ?? 0, 2_048 / 44_100, accuracy: 1e-9)
+        XCTAssertEqual(sleeps.durations, [])
+        XCTAssertEqual(result.attempts, 0)
+        XCTAssertEqual(result.outcome, .resampled(sessionRate: 44_100))
+        XCTAssertEqual(result.sessionSampleRate, 44_100)
+        XCTAssertEqual(result.failureReasons, [.sampleRateMismatch(source: 96_000, output: 44_100)])
+        XCTAssertTrue(result.isVerified)
+    }
+
+    func testFixedPolicyRepeatsTheFixedRateInsteadOfWalkingMultiples() async {
+        let session = NegotiatorSessionStub(snapshots: [.active(rate: 48_000)])
+        let sleeps = SleepRecorder()
+        let negotiator = makeNegotiator(session: session, sleeps: sleeps)
+        let request = makeRequest(sampleRate: 44_100, fixedSampleRate: 44_100)
+
+        await negotiator.prepare(request)
+        let result = await negotiator.verify(request)
+
+        XCTAssertEqual(session.preferredSampleRates, [44_100, 44_100, 44_100], "never 88.2 kHz under a fixed rate")
+        XCTAssertEqual(sleeps.durations, [0.5, 0.5])
+        XCTAssertEqual(result.attempts, OutputNegotiator.defaultMaxAttempts)
+        XCTAssertEqual(result.outcome, .resampled(sessionRate: 48_000))
+        XCTAssertEqual(result.failureReasons, [.sampleRateMismatch(source: 44_100, output: 48_000)])
+    }
+
+    func testFixedPolicyOnAFixedRateRouteReportsWithoutWaiting() async {
+        let session = NegotiatorSessionStub(snapshots: [
+            .active(rate: 48_000, port: AVAudioSession.Port.bluetoothA2DP.rawValue),
+        ])
+        let sleeps = SleepRecorder()
+        let negotiator = makeNegotiator(session: session, sleeps: sleeps)
+        let request = makeRequest(sampleRate: 44_100, fixedSampleRate: 44_100)
+
+        let result = await negotiator.verify(request)
+
+        XCTAssertEqual(result.outcome, .resampled(sessionRate: 48_000))
+        XCTAssertEqual(result.attempts, 0)
+        XCTAssertEqual(sleeps.durations, [])
+        XCTAssertEqual(session.preferredSampleRates, [])
+    }
+
+    func testFixedRateIsTheOnlyCandidateAndInvalidRatesFollowTheSource() {
+        let fixed = makeRequest(sampleRate: 96_000, fixedSampleRate: 48_000)
+        XCTAssertEqual(fixed.sampleRateCandidates, [48_000])
+        XCTAssertEqual(fixed.requestedSampleRate, 48_000)
+        XCTAssertEqual(fixed.sampleRate, 96_000)
+
+        let source = fixed.with(fixedSampleRate: nil)
+        XCTAssertEqual(source.requestedSampleRate, 96_000)
+        XCTAssertEqual(source.sampleRateCandidates, [96_000, 192_000])
+        XCTAssertEqual(source.with(fixedSampleRate: 48_000), fixed)
+
+        XCTAssertNil(makeRequest(sampleRate: 44_100, fixedSampleRate: 0).fixedSampleRate)
+        XCTAssertNil(makeRequest(sampleRate: 44_100, fixedSampleRate: .nan).fixedSampleRate)
+        XCTAssertEqual(makeRequest(sampleRate: 44_100, fixedSampleRate: -1).requestedSampleRate, 44_100)
+    }
+
     func testReleaseRestoresTheCapturedBufferDurationOnce() async {
         let session = NegotiatorSessionStub(snapshots: [.active(rate: 44_100)])
         session.ioBufferDuration = 0.0232
@@ -214,9 +315,16 @@ final class OutputNegotiatorTests: XCTestCase {
     private func makeRequest(
         sampleRate: Double,
         channels: Int = 2,
-        performanceMode: PerformanceMode = .balanced
+        performanceMode: PerformanceMode = .balanced,
+        fixedSampleRate: Double? = nil
     ) -> OutputRequest {
-        OutputRequest(sampleRate: sampleRate, channelCount: channels, bitDepth: 24, performanceMode: performanceMode)
+        OutputRequest(
+            sampleRate: sampleRate,
+            channelCount: channels,
+            bitDepth: 24,
+            performanceMode: performanceMode,
+            fixedSampleRate: fixedSampleRate
+        )
     }
 }
 
