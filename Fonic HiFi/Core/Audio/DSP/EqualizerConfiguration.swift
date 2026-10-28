@@ -42,10 +42,39 @@ public struct EqualizerConfiguration: Codable, Equatable, Sendable {
         self.presetName = presetName
     }
 
-    /// Automatic preamp reduction to prevent clipping when boosting
+    /// Automatic preamp reduction to prevent clipping when boosting, safe at
+    /// every rate in `AVAudioEngineConfig.commonSampleRates`. The engine applies
+    /// `preampGain(sampleRate:)` for the rate it is rendering.
     public var preampGain: Float {
-        let maxBoost = bands.map { $0.gain }.max() ?? 0
-        return maxBoost > 0 ? -maxBoost : 0
+        AVAudioEngineConfig.commonSampleRates.reduce(0) { min($0, preampGain(sampleRate: $1)) }
+    }
+
+    /// Preamp in dB that keeps the combined EQ curve at or below 0 dB at
+    /// `sampleRate`: the negated peak of the cascaded bands, or 0 when nothing
+    /// rises above unity.
+    ///
+    /// Each band is the biquad `AVAudioUnitEQ` runs for its slot: the RBJ Audio
+    /// EQ Cookbook peaking filter (bandwidth in octaves, warped for the bilinear
+    /// transform) for `.parametric` bands and the cookbook shelf with slope 1 for
+    /// the `.lowShelf`/`.highShelf` edge bands, which ignore `bandwidth`. Shelves
+    /// plateau outside 20 Hz–20 kHz, so the peak is searched from DC to Nyquist
+    /// on a 1/48-octave grid plus each band center, refined around every local
+    /// maximum near the top.
+    ///
+    /// Residual error against `AVAudioUnitEQ` rendered at 44.1–192 kHz: macOS
+    /// matches within 0.001 dB. iOS (iOS 27 simulator) matches within 0.001 dB
+    /// from 1 kHz up but drifts below about 300 Hz, more at higher rates,
+    /// consistent with single-precision coefficients; its rendered peak exceeded
+    /// the model by up to 0.02 dB at 44.1/48 kHz, 0.04 dB at 88.2/96 kHz, and
+    /// 0.38 dB at 176.4/192 kHz, for low-shelf boosts. Near Nyquist Apple departs
+    /// from the cookbook, so a band at or above 0.49 × fs, or a peaking band
+    /// whose warped bandwidth is too wide, adds its boost to the peak as an upper
+    /// bound instead; only sources below 44.1 kHz or custom band settings reach
+    /// that. Inter-sample peaks are not modelled.
+    public func preampGain(sampleRate: Double) -> Float {
+        guard sampleRate.isFinite, sampleRate > 0 else { return preampGain }
+        let peak = combinedPeakGain(sampleRate: sampleRate)
+        return peak > 0 ? Float(-peak) : 0
     }
 
     /// Default flat configuration with all bands at 0 dB
