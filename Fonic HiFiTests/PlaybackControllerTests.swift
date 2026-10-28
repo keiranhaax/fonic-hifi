@@ -266,6 +266,35 @@ struct PlaybackControllerTests {
         }
     }
 
+    @Test("quality mode grades a positive gain at the unity it renders; the engine still receives the request")
+    @MainActor
+    func qualityModeGradesPositiveGainAtUnity() async throws {
+        var track = makeAudioTrack(name: "gain-positive", duration: 180)
+        track.replayGainTrack = 3
+        let info = AudioFileInfo(
+            url: track.url, format: .flac, duration: track.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let validator = PlaybackControllerValidatorSpy()
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default
+                .with(performanceMode: .quality)
+                .with(replayGainMode: .track),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            validator: validator
+        )
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+
+        let context = try #require(validator.validatedContexts.last)
+        #expect(context.appliedGainDB == 0)
+        #expect(context.replayGainActive == false)
+        #expect(harness.engine.appliedGains == [3])
+    }
+
     @Test("an untagged track normalizes to the target from its analysis; a tag wins; album mode stays tag-only")
     @MainActor
     func untaggedTrackUsesLoudnessDerivedGain() async throws {
@@ -335,6 +364,26 @@ struct PlaybackControllerTests {
         #expect(abs(scheduled.overlap - 5) < 0.001)
         #expect(scheduled.gainDB == 0)
         #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("smart transitions plan a boosted pair on the gain each chain renders, not the request")
+    @MainActor
+    func smartTransitionsPlanOnTheRenderedGain() async throws {
+        let first = makeAudioTrack(name: "boost-first", duration: 180)
+        let second = makeAudioTrack(name: "boost-second", duration: 200)
+        let profiles = PlaybackControllerLoudnessProfileStub()
+        // Both untagged tracks sit 4 LU under the target: Track mode requests
+        // +4 dB, which the gain stage renders at unity.
+        profiles.profiles[first.id] = makeLoudnessProfile(trackID: first.id, loudness: -20, fadeOutSeconds: 3)
+        profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -20, fadeInSeconds: 2)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2, replayGainMode: .track)
+        harness.controller.setLoudnessProfileProvider(profiles)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        let scheduled = try #require(harness.engine.scheduledTransitions.last)
+        #expect(abs(scheduled.overlap - 5) < 0.001)
+        #expect(scheduled.gainDB == 4)
     }
 
     @Test("smart transitions fall back to the configured crossfade when an analysis is missing")
@@ -1054,7 +1103,8 @@ struct PlaybackControllerTests {
     private func makeSmartHarness(
         tracks: [AudioTrack],
         crossfadeDuration: TimeInterval,
-        mode: TransitionMode = .smart
+        mode: TransitionMode = .smart,
+        replayGainMode: ReplayGainMode = .off
     ) -> PlaybackControllerHarness {
         let info = AudioFileInfo(
             url: tracks[0].url, format: .flac, duration: tracks[0].duration,
@@ -1063,7 +1113,8 @@ struct PlaybackControllerTests {
         let harness = makeHarness(
             configuration: AudioEngineConfiguration.default
                 .with(transitionMode: mode)
-                .with(crossfadeDuration: crossfadeDuration),
+                .with(crossfadeDuration: crossfadeDuration)
+                .with(replayGainMode: replayGainMode),
             sessionManager: PlaybackControllerSessionServiceStub(),
             formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
         )

@@ -299,6 +299,12 @@ final class AudioEngineManagerTests: XCTestCase {
         XCTAssertEqual(pendingAttenuated.appliedGainDB, -1.5, accuracy: 0.0001)
         XCTAssertTrue(pendingAttenuated.hasDSP)
 
+        // A positive pending gain renders at unity under the gain stage's ceiling.
+        let pendingBoost = await manager.bitPerfectEligibilityContext(pendingGainDB: 3)
+        XCTAssertEqual(pendingBoost.appliedGainDB, 0)
+        XCTAssertFalse(pendingBoost.replayGainActive)
+        XCTAssertFalse(pendingBoost.hasDSP)
+
         // A rendering transition counts; the configured duration alone does not.
         engine.formatEvidence = makeEvidence(appliedGainDB: 0, crossfadeActive: true)
         let fading = await manager.bitPerfectEligibilityContext()
@@ -311,6 +317,15 @@ final class AudioEngineManagerTests: XCTestCase {
         XCTAssertEqual(unknown.appliedGainDB, 0)
         XCTAssertFalse(unknown.crossfadeActive)
         XCTAssertFalse(unknown.hasDSP)
+    }
+
+    func testRenderedGainKeepsRequestsWithinTheUnityCeiling() {
+        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: -6), -6)
+        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: 0), 0)
+        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: 4.5), 0)
+        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: .nan), 0)
+        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: .infinity), 0)
+        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: -.infinity), 0)
     }
 
     private func makeEvidence(appliedGainDB: Float, crossfadeActive: Bool) -> AudioEngineFormatEvidence {

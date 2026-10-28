@@ -410,7 +410,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
             hasEngineProcessing: hasAudioProcessing(),
-            appliedGainDB: currentGainDB,
+            appliedGainDB: renderedGainDB,
             crossfadeActive: crossfadeGeneration != nil
         )
     }
@@ -1245,7 +1245,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // EQ and either gain/crossfade stage are active processing paths.
         currentPlaybackRate != 1.0 ||
             isEQEnabled ||
-            abs(currentGainDB) >= .ulpOfOne ||
+            abs(renderedGainDB) >= .ulpOfOne ||
             crossfadeGeneration != nil
     }
 
@@ -1353,11 +1353,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     private func linearGain(for gainDB: Float) -> Float {
-        guard gainDB.isFinite else { return 1 }
         // AVAudioMixerNode outputVolume is a linear scalar. Keep the stage in
         // its documented range; positive replay gain is represented by the
         // target ceiling rather than overflowing the node.
-        return min(1, max(0, pow(10, gainDB / 20)))
+        pow(10, AudioEngineFormatEvidence.renderedGainDB(forRequested: gainDB) / 20)
+    }
+
+    /// The gain the active chain renders, which eligibility grades.
+    private var renderedGainDB: Float {
+        AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGainDB)
     }
 
     // MARK: - Playback Rate

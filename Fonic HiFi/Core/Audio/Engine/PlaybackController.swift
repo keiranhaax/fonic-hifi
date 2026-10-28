@@ -861,7 +861,8 @@ final class PlaybackController {
     }
 
     /// Plan the handover from the track owning transport to `next`, with the
-    /// gain each will play at, so the engine can be armed with both.
+    /// gain each will play at, so the engine can be armed with both. The plan
+    /// uses the gain each chain renders; the engine is armed with the request.
     private func transitionPlan(
         from ownerID: UUID,
         to next: AudioTrack
@@ -882,14 +883,14 @@ final class PlaybackController {
                 discNumber: current?.discNumber,
                 trackNumber: current?.trackNumber,
                 profile: currentProfile,
-                gainDB: currentGain
+                gainDB: AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGain)
             ),
             to: TransitionPlanner.Endpoint(
                 albumKey: Self.albumKey(for: next),
                 discNumber: next.discNumber,
                 trackNumber: next.trackNumber,
                 profile: nextProfile,
-                gainDB: nextGain
+                gainDB: AudioEngineFormatEvidence.renderedGainDB(forRequested: nextGain)
             ),
             mode: configuration.transitionMode,
             crossfadeDuration: configuration.crossfadeDuration

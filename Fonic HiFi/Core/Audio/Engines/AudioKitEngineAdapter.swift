@@ -138,8 +138,8 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             loadedChannelCount: currentFile.map { Int($0.processingFormat.channelCount) },
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
-            hasEngineProcessing: currentPlaybackRate != 1 || abs(currentGainDB) >= .ulpOfOne,
-            appliedGainDB: currentGainDB,
+            hasEngineProcessing: currentPlaybackRate != 1 || abs(renderedGainDB) >= .ulpOfOne,
+            appliedGainDB: renderedGainDB,
             crossfadeActive: crossfadeGeneration != nil
         )
     }
@@ -796,8 +796,12 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     /// it within unity, as `AVAudioEngineAdapter` does, so positive
     /// ReplayGain is represented by the ceiling rather than clipping.
     static func linearGain(for gainDB: Float) -> AUValue {
-        guard gainDB.isFinite else { return 1 }
-        return min(1, max(0, pow(10, gainDB / 20)))
+        pow(10, AudioEngineFormatEvidence.renderedGainDB(forRequested: gainDB) / 20)
+    }
+
+    /// The gain the active chain renders, which eligibility grades.
+    private var renderedGainDB: Float {
+        AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGainDB)
     }
 
     /// Transport position. While playing it is read from the active player;

@@ -144,6 +144,12 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         await adapter.applyReplayGain(-3)
         let processingEvidence = await adapter.playbackFormatEvidence()
         XCTAssertEqual(processingEvidence?.hasEngineProcessing, true)
+
+        // A positive gain renders at unity, so it is not processing.
+        await adapter.applyReplayGain(4)
+        let boostedEvidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(boostedEvidence?.appliedGainDB, 0)
+        XCTAssertEqual(boostedEvidence?.hasEngineProcessing, false)
     }
 
     func testLoadInitializesDurationAndResetsTime() async throws {

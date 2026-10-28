@@ -434,6 +434,19 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertFalse(bitPerfect)
     }
 
+    func testPositiveReplayGainRendersAtUnityAndReportsNoProcessing() async throws {
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+
+        await adapter.applyReplayGain(6)
+
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.0001)
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.appliedGainDB, 0)
+        XCTAssertEqual(evidence?.hasEngineProcessing, false)
+    }
+
     func testCrossfadeCancellationLeavesSourceChainCoherent() async throws {
         let sourceURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
         let targetURL = try makePCMTestAudioFile(duration: 0.4, sampleRate: 44_100, testCase: self)

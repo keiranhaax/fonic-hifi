@@ -73,6 +73,13 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
         self.appliedGainDB = appliedGainDB
         self.crossfadeActive = crossfadeActive
     }
+
+    /// Gain the engines' gain stage renders for a requested gain, in dB. Both
+    /// engines keep the stage's linear gain within unity, so a positive
+    /// request renders at 0 dB and leaves the samples unchanged.
+    public static func renderedGainDB(forRequested gainDB: Float) -> Float {
+        gainDB.isFinite ? min(gainDB, 0) : 0
+    }
 }
 
 /// Core protocol defining the interface for all audio playback engines.
