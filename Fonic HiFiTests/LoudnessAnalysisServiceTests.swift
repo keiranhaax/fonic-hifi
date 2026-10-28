@@ -56,6 +56,51 @@ final class LoudnessAnalysisServiceTests: XCTestCase {
         XCTAssertTrue(zip(profile.endRamp, profile.endRamp.dropFirst()).allSatisfy { $0.seconds <= $1.seconds })
     }
 
+    func testTruePeakIsMeasuredAtTheSourceRate() async throws {
+        // The tone sits at a quarter of the source rate, far above what the
+        // 11,025 Hz analysis rate keeps. Its samples peak at -3.01 dBFS and
+        // the waveform between them at 0 dBTP.
+        for sampleRate in [44_100.0, 96_000] {
+            let url = try makeFadedFile(duration: 2, sampleRate: sampleRate) { frame in
+                let sample = TruePeakTestSignals.quarterRateSine(frame: frame)
+                return (sample, sample)
+            }
+            let profile = try await analyze(url)
+            let truePeak = try XCTUnwrap(profile.truePeakDBTP)
+            XCTAssertEqual(truePeak, 0, accuracy: 0.01, "\(sampleRate) Hz")
+            XCTAssertEqual(profile.analysisVersion, TrackLoudnessProfile.currentAnalysisVersion)
+        }
+    }
+
+    func testHalfAmplitudeToneReadsMinus6dBTP() async throws {
+        let url = try makeFadedFile(duration: 2) { frame in
+            let sample = 0.5 * TruePeakTestSignals.tone(frame: frame, sampleRate: 44_100)
+            return (sample, sample)
+        }
+        let profile = try await analyze(url)
+        XCTAssertEqual(try XCTUnwrap(profile.truePeakDBTP), -6.02, accuracy: 0.01)
+    }
+
+    func testStereoFileReportsTheLouderChannel() async throws {
+        // Left: 1 kHz at -12.04 dBTP. Right: samples at -9.03 dBFS whose
+        // waveform peaks at -6.02 dBTP.
+        let url = try makeFadedFile(duration: 2) { frame in
+            (
+                0.25 * TruePeakTestSignals.tone(frame: frame, sampleRate: 44_100),
+                0.5 * TruePeakTestSignals.quarterRateSine(frame: frame)
+            )
+        }
+        let profile = try await analyze(url)
+        XCTAssertEqual(try XCTUnwrap(profile.truePeakDBTP), -6.02, accuracy: 0.01)
+    }
+
+    func testSilentFileHasNoTruePeak() async throws {
+        let url = try makeStereoFile(duration: 2) { _ in (0, 0) }
+        let profile = try await analyze(url)
+        XCTAssertNil(profile.truePeakDBTP, "digital silence has no peak to report")
+        XCTAssertEqual(profile.integratedLoudnessLUFS, LoudnessRamps.silenceLUFS)
+    }
+
     func testCancellationBeforeAnalysisThrowsAndLeavesNothing() async throws {
         let url = try makeToneFile(duration: 2, amplitude: { _ in Self.amplitude(dBFS: -23) })
         let service = LoudnessAnalysisService()
@@ -68,6 +113,42 @@ final class LoudnessAnalysisServiceTests: XCTestCase {
             XCTFail("Expected cancellation")
         } catch is CancellationError {
             // expected
+        }
+    }
+
+    func testCancellationMidFileThrowsAndLeavesNothing() async throws {
+        // Three minutes of stereo 44.1 kHz. A full run first sets the cancel
+        // point, so the cancel lands a quarter of the way into the file on any
+        // machine; the run time is kept as evidence.
+        let url = try makeToneFile(duration: 180, amplitude: { _ in Self.amplitude(dBFS: -23) })
+        let clock = ContinuousClock()
+        let start = clock.now
+        _ = try await analyze(url)
+        let fullRun = clock.now - start
+        await MainActor.run {
+            XCTContext.runActivity(named: "full-analysis-180s-stereo-44k1") { activity in
+                let attachment = XCTAttachment(string: "seconds=\(fullRun)")
+                attachment.lifetime = .keepAlways
+                activity.add(attachment)
+            }
+        }
+
+        let service = LoudnessAnalysisService()
+        let (started, startedContinuation) = AsyncStream<Void>.makeStream()
+        let task = Task {
+            startedContinuation.yield()
+            return try await service.analyze(url: url, trackID: UUID(), fileSize: 1, dateModified: Date())
+        }
+        for await _ in started {
+            break
+        }
+        try await Task.sleep(for: fullRun / 4)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {
+            // expected: no profile, partial or otherwise
         }
     }
 
@@ -101,6 +182,34 @@ final class LoudnessAnalysisServiceTests: XCTestCase {
         sampleRate: Double = 44_100,
         amplitude: (TimeInterval) -> Float
     ) throws -> URL {
+        let phaseStep = 2 * Float.pi * 1_000 / Float(sampleRate)
+        return try makeStereoFile(duration: duration, sampleRate: sampleRate) { frame in
+            let sample = sinf(phaseStep * Float(frame)) * amplitude(Double(frame) / sampleRate)
+            return (sample, sample)
+        }
+    }
+
+    /// Writes a stereo file that fades in and out over 10 ms, so its edges
+    /// add no true-peak overshoot of their own.
+    private func makeFadedFile(
+        duration: TimeInterval,
+        sampleRate: Double = 44_100,
+        sample: (Int) -> (left: Float, right: Float)
+    ) throws -> URL {
+        let frameCount = Int(duration * sampleRate)
+        return try makeStereoFile(duration: duration, sampleRate: sampleRate) { frame in
+            let fade = TruePeakTestSignals.edgeFade(frame: frame, frameCount: frameCount, sampleRate: sampleRate)
+            let (left, right) = sample(frame)
+            return (left * fade, right * fade)
+        }
+    }
+
+    /// Writes a stereo file whose frame `n` holds `sample(n)`.
+    private func makeStereoFile(
+        duration: TimeInterval,
+        sampleRate: Double = 44_100,
+        sample: (Int) -> (left: Float, right: Float)
+    ) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("Loudness-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -112,11 +221,10 @@ final class LoudnessAnalysisServiceTests: XCTestCase {
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
         buffer.frameLength = frameCount
         let channels = try XCTUnwrap(buffer.floatChannelData)
-        let phaseStep = 2 * Float.pi * 1_000 / Float(sampleRate)
         for frame in 0 ..< Int(frameCount) {
-            let sample = sinf(phaseStep * Float(frame)) * amplitude(Double(frame) / sampleRate)
-            channels[0][frame] = sample
-            channels[1][frame] = sample
+            let (left, right) = sample(frame)
+            channels[0][frame] = left
+            channels[1][frame] = right
         }
         let url = directory.appendingPathComponent("tone.caf")
         let file = try AVAudioFile(forWriting: url, settings: format.settings)

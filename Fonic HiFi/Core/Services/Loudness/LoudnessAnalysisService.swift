@@ -2,7 +2,8 @@ import AVFoundation
 import Foundation
 import OSLog
 
-/// Decodes one file, resamples it to the analysis rate, measures it with
+/// Decodes one file, measures its true peak at the source rate with
+/// `TruePeakMeter`, resamples it to the analysis rate, measures it with
 /// `LoudnessMeter`, and derives the transition ramps. Runs off the main
 /// actor and reads nothing but the file it is given; nothing leaves the
 /// device. Cancellation between chunks throws and leaves no result.
@@ -33,7 +34,12 @@ actor LoudnessAnalysisService {
                   channels: sourceFormat.channelCount
               ),
               let converter = AVAudioConverter(from: sourceFormat, to: analysisFormat),
-              let meter = LoudnessMeter(sampleRate: Self.analysisSampleRate, channelCount: channelCount)
+              let meter = LoudnessMeter(sampleRate: Self.analysisSampleRate, channelCount: channelCount),
+              let truePeakMeter = TruePeakMeter(
+                  sampleRate: sourceFormat.sampleRate,
+                  channelCount: channelCount,
+                  maximumFrameCount: Int(Self.framesPerRead)
+              )
         else {
             throw LoudnessAnalysisError.unsupportedFormat
         }
@@ -41,6 +47,7 @@ actor LoudnessAnalysisService {
         let ratio = Self.analysisSampleRate / sourceFormat.sampleRate
         let outputCapacity = AVAudioFrameCount(Double(Self.framesPerRead) * ratio) + 64
         guard let inputBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: Self.framesPerRead),
+              let sourceChannels = inputBuffer.floatChannelData,
               let outputBuffer = AVAudioPCMBuffer(pcmFormat: analysisFormat, frameCapacity: outputCapacity)
         else {
             throw LoudnessAnalysisError.unsupportedFormat
@@ -51,6 +58,15 @@ actor LoudnessAnalysisService {
             try Task.checkCancellation()
             try file.read(into: inputBuffer, frameCount: Self.framesPerRead)
             reachedEnd = inputBuffer.frameLength < Self.framesPerRead
+            // The true peak needs the source rate: the analysis rate has
+            // already dropped everything above 5.5 kHz.
+            let sourceFrames = Int(inputBuffer.frameLength)
+            for channel in 0 ..< channelCount {
+                truePeakMeter.process(
+                    UnsafeBufferPointer(start: sourceChannels[channel], count: sourceFrames),
+                    channel: channel
+                )
+            }
             var consumed = false
             var conversionError: NSError?
             let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
@@ -91,11 +107,13 @@ actor LoudnessAnalysisService {
         }
 
         let measurement = meter.finish()
+        let truePeakDBTP = truePeakMeter.finish()
         try Task.checkCancellation()
         logger.info(
             """
             Analyzed track loudness:
             integrated=\(measurement.integratedLUFS, privacy: .public)
+            truePeakDBTP=\(truePeakDBTP ?? -Float.infinity, privacy: .public)
             blocks=\(measurement.momentaryLUFS.count, privacy: .public)
             file=\(url.lastPathComponent, privacy: .private(mask: .hash))
             """
@@ -105,6 +123,7 @@ actor LoudnessAnalysisService {
             integratedLoudnessLUFS: measurement.integratedLUFS.isFinite
                 ? measurement.integratedLUFS
                 : LoudnessRamps.silenceLUFS,
+            truePeakDBTP: truePeakDBTP,
             startRamp: LoudnessRamps.startRamp(momentary: measurement.momentaryLUFS),
             endRamp: LoudnessRamps.endRamp(
                 momentary: measurement.momentaryLUFS,
