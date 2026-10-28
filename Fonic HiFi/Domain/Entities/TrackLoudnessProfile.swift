@@ -52,12 +52,16 @@ public struct LoudnessRampPoint: Sendable, Equatable {
 /// Sendable projection of one track's on-device loudness analysis.
 public struct TrackLoudnessProfile: Sendable, Equatable {
     /// Bump when the measurement or ramp extraction changes, so stored rows
-    /// are recomputed.
-    public static let currentAnalysisVersion = 1
+    /// are recomputed. Version 2 added the true peak.
+    public static let currentAnalysisVersion = 2
 
     public let trackID: UUID
     public let integratedLoudnessLUFS: Float
     public let loudnessRangeLU: Float?
+    /// The decoded file's highest true peak across its channels, in dBTP
+    /// (ITU-R BS.1770-4 Annex 2, measured at the file's own rate). `nil` for
+    /// analyses before version 2, for digital silence, which has no peak,
+    /// and for files whose samples are not finite.
     public let truePeakDBTP: Float?
     public let startRamp: [LoudnessRampPoint]
     public let endRamp: [LoudnessRampPoint]

@@ -46,11 +46,36 @@ final class LoudnessAnalysisStoreTests: XCTestCase {
         XCTAssertEqual(profile?.integratedLoudnessLUFS, -12)
     }
 
+    func testVersionOneAnalysisIsStaleUnderTheCurrentVersion() async throws {
+        XCTAssertGreaterThanOrEqual(TrackLoudnessProfile.currentAnalysisVersion, 2, "version 2 added the true peak")
+        let container = try makeContainer()
+        let track = try insertTrack(named: "version-one", fileSize: 10, into: container)
+        let store = LoudnessAnalysisStore(modelContainer: container, mutationPolicy: .normal)
+        let versionOne = makeProfile(
+            trackID: track.id,
+            fileSize: 10,
+            dateModified: track.dateModified,
+            analysisVersion: 1
+        )
+        XCTAssertFalse(versionOne.isCurrent(fileSize: 10, dateModified: track.dateModified))
+
+        try await store.save(versionOne)
+        let pending = try await store.pendingCandidates(limit: 10)
+        XCTAssertEqual(pending.map(\.trackID), [track.id], "the file is unchanged but the analysis is not current")
+
+        try await store.save(makeProfile(trackID: track.id, fileSize: 10, dateModified: track.dateModified, truePeak: -0.4))
+        let refreshed = try await store.pendingCandidates(limit: 10)
+        XCTAssertTrue(refreshed.isEmpty)
+        let profile = await store.loudnessProfile(forTrack: track.id)
+        XCTAssertEqual(profile?.analysisVersion, TrackLoudnessProfile.currentAnalysisVersion)
+        XCTAssertEqual(profile?.truePeakDBTP, -0.4)
+    }
+
     func testProfileRoundTripsRampsAndMissingTrackReadsNil() async throws {
         let container = try makeContainer()
         let track = try insertTrack(named: "ramps", fileSize: 10, into: container)
         let store = LoudnessAnalysisStore(modelContainer: container, mutationPolicy: .normal)
-        let saved = makeProfile(trackID: track.id, fileSize: 10, dateModified: track.dateModified)
+        let saved = makeProfile(trackID: track.id, fileSize: 10, dateModified: track.dateModified, truePeak: -1.25)
 
         try await store.save(saved)
 
@@ -118,11 +143,14 @@ final class LoudnessAnalysisStoreTests: XCTestCase {
         trackID: UUID,
         fileSize: Int64,
         dateModified: Date,
-        loudness: Float = -18
+        loudness: Float = -18,
+        truePeak: Float? = nil,
+        analysisVersion: Int = TrackLoudnessProfile.currentAnalysisVersion
     ) -> TrackLoudnessProfile {
         TrackLoudnessProfile(
             trackID: trackID,
             integratedLoudnessLUFS: loudness,
+            truePeakDBTP: truePeak,
             startRamp: [
                 LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
                 LoudnessRampPoint(seconds: 1.2, loudnessLUFS: -15),
@@ -131,6 +159,7 @@ final class LoudnessAnalysisStoreTests: XCTestCase {
                 LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
                 LoudnessRampPoint(seconds: 3.4, loudnessLUFS: -15),
             ],
+            analysisVersion: analysisVersion,
             analyzedAt: Date(timeIntervalSince1970: 1_700_000_100),
             sourceFileSize: fileSize,
             sourceDateModified: dateModified
