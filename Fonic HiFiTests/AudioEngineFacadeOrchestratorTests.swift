@@ -1103,11 +1103,11 @@ private final class FacadeEngineStub: AudioEngineService {
 
     func setVolume(_: Float) async {}
     func setPlaybackRate(_: Double) async {}
-    func applyReplayGain(_: Float) async {}
+    func applyGainStage(_: GainStagePlan) async {}
     func configure(with _: AudioEngineConfiguration) async throws {}
     func prepareNext(url _: URL) async {}
     func invalidatePreparedTransition() async {}
-    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainDB _: Float) async throws {}
+    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainStage _: GainStagePlan) async throws {}
     var metricsAvailability: AudioMetricsAvailability { .available }
     func availableMetrics() async -> AudioMetrics? { .empty }
     func collectMetrics() async {}

@@ -103,6 +103,41 @@ final class SignalPathTimelineModelTests: XCTestCase {
         XCTAssertTrue(cleanDSP.summary.hasPrefix("Bypassed · Lossless"), cleanDSP.summary)
     }
 
+    @MainActor
+    func testLimiterAndHeadroomRowsSayTheStageIsInThePathNotWhatItPrevented() throws {
+        let plan = GainStagePolicy.plan(
+            requestedDB: 9, truePeakDBTP: nil, context: .make(positiveGainEnabled: true, headroomEnabled: true)
+        )
+        let context = BitPerfectEligibilityContext(
+            engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+            applicationVolume: 1,
+            playbackRate: 1,
+            replayGainEnabled: true,
+            equalizerEnabled: false,
+            appliedGainDB: plan.appliedDB,
+            limiterEngaged: plan.limiterEngaged,
+            headroomDB: plan.headroomDB,
+            gainLimit: plan.limit
+        )
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(
+            issues: [],
+            stages: BitPerfectValidationEngine.applicationProcessingStages(for: context)
+        ))
+        let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
+        let rows = dsp.evidence.filter { $0.id.hasPrefix("stage-") }.map(\.value)
+        XCTAssertEqual(rows, [
+            "Replay Gain +6.0 dB · High",
+            "Peak limiter engaged (peak level unknown) · High",
+            "Headroom -3.0 dB · High",
+        ])
+        XCTAssertTrue(dsp.isProblem)
+        for row in rows {
+            for claim in ["prevented", "no clipping", "limited", "limiter active"] {
+                XCTAssertFalse(row.lowercased().contains(claim), "\(row) claims \(claim)")
+            }
+        }
+    }
+
     func testEngineOutputNodeCarriesTheNegotiationRowOnlyWhenPresent() throws {
         let without = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
         let plainOutput = try XCTUnwrap(without.nodes.first { $0.kind == .engineOutput })

@@ -22,10 +22,19 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
     /// grades eligibility.
     public let crossfadeEnabled: Bool
 
-    /// Gain the active chain applies to the current (or about-to-start)
-    /// track, in dB. An untagged track or a 0 dB tag leaves the gain node at
-    /// unity, which is passthrough.
+    /// Normalization gain the active chain applies to the current (or
+    /// about-to-start) track, in dB, before headroom. An untagged track or a
+    /// 0 dB tag leaves the gain node at unity, which is passthrough.
     public let appliedGainDB: Float
+
+    /// The chain's peak limiter is in the signal, amplifying a quiet track.
+    public let limiterEngaged: Bool
+
+    /// Headroom the chain applies while it processes, in dB: 0 or negative.
+    public let headroomDB: Float
+
+    /// What bounds the applied gain, for the stage wording.
+    public let gainLimit: GainStagePlan.Limit
 
     /// A crossfade transition is rendering right now. A configured crossfade
     /// between transitions leaves the chain untouched.
@@ -48,6 +57,9 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
         equalizerEnabled: Bool,
         crossfadeEnabled: Bool = false,
         appliedGainDB: Float = 0,
+        limiterEngaged: Bool = false,
+        headroomDB: Float = 0,
+        gainLimit: GainStagePlan.Limit = .none,
         crossfadeActive: Bool = false,
         negotiation: OutputNegotiationResult? = nil,
         engineEvidence: AudioEngineFormatEvidence? = nil
@@ -59,6 +71,9 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
         self.equalizerEnabled = equalizerEnabled
         self.crossfadeEnabled = crossfadeEnabled
         self.appliedGainDB = appliedGainDB.isFinite ? appliedGainDB : 0
+        self.limiterEngaged = limiterEngaged
+        self.headroomDB = headroomDB.isFinite ? min(0, headroomDB) : 0
+        self.gainLimit = gainLimit
         self.crossfadeActive = crossfadeActive
         self.negotiation = negotiation
         self.engineEvidence = engineEvidence
@@ -78,11 +93,19 @@ public struct BitPerfectEligibilityContext: Sendable, Equatable {
         abs(appliedGainDB) >= .ulpOfOne
     }
 
+    /// The headroom stage changes samples.
+    public var headroomActive: Bool {
+        abs(headroomDB) >= .ulpOfOne
+    }
+
     /// Application-side processing that is changing samples right now.
     /// Settings that are on but idle (Replay Gain at 0 dB, a configured
-    /// crossfade with no transition rendering) do not count.
+    /// crossfade with no transition rendering, a bypassed limiter) do not
+    /// count. The limiter and headroom never engage without another cause;
+    /// they are included so the verdict does not rely on that.
     public var hasDSP: Bool {
         playbackRate != 1 || replayGainActive || equalizerEnabled || crossfadeActive
+            || limiterEngaged || headroomActive
     }
 }
 
@@ -367,6 +390,8 @@ public enum ProcessingType: String, Sendable {
     case spokenAudioMode = "spoken_audio_mode"
     case bluetoothCodec = "bluetooth_codec"
     case replayGain = "replay_gain"
+    case peakLimiter = "peak_limiter"
+    case headroom
     case crossfade
 }
 
