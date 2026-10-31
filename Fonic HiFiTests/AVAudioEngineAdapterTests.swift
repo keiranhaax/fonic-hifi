@@ -299,9 +299,9 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         try await adapter.load(url: url)
         try await adapter.play()
 
-        await adapter.applyReplayGain(0)
+        await adapter.applyGainStage(.unity)
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Unity gain with monitoring off stays tap-free")
-        await adapter.applyReplayGain(6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 6))
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Positive gain renders at unity, so no tap")
         await adapter.setPlaybackRate(1)
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
@@ -353,12 +353,12 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: url)
 
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
-        await adapter.applyReplayGain(0)
+        await adapter.applyGainStage(.unity)
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
 
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         await adapter.stop()
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Stopping removes the tap")
     }
@@ -370,10 +370,10 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         adapter.setRuntimeMonitoringActive(true)
         XCTAssertTrue(adapter.isOutputTapInstalledForTesting, "Monitoring alone installs the tap")
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         adapter.setRuntimeMonitoringActive(false)
         XCTAssertTrue(adapter.isOutputTapInstalledForTesting, "Processing keeps the tap after monitoring stops")
-        await adapter.applyReplayGain(0)
+        await adapter.applyGainStage(.unity)
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Neither monitoring nor processing: no tap")
         await adapter.stop()
     }
@@ -390,7 +390,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         adapter.setCrossfadeSleeperForTesting { [weak adapter] _ in
             observations.record(adapter?.isOutputTapInstalledForTesting ?? false)
         }
-        try await adapter.crossfade(to: targetURL, duration: 0.1, playbackRate: 1, gainDB: 0)
+        try await adapter.crossfade(to: targetURL, duration: 0.1, playbackRate: 1, gainStage: .unity)
 
         XCTAssertFalse(observations.values.isEmpty)
         XCTAssertTrue(observations.values.allSatisfy(\.self), "Every crossfade step renders with the tap")
@@ -467,10 +467,10 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: url)
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         try adapter.recordOutputBufferForTesting(makeOverBuffer(overs: 1))
 
-        await adapter.applyReplayGain(0)
+        await adapter.applyGainStage(.unity)
         XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
         let evidence = await adapter.playbackFormatEvidence()
         let stopped = try XCTUnwrap(evidence?.outputOvers)
@@ -507,11 +507,11 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: sourceURL)
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         try await adapter.play()
         await waitForCurrentTime(adapter, atLeast: 0.02)
 
-        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainDB: 0)
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainStage: .defaultSettings(requestedDB: 0))
 
         XCTAssertTrue(adapter.hasNextPrepared)
         XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.3, accuracy: 0.001)
@@ -559,7 +559,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let sleeps = FadeSleepLog()
         adapter.setTransportFadeSleeperForTesting { duration in sleeps.record(duration) }
         try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         try await adapter.play()
         let gain = Float(pow(10.0, -6.0 / 20.0))
         XCTAssertEqual(adapter.chainVolumesForTesting.primary, gain, accuracy: 0.001)
@@ -629,7 +629,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: url)
 
-        await adapter.applyReplayGain(-6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
 
         let volumes = adapter.chainVolumesForTesting
         XCTAssertEqual(volumes.primary, pow(10, -6 / 20), accuracy: 0.001)
@@ -645,12 +645,53 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: url)
 
-        await adapter.applyReplayGain(6)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 6))
 
         XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.0001)
         let evidence = await adapter.playbackFormatEvidence()
         XCTAssertEqual(evidence?.appliedGainDB, 0)
         XCTAssertEqual(evidence?.hasEngineProcessing, false)
+        XCTAssertEqual(evidence?.gainLimit, .positiveGainOff)
+    }
+
+    func testAdapterCannotBoostAndRendersOnlyTheTrimOfABoostedPlan() async throws {
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        XCTAssertFalse(adapter.supportsPositiveGain, "no limiter yet, so no boost")
+        try await adapter.load(url: url)
+
+        // A plan resolved as if the engine could boost: +6 dB through the
+        // limiter, headroom after it. Only the trim reaches the gain node.
+        let boosted = GainStagePolicy.plan(
+            requestedDB: 9,
+            truePeakDBTP: nil,
+            context: .make(positiveGainEnabled: true, headroomEnabled: true)
+        )
+        await adapter.applyGainStage(boosted)
+
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, pow(10, -3 / 20), accuracy: 0.0001)
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.limiterEngaged, false)
+        XCTAssertEqual(evidence?.appliedGainDB, 0)
+        XCTAssertEqual(evidence?.headroomDB, -3)
+        XCTAssertEqual(evidence?.gainLimit, .unsupported(.engine))
+        XCTAssertEqual(evidence?.hasEngineProcessing, true)
+    }
+
+    func testHeadroomTrimIsRenderedAndReported() async throws {
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+
+        let plan = GainStagePolicy.plan(requestedDB: -4, truePeakDBTP: nil, context: .make(headroomEnabled: true))
+        await adapter.applyGainStage(plan)
+
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, pow(10, -7 / 20), accuracy: 0.0001)
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.appliedGainDB, -4)
+        XCTAssertEqual(evidence?.headroomDB, -3)
+        XCTAssertEqual(evidence?.limiterEngaged, false)
+        XCTAssertEqual(evidence?.hasEngineProcessing, true)
     }
 
     func testCrossfadeCancellationLeavesSourceChainCoherent() async throws {
@@ -665,7 +706,9 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         }
 
         let transition = Task {
-            try await adapter.crossfade(to: targetURL, duration: 0.1, playbackRate: 1, gainDB: -3)
+            try await adapter.crossfade(
+                to: targetURL, duration: 0.1, playbackRate: 1, gainStage: .defaultSettings(requestedDB: -3)
+            )
         }
         try await clock.waitUntilSleeperCount()
         await adapter.pause()
