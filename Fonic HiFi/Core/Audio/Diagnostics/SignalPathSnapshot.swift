@@ -107,6 +107,10 @@ public struct SignalPathSnapshot: Sendable, Equatable {
     /// Session state verified at track start, when the controller negotiated
     /// one. Shown in the diagnostics detail, never in the badge.
     public let outputNegotiation: OutputNegotiationResult?
+    /// Samples above full scale counted at the engine output for this track,
+    /// from engine evidence. `nil` when the engine is not counting. Overs are
+    /// an observation, not a stage: they change no grade or eligibility.
+    public let outputOvers: OutputOverSummary?
     public let device: AudioDevice?
     public let eligibility: SignalPathEligibility
     public let mismatchReason: BitPerfectMismatchReason?
@@ -166,6 +170,7 @@ public struct SignalPathSnapshot: Sendable, Equatable {
         // is not a measurement of the engine graph, so it ranks below one.
         let negotiationReportsFormat = context.negotiation?.isVerified == true
         outputNegotiation = context.negotiation
+        outputOvers = loadedEvidence?.outputOvers
         outputQuality = .high
         outputFormat = SignalPathFormatSnapshot(
             codec: "PCM",

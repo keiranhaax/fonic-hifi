@@ -23,6 +23,8 @@ struct SignalPathTimelineNode: Identifiable {
     let evidence: [SignalPathTimelineEvidence]
     let issues: [ValidationIssue]
     let isProblem: Bool
+    /// What the node's evidence cannot see, shown under the expanded details.
+    var footnote: String?
 
     var id: SignalPathTimelineNodeKind { kind }
 
@@ -33,7 +35,8 @@ struct SignalPathTimelineNode: Identifiable {
             lhs.systemImage == rhs.systemImage &&
             lhs.evidence == rhs.evidence &&
             lhs.issues.map(\.description) == rhs.issues.map(\.description) &&
-            lhs.isProblem == rhs.isProblem
+            lhs.isProblem == rhs.isProblem &&
+            lhs.footnote == rhs.footnote
     }
 }
 
@@ -107,9 +110,12 @@ struct SignalPathTimelineModel: Equatable {
                 systemImage: "waveform.path",
                 evidence: Self.evidence(for: output)
                     + Self.outputGradeEvidence(snapshot.outputQuality)
-                    + Self.negotiationEvidence(snapshot.outputNegotiation),
+                    + Self.negotiationEvidence(snapshot.outputNegotiation)
+                    + [Self.outputOversEvidence(snapshot.outputOvers)],
                 issues: ownership[.engineOutput] ?? [],
-                isProblem: !(ownership[.engineOutput] ?? []).isEmpty
+                isProblem: !(ownership[.engineOutput] ?? []).isEmpty ||
+                    (snapshot.outputOvers?.sampleCount ?? 0) > 0,
+                footnote: Self.outputOversFootnote
             ),
             SignalPathTimelineNode(
                 kind: .routeDevice,
@@ -291,6 +297,39 @@ struct SignalPathTimelineModel: Equatable {
                 level: .estimated
             ),
         ]
+    }
+
+    /// Overs are shown on the engine output because that is where they are
+    /// measured. The row reports overs that happened, never ones that were
+    /// avoided, and a count that stopped part-way cannot vouch for the track.
+    static func outputOversEvidence(_ overs: OutputOverSummary?) -> SignalPathTimelineEvidence {
+        let isMeasured = overs.map { $0.isCounting || $0.sampleCount > 0 } ?? false
+        return SignalPathTimelineEvidence(
+            id: "output-overs",
+            value: outputOversSummary(overs),
+            level: isMeasured ? .measured : .unavailable
+        )
+    }
+
+    static func outputOversSummary(_ overs: OutputOverSummary?) -> String {
+        guard let overs else { return String(localized: "Overs not measured") }
+        let count = overs.sampleCount
+        if count > 0 {
+            guard let peak = overs.peakDBFS, peak > 0 else {
+                return String(localized: "Overs detected: \(count) samples above full scale")
+            }
+            let level = peak.formatted(.number.precision(.fractionLength(1)).sign(strategy: .always()))
+            return String(localized: "Overs detected: \(count) samples above full scale, highest \(level) dBFS")
+        }
+        return overs.isCounting
+            ? String(localized: "No overs detected this track")
+            : String(localized: "Overs not measured")
+    }
+
+    static var outputOversFootnote: String {
+        String(
+            localized: "Counts samples above full scale leaving Fonic. Peaks between samples and processing after Fonic (system mixer, Bluetooth, DAC) are not measured."
+        )
     }
 
     private static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
@@ -535,8 +574,18 @@ struct SignalPathTimelineView: View {
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title)
-        .accessibilityValue(node.summary)
+        .accessibilityValue(accessibilityValue(for: node))
         .accessibilityHint("Double tap for evidence details")
+    }
+
+    /// The card is one element whose label and value replace its children's,
+    /// so expanded details are spoken through the value: the summary, then
+    /// each evidence row with its level, the issues, and the footnote.
+    private func accessibilityValue(for node: SignalPathTimelineNode) -> String {
+        guard expandedNodes.contains(node.kind) else { return node.summary }
+        let evidence = node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
+        let details = [node.summary] + evidence + node.issues.map(\.description) + [node.footnote].compactMap(\.self)
+        return details.joined(separator: ". ")
     }
 
     private func nodeIcon(_ node: SignalPathTimelineNode) -> some View {
@@ -575,6 +624,13 @@ struct SignalPathTimelineView: View {
                 Label(issue.description, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+            }
+
+            if let footnote = node.footnote {
+                Text(footnote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.top, DesignTokens.Spacing.xSmall)

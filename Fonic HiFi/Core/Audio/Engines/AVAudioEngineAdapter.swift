@@ -66,7 +66,7 @@ public struct MachProcessMetricsProvider: ProcessMetricsProviding {
     }
 }
 
-/// Counts forward gaps in the render timeline delivered to the monitoring tap.
+/// Counts forward gaps in the render timeline delivered to the output tap.
 /// A gap means main-mixer frames were never rendered, the observable signature
 /// of a dropped render cycle. Player starvation renders silence without a gap
 /// and is not visible here. Lock-free so the tap block never blocks, logs, or
@@ -76,9 +76,27 @@ final class RenderDiscontinuityCounter: Sendable {
 
     private let count = Atomic<Int>(0)
     private let expectedSampleTime = Atomic<AVAudioFramePosition>(RenderDiscontinuityCounter.unknownSampleTime)
+    private let isRecording: Atomic<Bool>
+
+    /// - Parameter isRecording: whether buffers are recorded. The output tap
+    ///   also runs for the over counter while processing is active, and
+    ///   discontinuities are reported only while runtime monitoring is.
+    init(isRecording: Bool = true) {
+        self.isRecording = Atomic(isRecording)
+    }
+
+    /// Start or stop recording. Buffers skipped while stopped leave the
+    /// expected position stale, so recording restarts on a fresh timeline.
+    func setRecording(_ recording: Bool) {
+        if recording, !isRecording.load(ordering: .relaxed) {
+            resetTimeline()
+        }
+        isRecording.store(recording, ordering: .relaxed)
+    }
 
     /// Record one tap buffer that starts at `sampleTime` on the render timeline.
     func record(sampleTime: AVAudioFramePosition, frameLength: AVAudioFramePosition) {
+        guard isRecording.load(ordering: .relaxed) else { return }
         let expected = expectedSampleTime.load(ordering: .relaxed)
         if expected != Self.unknownSampleTime, sampleTime > expected {
             count.wrappingAdd(1, ordering: .relaxed)
@@ -287,10 +305,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     /// Performance metrics collector
     private var metricsStartTime: Date?
-    private let renderDiscontinuities = RenderDiscontinuityCounter()
+    private let renderDiscontinuities = RenderDiscontinuityCounter(isRecording: false)
 
-    /// Whether runtime diagnostics monitoring is active. The monitoring tap is
-    /// installed only while this is true and a track is loaded.
+    /// Samples above full scale at the main mixer's output for the sounding
+    /// track. Reset at load and at transition commit, not on seek.
+    private let outputOvers = OutputOverCounter()
+
+    /// Whether runtime diagnostics monitoring is active. The output tap is
+    /// installed while this is true or processing is active, and a track is
+    /// loaded (`updateOutputTap()`).
     private var isRuntimeMonitoringActive = false
 
     /// Coalesces configuration-change bursts before restarting the graph.
@@ -302,7 +325,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private let configurationRecoveryFailureHandler: ConfigurationRecoveryFailureHandler?
     private var pendingConfigurationRecoveryFrame: AVAudioFramePosition?
     private var pendingConfigurationRecoveryWasPlaying: Bool?
-    private var monitoringTapInstalled = false
+    private var outputTapInstalled = false
 
     // MARK: - Initialization
 
@@ -418,7 +441,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             limiterEngaged: activeGainStage.limiterEngaged,
             headroomDB: activeGainStage.headroomDB,
             gainLimit: activeGainStage.limit,
-            crossfadeActive: crossfadeGeneration != nil
+            crossfadeActive: crossfadeGeneration != nil,
+            outputOvers: audioFile == nil ? nil : outputOvers.summary(isCounting: outputTapInstalled)
         )
     }
 
@@ -447,11 +471,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             if !engine.isRunning {
                 try startEngine()
             }
-            installMonitoringTapIfActive()
+            beginOutputTrack()
 
             playbackState = .idle
 
         } catch {
+            updateOutputTap()
             throw AudioError.decodingFailed(reason: error.localizedDescription)
         }
     }
@@ -563,8 +588,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     public func stop() async {
         await unloadTrack()
         engine.stop()
-        removeMonitoringTap()
+        updateOutputTap()
         renderDiscontinuities.reset()
+        outputOvers.reset()
     }
 
     private func unloadTrack() async {
@@ -1036,12 +1062,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             hasNextPrepared = false
 
             // The hardware format may have changed under the main mixer; the
-            // monitoring tap is reinstalled against the restarted graph.
-            removeMonitoringTap()
+            // output tap is reinstalled against the restarted graph.
+            removeOutputTap()
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
             engine.prepare()
             try startEngine()
-            installMonitoringTapIfActive()
+            updateOutputTap()
 
             guard remainingFrames > 0 else {
                 playbackGeneration = nil
@@ -1258,19 +1284,36 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     // Progress timer functionality moved to AudioEngineFacade's ProgressTimerManager
     // This eliminates race conditions and centralizes progress updates
 
-    /// Monitoring is off by default in Release, so the render path carries no
-    /// tap unless diagnostics are active and a track is loaded.
+    /// Monitoring is off by default in Release. It installs the output tap
+    /// even on the unprocessed path, and turns discontinuity recording on.
     public func setRuntimeMonitoringActive(_ isActive: Bool) {
         isRuntimeMonitoringActive = isActive
-        if isActive {
-            installMonitoringTapIfActive()
+        updateOutputTap()
+    }
+
+    /// The one decision for the main-mixer output tap. The tap runs while a
+    /// track is loaded and either monitoring or processing is active, so the
+    /// unprocessed path in Release stays tap-free. Re-evaluated wherever
+    /// either can change: gain, EQ, playback rate, crossfade start, finish
+    /// and cancel, transition commit, monitoring, load, and stop.
+    private func updateOutputTap() {
+        renderDiscontinuities.setRecording(isRuntimeMonitoringActive)
+        if audioFile != nil, isRuntimeMonitoringActive || hasAudioProcessing() {
+            installOutputTap()
         } else {
-            removeMonitoringTap()
+            removeOutputTap()
         }
     }
 
-    private func installMonitoringTapIfActive() {
-        guard isRuntimeMonitoringActive, audioFile != nil, !monitoringTapInstalled else { return }
+    /// A new track is sounding (load or a committed transition): its overs
+    /// count from zero. A seek continues the same track's count.
+    private func beginOutputTrack() {
+        outputOvers.reset()
+        updateOutputTap()
+    }
+
+    private func installOutputTap() {
+        guard !outputTapInstalled else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         renderDiscontinuities.resetTimeline()
 
@@ -1279,41 +1322,52 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 onBus: 0,
                 bufferSize: 1024,
                 format: format,
-                tapProvider: Self.makeMonitoringTap(counter: renderDiscontinuities)
+                tapProvider: Self.makeOutputTap(
+                    discontinuities: renderDiscontinuities,
+                    overs: outputOvers
+                )
             )
-            monitoringTapInstalled = true
+            outputTapInstalled = true
         } catch {
             logger.warning(
-                "Render discontinuity monitoring is unavailable: \(error.localizedDescription, privacy: .private)"
+                "Output tap is unavailable; overs and discontinuities are not counted: \(error.localizedDescription, privacy: .private)"
             )
         }
     }
 
-    private func removeMonitoringTap() {
-        guard monitoringTapInstalled else { return }
+    private func removeOutputTap() {
+        guard outputTapInstalled else { return }
         engine.mainMixerNode.removeTap(onBus: 0)
-        monitoringTapInstalled = false
+        outputTapInstalled = false
     }
 
-    var isMonitoringTapInstalledForTesting: Bool {
-        monitoringTapInstalled
+    var isOutputTapInstalledForTesting: Bool {
+        outputTapInstalled
+    }
+
+    func recordOutputBufferForTesting(_ buffer: AVReadOnlyAudioPCMBuffer) {
+        outputOvers.record(buffer)
     }
 
     var isEngineRunningForTesting: Bool {
         engine.isRunning
     }
 
-    /// The tap only compares buffer timestamps against the expected render
-    /// position; it never allocates, logs, or publishes state per buffer.
-    private nonisolated static func makeMonitoringTap(
-        counter: RenderDiscontinuityCounter
+    /// AVAudioEngine allows one tap per bus, so this one tap feeds both
+    /// counters: overs on every buffer, discontinuities while monitoring
+    /// (the counter's recording gate). It never allocates, logs, or publishes
+    /// state per buffer. Internal for the tap-placement contract test.
+    nonisolated static func makeOutputTap(
+        discontinuities: RenderDiscontinuityCounter,
+        overs: OutputOverCounter
     ) -> @Sendable (AVReadOnlyAudioPCMBuffer, AVAudioTime) -> Void {
         { buffer, when in
+            overs.record(buffer)
             guard when.isSampleTimeValid else {
-                counter.resetTimeline()
+                discontinuities.resetTimeline()
                 return
             }
-            counter.record(
+            discontinuities.record(
                 sampleTime: when.sampleTime,
                 frameLength: AVAudioFramePosition(buffer.frameLength)
             )
@@ -1386,6 +1440,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         secondaryTimePitchNode.rate = Float(clampedRate)
         currentPlaybackRate = clampedRate
         updateTimePitchBypass()
+        updateOutputTap()
     }
 
     /// At unity rate a time-pitch unit passes samples through unchanged, so
@@ -1403,6 +1458,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     public func applyGainStage(_ plan: GainStagePlan) async {
         activeGainStage = renderableGainStage(plan)
+        updateOutputTap()
         guard crossfadeGeneration == nil else { return }
         activeGainNode.outputVolume = linearGain(for: activeGainStage)
     }
@@ -1472,6 +1528,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeGeneration = transitionGeneration
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
+        updateOutputTap()
 
         if duration <= 0 {
             finishCrossfade(generation: transitionGeneration)
@@ -1544,6 +1601,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeTargetGeneration = nil
         crossfadeTargetFile = nil
         crossfadeTargetGainStage = .unity
+        beginOutputTrack()
         let targetCompleted = crossfadeTargetCompleted
         crossfadeTargetCompleted = false
         playbackState = .playing(
@@ -1574,6 +1632,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if !rearmSourceCompletion {
             playbackGeneration = nil
         }
+        updateOutputTap()
     }
 
     // MARK: - Equalizer
@@ -1615,6 +1674,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let enabledState = configuration.isEnabled ? "enabled" : "disabled"
         let presetName = LogPrivacy.truncated(configuration.presetName ?? "Custom", limit: 32)
         logger.debug("EQ \(enabledState, privacy: .public) with preset: \(presetName, privacy: .private)")
+        updateOutputTap()
     }
 
     /// Scale the main mixer so the enabled EQ's combined curve peaks at or
@@ -1803,13 +1863,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         hasNextPrepared = false
         unconsumedPreparedURL = transition.url
         playbackState = .playing(currentTime: 0, duration: Double(transition.file.length) / transition.file.processingFormat.sampleRate)
+        beginOutputTrack()
     }
 
     @MainActor deinit {
         crossfadeTask?.cancel()
         overlapRampTask?.cancel()
         configurationRecoveryScheduler?.cancel()
-        removeMonitoringTap()
+        removeOutputTap()
         engine.stop()
         if let configurationChangeObserver {
             NotificationCenter.default.removeObserver(configurationChangeObserver)

@@ -263,6 +263,62 @@ final class SignalPathSnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.eligibility, .unavailable)
         XCTAssertNil(snapshot.loadedFormat)
         XCTAssertEqual(snapshot.outputFormat.sampleRateEvidence, .estimated)
+        XCTAssertNil(snapshot.outputOvers)
+    }
+
+    func testSnapshotCarriesOutputOversFromLoadedEngineEvidenceWithoutChangingEligibility() {
+        let overs = OutputOverSummary(sampleCount: 17, peakDBFS: 0.8, isCounting: true)
+        func snapshot(overs: OutputOverSummary?) -> SignalPathSnapshot {
+            SignalPathSnapshot(
+                sourceFormat: makeSourceFormat(),
+                context: makeContext(evidence: AudioEngineFormatEvidence(
+                    isTrackLoaded: true,
+                    loadedSampleRate: 96_000,
+                    loadedChannelCount: 2,
+                    engineOutputSampleRate: 96_000,
+                    engineOutputChannelCount: 2,
+                    hasEngineProcessing: false,
+                    outputOvers: overs
+                )),
+                validationResult: makeValidationResult(
+                    isValid: true,
+                    measurementEvidence: [.sourceFormat, .actualEngineOutputFormat]
+                ),
+                device: nil,
+                updatedAt: Date(timeIntervalSince1970: 100)
+            )
+        }
+
+        let counted = snapshot(overs: overs)
+        let uncounted = snapshot(overs: nil)
+
+        XCTAssertEqual(counted.outputOvers, overs)
+        XCTAssertNil(uncounted.outputOvers)
+        XCTAssertEqual(counted.eligibility, uncounted.eligibility, "Overs are an observation, not a stage")
+        XCTAssertEqual(counted.processing, uncounted.processing)
+        XCTAssertEqual(counted.outputQuality, uncounted.outputQuality)
+    }
+
+    func testSnapshotIgnoresOutputOversWithoutALoadedTrack() {
+        let unloaded = AudioEngineFormatEvidence(
+            isTrackLoaded: false,
+            loadedSampleRate: nil,
+            loadedChannelCount: nil,
+            engineOutputSampleRate: 96_000,
+            engineOutputChannelCount: 2,
+            hasEngineProcessing: false,
+            outputOvers: OutputOverSummary(sampleCount: 3, peakDBFS: 1, isCounting: false)
+        )
+
+        let snapshot = SignalPathSnapshot(
+            sourceFormat: makeSourceFormat(),
+            context: makeContext(evidence: unloaded),
+            validationResult: makeValidationResult(isValid: true),
+            device: nil,
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+
+        XCTAssertNil(snapshot.outputOvers, "Overs belong to a loaded track")
     }
 
     func testSnapshotIsIneligibleWhenMeasuredPathHasProcessing() {

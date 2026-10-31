@@ -192,6 +192,58 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(facade.diagnosticsStatus.signalPath == uiState.diagnosticsStatus.signalPath)
     }
 
+    @Test("Opening the signal path re-measures the current track, and only that track")
+    @MainActor
+    func signalPathRefreshRemeasuresOnlyTheCurrentTrack() async throws {
+        let uiState = AudioUIState()
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            monitor: FacadeMonitorStub(),
+            uiStateStore: uiState
+        )
+        func evidence(overs: Int) -> AudioEngineFormatEvidence {
+            AudioEngineFormatEvidence(
+                isTrackLoaded: true,
+                loadedSampleRate: 44_100,
+                loadedChannelCount: 2,
+                engineOutputSampleRate: 44_100,
+                engineOutputChannelCount: 2,
+                hasEngineProcessing: true,
+                outputOvers: OutputOverSummary(sampleCount: overs, peakDBFS: overs > 0 ? 0.5 : -6, isCounting: true)
+            )
+        }
+        let engine = FacadeEngineStub(formatEvidence: evidence(overs: 0))
+        facade.setCurrentEngine(engine, type: .avAudioEngine, format: .wav)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SignalPathRefresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let track = try makeToneTrack(in: directory)
+
+        facade.setCurrentTrack(track)
+        engine.formatEvidence = evidence(overs: 4)
+        await facade.refreshCurrentSignalPath()
+        #expect(uiState.diagnosticsStatus.signalPath == nil, "Nothing is published before playback measured a path")
+
+        engine.formatEvidence = evidence(overs: 0)
+        await facade.refreshDiagnostics(for: track)
+        #expect(uiState.diagnosticsStatus.signalPath?.outputOvers?.sampleCount == 0)
+
+        engine.formatEvidence = evidence(overs: 4)
+        await facade.refreshCurrentSignalPath()
+        #expect(uiState.diagnosticsStatus.signalPath?.outputOvers?.sampleCount == 4)
+        #expect(facade.diagnosticsStatus.signalPath == uiState.diagnosticsStatus.signalPath)
+
+        facade.setCurrentTrack(makeTrack(name: "next-track"))
+        engine.formatEvidence = evidence(overs: 9)
+        await facade.refreshCurrentSignalPath()
+        #expect(
+            uiState.diagnosticsStatus.signalPath?.outputOvers?.sampleCount != 9,
+            "Another track's diagnostics are never re-measured for the new one"
+        )
+    }
+
     @Test("Playback health events invalidate the facade for live UI updates")
     @MainActor
     func playbackHealthEventsInvalidateFacade() async {
@@ -894,6 +946,31 @@ struct AudioEngineFacadeOrchestratorTests {
         )
     }
 
+    /// A real WAV file, so format detection can measure the source.
+    private func makeToneTrack(in directory: URL) throws -> Track {
+        let url = directory.appendingPathComponent("tone.wav")
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_410))
+        buffer.frameLength = 4_410
+        let channels = try #require(buffer.floatChannelData)
+        for frame in 0 ..< 4_410 {
+            let sample = sinf(2 * .pi * Float(frame) / 100) * 0.1
+            channels[0][frame] = sample
+            channels[1][frame] = sample
+        }
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+        file.close()
+        return Track(
+            url: url,
+            title: "tone",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "WAV",
+            duration: 0.1
+        )
+    }
+
     private func makeFacadeDefaults(_ suffix: String) -> UserDefaults {
         let suiteName = "AudioEngineFacadeOrchestratorTests.\(suffix)"
         if let defaults = UserDefaults(suiteName: suiteName) {
@@ -1064,7 +1141,7 @@ private final class FacadeEngineStub: AudioEngineService {
     var stopCallCount = 0
     var seekPositions: [TimeInterval] = []
     var playError: (any Error)?
-    let formatEvidence: AudioEngineFormatEvidence?
+    var formatEvidence: AudioEngineFormatEvidence?
 
     init(
         currentTimeValue: TimeInterval = 0,

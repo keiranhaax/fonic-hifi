@@ -56,20 +56,20 @@ final class AudioMonitorTests: XCTestCase {
         try await engine.load(url: url)
 
         await monitor.attachToEngine(engine)
-        XCTAssertFalse(engine.isMonitoringTapInstalledForTesting, "Attaching alone must not tap the render path")
+        XCTAssertFalse(engine.isOutputTapInstalledForTesting, "Attaching alone must not tap the render path")
 
         await monitor.startMonitoring(updateInterval: 2)
-        XCTAssertTrue(engine.isMonitoringTapInstalledForTesting)
+        XCTAssertTrue(engine.isOutputTapInstalledForTesting)
 
         await monitor.updateMonitoringInterval(5)
-        XCTAssertTrue(engine.isMonitoringTapInstalledForTesting)
+        XCTAssertTrue(engine.isOutputTapInstalledForTesting)
 
         await monitor.stopMonitoring()
-        XCTAssertFalse(engine.isMonitoringTapInstalledForTesting)
+        XCTAssertFalse(engine.isOutputTapInstalledForTesting)
 
         await monitor.startMonitoring(updateInterval: 2)
         await monitor.detachFromEngine()
-        XCTAssertFalse(engine.isMonitoringTapInstalledForTesting, "A detached engine keeps no tap")
+        XCTAssertFalse(engine.isOutputTapInstalledForTesting, "A detached engine keeps no tap")
         await monitor.stopMonitoring()
         await engine.stop()
     }

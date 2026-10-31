@@ -11,6 +11,9 @@ struct SignalPathView: View {
                 ScrollView {
                     SignalPathTimelineView(snapshot: snapshot)
                 }
+                .refreshable {
+                    await audioService.refreshCurrentSignalPath()
+                }
             } else {
                 ContentUnavailableView(
                     "Signal Path Unverified",
@@ -24,6 +27,11 @@ struct SignalPathView: View {
         .navigationTitle("Signal Path")
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("SignalPathView")
+        // Measured values such as the over count change while a track plays;
+        // the snapshot published at track start is re-measured on open.
+        .task {
+            await audioService.refreshCurrentSignalPath()
+        }
     }
 }
 

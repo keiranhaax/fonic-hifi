@@ -64,6 +64,11 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
     /// Whether a crossfade transition is rendering right now.
     public let crossfadeActive: Bool
 
+    /// Samples above full scale at the engine output for the loaded track.
+    /// `nil` when nothing is counted: the unprocessed native path without
+    /// monitoring, and engines without an output tap (AudioKit).
+    public let outputOvers: OutputOverSummary?
+
     public init(
         isTrackLoaded: Bool,
         loadedSampleRate: Double?,
@@ -75,7 +80,8 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
         limiterEngaged: Bool = false,
         headroomDB: Float = 0,
         gainLimit: GainStagePlan.Limit = .none,
-        crossfadeActive: Bool = false
+        crossfadeActive: Bool = false,
+        outputOvers: OutputOverSummary? = nil
     ) {
         self.isTrackLoaded = isTrackLoaded
         self.loadedSampleRate = loadedSampleRate
@@ -88,6 +94,7 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
         self.headroomDB = headroomDB
         self.gainLimit = gainLimit
         self.crossfadeActive = crossfadeActive
+        self.outputOvers = outputOvers
     }
 }
 

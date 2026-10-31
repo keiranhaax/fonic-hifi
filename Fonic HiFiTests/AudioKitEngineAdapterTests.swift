@@ -152,6 +152,27 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         XCTAssertEqual(boostedEvidence?.hasEngineProcessing, false)
     }
 
+    func testAudioKitDoesNotMeasureOutputOvers() async throws {
+        let adapter = AudioKitEngineAdapter()
+        XCTAssertTrue(adapter.isInitialized, "AudioKit engine should initialize in the standard test environment")
+        guard adapter.isInitialized else {
+            return
+        }
+
+        let url = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
+        try await adapter.load(url: url)
+        let unprocessed = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(unprocessed?.isTrackLoaded, true)
+        XCTAssertNil(unprocessed?.outputOvers, "AudioKit has no output tap")
+
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        await adapter.setPlaybackRate(1.25)
+        let processed = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(processed?.hasEngineProcessing, true)
+        XCTAssertNil(processed?.outputOvers, "Processing does not make AudioKit count overs")
+        await adapter.stop()
+    }
+
     func testBoostedPlanRendersOnlyItsTrimAndHeadroomIsApplied() async throws {
         let adapter = try makeInitializedAdapter()
         XCTAssertFalse(adapter.supportsPositiveGain, "AudioKit keeps gain at 0 dB or below")

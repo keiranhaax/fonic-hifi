@@ -1160,6 +1160,28 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public func refreshDiagnostics(for track: Track, formatInfo: AudioFileInfo? = nil) async {
+        let status = await measureDiagnostics(for: track, formatInfo: formatInfo)
+        uiStateStore.diagnosticsStatus = status
+        diagnosticsStatus = status
+    }
+
+    /// Re-measure the current track's signal path, for example when the
+    /// signal path opens, so measured values such as the output over count
+    /// are current rather than as of track start. Publishes only a complete
+    /// signal path for a track that already has one and is still current
+    /// when the measurement finishes; otherwise the published state stands.
+    public func refreshCurrentSignalPath() async {
+        guard let track = uiStateStore.currentTrack,
+              uiStateStore.diagnosticsStatus.signalPath != nil,
+              uiStateStore.diagnosticsStatus.track?.id == track.id
+        else { return }
+        let status = await measureDiagnostics(for: track, formatInfo: nil)
+        guard status.signalPath != nil, uiStateStore.currentTrack?.id == track.id else { return }
+        uiStateStore.diagnosticsStatus = status
+        diagnosticsStatus = status
+    }
+
+    private func measureDiagnostics(for track: Track, formatInfo: AudioFileInfo?) async -> DiagnosticsStatus {
         do {
             let info: AudioFileInfo = if let formatInfo {
                 formatInfo
@@ -1184,7 +1206,7 @@ public final class AudioEngineFacade: ObservableObject {
 
             let metrics = await monitor.getCurrentMetrics()
             let updatedAt = Date()
-            let status = DiagnosticsStatus(
+            return DiagnosticsStatus(
                 track: trackSummary(for: track),
                 validationResult: validation,
                 device: defaultDevice?.device,
@@ -1199,11 +1221,10 @@ public final class AudioEngineFacade: ObservableObject {
                 ),
                 updatedAt: updatedAt,
             )
-            uiStateStore.diagnosticsStatus = status
-            diagnosticsStatus = status
         } catch {
             let metrics = await monitor.getCurrentMetrics()
-            let status = DiagnosticsStatus(
+            logger.warning("Diagnostics refresh failed: \(error.localizedDescription, privacy: .private)")
+            return DiagnosticsStatus(
                 track: trackSummary(for: track),
                 validationResult: nil,
                 device: nil,
@@ -1211,9 +1232,6 @@ public final class AudioEngineFacade: ObservableObject {
                 metrics: metrics,
                 updatedAt: Date(),
             )
-            uiStateStore.diagnosticsStatus = status
-            diagnosticsStatus = status
-            logger.warning("Diagnostics refresh failed: \(error.localizedDescription, privacy: .private)")
         }
     }
 

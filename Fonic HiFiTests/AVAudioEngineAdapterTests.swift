@@ -209,32 +209,32 @@ final class AVAudioEngineAdapterTests: XCTestCase {
     func testMonitoringTapIsInstalledOnlyWhileRuntimeMonitoringIsActive() async throws {
         let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
         let adapter = try AVAudioEngineAdapter()
-        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
 
         try await adapter.load(url: url)
         try await adapter.play()
         XCTAssertFalse(
-            adapter.isMonitoringTapInstalledForTesting,
+            adapter.isOutputTapInstalledForTesting,
             "Loading and playing must not tap the render path while monitoring is inactive"
         )
 
         adapter.setRuntimeMonitoringActive(true)
-        XCTAssertTrue(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
 
         adapter.setRuntimeMonitoringActive(false)
-        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
 
         adapter.setRuntimeMonitoringActive(true)
         await adapter.stop()
-        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting, "Stopping the track removes the tap")
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Stopping the track removes the tap")
 
         try await adapter.load(url: url)
         XCTAssertTrue(
-            adapter.isMonitoringTapInstalledForTesting,
+            adapter.isOutputTapInstalledForTesting,
             "Monitoring that is still active re-arms the tap for the next track"
         )
         adapter.setRuntimeMonitoringActive(false)
-        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
         await adapter.stop()
     }
 
@@ -243,12 +243,12 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let adapter = try AVAudioEngineAdapter()
 
         adapter.setRuntimeMonitoringActive(true)
-        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
 
         try await adapter.load(url: url)
-        XCTAssertTrue(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
         await adapter.stop()
-        XCTAssertFalse(adapter.isMonitoringTapInstalledForTesting)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
     }
 
     func testRenderDiscontinuityCounterCountsOnlyForwardTimelineGaps() {
@@ -273,6 +273,212 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         counter.reset()
         XCTAssertEqual(counter.value, 0)
+    }
+
+    func testDiscontinuityRecordingIsGatedAndRestartsOnAFreshTimeline() {
+        let counter = RenderDiscontinuityCounter(isRecording: false)
+
+        counter.record(sampleTime: 0, frameLength: 1_024)
+        counter.record(sampleTime: 8_192, frameLength: 1_024)
+        XCTAssertEqual(counter.value, 0, "A counter that is not recording counts nothing")
+
+        counter.setRecording(true)
+        counter.record(sampleTime: 50_000, frameLength: 1_024)
+        XCTAssertEqual(counter.value, 0, "Buffers skipped while not recording are not a gap")
+        counter.record(sampleTime: 52_000, frameLength: 1_024)
+        XCTAssertEqual(counter.value, 1)
+
+        counter.setRecording(false)
+        counter.record(sampleTime: 90_000, frameLength: 1_024)
+        XCTAssertEqual(counter.value, 1)
+    }
+
+    func testUnprocessedPathCarriesNoOutputTapAndReportsNoOvers() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+        try await adapter.play()
+
+        await adapter.applyGainStage(.unity)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Unity gain with monitoring off stays tap-free")
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 6))
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Positive gain renders at unity, so no tap")
+        await adapter.setPlaybackRate(1)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
+
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.hasEngineProcessing, false)
+        XCTAssertNil(evidence?.outputOvers, "Nothing is counted on the unprocessed path")
+        await adapter.stop()
+    }
+
+    func testEQInstallsTheOutputTapAndDisablingItRemovesIt() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+        try await adapter.play()
+
+        var enabled = EqualizerConfiguration.default
+        enabled.isEnabled = true
+        try await adapter.applyEQ(enabled)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
+        let countingEvidence = await adapter.playbackFormatEvidence()
+        let counting = try XCTUnwrap(countingEvidence?.outputOvers)
+        XCTAssertTrue(counting.isCounting)
+        XCTAssertEqual(counting.sampleCount, 0)
+
+        var disabled = enabled
+        disabled.isEnabled = false
+        try await adapter.applyEQ(disabled)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
+        let unprocessed = await adapter.playbackFormatEvidence()
+        XCTAssertNil(unprocessed?.outputOvers)
+        await adapter.stop()
+    }
+
+    func testPlaybackRateInstallsTheOutputTapAndUnityRateRemovesIt() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+
+        await adapter.setPlaybackRate(1.25)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
+        await adapter.setPlaybackRate(1)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
+        await adapter.stop()
+    }
+
+    func testGainProcessingInstallsTheOutputTapAndUnityGainRemovesIt() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
+        await adapter.applyGainStage(.unity)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
+
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        await adapter.stop()
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Stopping removes the tap")
+    }
+
+    func testMonitoringAndProcessingEachKeepTheOutputTap() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+
+        adapter.setRuntimeMonitoringActive(true)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting, "Monitoring alone installs the tap")
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        adapter.setRuntimeMonitoringActive(false)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting, "Processing keeps the tap after monitoring stops")
+        await adapter.applyGainStage(.unity)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Neither monitoring nor processing: no tap")
+        await adapter.stop()
+    }
+
+    func testCrossfadeRunsWithTheOutputTapAndAUnityCommitRemovesIt() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
+
+        let observations = TapObservations()
+        adapter.setCrossfadeSleeperForTesting { [weak adapter] _ in
+            observations.record(adapter?.isOutputTapInstalledForTesting ?? false)
+        }
+        try await adapter.crossfade(to: targetURL, duration: 0.1, playbackRate: 1, gainStage: .unity)
+
+        XCTAssertFalse(observations.values.isEmpty)
+        XCTAssertTrue(observations.values.allSatisfy(\.self), "Every crossfade step renders with the tap")
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "The committed target plays unprocessed")
+        await adapter.stop()
+    }
+
+    func testOversResetAtLoadButNotOnSeek() async throws {
+        let firstURL = try makePCMTestAudioFile(duration: 0.6, testCase: self)
+        let secondURL = try makePCMTestAudioFile(duration: 0.6, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var enabled = EqualizerConfiguration.default
+        enabled.isEnabled = true
+        try await adapter.applyEQ(enabled)
+        try await adapter.load(url: firstURL)
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting)
+
+        try adapter.recordOutputBufferForTesting(makeOverBuffer(overs: 2))
+        let counted = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(counted?.outputOvers?.sampleCount, 2)
+
+        try await adapter.seek(to: 0.3)
+        let afterSeek = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(afterSeek?.outputOvers?.sampleCount, 2, "A seek continues the same track's count")
+
+        try await adapter.load(url: secondURL)
+        let nextEvidence = await adapter.playbackFormatEvidence()
+        let next = try XCTUnwrap(nextEvidence?.outputOvers)
+        XCTAssertEqual(next.sampleCount, 0, "A new track counts from zero")
+        XCTAssertNil(next.peakDBFS)
+        XCTAssertTrue(next.isCounting)
+
+        await adapter.stop()
+        let stopped = await adapter.playbackFormatEvidence()
+        XCTAssertNil(stopped?.outputOvers, "No track, no overs")
+    }
+
+    func testOversResetAtTransitionCommit() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.5, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.5, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var enabled = EqualizerConfiguration.default
+        enabled.isEnabled = true
+        try await adapter.applyEQ(enabled)
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.prepareNext(url: targetURL)
+        XCTAssertTrue(adapter.hasNextPrepared)
+        try adapter.recordOutputBufferForTesting(makeOverBuffer(overs: 3))
+        let beforeBoundary = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(
+            beforeBoundary?.outputOvers?.sampleCount,
+            3,
+            "Overs before the boundary belong to the outgoing track"
+        )
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while adapter.currentFileURLForTesting != targetURL, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL)
+        let committedEvidence = await adapter.playbackFormatEvidence()
+        let committed = try XCTUnwrap(committedEvidence?.outputOvers)
+        XCTAssertEqual(committed.sampleCount, 0, "The committed track counts from zero")
+        XCTAssertTrue(committed.isCounting)
+        await adapter.stop()
+    }
+
+    func testOversCountedEarlierStayReportedAfterProcessingStops() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: url)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        try adapter.recordOutputBufferForTesting(makeOverBuffer(overs: 1))
+
+        await adapter.applyGainStage(.unity)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting)
+        let evidence = await adapter.playbackFormatEvidence()
+        let stopped = try XCTUnwrap(evidence?.outputOvers)
+        XCTAssertEqual(stopped.sampleCount, 1)
+        XCTAssertFalse(stopped.isCounting)
+        let peak = try XCTUnwrap(stopped.peakDBFS)
+        XCTAssertEqual(peak, 20 * log10(Float(1.5)), accuracy: 0.0001)
+        await adapter.stop()
     }
 
     func testPlaybackFormatEvidenceReportsLoadStateAndProcessing() async throws {
@@ -1090,6 +1296,21 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         )
     }
 
+    /// A stereo buffer with `overs` samples at 1.5 on the left channel and
+    /// quiet samples elsewhere, standing in for a tap buffer with known overs.
+    private func makeOverBuffer(overs: Int) throws -> AVReadOnlyAudioPCMBuffer {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let frameCount = max(overs, 1) + 8
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)))
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        let channels = try XCTUnwrap(buffer.floatChannelData)
+        for frame in 0 ..< frameCount {
+            channels[0][frame] = frame < overs ? 1.5 : 0.1
+            channels[1][frame] = 0.1
+        }
+        return AVReadOnlyAudioPCMBuffer(copying: buffer)
+    }
+
     private func isPrimaryActive(for adapter: AVAudioEngineAdapter) throws -> Bool {
         try XCTUnwrap(
             Mirror(reflecting: adapter).children
@@ -1213,6 +1434,15 @@ private final class FadeSleepLog {
 
     func record(_ duration: Duration) {
         durations.append(duration)
+    }
+}
+
+@MainActor
+private final class TapObservations {
+    private(set) var values: [Bool] = []
+
+    func record(_ value: Bool) {
+        values.append(value)
     }
 }
 

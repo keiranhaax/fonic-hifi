@@ -179,6 +179,86 @@ final class SignalPathTimelineModelTests: XCTestCase {
         XCTAssertTrue(unverifiedRow.value.contains("not active"))
     }
 
+    func testEngineOutputNodeShowsTheOverRowForEachCountingState() throws {
+        let clean = try overRow(OutputOverSummary(sampleCount: 0, peakDBFS: -0.4, isCounting: true))
+        XCTAssertEqual(clean.row.value, "No overs detected this track")
+        XCTAssertEqual(clean.row.level, .measured)
+        XCTAssertFalse(clean.node.isProblem)
+
+        let overs = try overRow(OutputOverSummary(sampleCount: 1_234, peakDBFS: 0.83, isCounting: true))
+        XCTAssertEqual(overs.row.value, "Overs detected: 1,234 samples above full scale, highest +0.8 dBFS")
+        XCTAssertEqual(overs.row.level, .measured)
+        XCTAssertTrue(overs.node.isProblem)
+
+        let single = try overRow(OutputOverSummary(sampleCount: 1, peakDBFS: 0.04, isCounting: true))
+        XCTAssertEqual(single.row.value, "Overs detected: 1 sample above full scale, highest +0.0 dBFS")
+
+        let notCounting = try overRow(nil)
+        XCTAssertEqual(notCounting.row.value, "Overs not measured")
+        XCTAssertEqual(notCounting.row.level, .unavailable)
+        XCTAssertFalse(notCounting.node.isProblem)
+    }
+
+    func testOversCountedBeforeProcessingStoppedStayReportedAndStopsWithoutOversAreNotMeasured() throws {
+        let earlier = try overRow(OutputOverSummary(sampleCount: 6, peakDBFS: 1.2, isCounting: false))
+        XCTAssertEqual(earlier.row.value, "Overs detected: 6 samples above full scale, highest +1.2 dBFS")
+        XCTAssertTrue(earlier.node.isProblem)
+
+        let stoppedClean = try overRow(OutputOverSummary(sampleCount: 0, peakDBFS: -3, isCounting: false))
+        XCTAssertEqual(stoppedClean.row.value, "Overs not measured", "A partial count cannot vouch for the track")
+        XCTAssertEqual(stoppedClean.row.level, .unavailable)
+
+        let unknownPeak = try overRow(OutputOverSummary(sampleCount: 2, peakDBFS: nil, isCounting: true))
+        XCTAssertEqual(unknownPeak.row.value, "Overs detected: 2 samples above full scale")
+    }
+
+    func testEngineOutputNodeCarriesTheOverFootnote() throws {
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], overs: nil))
+        let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
+        XCTAssertEqual(
+            output.footnote,
+            "Counts samples above full scale leaving Fonic. Peaks between samples and processing after Fonic "
+                + "(system mixer, Bluetooth, DAC) are not measured."
+        )
+        XCTAssertTrue(
+            model.nodes.filter { $0.kind != .engineOutput }.allSatisfy { $0.footnote == nil },
+            "Overs are shown where they are measured, on the engine output only"
+        )
+    }
+
+    func testNoOverRowOrFootnoteClaimsPreventionOrLimiting() throws {
+        let states: [OutputOverSummary?] = [
+            nil,
+            OutputOverSummary(sampleCount: 0, peakDBFS: -1, isCounting: true),
+            OutputOverSummary(sampleCount: 0, peakDBFS: nil, isCounting: false),
+            OutputOverSummary(sampleCount: 42, peakDBFS: 2.5, isCounting: true),
+            OutputOverSummary(sampleCount: 42, peakDBFS: nil, isCounting: false),
+        ]
+        let forbidden = ["prevent", "no clipping", "peaks limited", "limiter active", "clipping"]
+        for state in states {
+            let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], overs: state))
+            let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
+            let texts = output.evidence.map(\.value) + [output.summary, output.footnote ?? ""]
+            for text in texts {
+                for phrase in forbidden {
+                    XCTAssertFalse(
+                        text.localizedCaseInsensitiveContains(phrase),
+                        "\"\(text)\" must not claim \"\(phrase)\""
+                    )
+                }
+            }
+        }
+    }
+
+    private func overRow(
+        _ overs: OutputOverSummary?
+    ) throws -> (node: SignalPathTimelineNode, row: SignalPathTimelineEvidence) {
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], overs: overs))
+        let node = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
+        let row = try XCTUnwrap(node.evidence.first { $0.id == "output-overs" })
+        return (node, row)
+    }
+
     private func descriptions(
         in kind: SignalPathTimelineNodeKind,
         model: SignalPathTimelineModel
@@ -189,7 +269,8 @@ final class SignalPathTimelineModelTests: XCTestCase {
     private func makeSnapshot(
         issues: [ValidationIssue],
         negotiation: OutputNegotiationResult? = nil,
-        stages: [AudioProcessingStage] = []
+        stages: [AudioProcessingStage] = [],
+        overs: OutputOverSummary? = nil
     ) -> SignalPathSnapshot {
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/timeline.flac"),
@@ -207,7 +288,8 @@ final class SignalPathTimelineModelTests: XCTestCase {
             loadedChannelCount: 2,
             engineOutputSampleRate: 96_000,
             engineOutputChannelCount: 2,
-            hasEngineProcessing: false
+            hasEngineProcessing: false,
+            outputOvers: overs
         )
         let context = BitPerfectEligibilityContext(
             engineIdentifier: AudioEngineType.avAudioEngine.rawValue,

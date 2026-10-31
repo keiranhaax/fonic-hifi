@@ -1118,6 +1118,52 @@
     "Organize your music collection" : {
 
     },
+    "Overs detected: %lld samples above full scale" : {
+      "comment" : "Signal path row: samples above full scale counted at the engine output for the current track",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Overs detected: %lld sample above full scale"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Overs detected: %lld samples above full scale"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Overs detected: %lld samples above full scale, highest %@ dBFS" : {
+      "comment" : "Signal path row: samples above full scale counted at the engine output for the current track, and the highest level in dBFS with its sign",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Overs detected: %lld sample above full scale, highest %@ dBFS"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Overs detected: %lld samples above full scale, highest %@ dBFS"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "Path" : {
 
     },
