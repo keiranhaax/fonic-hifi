@@ -256,7 +256,7 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(5))
         }
-        await adapter.scheduleTransition(to: targetURL, overlap: 0, gainDB: 0, limiterBoostDB: targetBoostDB)
+        await adapter.scheduleTransition(to: targetURL, overlap: 0, gainStage: .raised(byDB: targetBoostDB))
         XCTAssertNotNil(adapter.preparedOverlapForTesting, "The boundary must be armed on the render timeline")
         let outgoingLatency = adapter.chainLatency(primary: true)
         let incomingLatency = adapter.chainLatency(primary: false)

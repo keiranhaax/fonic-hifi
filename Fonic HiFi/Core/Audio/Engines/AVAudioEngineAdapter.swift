@@ -253,21 +253,23 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         /// Seconds before the boundary at which the armed chain starts and
         /// the equal-power ramp runs; zero for a plain gapless boundary.
         let overlap: TimeInterval
-        /// Gain of the incoming track, applied to the armed chain.
-        let targetGainDB: Float
+        /// Gain stage of the incoming track, applied to the armed chain.
+        let targetGainStage: GainStagePlan
     }
 
     private var playbackGeneration: UUID?
     private var preparedTransition: PreparedGaplessTransition?
     private var unconsumedPreparedURL: URL?
 
-    private var currentGainDB: Float = 0
+    /// The plan the active chain renders: what `applyGainStage` received,
+    /// less any boost this graph cannot render.
+    private var activeGainStage: GainStagePlan = .unity
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
     private var crossfadeSourceGeneration: UUID?
     private var crossfadeTargetGeneration: UUID?
     private var crossfadeTargetFile: AVAudioFile?
-    private var crossfadeTargetGainDB: Float = 0
+    private var crossfadeTargetGainStage: GainStagePlan = .unity
     private var crossfadeTargetCompleted = false
     private var crossfadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
@@ -424,9 +426,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             guard let file = audioFile else { return false }
             let outputFormat = engine.outputNode.outputFormat(forBus: 0)
 
+            // A non-zero request reads as processing even when it renders at
+            // unity, as it did before gain plans existed.
             return file.processingFormat.sampleRate == outputFormat.sampleRate &&
                 primaryPlayerNode.volume == 1.0 &&
-                abs(currentGainDB) < .ulpOfOne &&
+                abs(activeGainStage.requestedDB) < .ulpOfOne &&
                 !hasAudioProcessing()
         }
     }
@@ -440,7 +444,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
             hasEngineProcessing: hasAudioProcessing(),
-            appliedGainDB: renderedGainDB,
+            appliedGainDB: activeGainStage.appliedDB,
+            limiterEngaged: activeGainStage.limiterEngaged,
+            headroomDB: activeGainStage.headroomDB,
+            gainLimit: activeGainStage.limit,
             crossfadeActive: crossfadeGeneration != nil
         )
     }
@@ -492,7 +499,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if transportFadeGeneration != nil, activePlayer.isPlaying {
             let generation = UUID()
             transportFadeGeneration = generation
-            await rampActiveGain(to: linearGain(for: currentGainDB), generation: generation)
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
             if transportFadeGeneration == generation {
                 transportFadeGeneration = nil
             }
@@ -520,7 +527,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             isSuspendedWithPendingSchedule = false
             playbackState = await .playing(currentTime: currentTime, duration: duration)
             metricsStartTime = Date()
-            await rampActiveGain(to: linearGain(for: currentGainDB), generation: fadeGeneration)
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
             if transportFadeGeneration == fadeGeneration {
                 transportFadeGeneration = nil
             }
@@ -537,7 +544,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
         scheduledStartFrame = 0
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         activePlayer.scheduleFile(
             file,
@@ -610,7 +617,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         playbackGeneration = nil
         hasNextPrepared = false
         isPrimaryActive = true
-        currentGainDB = 0
+        activeGainStage = .unity
         primaryGainNode.outputVolume = 1
         secondaryGainNode.outputVolume = 0
         bypassLimiters()
@@ -668,7 +675,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let generation = UUID()
         playbackGeneration = generation
         scheduledStartFrame = framePosition
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         activePlayer.scheduleSegment(
             file,
@@ -700,17 +707,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     public func prepareNext(url: URL) async {
-        await armTransition(url: url, overlap: 0, gainDB: currentGainDB)
+        await armTransition(url: url, overlap: 0, gainStage: activeGainStage)
     }
 
-    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float) async {
-        await armTransition(url: url, overlap: overlap, gainDB: gainDB)
-    }
-
-    /// `scheduleTransition(to:overlap:gainDB:)` with the incoming chain's
-    /// limiter boost. Internal until the gain plan reaches the engine API.
-    func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float, limiterBoostDB: Float) async {
-        await armTransition(url: url, overlap: overlap, gainDB: gainDB, limiterBoostDB: limiterBoostDB)
+    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
+        await armTransition(url: url, overlap: overlap, gainStage: gainStage)
     }
 
     /// Arm the inactive chain to start at the render boundary (gapless) or
@@ -718,7 +719,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// silent and a main-actor ramp fades the two chains with equal power
     /// across the window; the source's completion then commits the chain
     /// swap exactly as a gapless boundary does.
-    private func armTransition(url: URL, overlap: TimeInterval, gainDB: Float, limiterBoostDB: Float = 0) async {
+    private func armTransition(url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
         cancelOverlapRamp()
         // Get the inactive player for gapless preparation
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
@@ -735,7 +736,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
             inactivePlayer.stop()
             hasNextPrepared = true
-            configureIncomingLimiter(boostDB: limiterBoostDB, for: file)
+            let targetGainStage = renderableGainStage(gainStage)
+            configureIncomingLimiter(boostDB: targetGainStage.boostDB, for: file)
 
             guard let sourceFile = audioFile,
                   let sourceGeneration = playbackGeneration,
@@ -772,7 +774,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             let boundaryHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: delay)
             let startHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: startDelay)
             let nextGeneration = UUID()
-            let targetGainDB = gainDB.isFinite ? gainDB : 0
 
             inactivePlayer.scheduleFile(
                 file,
@@ -783,7 +784,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                     generation: nextGeneration
                 )
             )
-            inactiveGainNode.outputVolume = overlapSeconds > 0 ? 0 : linearGain(for: targetGainDB)
+            inactiveGainNode.outputVolume = overlapSeconds > 0 ? 0 : linearGain(for: targetGainStage)
             try inactivePlayer.playAudio(at: AVAudioTime(hostTime: startHostTime))
 
             preparedTransition = PreparedGaplessTransition(
@@ -794,7 +795,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 nextPlayerIsPrimary: !isPrimaryActive,
                 boundaryHostTime: boundaryHostTime,
                 overlap: overlapSeconds,
-                targetGainDB: targetGainDB
+                targetGainStage: targetGainStage
             )
             if overlapSeconds > 0 {
                 startOverlapRamp(generation: nextGeneration, startDelay: startDelay, duration: overlapSeconds)
@@ -989,7 +990,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         inactivePlayer.volume = primaryPlayerNode.volume
         inactiveGainNode.outputVolume = 0
         if hadOverlap, transportFadeGeneration == nil {
-            activeGainNode.outputVolume = linearGain(for: currentGainDB)
+            activeGainNode.outputVolume = linearGain(for: activeGainStage)
         }
         preparedFile = nil
         preparedTransition = nil
@@ -1299,7 +1300,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         !limiterNode(primary: isPrimaryActive).bypass ||
             currentPlaybackRate != 1.0 ||
             isEQEnabled ||
-            abs(renderedGainDB) >= .ulpOfOne ||
+            !activeGainStage.isUnity ||
             crossfadeGeneration != nil
     }
 
@@ -1406,16 +1407,22 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         isPrimaryActive ? secondaryGainNode : primaryGainNode
     }
 
-    private func linearGain(for gainDB: Float) -> Float {
-        // AVAudioMixerNode outputVolume is a linear scalar. Keep the stage in
-        // its documented range; positive replay gain is represented by the
-        // target ceiling rather than overflowing the node.
-        pow(10, AudioEngineFormatEvidence.renderedGainDB(forRequested: gainDB) / 20)
+    private func linearGain(for plan: GainStagePlan) -> Float {
+        // AVAudioMixerNode outputVolume is a linear scalar in a documented
+        // 0...1 range: the gain node renders the plan's trim, which is never
+        // positive. Boost belongs to a limiter stage this graph does not have.
+        pow(10, plan.trimDB / 20)
     }
 
-    /// The gain the active chain renders, which eligibility grades.
-    private var renderedGainDB: Float {
-        AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGainDB)
+    /// This graph has no limiter, so a plan's boost is not rendered and the
+    /// evidence reports the trim alone.
+    private func renderableGainStage(_ plan: GainStagePlan) -> GainStagePlan {
+        plan.withoutBoost(.engine)
+    }
+
+    /// No per-chain limiter yet, so the policy plans no boost for this engine.
+    public var supportsPositiveGain: Bool {
+        false
     }
 
     // MARK: - Playback Rate
@@ -1443,10 +1450,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         (primaryTimePitchNode.bypass, secondaryTimePitchNode.bypass)
     }
 
-    public func applyReplayGain(_ gainDB: Float) async {
-        currentGainDB = gainDB.isFinite ? gainDB : 0
+    public func applyGainStage(_ plan: GainStagePlan) async {
+        activeGainStage = renderableGainStage(plan)
         guard crossfadeGeneration == nil else { return }
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
     }
 
     /// Render a bounded equal-power transition on the two independent player
@@ -1457,13 +1464,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         to url: URL,
         duration: TimeInterval,
         playbackRate: Double,
-        gainDB: Float
+        gainStage: GainStagePlan
     ) async throws {
         try Task.checkCancellation()
         guard let sourceFile = audioFile else {
             try await load(url: url)
             await setPlaybackRate(playbackRate)
-            await applyReplayGain(gainDB)
+            await applyGainStage(gainStage)
             try await play()
             return
         }
@@ -1478,7 +1485,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             // established load/restart path instead.
             try await load(url: url)
             await setPlaybackRate(playbackRate)
-            await applyReplayGain(gainDB)
+            await applyGainStage(gainStage)
             try await play()
             return
         }
@@ -1491,7 +1498,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         inactivePlayer.stop()
         inactivePlayer.volume = primaryPlayerNode.volume
         inactiveGainNode.outputVolume = 0
-        configureIncomingLimiter(boostDB: 0, for: targetFile)
+        configureIncomingLimiter(boostDB: renderableGainStage(gainStage).boostDB, for: targetFile)
         inactivePlayer.scheduleFile(
             targetFile,
             at: nil,
@@ -1504,13 +1511,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         primaryTimePitchNode.rate = Float(currentPlaybackRate)
         secondaryTimePitchNode.rate = Float(currentPlaybackRate)
         updateTimePitchBypass()
-        let targetGainDB = gainDB.isFinite ? gainDB : 0
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        let targetGainStage = renderableGainStage(gainStage)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         crossfadeSourceGeneration = sourceGeneration
         crossfadeTargetGeneration = targetGeneration
         crossfadeTargetFile = targetFile
-        crossfadeTargetGainDB = targetGainDB
+        crossfadeTargetGainStage = targetGainStage
         crossfadeTargetCompleted = false
         crossfadeGeneration = transitionGeneration
         isSuspendedWithPendingSchedule = false
@@ -1555,8 +1562,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             let progress = min(1, Double(step) / Double(steps))
             let sourceWeight = Float(cos(progress * .pi / 2))
             let targetWeight = Float(sin(progress * .pi / 2))
-            activeGainNode.outputVolume = linearGain(for: currentGainDB) * sourceWeight
-            inactiveGainNode.outputVolume = linearGain(for: crossfadeTargetGainDB) * targetWeight
+            activeGainNode.outputVolume = linearGain(for: activeGainStage) * sourceWeight
+            inactiveGainNode.outputVolume = linearGain(for: crossfadeTargetGainStage) * targetWeight
 
             try await crossfadeSleeper(.milliseconds(Int(stepDuration * 1_000)))
         }
@@ -1574,8 +1581,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         totalFrames = targetFile.length
         scheduledStartFrame = 0
         playbackGeneration = targetGeneration
-        currentGainDB = crossfadeTargetGainDB
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainStage = crossfadeTargetGainStage
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         preparedFile = nil
         preparedTransition = nil
@@ -1586,7 +1593,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeSourceGeneration = nil
         crossfadeTargetGeneration = nil
         crossfadeTargetFile = nil
-        crossfadeTargetGainDB = 0
+        crossfadeTargetGainStage = .unity
         let targetCompleted = crossfadeTargetCompleted
         crossfadeTargetCompleted = false
         playbackState = .playing(
@@ -1608,11 +1615,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeTargetFile = nil
         crossfadeSourceGeneration = nil
         crossfadeTargetGeneration = nil
-        crossfadeTargetGainDB = 0
+        crossfadeTargetGainStage = .unity
         crossfadeTargetCompleted = false
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         if !rearmSourceCompletion {
             playbackGeneration = nil
@@ -1717,8 +1724,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 return
             }
             let weights = Self.overlapWeights(progress: Double(step) / Double(steps))
-            activeGainNode.outputVolume = linearGain(for: currentGainDB) * weights.source
-            inactiveGainNode.outputVolume = linearGain(for: transition.targetGainDB) * weights.target
+            activeGainNode.outputVolume = linearGain(for: activeGainStage) * weights.source
+            inactiveGainNode.outputVolume = linearGain(for: transition.targetGainStage) * weights.target
             do {
                 try await overlapSleeper(.milliseconds(Int(stepDuration * 1_000)))
             } catch {
@@ -1823,7 +1830,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             return
         }
         applyLimiterState(primary: primary, reset: true)
-        await rampActiveGain(to: linearGain(for: currentGainDB), generation: generation)
+        await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
         if transportFadeGeneration == generation {
             transportFadeGeneration = nil
         }
@@ -2002,8 +2009,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         sourcePlayer.stop()
         cancelOverlapRamp()
         isPrimaryActive = transition.nextPlayerIsPrimary
-        currentGainDB = transition.targetGainDB
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainStage = transition.targetGainStage
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         releaseOutgoingChainGain()
         audioFile = transition.file
         totalFrames = transition.file.length

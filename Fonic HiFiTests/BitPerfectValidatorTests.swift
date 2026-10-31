@@ -358,6 +358,99 @@ final class BitPerfectValidatorTests: XCTestCase {
         )
     }
 
+    func testLimiterAndHeadroomStagesFollowTheGainPlan() {
+        func context(for plan: GainStagePlan, playbackRate: Double = 1) -> BitPerfectEligibilityContext {
+            BitPerfectEligibilityContext(
+                engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+                applicationVolume: 1,
+                playbackRate: playbackRate,
+                replayGainEnabled: true,
+                equalizerEnabled: false,
+                appliedGainDB: plan.appliedDB,
+                limiterEngaged: plan.limiterEngaged,
+                headroomDB: plan.headroomDB,
+                gainLimit: plan.limit
+            )
+        }
+
+        let measured = context(for: GainStagePolicy.plan(
+            requestedDB: 4.5, truePeakDBTP: -9, context: .make(positiveGainEnabled: true, headroomEnabled: true)
+        ))
+        let measuredStages = BitPerfectValidationEngine.applicationProcessingStages(for: measured)
+        XCTAssertEqual(measuredStages.map(\.type), [.replayGain, .peakLimiter, .headroom])
+        XCTAssertEqual(measuredStages.map(\.description), [
+            "Replay Gain +4.5 dB",
+            "Peak limiter in path (measured peak stays below full scale)",
+            "Headroom -3.0 dB",
+        ])
+        XCTAssertEqual(Set(measuredStages.map(\.quality)), [.high], "limiting is processing, never lossy")
+        XCTAssertTrue(measuredStages.allSatisfy(\.affectsBitPerfect))
+        XCTAssertTrue(measured.hasDSP)
+        XCTAssertEqual(
+            BitPerfectValidationEngine.applicationProcessingResolution(for: measured),
+            "Set Replay Gain to Off, turn off Raise Quiet Tracks"
+        )
+
+        let capped = context(for: GainStagePolicy.plan(
+            requestedDB: 4.5, truePeakDBTP: -2, context: .make(positiveGainEnabled: true)
+        ))
+        XCTAssertEqual(
+            BitPerfectValidationEngine.applicationProcessingStages(for: capped).map(\.description),
+            ["Replay Gain +2.0 dB (capped at true peak)", "Peak limiter in path (measured peak stays below full scale)"]
+        )
+
+        let unknown = context(for: GainStagePolicy.plan(
+            requestedDB: 9, truePeakDBTP: nil, context: .make(positiveGainEnabled: true)
+        ))
+        XCTAssertEqual(
+            BitPerfectValidationEngine.applicationProcessingStages(for: unknown).map(\.description),
+            ["Replay Gain +6.0 dB", "Peak limiter engaged (peak level unknown)"]
+        )
+
+        // Headroom has no action of its own: it disappears with its cause.
+        let slowed = context(
+            for: GainStagePolicy.plan(requestedDB: 0, truePeakDBTP: nil, context: .make(headroomEnabled: true, playbackRate: 1.25)),
+            playbackRate: 1.25
+        )
+        XCTAssertEqual(
+            BitPerfectValidationEngine.applicationProcessingStages(for: slowed).map(\.type),
+            [.headroom, .sampleRateConversion]
+        )
+        XCTAssertEqual(
+            BitPerfectValidationEngine.applicationProcessingResolution(for: slowed),
+            "Set the playback rate to 1.00x"
+        )
+    }
+
+    func testUnityPlansStayEligibleWithEveryStageBypassed() {
+        let plans = [
+            GainStagePlan.defaultSettings(requestedDB: 0),
+            GainStagePlan.defaultSettings(requestedDB: 4.5),
+            GainStagePolicy.plan(requestedDB: 4.5, truePeakDBTP: 0.8, context: .make(positiveGainEnabled: true)),
+            GainStagePolicy.plan(
+                requestedDB: 4.5, truePeakDBTP: nil, context: .make(positiveGainEnabled: true, engineSupportsBoost: false)
+            ),
+            GainStagePolicy.plan(requestedDB: 4.5, truePeakDBTP: nil, context: .make(positiveGainEnabled: true, channelCount: 6)),
+            GainStagePolicy.plan(requestedDB: 0, truePeakDBTP: nil, context: .make(headroomEnabled: true)),
+        ]
+        for plan in plans {
+            let context = BitPerfectEligibilityContext(
+                engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+                applicationVolume: 1,
+                playbackRate: 1,
+                replayGainEnabled: true,
+                equalizerEnabled: false,
+                appliedGainDB: plan.appliedDB,
+                limiterEngaged: plan.limiterEngaged,
+                headroomDB: plan.headroomDB,
+                gainLimit: plan.limit
+            )
+            XCTAssertTrue(plan.isUnity, "\(plan)")
+            XCTAssertFalse(context.hasDSP, "\(plan)")
+            XCTAssertTrue(BitPerfectValidationEngine.applicationProcessingStages(for: context).isEmpty, "\(plan)")
+        }
+    }
+
     func testNegotiatedSessionRateIsUsedUntilTheEngineMeasuresItsOutput() async {
         let sourceFormat = makeHiResSourceFormat()
         let preLoad = AudioEngineFormatEvidence(

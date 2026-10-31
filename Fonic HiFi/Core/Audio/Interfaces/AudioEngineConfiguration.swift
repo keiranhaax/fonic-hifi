@@ -59,6 +59,13 @@ public struct AudioEngineConfiguration: Sendable {
     /// source, so the chosen rate returns with the fixed policy.
     public let fixedOutputSampleRate: Double
 
+    /// Raise Quiet Tracks: positive Replay Gain and loudness-derived gain may
+    /// boost, within `GainStagePolicy`'s caps.
+    public let positiveGainEnabled: Bool
+
+    /// Play processed audio `GainStagePolicy.headroomDB` lower.
+    public let headroomEnabled: Bool
+
     /// Default initializer with sensible defaults
     public init(
         bufferSize: Int = 512,
@@ -77,6 +84,8 @@ public struct AudioEngineConfiguration: Sendable {
         transitionMode: TransitionMode = .crossfade,
         outputSampleRatePolicy: OutputSampleRatePolicy = .matchSource,
         fixedOutputSampleRate: Double = OutputSampleRatePolicy.defaultFixedRate,
+        positiveGainEnabled: Bool = false,
+        headroomEnabled: Bool = false,
     ) {
         self.bufferSize = bufferSize
         self.sampleRate = sampleRate
@@ -94,6 +103,8 @@ public struct AudioEngineConfiguration: Sendable {
         self.transitionMode = transitionMode
         self.outputSampleRatePolicy = outputSampleRatePolicy
         self.fixedOutputSampleRate = fixedOutputSampleRate
+        self.positiveGainEnabled = positiveGainEnabled
+        self.headroomEnabled = headroomEnabled
     }
 
     /// Crossfade duration that applies under the transition mode: the slider
@@ -153,6 +164,8 @@ public struct AudioEngineConfiguration: Sendable {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -175,6 +188,8 @@ public struct AudioEngineConfiguration: Sendable {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -197,6 +212,8 @@ public struct AudioEngineConfiguration: Sendable {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -219,6 +236,8 @@ public struct AudioEngineConfiguration: Sendable {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -241,6 +260,8 @@ public struct AudioEngineConfiguration: Sendable {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -263,6 +284,8 @@ public struct AudioEngineConfiguration: Sendable {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 }
@@ -287,6 +310,8 @@ public extension AudioEngineConfiguration {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -309,6 +334,8 @@ public extension AudioEngineConfiguration {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 
@@ -331,6 +358,56 @@ public extension AudioEngineConfiguration {
             transitionMode: transitionMode,
             outputSampleRatePolicy: outputSampleRatePolicy,
             fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
+        )
+    }
+
+    /// Create a copy with Raise Quiet Tracks switched on or off.
+    func with(positiveGainEnabled: Bool) -> AudioEngineConfiguration {
+        AudioEngineConfiguration(
+            bufferSize: bufferSize,
+            sampleRate: sampleRate,
+            bitDepth: bitDepth,
+            enableBitPerfect: enableBitPerfect,
+            enableGapless: enableGapless,
+            performanceMode: performanceMode,
+            maxBufferMemoryMB: maxBufferMemoryMB,
+            enableHardwareAcceleration: enableHardwareAcceleration,
+            fadeDuration: fadeDuration,
+            crossfadeDuration: crossfadeDuration,
+            replayGainMode: replayGainMode,
+            playbackRate: playbackRate,
+            equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
+        )
+    }
+
+    /// Create a copy with headroom switched on or off.
+    func with(headroomEnabled: Bool) -> AudioEngineConfiguration {
+        AudioEngineConfiguration(
+            bufferSize: bufferSize,
+            sampleRate: sampleRate,
+            bitDepth: bitDepth,
+            enableBitPerfect: enableBitPerfect,
+            enableGapless: enableGapless,
+            performanceMode: performanceMode,
+            maxBufferMemoryMB: maxBufferMemoryMB,
+            enableHardwareAcceleration: enableHardwareAcceleration,
+            fadeDuration: fadeDuration,
+            crossfadeDuration: crossfadeDuration,
+            replayGainMode: replayGainMode,
+            playbackRate: playbackRate,
+            equalizerEnabled: equalizerEnabled,
+            transitionMode: transitionMode,
+            outputSampleRatePolicy: outputSampleRatePolicy,
+            fixedOutputSampleRate: fixedOutputSampleRate,
+            positiveGainEnabled: positiveGainEnabled,
+            headroomEnabled: headroomEnabled,
         )
     }
 }
