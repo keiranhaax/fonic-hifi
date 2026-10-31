@@ -1,6 +1,15 @@
+@testable import Fonic_HiFi
 import AVFoundation
 import Foundation
 import XCTest
+
+/// The default ten bands, enabled, with gains keyed by band index.
+func makeEqualizerConfiguration(gains: [Int: Float], bandwidth: Float = 1) -> EqualizerConfiguration {
+    let bands = EqualizerConfiguration.default.bands.enumerated().map { index, band in
+        EQBand(frequency: band.frequency, gain: gains[index] ?? 0, bandwidth: bandwidth)
+    }
+    return EqualizerConfiguration(bands: bands, isEnabled: true)
+}
 
 @MainActor
 func makePCMTestAudioFile(

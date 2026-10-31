@@ -197,7 +197,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private var limiterResetCounts = (primary: 0, secondary: 0)
 
     /// 10-band parametric equalizer
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 10)
+    private let eqNode = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.engineBandCount)
 
     /// Submix node for combining both player chains before EQ
     private let submixNode = AVAudioMixerNode()
@@ -965,15 +965,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             eqNode.bands[index].gain = 0
             eqNode.bands[index].bypass = true // Start bypassed (EQ disabled)
 
-            // Use shelf filters for edge bands for smoother response
-            switch index {
-            case 0:
-                eqNode.bands[index].filterType = .lowShelf
-            case 9:
-                eqNode.bands[index].filterType = .highShelf
-            default:
-                eqNode.bands[index].filterType = .parametric
-            }
+            // Shelf filters on the edge bands; the preamp model reads the same mapping
+            eqNode.bands[index].filterType = EqualizerConfiguration.bandShape(at: index).filterType
         }
     }
 
@@ -1160,6 +1153,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         do {
             try connectProcessingChain(format: fileFormat)
             activeChainFormat = fileFormat
+            applyEQPreamp()
         } catch {
             // A graph rebuild must not leave playback disconnected. Restore
             // the previous topology before surfacing the original failure.
@@ -1239,6 +1233,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     var activeChainFormatForTesting: AVAudioFormat? {
         activeChainFormat
+    }
+
+    /// Linear main-mixer volume, which carries the EQ preamp.
+    var mainMixerOutputVolumeForTesting: Float {
+        engine.mainMixerNode.outputVolume
     }
 
     var processingChainFormatsForTesting: AudioChainFormatsForTesting {
@@ -1638,16 +1637,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
             eqConfiguration = configuration
             isEQEnabled = true
-            for (index, band) in configuration.bands.enumerated() where index < 10 {
+            for (index, band) in configuration.bands.enumerated() where index < EqualizerConfiguration.engineBandCount {
                 eqNode.bands[index].frequency = band.frequency
                 eqNode.bands[index].bandwidth = band.bandwidth
                 eqNode.bands[index].gain = band.gain
                 eqNode.bands[index].bypass = false
             }
 
-            // Apply preamp gain to prevent clipping
-            let linearGain = pow(10, configuration.preampGain / 20)
-            engine.mainMixerNode.outputVolume = Float(linearGain)
+            applyEQPreamp()
         } else {
             // Remove EQ from graph for true bit-perfect bypass
             if isEQInGraph {
@@ -1661,6 +1658,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let enabledState = configuration.isEnabled ? "enabled" : "disabled"
         let presetName = LogPrivacy.truncated(configuration.presetName ?? "Custom", limit: 32)
         logger.debug("EQ \(enabledState, privacy: .public) with preset: \(presetName, privacy: .private)")
+    }
+
+    /// Scale the main mixer so the enabled EQ's combined curve peaks at or
+    /// below 0 dB at the processing chain's sample rate. The chain rate changes
+    /// with the loaded file, so a reconnect at a new format reapplies it.
+    private func applyEQPreamp() {
+        guard isEQEnabled else { return }
+        let preamp = activeChainFormat.map { eqConfiguration.preampGain(sampleRate: $0.sampleRate) }
+            ?? eqConfiguration.preampGain
+        engine.mainMixerNode.outputVolume = pow(10, preamp / 20)
     }
 
     // MARK: - Completion Handler
@@ -2017,6 +2024,17 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         engine.stop()
         if let configurationChangeObserver {
             NotificationCenter.default.removeObserver(configurationChangeObserver)
+        }
+    }
+}
+
+extension EQBandShape {
+    /// The `AVAudioUnitEQ` filter type the preamp model describes for this shape.
+    var filterType: AVAudioUnitEQFilterType {
+        switch self {
+        case .lowShelf: .lowShelf
+        case .peaking: .parametric
+        case .highShelf: .highShelf
         }
     }
 }
