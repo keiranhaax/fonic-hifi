@@ -70,6 +70,8 @@ public final class AudioEngineFacade: ObservableObject {
     public var replayGainMode: ReplayGainMode { engineManager.configuration.replayGainMode }
     public var playbackRate: Double { engineManager.configuration.playbackRate }
     public var isGaplessEnabled: Bool { engineManager.configuration.enableGapless }
+    public var isPositiveGainEnabled: Bool { engineManager.configuration.positiveGainEnabled }
+    public var isHeadroomEnabled: Bool { engineManager.configuration.headroomEnabled }
 
     public private(set) var isReady: Bool = false
     public private(set) var restoredTrackAtLaunch = false
@@ -442,6 +444,26 @@ public final class AudioEngineFacade: ObservableObject {
         objectWillChange.send()
     }
 
+    /// Raise Quiet Tracks. Re-plans the sounding track and the armed
+    /// successor, whose plans depend on it.
+    public func updatePositiveGainEnabled(_ enabled: Bool) async {
+        let updated = engineManager.configuration.with(positiveGainEnabled: enabled)
+        await engineManager.updateConfiguration(updated)
+        await playbackSettingsStore.setPositiveGainEnabled(enabled)
+        await playbackController.reapplyPlaybackParameters()
+        objectWillChange.send()
+    }
+
+    /// Headroom. Re-plans the sounding track and the armed successor, whose
+    /// plans depend on it.
+    public func updateHeadroomEnabled(_ enabled: Bool) async {
+        let updated = engineManager.configuration.with(headroomEnabled: enabled)
+        await engineManager.updateConfiguration(updated)
+        await playbackSettingsStore.setHeadroomEnabled(enabled)
+        await playbackController.reapplyPlaybackParameters()
+        objectWillChange.send()
+    }
+
     public func updateGaplessEnabled(_ enabled: Bool) async {
         let updated = engineManager.configuration.with(enableGapless: enabled)
         await engineManager.updateConfiguration(updated)
@@ -458,6 +480,8 @@ public final class AudioEngineFacade: ObservableObject {
         await playbackSettingsStore.setEqualizerConfiguration(configuration)
         let result = await engineManager.updateEqualizerConfiguration(configuration)
         equalizerApplicationResult = result
+        // EQ feeds the headroom predicate of the gain plans.
+        await playbackController.reapplyGainStageAfterEqualizerChange()
 
         logger.debug(
             "Updated EQ configuration: \(LogPrivacy.truncated(configuration.presetName ?? "Custom", limit: 32), privacy: .private)"

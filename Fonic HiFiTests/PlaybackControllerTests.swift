@@ -266,7 +266,7 @@ struct PlaybackControllerTests {
         }
     }
 
-    @Test("quality mode grades a positive gain at the unity it renders; the engine still receives the request")
+    @Test("quality mode grades a positive gain at the unity it renders; the engine receives the plan for the request")
     @MainActor
     func qualityModeGradesPositiveGainAtUnity() async throws {
         var track = makeAudioTrack(name: "gain-positive", duration: 180)
@@ -292,7 +292,12 @@ struct PlaybackControllerTests {
         let context = try #require(validator.validatedContexts.last)
         #expect(context.appliedGainDB == 0)
         #expect(context.replayGainActive == false)
+        #expect(context.limiterEngaged == false)
+        #expect(context.hasDSP == false)
         #expect(harness.engine.appliedGains == [3])
+        let plan = try #require(harness.engine.appliedGainStages.last)
+        #expect(plan.isUnity)
+        #expect(plan.limit == .positiveGainOff)
     }
 
     @Test("an untagged track normalizes to the target from its analysis; a tag wins; album mode stays tag-only")
@@ -384,6 +389,450 @@ struct PlaybackControllerTests {
         let scheduled = try #require(harness.engine.scheduledTransitions.last)
         #expect(abs(scheduled.overlap - 5) < 0.001)
         #expect(scheduled.gainDB == 4)
+        #expect(scheduled.gainStage.appliedDB == 0)
+        #expect(scheduled.gainStage.isUnity)
+    }
+
+    @Test("smart transitions plan a raised pair on each plan's applied gain")
+    @MainActor
+    func smartTransitionsPlanOnTheAppliedGain() async throws {
+        let first = makeAudioTrack(name: "raised-first", duration: 180)
+        let second = makeAudioTrack(name: "raised-second", duration: 200)
+        let profiles = PlaybackControllerLoudnessProfileStub()
+        let firstProfile = makeLoudnessProfile(trackID: first.id, loudness: -20, fadeOutSeconds: 3, truePeakDBTP: -9)
+        let secondProfile = makeLoudnessProfile(trackID: second.id, loudness: -20, fadeInSeconds: 2, truePeakDBTP: -9)
+        profiles.profiles[first.id] = firstProfile
+        profiles.profiles[second.id] = secondProfile
+        let harness = makeSmartHarness(
+            tracks: [first, second], crossfadeDuration: 2, replayGainMode: .track, positiveGainEnabled: true
+        )
+        harness.engine.supportsPositiveGainValue = true
+        harness.controller.setLoudnessProfileProvider(profiles)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        let scheduled = try #require(harness.engine.scheduledTransitions.last)
+        #expect(scheduled.gainStage.appliedDB == 4)
+        #expect(scheduled.gainStage.boostDB == 4)
+        let expected = TransitionPlanner.plan(
+            from: TransitionPlanner.Endpoint(
+                albumKey: PlaybackController.albumKey(for: first), discNumber: first.discNumber, trackNumber: first.trackNumber,
+                profile: firstProfile, gainDB: 4
+            ),
+            to: TransitionPlanner.Endpoint(
+                albumKey: PlaybackController.albumKey(for: second), discNumber: second.discNumber, trackNumber: second.trackNumber,
+                profile: secondProfile, gainDB: 4
+            ),
+            mode: .smart,
+            crossfadeDuration: 2
+        )
+        guard case let .overlap(seconds) = expected else {
+            Issue.record("expected an overlap plan, got \(expected)")
+            return
+        }
+        #expect(abs(scheduled.overlap - seconds) < 0.001)
+        #expect(abs(scheduled.overlap - 5) > 0.01, "a raised pair hands over earlier than a unity pair")
+    }
+
+    @Test("the validated plan is the applied plan, with Raise Quiet Tracks on and off, with and without a measured peak")
+    @MainActor
+    func validatedPlanIsTheAppliedPlan() async throws {
+        let requests: [(mode: ReplayGainMode, request: Float)] = [(.off, 0), (.track, 4.5), (.album, 3)]
+        for (mode, request) in requests {
+            for positiveGainEnabled in [false, true] {
+                for truePeak: Float? in [nil, -2] {
+                    let label = Comment(rawValue: "\(mode) raise=\(positiveGainEnabled) peak=\(String(describing: truePeak))")
+                    var track = makeAudioTrack(name: "plan-\(mode)-\(positiveGainEnabled)", duration: 180)
+                    track.replayGainTrack = 4.5
+                    track.replayGainAlbum = 3
+                    let info = AudioFileInfo(
+                        url: track.url, format: .flac, duration: track.duration,
+                        bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+                    )
+                    let profiles = PlaybackControllerLoudnessProfileStub()
+                    profiles.profiles[track.id] = makeLoudnessProfile(trackID: track.id, loudness: -20, truePeakDBTP: truePeak)
+                    let validator = PlaybackControllerValidatorSpy()
+                    let harness = makeHarness(
+                        configuration: AudioEngineConfiguration.default
+                            .with(performanceMode: .quality)
+                            .with(replayGainMode: mode)
+                            .with(positiveGainEnabled: positiveGainEnabled),
+                        sessionManager: PlaybackControllerSessionServiceStub(),
+                        formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+                        validator: validator
+                    )
+                    harness.engine.supportsPositiveGainValue = true
+                    harness.controller.setLoudnessProfileProvider(profiles)
+                    harness.queueManager.enqueue(tracks: [track])
+                    _ = harness.queueManager.setCurrentTrack(track)
+
+                    try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+
+                    let expected = GainStagePolicy.plan(
+                        requestedDB: request,
+                        truePeakDBTP: truePeak,
+                        context: .make(positiveGainEnabled: positiveGainEnabled, channelCount: 2)
+                    )
+                    let applied = try #require(harness.engine.appliedGainStages.last, label)
+                    let context = try #require(validator.validatedContexts.last, label)
+                    #expect(applied == expected, label)
+                    #expect(context.appliedGainDB == applied.appliedDB, label)
+                    #expect(context.limiterEngaged == applied.limiterEngaged, label)
+                    #expect(context.headroomDB == applied.headroomDB, label)
+                    #expect(context.gainLimit == applied.limit, label)
+                }
+            }
+        }
+    }
+
+    @Test("an engine that cannot boost receives no boost even with Raise Quiet Tracks on")
+    @MainActor
+    func engineWithoutBoostGetsNoBoost() async throws {
+        var track = makeAudioTrack(name: "no-boost", duration: 180)
+        track.replayGainTrack = 4.5
+        let info = AudioFileInfo(
+            url: track.url, format: .flac, duration: track.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default
+                .with(replayGainMode: .track)
+                .with(positiveGainEnabled: true),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+
+        let plan = try #require(harness.engine.appliedGainStages.last)
+        #expect(plan.isUnity)
+        #expect(plan.limit == .unsupported(.engine))
+    }
+
+    @Test("adoption applies and validates the fresh plan when no limiter would flip")
+    @MainActor
+    func adoptionAppliesTheFreshPlan() async throws {
+        let first = makeAudioTrack(name: "armed-first", duration: 180)
+        let second = makeAudioTrack(name: "armed-second", duration: 200)
+        let info = AudioFileInfo(
+            url: first.url, format: .flac, duration: first.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let profiles = PlaybackControllerLoudnessProfileStub()
+        let validator = PlaybackControllerValidatorSpy()
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default
+                .with(performanceMode: .quality)
+                .with(replayGainMode: .track),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            validator: validator
+        )
+        harness.controller.setLoudnessProfileProvider(profiles)
+        harness.queueManager.enqueue(tracks: [first, second])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        let armed = try #require(harness.engine.scheduledTransitions.last)
+        #expect(armed.url == second.url)
+        #expect(armed.gainStage == .defaultSettings(requestedDB: 0))
+
+        // An analysis of the successor finishes while its chain is armed.
+        profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -10)
+        harness.engine.preparedTransitionToConsume = .renderBoundary
+        _ = harness.queueManager.setCurrentTrack(second)
+        try await harness.controller.play(track: makeDisplayTrack(from: second), queueEntry: second)
+
+        let fresh = GainStagePlan.defaultSettings(requestedDB: -6)
+        #expect(harness.engine.appliedGainStages.last == fresh, "as before plans existed, the fresh gain applies")
+        let context = try #require(validator.validatedContexts.last)
+        #expect(context.appliedGainDB == -6)
+    }
+
+    @Test("adoption keeps the armed plan when the fresh plan would flip the limiter, and EQ never re-resolves it")
+    @MainActor
+    func adoptionKeepsTheArmedPlanAcrossALimiterFlip() async throws {
+        for headroomEnabled in [false, true] {
+            let label = Comment(rawValue: "headroom=\(headroomEnabled)")
+            let first = makeAudioTrack(name: "flip-first-\(headroomEnabled)", duration: 180)
+            let second = makeAudioTrack(name: "flip-second-\(headroomEnabled)", duration: 200)
+            let info = AudioFileInfo(
+                url: first.url, format: .flac, duration: first.duration,
+                bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+            )
+            let profiles = PlaybackControllerLoudnessProfileStub()
+            let harness = makeHarness(
+                configuration: AudioEngineConfiguration.default
+                    .with(replayGainMode: .track)
+                    .with(positiveGainEnabled: true)
+                    .with(headroomEnabled: headroomEnabled),
+                sessionManager: PlaybackControllerSessionServiceStub(),
+                formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+            )
+            harness.engine.supportsPositiveGainValue = true
+            harness.controller.setLoudnessProfileProvider(profiles)
+            harness.queueManager.enqueue(tracks: [first, second])
+            _ = harness.queueManager.setCurrentTrack(first)
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+            let armed = try #require(harness.engine.scheduledTransitions.last, label)
+            #expect(armed.gainStage.isUnity, label)
+
+            // The analysis arrives: re-planning would boost +4 dB through the
+            // limiter on the chain that is already sounding.
+            profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -20, truePeakDBTP: -9)
+            harness.engine.preparedTransitionToConsume = .renderBoundary
+            _ = harness.queueManager.setCurrentTrack(second)
+            try await harness.controller.play(track: makeDisplayTrack(from: second), queueEntry: second)
+            #expect(harness.engine.appliedGainStages.last == armed.gainStage, label)
+
+            // An EQ edit derives headroom from the armed plan's own inputs; it
+            // never picks up the analysis and steps the level.
+            let applied = harness.engine.appliedGainStages
+            var equalizer = EqualizerConfiguration.default
+            equalizer.isEnabled = true
+            _ = await harness.engineManager.updateEqualizerConfiguration(equalizer)
+            await harness.controller.reapplyGainStageAfterEqualizerChange()
+            if headroomEnabled {
+                let rederived = try #require(harness.engine.appliedGainStages.last, label)
+                #expect(harness.engine.appliedGainStages.count == applied.count + 1, label)
+                #expect(rederived.trimDB == -3, label)
+                #expect(rederived.boostDB == 0, label)
+                #expect(rederived.requestedDB == 0, label)
+            } else {
+                #expect(harness.engine.appliedGainStages == applied, label)
+            }
+        }
+    }
+
+    @Test("an EQ edit during a crossfade leaves the outgoing track's gain unchanged")
+    @MainActor
+    func equalizerEditDuringACrossfadeKeepsTheOutgoingGain() async throws {
+        for headroomEnabled in [false, true] {
+            let label = Comment(rawValue: "headroom=\(headroomEnabled)")
+            let first = makeAudioTrack(name: "xfade-eq-first-\(headroomEnabled)", duration: 180)
+            let second = makeAudioTrack(name: "xfade-eq-second-\(headroomEnabled)", duration: 200)
+            let info = AudioFileInfo(
+                url: first.url, format: .flac, duration: first.duration,
+                bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+            )
+            let profiles = PlaybackControllerLoudnessProfileStub()
+            profiles.profiles[first.id] = makeLoudnessProfile(trackID: first.id, loudness: -10)
+            profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -20)
+            let harness = makeHarness(
+                configuration: AudioEngineConfiguration.default
+                    .with(replayGainMode: .track)
+                    .with(crossfadeDuration: 3)
+                    .with(headroomEnabled: headroomEnabled),
+                sessionManager: PlaybackControllerSessionServiceStub(),
+                formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+            )
+            harness.controller.setLoudnessProfileProvider(profiles)
+            harness.queueManager.enqueue(tracks: [first, second])
+            _ = harness.queueManager.setCurrentTrack(first)
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+            #expect(harness.engine.appliedGainStages.last?.appliedDB == -6, label)
+
+            let clock = ControlledTestClock()
+            harness.engine.crossfadeClock = clock
+            let controller = harness.controller
+            let displayTrack = makeDisplayTrack(from: second)
+            let transition = Task { @MainActor in
+                try await controller.crossfade(to: second, displayTrack: displayTrack)
+            }
+            try await clock.waitUntilSleeperCount()
+            let applied = harness.engine.appliedGainStages
+
+            var equalizer = EqualizerConfiguration.default
+            equalizer.isEnabled = true
+            _ = await harness.engineManager.updateEqualizerConfiguration(equalizer)
+            await harness.controller.reapplyGainStageAfterEqualizerChange()
+            #expect(harness.engine.appliedGainStages == applied, label)
+
+            clock.advance(by: .seconds(1))
+            try await transition.value
+            // The incoming track was planned from its own analysis (+4 dB, at
+            // unity while Raise Quiet Tracks is off).
+            #expect(harness.engine.crossfadeCalls.last?.gainStage.requestedDB == 4, label)
+            #expect(harness.engine.crossfadeCalls.last?.gainStage.isUnity == true, label)
+        }
+    }
+
+    @Test("a reapply re-plans the sounding track after rate, EQ and both new settings")
+    @MainActor
+    func reapplyReplansAfterEachPolicyInput() async throws {
+        var track = makeAudioTrack(name: "replan", duration: 180)
+        track.replayGainTrack = 4.5
+        let info = AudioFileInfo(
+            url: track.url, format: .flac, duration: track.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(replayGainMode: .track),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.engine.supportsPositiveGainValue = true
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+        #expect(harness.engine.appliedGainStages.last?.isUnity == true)
+
+        // Headroom alone leaves a unity plan untouched.
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(headroomEnabled: true))
+        await harness.controller.reapplyPlaybackParameters()
+        #expect(harness.engine.appliedGainStages.last?.isUnity == true)
+
+        // A playback rate engages headroom.
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(playbackRate: 1.25))
+        await harness.controller.reapplyPlaybackParameters()
+        #expect(harness.engine.appliedGainStages.last?.trimDB == -3)
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(playbackRate: 1))
+        await harness.controller.reapplyPlaybackParameters()
+        #expect(harness.engine.appliedGainStages.last?.isUnity == true)
+
+        // EQ engages headroom; the engine is touched only when the plan moves.
+        var equalizer = EqualizerConfiguration.default
+        equalizer.isEnabled = true
+        _ = await harness.engineManager.updateEqualizerConfiguration(equalizer)
+        await harness.controller.reapplyGainStageAfterEqualizerChange()
+        #expect(harness.engine.appliedGainStages.last?.trimDB == -3)
+        let countWithEqualizer = harness.engine.appliedGainStages.count
+        await harness.controller.reapplyGainStageAfterEqualizerChange()
+        #expect(harness.engine.appliedGainStages.count == countWithEqualizer, "an unchanged plan is not re-sent")
+        equalizer.isEnabled = false
+        _ = await harness.engineManager.updateEqualizerConfiguration(equalizer)
+        await harness.controller.reapplyGainStageAfterEqualizerChange()
+        #expect(harness.engine.appliedGainStages.last?.isUnity == true)
+
+        // Raise Quiet Tracks boosts the unmeasured tag through the limiter,
+        // with the headroom after it.
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(positiveGainEnabled: true))
+        await harness.controller.reapplyPlaybackParameters()
+        let raised = try #require(harness.engine.appliedGainStages.last)
+        #expect(raised.boostDB == 4.5)
+        #expect(raised.trimDB == -3)
+        #expect(raised.limit == .unknownPeak(capDB: 6))
+    }
+
+    @Test("an EQ change with headroom off never touches the engine's gain stage")
+    @MainActor
+    func equalizerChangeWithoutHeadroomKeepsThePlan() async throws {
+        var track = makeAudioTrack(name: "eq-no-headroom", duration: 180)
+        track.replayGainTrack = -2
+        let info = AudioFileInfo(
+            url: track.url, format: .flac, duration: track.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(replayGainMode: .track),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.queueManager.enqueue(tracks: [track])
+        _ = harness.queueManager.setCurrentTrack(track)
+        try await harness.controller.play(track: makeDisplayTrack(from: track), queueEntry: track)
+        let before = harness.engine.appliedGainStages
+
+        var equalizer = EqualizerConfiguration.default
+        equalizer.isEnabled = true
+        _ = await harness.engineManager.updateEqualizerConfiguration(equalizer)
+        await harness.controller.reapplyGainStageAfterEqualizerChange()
+
+        #expect(harness.engine.appliedGainStages == before)
+    }
+
+    @Test("a reapply re-arms the successor only when its plan changed")
+    @MainActor
+    func reapplyRearmsTheSuccessorWhenItsPlanChanged() async throws {
+        let first = makeAudioTrack(name: "rearm-first", duration: 180)
+        var second = makeAudioTrack(name: "rearm-second", duration: 200)
+        second.replayGainTrack = -4
+        let info = AudioFileInfo(
+            url: first.url, format: .flac, duration: first.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(replayGainMode: .track),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.queueManager.enqueue(tracks: [first, second])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(harness.engine.scheduledTransitions.map(\.gainStage) == [.defaultSettings(requestedDB: -4)])
+
+        // Nothing feeding the successor's plan changed: it stays armed.
+        await harness.controller.reapplyPlaybackParameters()
+        #expect(harness.engine.scheduledTransitions.count == 1)
+
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(replayGainMode: .off))
+        await harness.controller.reapplyPlaybackParameters()
+        #expect(harness.engine.scheduledTransitions.map(\.gainStage).last == .unity)
+        #expect(harness.engine.scheduledTransitions.count == 2)
+    }
+
+    @Test("a Replay Gain change never re-arms an overlap that may be sounding or a boundary that committed")
+    @MainActor
+    func reapplyNeverRearmsASoundingOverlap() async throws {
+        // Remaining owner time, owner duration as the engine reports it.
+        let states: [(name: String, position: TimeInterval, duration: TimeInterval, rearms: Bool)] = [
+            ("before the window", 100, 120, true),
+            ("inside the window", 116, 120, false),
+            ("inside the margin", 114.5, 120, false),
+            ("committed", 0.4, 200, false),
+        ]
+        for state in states {
+            let label = Comment(rawValue: state.name)
+            let first = makeAudioTrack(name: "sounding-first", duration: 180)
+            var second = makeAudioTrack(name: "sounding-second", duration: 200)
+            second.replayGainTrack = -4
+            let profiles = PlaybackControllerLoudnessProfileStub()
+            profiles.profiles[first.id] = makeLoudnessProfile(trackID: first.id, loudness: -16, fadeOutSeconds: 3)
+            profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -16, fadeInSeconds: 2)
+            let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2, replayGainMode: .track)
+            harness.controller.setLoudnessProfileProvider(profiles)
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+            let armed = try #require(harness.engine.scheduledTransitions.last, label)
+            #expect(armed.overlap > 4, label)
+            #expect(armed.gainStage.trimDB == -4, label)
+
+            harness.engine.currentTimeValue = state.position
+            harness.engine.durationValue = state.duration
+            await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(replayGainMode: .off))
+            await harness.controller.reapplyPlaybackParameters()
+
+            #expect(harness.engine.scheduledTransitions.count == (state.rearms ? 2 : 1), label)
+            #expect(harness.engine.invalidateCallCount == (state.rearms ? 1 : 0), label)
+        }
+    }
+
+    @Test("two requests that both render at unity do not re-arm the successor")
+    @MainActor
+    func reapplyKeepsASuccessorThatRendersAlike() async throws {
+        let first = makeAudioTrack(name: "alike-first", duration: 180)
+        var second = makeAudioTrack(name: "alike-second", duration: 200)
+        second.replayGainTrack = 4
+        second.replayGainAlbum = 3
+        let info = AudioFileInfo(
+            url: first.url, format: .flac, duration: first.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(replayGainMode: .track),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+        )
+        harness.queueManager.enqueue(tracks: [first, second])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(harness.engine.scheduledTransitions.map(\.gainStage) == [.defaultSettings(requestedDB: 4)])
+
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(replayGainMode: .album))
+        await harness.controller.reapplyPlaybackParameters()
+
+        #expect(harness.engine.scheduledTransitions.count == 1, "+3 dB renders at unity like +4 dB")
+        #expect(harness.engine.invalidateCallCount == 0)
     }
 
     @Test("smart transitions fall back to the configured crossfade when an analysis is missing")
@@ -1198,11 +1647,13 @@ struct PlaybackControllerTests {
         trackID: UUID,
         loudness: Float,
         fadeOutSeconds: Float = 0,
-        fadeInSeconds: Float = 0
+        fadeInSeconds: Float = 0,
+        truePeakDBTP: Float? = nil
     ) -> TrackLoudnessProfile {
         TrackLoudnessProfile(
             trackID: trackID,
             integratedLoudnessLUFS: loudness,
+            truePeakDBTP: truePeakDBTP,
             startRamp: [
                 LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),
                 LoudnessRampPoint(seconds: fadeInSeconds, loudnessLUFS: -16),
@@ -1226,7 +1677,8 @@ struct PlaybackControllerTests {
         tracks: [AudioTrack],
         crossfadeDuration: TimeInterval,
         mode: TransitionMode = .smart,
-        replayGainMode: ReplayGainMode = .off
+        replayGainMode: ReplayGainMode = .off,
+        positiveGainEnabled: Bool = false
     ) -> PlaybackControllerHarness {
         let info = AudioFileInfo(
             url: tracks[0].url, format: .flac, duration: tracks[0].duration,
@@ -1236,7 +1688,8 @@ struct PlaybackControllerTests {
             configuration: AudioEngineConfiguration.default
                 .with(transitionMode: mode)
                 .with(crossfadeDuration: crossfadeDuration)
-                .with(replayGainMode: replayGainMode),
+                .with(replayGainMode: replayGainMode)
+                .with(positiveGainEnabled: positiveGainEnabled),
             sessionManager: PlaybackControllerSessionServiceStub(),
             formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
         )
@@ -1602,7 +2055,9 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
         let url: URL
         let duration: TimeInterval
         let playbackRate: Double
-        let gainDB: Float
+        let gainStage: GainStagePlan
+
+        var gainDB: Float { gainStage.requestedDB }
     }
 
     var currentTimeValue: TimeInterval = 0
@@ -1619,14 +2074,25 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
     struct ScheduledTransition: Sendable {
         let url: URL
         let overlap: TimeInterval
-        let gainDB: Float
+        let gainStage: GainStagePlan
+
+        var gainDB: Float { gainStage.requestedDB }
     }
 
     var preparedURLs: [URL] = []
     var scheduledTransitions: [ScheduledTransition] = []
-    var appliedGains: [Float] = []
+    var appliedGainStages: [GainStagePlan] = []
+    /// The requests the applied plans were resolved from.
+    var appliedGains: [Float] { appliedGainStages.map(\.requestedDB) }
     var preparedTransitionToConsume: PreparedTrackTransition = .none
     var crossfadeCalls: [CrossfadeCall] = []
+    /// Lets controller tests plan boosts; both real engines report `false`.
+    var supportsPositiveGainValue = false
+    var supportsPositiveGain: Bool { supportsPositiveGainValue }
+    var invalidateCallCount = 0
+    /// Holds a crossfade inside the engine, as a rendering ramp does, until
+    /// the test advances it.
+    var crossfadeClock: ControlledTestClock?
     var seekError: (any Error)?
     var playError: (any Error)?
 
@@ -1673,8 +2139,8 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
 
     func setPlaybackRate(_: Double) async {}
 
-    func applyReplayGain(_ gainDB: Float) async {
-        appliedGains.append(gainDB)
+    func applyGainStage(_ plan: GainStagePlan) async {
+        appliedGainStages.append(plan)
     }
 
     func configure(with _: AudioEngineConfiguration) async throws {}
@@ -1683,9 +2149,9 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
         preparedURLs.append(url)
     }
 
-    func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float) async {
+    func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
         preparedURLs.append(url)
-        scheduledTransitions.append(ScheduledTransition(url: url, overlap: overlap, gainDB: gainDB))
+        scheduledTransitions.append(ScheduledTransition(url: url, overlap: overlap, gainStage: gainStage))
     }
 
     func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {
@@ -1693,12 +2159,17 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
         return preparedTransitionToConsume
     }
 
-    func invalidatePreparedTransition() async {}
+    func invalidatePreparedTransition() async {
+        invalidateCallCount += 1
+    }
 
-    func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainDB: Float) async throws {
+    func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainStage: GainStagePlan) async throws {
         crossfadeCalls.append(
-            CrossfadeCall(url: url, duration: duration, playbackRate: playbackRate, gainDB: gainDB)
+            CrossfadeCall(url: url, duration: duration, playbackRate: playbackRate, gainStage: gainStage)
         )
+        if let crossfadeClock {
+            try await crossfadeClock.sleep(for: .seconds(1))
+        }
         currentTimeValue = 0
         isPlayingValue = true
     }
