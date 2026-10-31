@@ -350,15 +350,17 @@ final class AudioEngineManagerTests: XCTestCase {
             engineOutputSampleRate: 44100,
             engineOutputChannelCount: 2,
             hasEngineProcessing: true,
-            appliedGainDB: -2,
-            limiterEngaged: false,
+            appliedGainDB: 4,
+            limiterEngaged: true,
             headroomDB: -3,
-            gainLimit: .none
+            gainLimit: .unknownPeak(capDB: 6)
         )
         let reported = await manager.bitPerfectEligibilityContext()
-        XCTAssertEqual(reported.appliedGainDB, -2)
-        XCTAssertFalse(reported.limiterEngaged)
+        XCTAssertEqual(reported.appliedGainDB, 4)
+        XCTAssertTrue(reported.limiterEngaged, "the engine's limiter state is not dropped")
         XCTAssertEqual(reported.headroomDB, -3)
+        XCTAssertEqual(reported.gainLimit, .unknownPeak(capDB: 6), "the engine's limit is not dropped")
+        XCTAssertTrue(reported.hasDSP)
     }
 
     func testHasDSPTruthTable() {
