@@ -1150,8 +1150,37 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         try await adapter.applyEQ(config)
 
-        // Preamp should reduce output by 12 dB (applied via mainMixerNode.outputVolume)
+        // The low shelf plateaus at its full 12 dB, so the main mixer drops 12 dB.
         XCTAssertTrue(adapter.isEQEnabled)
+        XCTAssertEqual(adapter.mainMixerOutputVolumeForTesting, pow(10, Float(-12) / 20), accuracy: 1e-4)
+    }
+
+    func testPreampGain_followsProcessingChainSampleRate() async throws {
+        let standardRateURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
+        let highRateURL = try makePCMTestAudioFile(sampleRate: 96_000, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        // Bilinear warping moves the 8 kHz/high-shelf overlap peak with the rate.
+        let config = makeEqualizerConfiguration(gains: [8: 12, 9: 12])
+        let standardRateVolume = pow(10, config.preampGain(sampleRate: 44_100) / 20)
+        let highRateVolume = pow(10, config.preampGain(sampleRate: 96_000) / 20)
+        XCTAssertGreaterThan(standardRateVolume - highRateVolume, 0.01, "The fixture must differ between rates")
+
+        try await adapter.load(url: standardRateURL)
+        try await adapter.applyEQ(config)
+        XCTAssertEqual(adapter.mainMixerOutputVolumeForTesting, standardRateVolume, accuracy: 1e-5)
+
+        // Loading a file at another rate reconnects the chain and must reapply the preamp.
+        try await adapter.load(url: highRateURL)
+        XCTAssertEqual(adapter.mainMixerOutputVolumeForTesting, highRateVolume, accuracy: 1e-5)
+
+        var disabled = config
+        disabled.isEnabled = false
+        try await adapter.applyEQ(disabled)
+        XCTAssertEqual(adapter.mainMixerOutputVolumeForTesting, 1.0, "Disabled EQ leaves the mixer at unity")
+
+        // A reconnect while disabled must not bring the preamp back.
+        try await adapter.load(url: standardRateURL)
+        XCTAssertEqual(adapter.mainMixerOutputVolumeForTesting, 1.0)
     }
 
     func testApplyEQ_toggleEnableDisable_maintainsState() async throws {
