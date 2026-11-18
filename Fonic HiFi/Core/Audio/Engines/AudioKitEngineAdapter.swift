@@ -49,7 +49,6 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     @Published public private(set) var _duration: TimeInterval = 0
     @Published public private(set) var _volume: Float = 1.0
 
-    private var configuration: AudioEngineConfiguration = .default
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
     /// Gain stage of the incoming chain while a crossfade owns both players.
@@ -366,9 +365,9 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         applyChainVolumes()
     }
 
-    public func configure(with configuration: AudioEngineConfiguration) async throws {
-        self.configuration = configuration
-    }
+    /// The engine-level configuration is not rendered here: rate, gain and
+    /// transitions arrive through their own calls.
+    public func configure(with _: AudioEngineConfiguration) async throws {}
 
     public func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage _: GainStagePlan) async {
         if overlap > 0 {

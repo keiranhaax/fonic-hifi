@@ -308,9 +308,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private let logger = Log.logger(.audioEngine)
 
-    /// Current configuration
-    private var configuration: AudioEngineConfiguration = .init()
-
     /// Completion handler for when playback finishes
     private var completionHandler: (() -> Void)?
 
@@ -753,9 +750,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         secondaryPlayerNode.volume = clampedVolume
     }
 
-    public func configure(with configuration: AudioEngineConfiguration) async throws {
-        self.configuration = configuration
-    }
+    /// The engine-level configuration is not rendered here: rate, gain, EQ
+    /// and transitions arrive through their own calls.
+    public func configure(with _: AudioEngineConfiguration) async throws {}
 
     public func prepareNext(url: URL) async {
         await armTransition(url: url, overlap: 0, gainStage: activeGainStage)
