@@ -89,6 +89,8 @@ struct SearchView: View {
     /// A submitted query whose search had not finished; it becomes a recent
     /// search once its results arrive.
     @State private var pendingRecentQuery: String?
+    /// The query whose search last finished, which produced the live results.
+    @State private var committedQuery: String?
 
     private let logger = Log.logger(.search)
 
@@ -105,7 +107,8 @@ struct SearchView: View {
     private var displayedResults: HeldSearchResults {
         HeldSearchResults.displayed(
             live: searchResults,
-            liveQuery: searchText,
+            committedQuery: committedQuery,
+            typedQuery: searchText,
             held: heldResults,
             isSearching: isSearching
         )
@@ -239,6 +242,7 @@ struct SearchView: View {
             viewModel.clearSearch()
             heldResults = nil
             pendingRecentQuery = nil
+            committedQuery = nil
             isSearching = false
             // Refresh so searches recorded this session appear immediately.
             searchTask = Task {
@@ -273,6 +277,7 @@ struct SearchView: View {
         guard !Task.isCancelled, query == searchText else { return }
         isSearching = false
         heldResults = nil
+        committedQuery = query
         if viewModel.lastError != nil {
             standardSearchPresentation.recordFailure(query: query)
             return
@@ -432,17 +437,20 @@ struct HeldSearchResults: Equatable {
     let isHeld: Bool
 
     /// The previous results stay up while a newer search has nothing yet;
-    /// once it finishes, even with no results, its own results show.
+    /// once it finishes, even with no results, its own results show. Live
+    /// results carry the query that produced them (`committedQuery`), not
+    /// text typed since, so a recent search names what was actually found.
     static func displayed(
         live: SearchResults,
-        liveQuery: String,
+        committedQuery: String?,
+        typedQuery: String,
         held: HeldSearchResults?,
         isSearching: Bool
     ) -> HeldSearchResults {
         if isSearching, live.isEmpty, let held {
             return held
         }
-        return HeldSearchResults(query: liveQuery, results: live, isHeld: false)
+        return HeldSearchResults(query: committedQuery ?? typedQuery, results: live, isHeld: false)
     }
 }
 
