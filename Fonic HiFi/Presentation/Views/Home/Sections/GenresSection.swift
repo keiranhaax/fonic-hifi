@@ -5,6 +5,7 @@
 //  Horizontal scrolling genre pills section
 //
 
+import Combine
 import OSLog
 import SwiftUI
 
@@ -78,6 +79,7 @@ struct GenreTracksView: View {
 private struct GenreTrackList: View {
     @StateObject private var model: GenreTrackListModel
     @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.dataManager) private var dataManager
     @Environment(\.artworkService) private var artworkService
     @Environment(\.locale) private var locale
     @State private var detailTrack: TrackEntity?
@@ -95,6 +97,10 @@ private struct GenreTrackList: View {
             }
             .task {
                 await model.reload()
+            }
+            // An import, removal or edit elsewhere refreshes the open sheet.
+            .onReceive(libraryRevisionPublisher) { _ in
+                Task { await model.reload() }
             }
             .sheet(item: $detailTrack) { track in
                 TrackDetailView(track: track)
@@ -175,7 +181,7 @@ private struct GenreTrackList: View {
                     set: { option in Task { await model.reload(sort: option) } }
                 )) {
                     ForEach(LibrarySortOption.options(for: .tracks), id: \.self) { option in
-                        Text(option.displayName).tag(option)
+                        Text(GenreTrackListModel.sortTitle(option)).tag(option)
                     }
                 }
                 .pickerStyle(.menu)
@@ -192,6 +198,11 @@ private struct GenreTrackList: View {
         }
         .padding(.horizontal, DesignTokens.Spacing.large)
         .padding(.vertical, DesignTokens.Spacing.small)
+    }
+
+    private var libraryRevisionPublisher: AnyPublisher<UInt64, Never> {
+        guard let dataManager else { return Empty(completeImmediately: false).eraseToAnyPublisher() }
+        return dataManager.$libraryRevision.dropFirst().eraseToAnyPublisher()
     }
 
     /// Play and Shuffle queue the whole genre, not only the loaded pages.

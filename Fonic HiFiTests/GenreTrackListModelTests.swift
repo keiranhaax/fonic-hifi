@@ -70,6 +70,27 @@ final class GenreTrackListModelTests: XCTestCase {
         XCTAssertFalse(model.isLoadingMore)
     }
 
+    func testRowThatScrollsAwayStillDeliversItsPage() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+
+        // The row's task is cancelled as it scrolls off; the page must still land.
+        let row = Task { await model.loadMoreIfNeeded(currentIndex: 1) }
+        row.cancel()
+        await row.value
+
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"], "Paging stalled after a cancelled row")
+        XCTAssertFalse(model.isLoadingMore)
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        XCTAssertEqual(model.tracks.count, 5)
+    }
+
+    func testSortNamesAreLocalizedResources() {
+        XCTAssertEqual(GenreTrackListModel.sortTitle(.titleAscending).key, "Title")
+        XCTAssertEqual(GenreTrackListModel.sortTitle(.recentlyPlayed).key, "Recently Played")
+        XCTAssertEqual(GenreTrackListModel.sortTitle(.mostPlayed).key, "Most Played")
+    }
+
     func testSortChangeReloadsInTheNewOrder() async throws {
         let model = makeModel(try makeRepository(jazzTitles: ["A", "B", "C"]), pageSize: 10)
         await model.reload()

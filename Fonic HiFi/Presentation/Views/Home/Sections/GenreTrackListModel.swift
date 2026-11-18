@@ -30,6 +30,9 @@ final class GenreTrackListModel: ObservableObject {
     private let prefetchThreshold: Int
     private var nextPage = 0
     private var hasMore = false
+    /// The next-page fetch. It belongs to the model, not to the row that asked
+    /// for it, so a row scrolling away cannot drop a fetched page and stall paging.
+    private var pageTask: Task<Void, Never>?
     /// Advanced by every reload, so a page that finishes after the sort
     /// changed is dropped.
     private var generation: UInt = 0
@@ -51,6 +54,8 @@ final class GenreTrackListModel: ObservableObject {
         if let newSort { sort = newSort }
         generation &+= 1
         let request = generation
+        pageTask?.cancel()
+        pageTask = nil
         if tracks.isEmpty { phase = .loading }
         isLoadingMore = false
         pageFailed = false
@@ -71,18 +76,35 @@ final class GenreTrackListModel: ObservableObject {
         }
     }
 
-    /// Fetches the next page once the row at `index` is near the end.
+    /// Fetches the next page once the row at `index` is near the end. A caller
+    /// that is cancelled stops waiting, but the fetch still lands; a caller
+    /// arriving while a page is pending waits for it.
     func loadMoreIfNeeded(currentIndex index: Int) async {
-        guard phase == .loaded, hasMore, !isLoadingMore,
-              index >= tracks.count - prefetchThreshold
-        else { return }
+        if let pageTask {
+            await pageTask.value
+            return
+        }
+        guard phase == .loaded, hasMore, index >= tracks.count - prefetchThreshold else { return }
         let request = generation
         isLoadingMore = true
         pageFailed = false
-        defer { if request == generation { isLoadingMore = false } }
+        let task = Task { [weak self] () async -> Void in
+            await self?.fetchNextPage(request: request)
+        }
+        pageTask = task
+        await task.value
+    }
+
+    private func fetchNextPage(request: UInt) async {
+        defer {
+            if request == generation {
+                isLoadingMore = false
+                pageTask = nil
+            }
+        }
         do {
             let page = try await repository.tracks(inGenre: genre, page: nextPage, pageSize: pageSize, sort: sort)
-            guard request == generation, !Task.isCancelled else { return }
+            guard request == generation else { return }
             let known = Set(tracks.map(\.id))
             tracks.append(contentsOf: page.items.filter { !known.contains($0.id) })
             nextPage = page.nextPage
@@ -93,6 +115,17 @@ final class GenreTrackListModel: ObservableObject {
             guard request == generation else { return }
             logger.error("More genre tracks could not be loaded: \(error.localizedDescription, privacy: .private)")
             pageFailed = true
+        }
+    }
+
+    /// The sort menu's localized name for `option`.
+    nonisolated static func sortTitle(_ option: LibrarySortOption) -> LocalizedStringResource {
+        switch option {
+        case .titleAscending: LocalizedStringResource("Title", comment: "Genre track sort: by title")
+        case .artistAscending: LocalizedStringResource("Artist", comment: "Genre track sort: by artist")
+        case .recentlyAdded: LocalizedStringResource("Recently Added", comment: "Genre track sort: newest first")
+        case .recentlyPlayed: LocalizedStringResource("Recently Played", comment: "Genre track sort: last played first")
+        case .mostPlayed: LocalizedStringResource("Most Played", comment: "Genre track sort: most plays first")
         }
     }
 
