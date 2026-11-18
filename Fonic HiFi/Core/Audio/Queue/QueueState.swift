@@ -147,11 +147,11 @@ public struct QueueState: Sendable, Equatable {
         return tracks[index]
     }
 
-    /// Find index of specific track
-    /// - Parameter track: Track to find
-    /// - Returns: Index of track, nil if not found
+    /// Find the index of a queue entry
+    /// - Parameter track: Entry to find
+    /// - Returns: Index of the entry, nil if not found
     public func index(of track: AudioTrack) -> Int? {
-        tracks.firstIndex { $0.id == track.id }
+        tracks.firstIndex { $0.entryID == track.entryID }
     }
 
     /// Get tracks in shuffle order (if shuffled)
@@ -229,8 +229,8 @@ public struct QueueState: Sendable, Equatable {
     // MARK: - Equatable
 
     public static func == (lhs: QueueState, rhs: QueueState) -> Bool {
-        lhs.tracks.map(\.id) == rhs.tracks.map(\.id) &&
-            lhs.originalTracks?.map(\.id) == rhs.originalTracks?.map(\.id) &&
+        lhs.tracks.map(\.entryID) == rhs.tracks.map(\.entryID) &&
+            lhs.originalTracks?.map(\.entryID) == rhs.originalTracks?.map(\.entryID) &&
             lhs.currentIndex == rhs.currentIndex &&
             lhs.shuffleMode == rhs.shuffleMode &&
             lhs.repeatMode == rhs.repeatMode &&
@@ -267,6 +267,7 @@ extension QueueState: Codable {
 
         self.tracks = tracks
         originalTracks = try container.decodeIfPresent([AudioTrack].self, forKey: .originalTracks)
+            .map { Self.canonicalEntries($0, of: tracks) }
         self.currentIndex = currentIndex
         shuffleMode = try container.decode(QueueShuffleMode.self, forKey: .shuffleMode)
         repeatMode = try container.decode(QueueRepeatMode.self, forKey: .repeatMode)
@@ -281,6 +282,46 @@ extension QueueState: Codable {
         currentTrack = currentIndex.flatMap { index in
             index >= 0 && index < tracks.count ? tracks[index] : nil
         }
+    }
+
+    /// The canonical order as entries of `tracks`. Payloads stored before
+    /// entries had their own identity mint separate entry IDs for each list,
+    /// so their canonical records are paired with traversal entries of the
+    /// same track, in order. Traversal entries left unpaired keep their
+    /// order at the end, so the canonical order holds every queued entry.
+    private static func canonicalEntries(_ canonical: [AudioTrack], of tracks: [AudioTrack]) -> [AudioTrack] {
+        var traversalIndicesByTrackID: [UUID: [Int]] = [:]
+        for (index, track) in tracks.enumerated() {
+            traversalIndicesByTrackID[track.id, default: []].append(index)
+        }
+        let traversalIndexByEntryID = Dictionary(
+            tracks.enumerated().map { ($1.entryID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var paired = Set<Int>()
+        var nextPairing: [UUID: Int] = [:]
+        var entries: [AudioTrack] = []
+        entries.reserveCapacity(tracks.count)
+        for record in canonical {
+            if let index = traversalIndexByEntryID[record.entryID], paired.insert(index).inserted {
+                entries.append(tracks[index])
+                continue
+            }
+            guard let candidates = traversalIndicesByTrackID[record.id] else { continue }
+            var position = nextPairing[record.id, default: 0]
+            while position < candidates.count, paired.contains(candidates[position]) {
+                position += 1
+            }
+            nextPairing[record.id] = position + 1
+            guard position < candidates.count else { continue }
+            paired.insert(candidates[position])
+            entries.append(tracks[candidates[position]])
+        }
+        for (index, track) in tracks.enumerated() where !paired.contains(index) {
+            entries.append(track)
+        }
+        return entries
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -356,16 +397,17 @@ public extension QueueState {
                 documentsDirectory: documentsDirectory
             )
         }
-        let validOriginalTracks = originalTracks?.compactMap { track in
-            track.resolvingManagedURL(
-                fileManager: fileManager,
-                documentsDirectory: documentsDirectory
-            )
-        }
+        // The canonical order holds the same entries, so it reuses their
+        // resolution instead of checking each file again.
+        let validTracksByEntryID = Dictionary(
+            validTracks.map { ($0.entryID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let validOriginalTracks = originalTracks?.compactMap { validTracksByEntryID[$0.entryID] }
 
         // Adjust current index if needed
         let validCurrentIndex: Int? = if let currentTrack,
-                                         let newIndex = validTracks.firstIndex(where: { $0.id == currentTrack.id }) {
+                                         let newIndex = validTracks.firstIndex(where: { $0.entryID == currentTrack.entryID }) {
             newIndex
         } else {
             nil
@@ -423,23 +465,7 @@ private extension LegacyTrack {
         }
 
         guard resolvedURL != url else { return self }
-
-        var resolvedTrack = LegacyTrack(
-            id: id,
-            title: title,
-            artist: artist,
-            album: album,
-            url: resolvedURL,
-            duration: duration,
-            audioFormat: audioFormat
-        )
-        resolvedTrack.replayGainTrack = replayGainTrack
-        resolvedTrack.replayGainAlbum = replayGainAlbum
-        resolvedTrack.isFavorite = isFavorite
-        resolvedTrack.isAvailable = isAvailable
-        resolvedTrack.trackNumber = trackNumber
-        resolvedTrack.discNumber = discNumber
-        return resolvedTrack
+        return replacingURL(resolvedURL)
     }
 }
 

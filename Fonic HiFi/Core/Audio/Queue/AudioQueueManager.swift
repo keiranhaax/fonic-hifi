@@ -106,6 +106,11 @@ public final class AudioQueueManager: AudioQueue {
     @ObservationIgnored
     private var restoredFallbackNeedsPersistence = false
 
+    /// The entry a navigation is starting but has not committed yet. See
+    /// `beginNavigation(to:)`.
+    @ObservationIgnored
+    private var pendingNavigationEntryID: UUID?
+
     // MARK: - Computed Properties
 
     /// Current track being played
@@ -184,8 +189,9 @@ public final class AudioQueueManager: AudioQueue {
 
         // Appends to the end of the play order in both modes. While shuffled
         // the existing traversal (played portion and Up Next) keeps its order.
-        tracks.append(contentsOf: newTracks)
-        originalOrder.append(contentsOf: newTracks)
+        let entries = distinctEntries(newTracks, alongside: tracks)
+        tracks.append(contentsOf: entries)
+        originalOrder.append(contentsOf: entries)
         if shuffleMode.isActive {
             shuffleSequence = Array(tracks.indices)
         }
@@ -225,13 +231,13 @@ public final class AudioQueueManager: AudioQueue {
         defer { endQueueStateMutation() }
 
         guard index >= 0, index < tracks.count else { return nil }
-        let previousCurrentTrackID = currentTrack?.id
+        let previousCurrentEntryID = currentTrack?.entryID
 
         let removedTrack = tracks.remove(at: index)
 
         // Update original order
         if shuffleMode.isActive {
-            if let originalIndex = originalOrder.firstIndex(where: { $0.id == removedTrack.id }) {
+            if let originalIndex = originalOrder.firstIndex(where: { $0.entryID == removedTrack.entryID }) {
                 originalOrder.remove(at: originalIndex)
             }
         } else {
@@ -255,7 +261,7 @@ public final class AudioQueueManager: AudioQueue {
             }
         }
 
-        if previousCurrentTrackID != currentTrack?.id {
+        if previousCurrentEntryID != currentTrack?.entryID {
             lastPlaybackPosition = 0
         }
 
@@ -280,7 +286,7 @@ public final class AudioQueueManager: AudioQueue {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
 
-        guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { return false }
+        guard let index = tracks.firstIndex(where: { $0.entryID == track.entryID }) else { return false }
         remove(at: index)
         return true
     }
@@ -296,14 +302,14 @@ public final class AudioQueueManager: AudioQueue {
         guard !sortedOffsets.isEmpty,
               sortedOffsets.allSatisfy(remaining.indices.contains) else { return }
 
-        let removedIDs = Set(sortedOffsets.map { remaining[$0].id })
+        let removedEntryIDs = Set(sortedOffsets.map { remaining[$0].entryID })
         for offset in sortedOffsets.reversed() {
             remaining.remove(at: offset)
         }
 
         if shuffleMode.isActive {
             tracks = Array(tracks.prefix(baseIndex)) + remaining
-            originalOrder.removeAll { removedIDs.contains($0.id) }
+            originalOrder.removeAll { removedEntryIDs.contains($0.entryID) }
             finishShuffledRemainingEdit()
         } else {
             replaceQueue(with: Array(tracks.prefix(baseIndex)) + remaining, startIndex: currentIndex)
@@ -439,8 +445,11 @@ public final class AudioQueueManager: AudioQueue {
 
     /// Returns the natural-completion successor for a specific queued track.
     /// Playback uses this before the new selection is committed as current.
+    /// The track resolves to the entry a navigation is starting, else the
+    /// current entry, else its first entry, so a track queued twice gets the
+    /// successor of the copy that is actually playing.
     public func peekNextAfterCompletion(after trackID: UUID) -> AudioTrack? {
-        guard let index = tracks.firstIndex(where: { $0.id == trackID }),
+        guard let index = ownerIndex(forTrackID: trackID),
               let nextIndex = repeatMode.nextIndex(from: index, queueCount: tracks.count),
               tracks.indices.contains(nextIndex)
         else {
@@ -459,34 +468,50 @@ public final class AudioQueueManager: AudioQueue {
         return tracks[index]
     }
 
-    /// Commits a previously peeked next track after playback has succeeded.
-    /// The expected ID prevents a stale async playback request from overwriting
-    /// a newer queue mutation.
+    /// Commits a previously peeked next entry after playback has succeeded.
+    /// The expected current entry prevents a stale async playback request
+    /// from overwriting a newer queue mutation.
     @discardableResult
     public func commitNext(
         _ track: AudioTrack,
-        expectedCurrentID: UUID?
+        expectedCurrentEntryID: UUID?
     ) -> Bool {
         commitNavigation(
             to: track,
-            expectedCurrentID: expectedCurrentID,
+            expectedCurrentEntryID: expectedCurrentEntryID,
             addCurrentToHistory: true,
             action: "next"
         )
     }
 
-    /// Commits a previously peeked previous track after playback has succeeded.
+    /// Commits a previously peeked previous entry after playback has succeeded.
     @discardableResult
     public func commitPrevious(
         _ track: AudioTrack,
-        expectedCurrentID: UUID?
+        expectedCurrentEntryID: UUID?
     ) -> Bool {
         commitNavigation(
             to: track,
-            expectedCurrentID: expectedCurrentID,
+            expectedCurrentEntryID: expectedCurrentEntryID,
             addCurrentToHistory: false,
             action: "previous"
         )
+    }
+
+    /// Marks `entry` as the target of a navigation that playback is starting
+    /// but the queue has not committed yet. Playback prepares the gapless
+    /// successor of the track it starts before the commit, through
+    /// `peekNextAfterCompletion(after:)`, and with a track queued twice only
+    /// the entry tells which copy is starting.
+    func beginNavigation(to entry: AudioTrack) {
+        pendingNavigationEntryID = entry.entryID
+    }
+
+    /// Clears the mark from `beginNavigation(to:)` unless a newer navigation
+    /// replaced it.
+    func endNavigation(to entry: AudioTrack) {
+        guard pendingNavigationEntryID == entry.entryID else { return }
+        pendingNavigationEntryID = nil
     }
 
     public func next() -> AudioTrack? {
@@ -530,20 +555,22 @@ public final class AudioQueueManager: AudioQueue {
     @discardableResult
     private func commitNavigation(
         to track: AudioTrack,
-        expectedCurrentID: UUID?,
+        expectedCurrentEntryID: UUID?,
         addCurrentToHistory: Bool,
         action: String
     ) -> Bool {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
 
-        guard currentTrack?.id == expectedCurrentID,
-              let index = tracks.firstIndex(where: { $0.id == track.id })
+        // Entries, not tracks: with a track queued twice, resolving by track
+        // would commit the earlier copy and replay everything after it.
+        guard currentTrack?.entryID == expectedCurrentEntryID,
+              let index = tracks.firstIndex(where: { $0.entryID == track.entryID })
         else {
             return false
         }
 
-        if addCurrentToHistory, let currentTrack, currentTrack.id != track.id {
+        if addCurrentToHistory, let currentTrack, currentTrack.entryID != track.entryID {
             addToHistory(track: currentTrack)
         }
 
@@ -588,9 +615,9 @@ public final class AudioQueueManager: AudioQueue {
             guard index >= 0, index < tracks.count else { return false }
         }
 
-        let previousCurrentTrackID = currentTrack?.id
+        let previousCurrentEntryID = currentTrack?.entryID
         currentIndex = index
-        if previousCurrentTrackID != currentTrack?.id {
+        if previousCurrentEntryID != currentTrack?.entryID {
             lastPlaybackPosition = 0
         }
         markNavigationStateDirty()
@@ -608,7 +635,16 @@ public final class AudioQueueManager: AudioQueue {
             return setCurrentIndex(nil)
         }
 
-        // If track exists in queue, select it
+        // A queued entry is selected exactly.
+        if let index = tracks.firstIndex(where: { $0.entryID == track.entryID }) {
+            return setCurrentIndex(index)
+        }
+
+        // A library selection carries no entry: keep the current entry when
+        // it already plays that track, otherwise select the track's first entry.
+        if let currentTrack, currentTrack.id == track.id {
+            return true
+        }
         if let index = tracks.firstIndex(where: { $0.id == track.id }) {
             return setCurrentIndex(index)
         }
@@ -617,10 +653,7 @@ public final class AudioQueueManager: AudioQueue {
         // select that entry. Appending never reorders the existing traversal,
         // so the selection is the appended track even while shuffled.
         enqueue(track: track)
-        guard let appendedIndex = tracks.lastIndex(where: { $0.id == track.id }) else {
-            return false
-        }
-        return setCurrentIndex(appendedIndex)
+        return setCurrentIndex(tracks.count - 1)
     }
 
     /// Installs a launch fallback without replacing a persisted queue that may
@@ -650,15 +683,16 @@ public final class AudioQueueManager: AudioQueue {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
 
-        let previousCurrentTrackID = currentTrack?.id
-        tracks = newTracks
-        originalOrder = newTracks
-        currentIndex = startIndex.flatMap { newTracks.indices.contains($0) ? $0 : nil }
+        let previousCurrentEntryID = currentTrack?.entryID
+        let entries = distinctEntries(newTracks, alongside: [])
+        tracks = entries
+        originalOrder = entries
+        currentIndex = startIndex.flatMap { entries.indices.contains($0) ? $0 : nil }
 
         if shuffleMode.isActive {
             updateShuffleSequence()
         }
-        if previousCurrentTrackID != currentTrack?.id {
+        if previousCurrentEntryID != currentTrack?.entryID {
             lastPlaybackPosition = 0
         }
 
@@ -680,17 +714,18 @@ public final class AudioQueueManager: AudioQueue {
         guard !newTracks.isEmpty else { return }
         guard index >= 0, index <= tracks.count else { return }
 
+        let entries = distinctEntries(newTracks, alongside: tracks)
         if shuffleMode.isActive {
             // The traversal gets the tracks exactly at `index` and nothing else
             // moves. Canonically they follow the traversal predecessor (for
             // Play Next, the current track), so turning shuffle off keeps them
             // next to the track they were queued after.
             let canonicalIndex = canonicalInsertionIndex(forTraversalIndex: index)
-            originalOrder.insert(contentsOf: newTracks, at: canonicalIndex)
-            tracks.insert(contentsOf: newTracks, at: index)
+            originalOrder.insert(contentsOf: entries, at: canonicalIndex)
+            tracks.insert(contentsOf: entries, at: index)
             shuffleSequence = Array(tracks.indices)
         } else {
-            tracks.insert(contentsOf: newTracks, at: index)
+            tracks.insert(contentsOf: entries, at: index)
             originalOrder = tracks
         }
 
@@ -714,14 +749,14 @@ public final class AudioQueueManager: AudioQueue {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
 
-        let previousTrackIDs = tracks.map(\.id)
+        let previousEntryIDs = tracks.map(\.entryID)
         let previousSequence = shuffleSequence
         shuffleMode = shuffleMode.isActive ? shuffleMode : .random
         updateShuffleSequence()
         recordQueueMutation("shuffle", extra: [
             "mode": shuffleMode.description
         ])
-        if tracks.map(\.id) != previousTrackIDs || shuffleSequence != previousSequence {
+        if tracks.map(\.entryID) != previousEntryIDs || shuffleSequence != previousSequence {
             markQueueStateEmissionPending()
         }
     }
@@ -740,7 +775,7 @@ public final class AudioQueueManager: AudioQueue {
 
         // Re-select the preserved track once original ordering is restored
         if let track = preservedTrack {
-            currentIndex = tracks.firstIndex { $0.id == track.id }
+            currentIndex = tracks.firstIndex { $0.entryID == track.entryID }
         } else {
             currentIndex = nil
         }
@@ -804,7 +839,7 @@ public final class AudioQueueManager: AudioQueue {
 
         let preservedTrack = currentTrack
         let preservedOriginalIndex = preservedTrack.flatMap { track in
-            originalOrder.firstIndex { $0.id == track.id }
+            originalOrder.firstIndex { $0.entryID == track.entryID }
         }
 
         let sourceSequence = shuffleMode.generateShuffleSequence(
@@ -822,7 +857,7 @@ public final class AudioQueueManager: AudioQueue {
             tracks = shuffledTracks
 
             if let preservedTrack,
-               let preservedIndex = tracks.firstIndex(where: { $0.id == preservedTrack.id }) {
+               let preservedIndex = tracks.firstIndex(where: { $0.entryID == preservedTrack.entryID }) {
                 currentIndex = preservedIndex
             } else {
                 currentIndex = nil
@@ -840,7 +875,7 @@ public final class AudioQueueManager: AudioQueue {
 
         // Find current track in original order
         if let track = currentTrack {
-            currentIndex = tracks.firstIndex { $0.id == track.id }
+            currentIndex = tracks.firstIndex { $0.entryID == track.entryID }
         }
     }
 
@@ -857,11 +892,41 @@ public final class AudioQueueManager: AudioQueue {
     /// called before `tracks` is mutated.
     private func canonicalInsertionIndex(forTraversalIndex traversalIndex: Int) -> Int {
         guard traversalIndex > 0, tracks.indices.contains(traversalIndex - 1) else { return 0 }
-        let predecessorID = tracks[traversalIndex - 1].id
-        guard let predecessorCanonicalIndex = originalOrder.firstIndex(where: { $0.id == predecessorID }) else {
+        let predecessorEntryID = tracks[traversalIndex - 1].entryID
+        guard let predecessorCanonicalIndex = originalOrder.firstIndex(where: { $0.entryID == predecessorEntryID }) else {
             return originalOrder.endIndex
         }
         return predecessorCanonicalIndex + 1
+    }
+
+    /// Entries as they will be stored. One whose identity is already queued,
+    /// or repeated within `newTracks`, is added as a separate entry, so every
+    /// queued entry stays distinct.
+    private func distinctEntries(_ newTracks: [AudioTrack], alongside existing: [AudioTrack]) -> [AudioTrack] {
+        var seenEntryIDs = Set(existing.map(\.entryID))
+        return newTracks.map { track in
+            if seenEntryIDs.insert(track.entryID).inserted {
+                return track
+            }
+            let entry = track.asNewEntry()
+            seenEntryIDs.insert(entry.entryID)
+            return entry
+        }
+    }
+
+    /// The entry playing `trackID` whose successor playback asks for: the
+    /// entry a navigation is starting, else the current entry, else the
+    /// track's first entry.
+    private func ownerIndex(forTrackID trackID: UUID) -> Int? {
+        if let pendingNavigationEntryID,
+           let index = tracks.firstIndex(where: { $0.entryID == pendingNavigationEntryID }),
+           tracks[index].id == trackID {
+            return index
+        }
+        if let currentIndex, tracks.indices.contains(currentIndex), tracks[currentIndex].id == trackID {
+            return currentIndex
+        }
+        return tracks.firstIndex { $0.id == trackID }
     }
 
     private func recordQueueMutation(_ action: String, extra: [String: String] = [:]) {

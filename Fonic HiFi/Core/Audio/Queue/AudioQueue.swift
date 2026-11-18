@@ -168,9 +168,9 @@ public extension AudioQueue {
         return tracks[index]
     }
 
-    /// Find index of specific track
+    /// Find the index of a queue entry
     func index(of track: AudioTrack) -> Int? {
-        tracks.firstIndex { $0.id == track.id }
+        tracks.firstIndex { $0.entryID == track.entryID }
     }
 }
 

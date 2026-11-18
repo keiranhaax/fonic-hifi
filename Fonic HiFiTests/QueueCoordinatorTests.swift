@@ -375,6 +375,50 @@ final class QueueCoordinatorTests: XCTestCase {
         XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
     }
 
+    func testPlayNextPlaysPastATrackQueuedTwice() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 4)
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        // Play Next on the third track while the first plays.
+        queueManager.enqueueNext(tracks: [tracks[2]])
+
+        for _ in 0 ..< 4 {
+            let didAdvance = try await coordination.coordinator.playNext()
+            XCTAssertTrue(didAdvance)
+        }
+        let didAdvancePastEnd = try await coordination.coordinator.playNext()
+
+        let played = coordination.playback.playCalls.map { $0.queueEntry?.title }
+        XCTAssertEqual(played, ["Track 2", "Track 1", "Track 2", "Track 3"])
+        XCTAssertEqual(queueManager.currentIndex, 4)
+        XCTAssertFalse(didAdvancePastEnd)
+        XCTAssertEqual(coordination.playback.finishQueueCalls, 1)
+    }
+
+    func testJumpToTheLaterCopyOfATrackSelectsThatEntry() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 3)
+        queueManager.enqueue(tracks: tracks + [tracks[1]])
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        let laterCopy = queueManager.tracks[3]
+
+        try await coordination.coordinator.jumpToTrack(laterCopy)
+
+        XCTAssertEqual(queueManager.currentIndex, 3)
+        XCTAssertEqual(queueManager.currentTrack?.entryID, laterCopy.entryID)
+    }
+
     func testPlayPreviousReportsNoMoveAtQueueStart() async throws {
         let queueManager = AudioQueueManager()
         let coordination = makeCoordinator(

@@ -28,9 +28,11 @@ public final class QueueCoordinator {
     /// playback attempt, and an explicit selection retries the entry.
     private var unplayableTrackIDs: Set<UUID> = []
 
+    /// Navigation commits by queue entry, so a track queued twice resolves to
+    /// the copy that playback actually started.
     private enum NavigationCommit {
-        case next(expectedCurrentID: UUID?)
-        case previous(expectedCurrentID: UUID?)
+        case next(expectedCurrentEntryID: UUID?)
+        case previous(expectedCurrentEntryID: UUID?)
         case selection
     }
 
@@ -87,7 +89,7 @@ public final class QueueCoordinator {
         let generation = UUID()
         navigationGeneration = generation
         try Task.checkCancellation()
-        let expectedCurrentID = queueManager.currentTrack?.id
+        let expectedCurrentEntryID = queueManager.currentTrack?.entryID
         guard let candidate else {
             logger.info("No next track available")
             await playbackController.finishQueuePlayback()
@@ -104,7 +106,7 @@ public final class QueueCoordinator {
 
         try await startNavigation(
             to: nextTrack,
-            commit: .next(expectedCurrentID: expectedCurrentID),
+            commit: .next(expectedCurrentEntryID: expectedCurrentEntryID),
             allowsCrossfade: allowsCrossfade,
             generation: generation
         )
@@ -118,7 +120,7 @@ public final class QueueCoordinator {
         let generation = UUID()
         navigationGeneration = generation
         try Task.checkCancellation()
-        let expectedCurrentID = queueManager.currentTrack?.id
+        let expectedCurrentEntryID = queueManager.currentTrack?.entryID
         guard let previousTrack = playablePreviousTrack() else {
             logger.info("No previous track available")
             return false
@@ -126,7 +128,7 @@ public final class QueueCoordinator {
 
         try await startNavigation(
             to: previousTrack,
-            commit: .previous(expectedCurrentID: expectedCurrentID),
+            commit: .previous(expectedCurrentEntryID: expectedCurrentEntryID),
             allowsCrossfade: allowsManualCrossfade,
             generation: generation
         )
@@ -160,6 +162,8 @@ public final class QueueCoordinator {
         generation: UUID
     ) async throws {
         let snapshot = PlayableTrackSnapshot(audioTrack: track)
+        queueManager.beginNavigation(to: track)
+        defer { queueManager.endNavigation(to: track) }
         do {
             if allowsCrossfade,
                engineManager.configuration.crossfadeDuration > 0,
@@ -189,12 +193,12 @@ public final class QueueCoordinator {
 
     private func commitNavigation(to track: AudioTrack, _ commit: NavigationCommit) -> Bool {
         switch commit {
-        case let .next(expectedCurrentID):
-            queueManager.commitNext(track, expectedCurrentID: expectedCurrentID)
-        case let .previous(expectedCurrentID):
-            queueManager.commitPrevious(track, expectedCurrentID: expectedCurrentID)
+        case let .next(expectedCurrentEntryID):
+            queueManager.commitNext(track, expectedCurrentEntryID: expectedCurrentEntryID)
+        case let .previous(expectedCurrentEntryID):
+            queueManager.commitPrevious(track, expectedCurrentEntryID: expectedCurrentEntryID)
         case .selection:
-            queueManager.setCurrentTrack(track) && queueManager.currentTrack?.id == track.id
+            queueManager.setCurrentTrack(track) && queueManager.currentTrack?.entryID == track.entryID
         }
     }
 
@@ -207,9 +211,9 @@ public final class QueueCoordinator {
         forward: Bool
     ) -> AudioTrack? {
         var candidate = candidate
-        var visitedIDs = Set<UUID>()
+        var visitedEntryIDs = Set<UUID>()
         while let track = candidate, isKnownUnplayable(track) {
-            guard visitedIDs.insert(track.id).inserted else { return nil }
+            guard visitedEntryIDs.insert(track.entryID).inserted else { return nil }
             candidate = neighbor(of: track, navigationMode: navigationMode, forward: forward)
         }
         return candidate
@@ -227,7 +231,7 @@ public final class QueueCoordinator {
         forward: Bool
     ) -> AudioTrack? {
         let tracks = queueManager.tracks
-        guard let index = tracks.firstIndex(where: { $0.id == track.id }) else { return nil }
+        guard let index = tracks.firstIndex(where: { $0.entryID == track.entryID }) else { return nil }
         let neighborIndex = forward
             ? navigationMode.nextIndex(from: index, queueCount: tracks.count)
             : navigationMode.previousIndex(from: index, queueCount: tracks.count)
@@ -312,11 +316,11 @@ public final class QueueCoordinator {
         let generation = UUID()
         navigationGeneration = generation
         try Task.checkCancellation()
-        guard queueManager.tracks.contains(where: { $0.id == track.id }) else {
+        guard queueManager.tracks.contains(where: { $0.entryID == track.entryID }) else {
             throw AudioError.playbackFailed(reason: "Track is not in the queue")
         }
 
-        let expectedCurrentID = queueManager.currentTrack?.id
+        let expectedCurrentEntryID = queueManager.currentTrack?.entryID
         try await startNavigation(
             to: track,
             commit: .selection,
@@ -324,7 +328,7 @@ public final class QueueCoordinator {
             generation: generation
         )
 
-        if expectedCurrentID != track.id {
+        if expectedCurrentEntryID != track.entryID {
             logger.info("Jumped to queued track")
         }
     }

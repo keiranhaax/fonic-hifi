@@ -33,11 +33,17 @@ public extension TrackProtocol {
 /// Legacy Track struct for backward compatibility
 /// Use the SwiftData Track model for new code
 public struct LegacyTrack: TrackProtocol, Codable, Sendable {
+    /// The library track this entry plays.
     public let id: UUID
+    /// Identity of this queue entry. A track queued twice has two entries
+    /// with the same `id`, so navigation, selection, and list identity use
+    /// `entryID` to tell them apart. Every new value mints one, and entries
+    /// stored before entries had their own identity decode with a fresh one.
+    public private(set) var entryID: UUID
     public let title: String
     public let artist: String
     public let album: String
-    public let url: URL
+    public private(set) var url: URL
     public let duration: TimeInterval
     public let audioFormat: String
     public var replayGainTrack: Float?
@@ -51,6 +57,7 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id
+        case entryID
         case title
         case artist
         case album
@@ -68,6 +75,7 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
+        entryID = try container.decodeIfPresent(UUID.self, forKey: .entryID) ?? UUID()
         title = try container.decode(String.self, forKey: .title)
         artist = try container.decode(String.self, forKey: .artist)
         album = try container.decode(String.self, forKey: .album)
@@ -85,6 +93,7 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
+        try container.encode(entryID, forKey: .entryID)
         try container.encode(title, forKey: .title)
         try container.encode(artist, forKey: .artist)
         try container.encode(album, forKey: .album)
@@ -104,6 +113,21 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         AudioFormat(rawValue: audioFormat) ?? .unknown
     }
 
+    /// The same entry playing the file at `url`, for example after the app
+    /// container moved. Every other field, including `entryID`, is kept.
+    public func replacingURL(_ url: URL) -> LegacyTrack {
+        var entry = self
+        entry.url = url
+        return entry
+    }
+
+    /// The same track as a separate queue entry.
+    func asNewEntry() -> LegacyTrack {
+        var entry = self
+        entry.entryID = UUID()
+        return entry
+    }
+
     public init(
         id: UUID = UUID(),
         title: String,
@@ -114,6 +138,7 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         format: AudioFormat,
     ) {
         self.id = id
+        entryID = UUID()
         self.title = title
         self.artist = artist
         self.album = album
@@ -138,6 +163,7 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         audioFormat: String,
     ) {
         self.id = id
+        entryID = UUID()
         self.title = title
         self.artist = artist
         self.album = album

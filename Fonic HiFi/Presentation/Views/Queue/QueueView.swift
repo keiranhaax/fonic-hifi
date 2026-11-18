@@ -61,7 +61,8 @@ struct QueueView: View {
         let remaining = audioService.queueManager.queueState.remainingTracks
         if !remaining.isEmpty {
             Section {
-                ForEach(remaining) { track in
+                // A track queued twice is two rows; each row is its entry.
+                ForEach(remaining, id: \.entryID) { track in
                     QueueRowView(track: track, state: .upNext) {
                         Task {
                             await jump(to: track)

@@ -98,7 +98,7 @@ private actor QueueStatePersistenceWorker {
         // A transient container-path or file-provider failure must not replace
         // a recoverable queue snapshot with an empty or unselected queue.
         guard state.tracks.isEmpty || !validatedState.tracks.isEmpty else { return }
-        guard state.currentTrack?.id == validatedState.currentTrack?.id else { return }
+        guard state.currentTrack?.entryID == validatedState.currentTrack?.entryID else { return }
 
         try validatedState.save(to: defaults)
     }
@@ -112,7 +112,7 @@ private actor QueueStatePersistenceWorker {
 
         let validatedState = persistedState.validateForPersistence()
         guard !validatedState.tracks.isEmpty else { return nil }
-        guard persistedState.currentTrack?.id == validatedState.currentTrack?.id else { return nil }
+        guard persistedState.currentTrack?.entryID == validatedState.currentTrack?.entryID else { return nil }
         return validatedState
     }
 
