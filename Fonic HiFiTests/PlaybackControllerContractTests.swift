@@ -184,9 +184,11 @@ struct PlaybackControllerContractTests {
         harness.progressTimer.stop()
     }
 
-    @Test("Enabling a crossfade with gapless off drops the armed successor")
+    // Gapless governs render boundaries only; a crossfade overlap is armed
+    // with it off as well, so enabling one re-arms the successor.
+    @Test("Enabling a crossfade with gapless off re-arms the successor with the overlap")
     @MainActor
-    func refreshDropsTheSuccessorWhenGaplessIsOff() async throws {
+    func refreshRearmsTheOverlapWhenGaplessIsOff() async throws {
         let harness = ContractHarness()
         let tracks = harness.makeQueue(count: 2)
         try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
@@ -196,6 +198,24 @@ struct PlaybackControllerContractTests {
         harness.engine.events.removeAll()
 
         await harness.controller.refreshPreparedTransitionAfterTransitionChange()
+
+        #expect(harness.engine.events == [.invalidate, .prepareNext(tracks[1].url)])
+        #expect(harness.engine.armedURL == tracks[1].url)
+        harness.progressTimer.stop()
+    }
+
+    @Test("Turning gapless off without a crossfade drops the armed boundary")
+    @MainActor
+    func refreshDropsTheBoundaryWhenGaplessIsOff() async throws {
+        let harness = ContractHarness()
+        let tracks = harness.makeQueue(count: 2)
+        try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
+        await harness.engineManager.updateConfiguration(
+            harness.engineManager.configuration.with(enableGapless: false)
+        )
+        harness.engine.events.removeAll()
+
+        await harness.controller.refreshPreparedTransition()
 
         #expect(harness.engine.events == [.invalidate])
         #expect(harness.engine.armedURL == nil)

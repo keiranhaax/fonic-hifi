@@ -1327,9 +1327,12 @@ struct PlaybackControllerTests {
         #expect(harness.controller.shouldCrossfadeAtCompletion == true)
     }
 
-    @Test("crossfade mode with gapless off arms nothing and crossfades at completion")
+    // With Gapless off, crossfade mode used to arm nothing and fade in from
+    // silence at completion. Gapless governs render boundaries; an overlap
+    // the engine renders is armed regardless, as Settings promises.
+    @Test("crossfade mode arms its overlap with gapless off too")
     @MainActor
-    func crossfadeModeWithGaplessOffCrossfadesAtCompletion() async throws {
+    func crossfadeModeWithGaplessOffStillOverlaps() async throws {
         let first = makeAudioTrack(name: "xf-nogapless-first", duration: 180)
         let second = makeAudioTrack(name: "xf-nogapless-second", duration: 200)
         let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
@@ -1337,8 +1340,62 @@ struct PlaybackControllerTests {
 
         try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
 
-        #expect(harness.engine.scheduledTransitions.isEmpty)
-        #expect(harness.controller.shouldCrossfadeAtCompletion == true)
+        #expect(harness.engine.scheduledTransitions.map(\.overlap) == [3])
+        #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("smart transitions with gapless off arm their overlaps but no gapless boundary")
+    @MainActor
+    func smartTransitionsWithGaplessOffArmOnlyOverlaps() async throws {
+        let first = makeAudioTrack(name: "smart-nogapless-first", duration: 180)
+        let second = makeAudioTrack(name: "smart-nogapless-second", duration: 200)
+        let profiles = PlaybackControllerLoudnessProfileStub()
+        profiles.profiles[first.id] = makeLoudnessProfile(trackID: first.id, loudness: -16, fadeOutSeconds: 3)
+        profiles.profiles[second.id] = makeLoudnessProfile(trackID: second.id, loudness: -16, fadeInSeconds: 2)
+        let analyzed = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        await analyzed.engineManager.updateConfiguration(analyzed.engineManager.configuration.with(enableGapless: false))
+        analyzed.controller.setLoudnessProfileProvider(profiles)
+        try await analyzed.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(abs((analyzed.engine.scheduledTransitions.last?.overlap ?? 0) - 5) < 0.001, "the analyzed overlap")
+
+        let unanalyzed = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        await unanalyzed.engineManager.updateConfiguration(unanalyzed.engineManager.configuration.with(enableGapless: false))
+        try await unanalyzed.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(unanalyzed.engine.scheduledTransitions.map(\.overlap) == [2], "the crossfade fallback")
+
+        var albumFirst = makeAudioTrack(name: "smart-nogapless-album-3", duration: 180)
+        albumFirst.trackNumber = 3
+        albumFirst.discNumber = 1
+        var albumSecond = makeAudioTrack(name: "smart-nogapless-album-4", duration: 200)
+        albumSecond.trackNumber = 4
+        albumSecond.discNumber = 1
+        let album = makeSmartHarness(tracks: [albumFirst, albumSecond], crossfadeDuration: 2)
+        await album.engineManager.updateConfiguration(album.engineManager.configuration.with(enableGapless: false))
+        try await album.controller.play(track: makeDisplayTrack(from: albumFirst), queueEntry: albumFirst)
+        #expect(album.engine.scheduledTransitions.isEmpty, "no gapless boundary with Gapless off")
+    }
+
+    @Test("turning gapless off drops an armed boundary but keeps an armed overlap")
+    @MainActor
+    func gaplessOffDropsOnlyBoundaries() async throws {
+        let first = makeAudioTrack(name: "toggle-first", duration: 180)
+        let second = makeAudioTrack(name: "toggle-second", duration: 200)
+
+        let boundary = makeSmartHarness(tracks: [first, second], crossfadeDuration: 0, mode: .off)
+        try await boundary.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(boundary.engine.scheduledTransitions.map(\.overlap) == [0])
+        await boundary.engineManager.updateConfiguration(boundary.engineManager.configuration.with(enableGapless: false))
+        await boundary.controller.refreshPreparedTransition()
+        #expect(boundary.engine.invalidateCallCount == 1)
+        #expect(boundary.engine.scheduledTransitions.count == 1)
+        #expect(boundary.controller.shouldCrossfadeAtCompletion == false)
+
+        let overlap = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
+        try await overlap.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        await overlap.engineManager.updateConfiguration(overlap.engineManager.configuration.with(enableGapless: false))
+        await overlap.controller.refreshPreparedTransition()
+        #expect(overlap.engine.invalidateCallCount == 0)
+        #expect(overlap.controller.shouldCrossfadeAtCompletion == false)
     }
 
     @Test("a crossfade duration change re-arms the overlap while it is silent and never while it may sound")

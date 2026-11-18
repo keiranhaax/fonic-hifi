@@ -1136,19 +1136,38 @@ final class PlaybackController {
     /// as an overlap when an analysis is missing). A configured crossfade is
     /// armed only on an engine that renders overlaps; on AudioKit, whose
     /// scheduled transition is a stop/start fallback, completion starts it.
-    private var isGaplessPreparationEligible: Bool {
+    ///
+    /// The Gapless toggle governs render-boundary arming (and AudioKit's
+    /// preload fallback). An overlap the engine renders, a crossfade or a
+    /// smart handover, is armed whether or not it is on: Settings promises
+    /// that those modes overlap, and with nothing armed the fade would start
+    /// from silence after the outgoing track ended.
+    private var isSuccessorPreparationEligible: Bool {
         let configuration = engineManager.configuration
         // A deferred engine switch applies at the next load; an armed
         // successor would carry the old engine across the boundary.
-        guard configuration.enableGapless, !engineManager.hasPendingEngineSwitch else { return false }
-        guard configuration.transitionMode == .crossfade, configuration.crossfadeDuration > 0 else { return true }
-        return engineManager.currentEngineRendersOverlap
+        guard !engineManager.hasPendingEngineSwitch else { return false }
+        let rendersOverlap = engineManager.currentEngineRendersOverlap
+        switch configuration.transitionMode {
+        case .off:
+            return configuration.enableGapless
+        case .crossfade:
+            return configuration.crossfadeDuration > 0 ? rendersOverlap : configuration.enableGapless
+        case .smart:
+            return configuration.enableGapless || rendersOverlap
+        }
+    }
+
+    /// Whether a handover with `overlap` may be armed: always when the
+    /// engine renders the overlap, otherwise only with Gapless on.
+    private func mayArm(overlap: TimeInterval) -> Bool {
+        engineManager.configuration.enableGapless || (overlap > 0 && engineManager.currentEngineRendersOverlap)
     }
 
     /// Natural completion crossfades only when nothing is armed for it: a
     /// configured crossfade (crossfade mode, or a smart plan that fell back
     /// to it because an analysis was missing) on an engine that renders no
-    /// overlap or with gapless off.
+    /// overlap.
     var shouldCrossfadeAtCompletion: Bool {
         let configuration = engineManager.configuration
         switch configuration.transitionMode {
@@ -1170,7 +1189,7 @@ final class PlaybackController {
     ) async {
         armingGeneration &+= 1
         let generation = armingGeneration
-        guard isGaplessPreparationEligible,
+        guard isSuccessorPreparationEligible,
               stateManager.currentState.isPlaying,
               Self.isSameEngine(engine, engineManager.currentEngine),
               let ownerID = trackID ?? queueManager.currentTrack?.id,
@@ -1198,6 +1217,11 @@ final class PlaybackController {
             overlap = 0
         case let .overlap(seconds):
             overlap = seconds
+        }
+        guard mayArm(overlap: overlap) else {
+            // Gapless off: a boundary with no overlap is left to a normal start.
+            preparedSuccessor = nil
+            return
         }
         let ownerDuration = await engine.duration
         let ownerPosition = await engine.currentTime
@@ -1310,7 +1334,7 @@ final class PlaybackController {
     /// The successor the engine should hold right now, or `nil` when no
     /// gapless preparation is valid (ineligible, not playing, or no next).
     private func desiredPreparedSuccessor() -> (ownerID: UUID, nextID: UUID)? {
-        guard isGaplessPreparationEligible,
+        guard isSuccessorPreparationEligible,
               crossfadeGeneration == nil,
               stateManager.currentState.isPlaying,
               let ownerID = uiState.currentTrack?.id,
@@ -1345,7 +1369,8 @@ final class PlaybackController {
            let desired = desiredPreparedSuccessor(),
            let preparedSuccessor,
            desired.ownerID == preparedSuccessor.ownerID,
-           desired.nextID == preparedSuccessor.nextID {
+           desired.nextID == preparedSuccessor.nextID,
+           mayArm(overlap: preparedSuccessor.overlap) {
             return
         }
 
