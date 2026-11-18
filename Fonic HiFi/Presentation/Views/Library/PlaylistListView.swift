@@ -192,7 +192,7 @@ struct PlaylistDetailView: View {
         guard let dataManager else {
             smartTracks = []
             isLoadingSmartPlaylist = false
-            smartPlaylistError = "The music library is unavailable."
+            smartPlaylistError = String(localized: "The music library is unavailable.")
             return
         }
 

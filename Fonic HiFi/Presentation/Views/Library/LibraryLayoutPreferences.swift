@@ -5,7 +5,7 @@ enum LibraryViewMode: String, CaseIterable, Hashable, Sendable {
     case standard
     case artwork
 
-    var title: String {
+    var title: LocalizedStringResource {
         switch self {
         case .standard:
             "Default"

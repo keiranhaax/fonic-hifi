@@ -275,20 +275,20 @@ struct TrackRowAvailabilityPresentation: Equatable {
             isPlaybackEnabled = true
             statusText = nil
             systemImage = nil
-            accessibilityHint = "Plays this track"
+            accessibilityHint = String(localized: "Plays this track")
         } else {
             isPlaybackEnabled = false
-            statusText = "File unavailable"
+            statusText = String(localized: "File unavailable")
             systemImage = "exclamationmark.triangle"
-            accessibilityHint = "The file is temporarily unavailable. Fonic HiFi will check again later."
+            accessibilityHint = String(localized: "The file is temporarily unavailable. Fonic HiFi will check again later.")
         }
     }
 
     func accessibilityLabel(title: String, artist: String) -> String {
         if isPlaybackEnabled {
-            "Play \(title) by \(artist)"
+            String(localized: "Play \(title) by \(artist)")
         } else {
-            "Unavailable: \(title) by \(artist)"
+            String(localized: "Unavailable: \(title) by \(artist)")
         }
     }
 }

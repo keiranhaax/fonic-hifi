@@ -453,9 +453,9 @@ private enum QuickActionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .libraryUnavailable:
-            "Your music library is unavailable."
+            String(localized: "Your music library is unavailable.")
         case .noPlayableTracks:
-            "No music is available to play."
+            String(localized: "No music is available to play.")
         }
     }
 }

@@ -94,7 +94,7 @@ struct FonicHiFiApp: App {
         if resolvedDataManager == nil {
             if launchError == nil {
                 let fallbackMessage = fallbackError?.localizedDescription
-                    ?? "Fonic HiFi could not initialize a recovery data store."
+                    ?? String(localized: "Fonic HiFi could not initialize a recovery data store.")
                 let fallbackLaunchError = LaunchError(message: fallbackMessage)
                 launchError = fallbackLaunchError
                 _launchError = State(initialValue: fallbackLaunchError)
@@ -104,7 +104,7 @@ struct FonicHiFiApp: App {
 
         if launchError == nil, resolvedDataManager?.isFallback == true {
             launchError = LaunchError(
-                message: "Fonic HiFi is operating in recovery mode due to a storage issue.",
+                message: String(localized: "Fonic HiFi is operating in recovery mode due to a storage issue."),
             )
             _launchError = State(initialValue: launchError)
             _showInitializationError = State(initialValue: true)
@@ -216,7 +216,7 @@ struct FonicHiFiApp: App {
             } message: {
                 if let launchError {
                     let fallbackDescription = launchError.errorDescription
-                        ?? "An unknown error occurred. The app is running with limited functionality."
+                        ?? String(localized: "An unknown error occurred. The app is running with limited functionality.")
                     Text(fallbackDescription)
                 } else {
                     Text(

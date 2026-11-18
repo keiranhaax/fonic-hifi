@@ -287,9 +287,10 @@ struct CollectionAlbumRow: View {
 }
 
 struct CollectionSectionLabel: View {
-    let title: String
+    let title: LocalizedStringResource
     var body: some View {
-        Text(title.uppercased())
+        Text(title)
+            .textCase(.uppercase)
             .font(.caption.weight(.medium))
             .tracking(2)
             .foregroundStyle(.secondary)
@@ -332,7 +333,8 @@ struct CollectionCredit: Identifiable {
 
     static func grouped(artist: String, producer: String?, composers: [String]) -> [Self] {
         var credits: [Self] = []
-        let entries = [(artist, "Artist"), (producer ?? "", "Producer")] + composers.map { ($0, "Composer") }
+        let entries = [(artist, String(localized: "Artist")), (producer ?? "", String(localized: "Producer"))]
+            + composers.map { ($0, String(localized: "Composer")) }
         for (rawName, role) in entries {
             let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { continue }

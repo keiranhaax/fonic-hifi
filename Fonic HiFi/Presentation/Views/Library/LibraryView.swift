@@ -322,7 +322,7 @@ struct LibraryView: View {
                     LibrarySortOption.options(for: selectedTab.section.librarySection),
                     id: \.self
                 ) { option in
-                    Text(option.displayName).tag(option)
+                    Text(option.title).tag(option)
                 }
             }
         }
@@ -564,7 +564,7 @@ struct LibraryView: View {
             items: viewModel.tracks,
             columns: columnsBinding(for: .tracks),
             playCount: { $0.playCount },
-            tileLabel: { "Play \($0.title) by \($0.artist)" },
+            tileLabel: { String(localized: "Play \($0.title) by \($0.artist)") },
             onLoadNextPage: { loadNextPage(for: .tracks, index: $0) },
             isPaginating: viewModel.loadPhase(for: .tracks) == .pagination
         ) { track, size in
@@ -591,7 +591,7 @@ struct LibraryView: View {
             items: viewModel.albums,
             columns: columnsBinding(for: .albums),
             playCount: { $0.playCount },
-            tileLabel: { "Open album \($0.title) by \($0.albumArtist)" },
+            tileLabel: { String(localized: "Open album \($0.title) by \($0.albumArtist)") },
             onLoadNextPage: { loadNextPage(for: .albums, index: $0) },
             isPaginating: viewModel.loadPhase(for: .albums) == .pagination
         ) { album, size in
@@ -616,7 +616,7 @@ struct LibraryView: View {
             items: viewModel.artists,
             columns: columnsBinding(for: .artists),
             playCount: { $0.playCount },
-            tileLabel: { "Open artist \($0.name)" },
+            tileLabel: { String(localized: "Open artist \($0.name)") },
             onLoadNextPage: { loadNextPage(for: .artists, index: $0) },
             isPaginating: viewModel.loadPhase(for: .artists) == .pagination
         ) { artist, size in
@@ -635,7 +635,7 @@ struct LibraryView: View {
             items: viewModel.playlists,
             columns: columnsBinding(for: .playlists),
             playCount: { _ in 0 },
-            tileLabel: { "Open playlist \($0.name)" },
+            tileLabel: { String(localized: "Open playlist \($0.name)") },
             onLoadNextPage: { loadNextPage(for: .playlists, index: $0) },
             isPaginating: viewModel.loadPhase(for: .playlists) == .pagination
         ) { playlist, size in
@@ -873,6 +873,20 @@ struct LibraryView: View {
     private func normalized(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// The Library's sort names. `LibrarySortOption.displayName` belongs to the
+/// domain and is a plain `String`, which `Text` would show untranslated.
+extension LibrarySortOption {
+    var title: LocalizedStringResource {
+        switch self {
+        case .titleAscending: "Title"
+        case .artistAscending: "Artist"
+        case .recentlyAdded: "Recently Added"
+        case .recentlyPlayed: "Recently Played"
+        case .mostPlayed: "Most Played"
+        }
     }
 }
 

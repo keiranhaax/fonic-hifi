@@ -535,21 +535,16 @@ enum LibraryViewModelError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case let .fetchFailed(section, reason):
-            "Failed to load \(section.displayName) – \(reason)"
+        case let .fetchFailed(.tracks, reason):
+            String(localized: "Failed to load tracks – \(reason)")
+        case let .fetchFailed(.albums, reason):
+            String(localized: "Failed to load albums – \(reason)")
+        case let .fetchFailed(.artists, reason):
+            String(localized: "Failed to load artists – \(reason)")
+        case let .fetchFailed(.playlists, reason):
+            String(localized: "Failed to load playlists – \(reason)")
         case let .statistics(reason):
-            "Failed to load library statistics – \(reason)"
-        }
-    }
-}
-
-private extension LibraryViewModel.Section {
-    var displayName: String {
-        switch self {
-        case .tracks: "tracks"
-        case .albums: "albums"
-        case .artists: "artists"
-        case .playlists: "playlists"
+            String(localized: "Failed to load library statistics – \(reason)")
         }
     }
 }
