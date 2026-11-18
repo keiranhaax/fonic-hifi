@@ -29,6 +29,8 @@ struct CustomProgressSlider: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
+    /// Off when nothing loaded can seek; the bar then shows its position only.
+    @Environment(\.isEnabled) private var isEnabled
 
     @State private var isDragging = false
     @State private var dragStartProgress: Double?
@@ -119,6 +121,7 @@ struct CustomProgressSlider: View {
                 }
             }
         }
+        .opacity(isEnabled ? 1 : 0.6)
         .frame(height: 44, alignment: .center) // Full touch target
         .contentShape(Rectangle())
         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -131,6 +134,7 @@ struct CustomProgressSlider: View {
         .accessibilityLabel("Playback progress")
         .accessibilityValue(Self.accessibilityValue(progress: progress, duration: duration, locale: locale))
         .accessibilityAdjustableAction { direction in
+            guard isEnabled else { return }
             let steps: Int
             switch direction {
             case .increment: steps = 1
@@ -154,6 +158,7 @@ struct CustomProgressSlider: View {
     private func handleScrub(_ phase: HorizontalScrubGesture.Phase) {
         switch phase {
         case let .changed(translation):
+            guard isEnabled || dragStartProgress != nil else { return }
             let start: Double
             if let dragStartProgress {
                 start = dragStartProgress

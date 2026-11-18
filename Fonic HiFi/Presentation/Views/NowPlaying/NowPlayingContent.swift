@@ -689,6 +689,7 @@ struct NowPlayingContent: View {
             progressStore: audioService.progressStore,
             abLoopState: audioService.abLoopState,
             trackDuration: audioService.currentTrack?.duration ?? 0,
+            resumePosition: audioService.pendingResumePosition,
             reduceMotion: !motionEnabled,
             onSeek: { time in
                 try await audioService.seek(to: time)
@@ -1049,6 +1050,42 @@ struct NowPlayingContent: View {
 
 // MARK: - Supporting Types
 
+/// What the progress bar shows and accepts. Only a track the engine has
+/// loaded (playing or paused) can be scrubbed; the launch-restored, stopped and
+/// failed surfaces show their position but do not take a drag.
+struct PlaybackProgressPresentation: Equatable {
+    /// Seeks stop this far short of the end, which the native engine rejects
+    /// as a position; the last moment then plays and the track finishes.
+    static let endMargin: TimeInterval = 0.1
+
+    let canScrub: Bool
+    let elapsed: TimeInterval
+    let total: TimeInterval
+
+    init(state: PlaybackState, trackDuration: TimeInterval, resumePosition: TimeInterval?) {
+        canScrub = state.canSeek && (state.duration ?? 0) > 0
+        total = state.duration ?? max(0, trackDuration)
+        if state.isIdle, let resumePosition {
+            elapsed = resumePosition
+        } else {
+            elapsed = state.currentTime ?? 0
+        }
+    }
+
+    var progress: Double {
+        guard total > 0, elapsed.isFinite else { return 0 }
+        return min(1, max(0, elapsed / total))
+    }
+
+    /// Where a scrub released at `progress` seeks, or `nil` when nothing
+    /// loaded can seek.
+    func seekTarget(forProgress progress: Double) -> TimeInterval? {
+        guard canScrub, total > 0, progress.isFinite else { return nil }
+        let target = min(1, max(0, progress)) * total
+        return min(target, max(0, total - Self.endMargin))
+    }
+}
+
 @MainActor
 private struct PlaybackProgressSection: View {
     private let logger = Log.logger(.nowPlaying)
@@ -1058,6 +1095,8 @@ private struct PlaybackProgressSection: View {
     /// Total shown when the state carries no duration, such as the stopped
     /// end-of-queue surface that still displays its last track.
     let trackDuration: TimeInterval
+    /// The saved position of a launch-restored track that has not started.
+    let resumePosition: TimeInterval?
     let reduceMotion: Bool
     let onSeek: (TimeInterval) async throws -> Void
     let onLoopTap: () -> Void
@@ -1065,20 +1104,20 @@ private struct PlaybackProgressSection: View {
     @State private var sliderProgress = 0.0
     @State private var isUserDragging = false
 
-    private var currentState: PlaybackState {
-        progressStore.currentState
-    }
-
-    private var currentTime: TimeInterval {
-        currentState.currentTime ?? 0
+    private var presentation: PlaybackProgressPresentation {
+        PlaybackProgressPresentation(
+            state: progressStore.currentState,
+            trackDuration: trackDuration,
+            resumePosition: resumePosition
+        )
     }
 
     private var duration: TimeInterval {
-        currentState.duration ?? 0
+        presentation.total
     }
 
     private var playbackProgress: Double {
-        currentState.progress ?? 0
+        presentation.progress
     }
 
     var body: some View {
@@ -1087,9 +1126,13 @@ private struct PlaybackProgressSection: View {
                 progress: $sliderProgress,
                 onEditingChanged: { editing in
                     isUserDragging = editing
-                    guard !editing, duration > 0 else { return }
+                    guard !editing else { return }
+                    guard let targetTime = presentation.seekTarget(forProgress: sliderProgress) else {
+                        // Nothing loaded to seek: return to the real position.
+                        sliderProgress = playbackProgress
+                        return
+                    }
 
-                    let targetTime = sliderProgress * duration
                     Task { @MainActor in
                         do {
                             try await onSeek(targetTime)
@@ -1108,6 +1151,7 @@ private struct PlaybackProgressSection: View {
                     sliderProgress = playbackProgress
                 }
             )
+            .disabled(!presentation.canScrub)
             .onAppear {
                 sliderProgress = playbackProgress
             }
@@ -1118,7 +1162,7 @@ private struct PlaybackProgressSection: View {
             }
 
             HStack {
-                timeLabel(isUserDragging ? sliderProgress * duration : currentTime)
+                timeLabel(isUserDragging ? sliderProgress * duration : presentation.elapsed)
 
                 Spacer()
 
@@ -1134,7 +1178,7 @@ private struct PlaybackProgressSection: View {
 
                 Spacer()
 
-                timeLabel(currentState.duration ?? trackDuration)
+                timeLabel(duration)
             }
         }
     }
