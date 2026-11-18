@@ -190,50 +190,6 @@ public struct QueueState: Sendable, Equatable {
         return previousIndex.flatMap { track(at: $0) }
     }
 
-    // MARK: - Queue Information
-
-    /// Get formatted string for queue position
-    public var positionText: String {
-        guard let position else { return "-- of \(count)" }
-        return "\(position) of \(count)"
-    }
-
-    /// Get formatted string for remaining tracks
-    public var remainingText: String {
-        let remaining = remainingCount
-        if remaining == 0 {
-            return "Last track"
-        } else if remaining == 1 {
-            return "1 track remaining"
-        } else {
-            return "\(remaining) tracks remaining"
-        }
-    }
-
-    /// Get formatted string for total duration
-    public var durationText: String {
-        formatDuration(totalDuration)
-    }
-
-    /// Get formatted string for remaining duration
-    public var remainingDurationText: String {
-        formatDuration(remainingDuration)
-    }
-
-    // MARK: - Helper Methods
-
-    private func formatDuration(_ duration: TimeInterval) -> String {
-        let hours = Int(duration) / 3600
-        let minutes = Int(duration) % 3600 / 60
-        let seconds = Int(duration) % 60
-
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
-        } else {
-            return String(format: "%d:%02d", minutes, seconds)
-        }
-    }
-
     // MARK: - Equatable
 
     public static func == (lhs: QueueState, rhs: QueueState) -> Bool {

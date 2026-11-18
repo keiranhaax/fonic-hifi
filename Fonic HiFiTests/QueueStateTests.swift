@@ -122,24 +122,6 @@ final class QueueStateTests: XCTestCase {
         XCTAssertFalse(state(current: nil, repeatMode: .none, tracks: []).hasManualNext)
     }
 
-    func testPositionAndDurationText() {
-        let tracks = makeTracks(titles: ["Intro", "Verse"])
-        let state = QueueState(
-            tracks: tracks,
-            currentIndex: 0,
-            shuffleMode: .off,
-            repeatMode: .none,
-            hasNext: true,
-            hasPrevious: false,
-            history: [],
-            shuffleSequence: nil
-        )
-
-        XCTAssertEqual(state.positionText, "1 of 2")
-        XCTAssertFalse(state.remainingText.isEmpty)
-        XCTAssertTrue(state.durationText.contains(":"))
-    }
-
     func testValidatedForRestoreFiltersMissingFiles() throws {
         let tempDir = FileManager.default.temporaryDirectory
         let existingURL = tempDir.appendingPathComponent(UUID().uuidString).appendingPathExtension("flac")
