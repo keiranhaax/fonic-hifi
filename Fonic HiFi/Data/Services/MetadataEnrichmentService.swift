@@ -3,6 +3,13 @@ import MusicKit
 import OSLog
 import SwiftUI
 
+/// Lets a local repair that only fills empty song numbers keep the lookup
+/// schedule it found, instead of making every album due again.
+@MainActor
+protocol EnrichmentCheckpointCarrying: AnyObject {
+    func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to current: [MetadataEnrichmentTarget]) async
+}
+
 /// Review lists matches waiting for a decision first, then items with
 /// downloaded details, then everything else.
 enum MetadataReviewGroup: Int, Comparable {
@@ -15,7 +22,7 @@ enum MetadataReviewGroup: Int, Comparable {
 
 /// Owns the one cancellable library enrichment run, independent of Settings visibility.
 @MainActor
-final class MetadataEnrichmentService: ObservableObject {
+final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCarrying {
     static let preferenceKey = "automaticMetadataEnrichment"
     static let musicBrainzPreferenceKey = "musicBrainzMetadataEnrichment"
     static let musicKitPreferenceKey = "musicKitMetadataEnrichment"
@@ -342,6 +349,10 @@ final class MetadataEnrichmentService: ObservableObject {
             Log.logger(.dataMetadataExtraction).notice("Automatic metadata update paused")
         }
         await refreshReviewItems()
+    }
+
+    func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to current: [MetadataEnrichmentTarget]) async {
+        await client.carryCheckpoints(from: previous, to: current)
     }
 
     private var checkpointScope: String {

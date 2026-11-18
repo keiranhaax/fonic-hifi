@@ -44,6 +44,30 @@ struct MetadataEnrichmentTarget: Sendable {
         return Data(values.joined(separator: "\n").utf8).sha256Hex()
     }
 
+    /// True when this target differs from `previous` only because song
+    /// numbers, disc numbers or totals were filled in where they were empty,
+    /// as the embedded-tag backfill does. Any other change counts as new
+    /// matching evidence.
+    func onlyFillsSongNumbers(of previous: Self) -> Bool {
+        guard id == previous.id, kind == previous.kind, artist == previous.artist, title == previous.title,
+              year == previous.year, barcode == previous.barcode, country == previous.country,
+              totalTracks == previous.totalTracks, needsArtwork == previous.needsArtwork,
+              providerIDs == previous.providerIDs, songs.count == previous.songs.count
+        else {
+            return false
+        }
+        let earlier = Dictionary(previous.songs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func filled(_ old: Int?, _ new: Int?) -> Bool { old == new || (old == nil && new != nil) }
+        return songs.allSatisfy { song in
+            guard let old = earlier[song.id], old.title == song.title, old.artist == song.artist,
+                  old.duration == song.duration
+            else {
+                return false
+            }
+            return filled(old.number, song.number) && filled(old.disc, song.disc) && filled(old.totalTracks, song.totalTracks)
+        }
+    }
+
     var canSearch: Bool {
         guard !hasLocallyInferredName else { return false }
         let artistName = AudioDBClient.normalized(artist)

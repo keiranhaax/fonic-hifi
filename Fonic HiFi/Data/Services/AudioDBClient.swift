@@ -330,6 +330,33 @@ actor AudioDBClient {
         return candidates
     }
 
+    /// Re-signs checkpoints for targets that changed only because a local
+    /// backfill filled song numbers, so that change alone does not make every
+    /// album due for another lookup. Checkpoints already re-signed by a
+    /// lookup, or targets that changed in any other way, are left alone.
+    func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to current: [MetadataEnrichmentTarget]) {
+        if checkpoints == nil { checkpoints = loadCheckpoints() }
+        let earlier = Dictionary(previous.map { ($0.cacheKey, $0) }, uniquingKeysWith: { first, _ in first })
+        var changed = false
+        for target in current {
+            guard let old = earlier[target.cacheKey], old.signature != target.signature,
+                  target.onlyFillsSongNumbers(of: old),
+                  let checkpoint = checkpoints?[target.cacheKey],
+                  checkpoint.signature.hasSuffix(old.signature)
+            else {
+                continue
+            }
+            let scope = checkpoint.signature.dropLast(old.signature.count)
+            checkpoints?[target.cacheKey] = Checkpoint(
+                signature: scope + target.signature,
+                retryAfter: checkpoint.retryAfter,
+                reviewCandidate: checkpoint.reviewCandidate
+            )
+            changed = true
+        }
+        if changed { saveCheckpoints() }
+    }
+
     /// Forgets a stored match once it has been accepted or rejected.
     func clearReviewCandidate(_ cacheKey: String) {
         if checkpoints == nil { checkpoints = loadCheckpoints() }

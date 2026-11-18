@@ -216,18 +216,24 @@ struct ImportedMetadataRepair {
     private let tagReader: any EmbeddedTagReading
     private let defaults: UserDefaults
     private let batchSize: Int
+    private let checkpointCarrier: (any EnrichmentCheckpointCarrying)?
     private let logger = Log.logger(.dataTrackActor)
 
+    /// `checkpointCarrier` keeps online lookups from treating albums whose
+    /// song numbers the backfill filled as changed, which would otherwise
+    /// make every such album due for a new lookup at once.
     init(
         trackDataActor: TrackDataActor,
         tagReader: any EmbeddedTagReading = MetadataExtractionService(
             formatDetectionService: AudioFormatDetectionManager.shared
         ),
+        checkpointCarrier: (any EnrichmentCheckpointCarrying)? = nil,
         defaults: UserDefaults = .standard,
         batchSize: Int = 50
     ) {
         self.trackDataActor = trackDataActor
         self.tagReader = tagReader
+        self.checkpointCarrier = checkpointCarrier
         self.defaults = defaults
         self.batchSize = max(1, batchSize)
     }
@@ -270,7 +276,11 @@ struct ImportedMetadataRepair {
         var changedCount = 0
         var unreadableCount = 0
         var scannedCount = 0
+        var targetsBefore: [MetadataEnrichmentTarget]?
         do {
+            if checkpointCarrier != nil {
+                targetsBefore = try? await trackDataActor.metadataEnrichmentTargets()
+            }
             let resumePosition = storedBackfillPosition()
             let positions = try await trackDataActor.importedTagBackfillPositions().filter { position in
                 resumePosition.map { position > $0 } ?? true
@@ -320,7 +330,20 @@ struct ImportedMetadataRepair {
         } catch {
             logger.error("Embedded tag backfill failed: \(error.localizedDescription, privacy: .private)")
         }
+        if changedCount > 0 {
+            await carryEnrichmentCheckpoints(from: targetsBefore)
+        }
         return changedCount > 0
+    }
+
+    /// The run may have been cancelled, so the library read that gives each
+    /// target its new signature runs in its own short task.
+    private func carryEnrichmentCheckpoints(from targetsBefore: [MetadataEnrichmentTarget]?) async {
+        guard let targetsBefore, let checkpointCarrier else { return }
+        let trackDataActor = trackDataActor
+        let targetsAfter = await Task { try? await trackDataActor.metadataEnrichmentTargets() }.value
+        guard let targetsAfter else { return }
+        await checkpointCarrier.carryCheckpoints(from: targetsBefore, to: targetsAfter)
     }
 
     private func storedBackfillPosition() -> ImportedTagBackfillPosition? {

@@ -172,6 +172,56 @@ final class ImportedMetadataRepairTests: XCTestCase {
         XCTAssertEqual(lyrics.count, 3)
     }
 
+    func testBackfilledSongNumbersKeepTheEnrichmentLookupSchedule() async throws {
+        for carries in [true, false] {
+            let schema = Schema(versionedSchema: SchemaV5.self)
+            let container = try ModelContainer(
+                for: schema,
+                configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+            )
+            let actor = TrackDataActor(modelContainer: container)
+            let context = ModelContext(container)
+            let artist = Artist(name: "Schedule Artist")
+            let album = Album(title: "Schedule Album", albumArtist: artist.name)
+            album.artistRelation = artist
+            let track = makeTrack(title: "Song")
+            track.artist = artist.name
+            track.album = album.title
+            track.albumArtist = artist.name
+            track.artistRelation = artist
+            track.albumRelation = album
+            context.insert(track)
+            try context.save()
+            let directory = try makeTemporaryTestDirectory(named: "CarriedCheckpoints", testCase: self)
+            let client = AudioDBClient(interval: .zero, checkpointURL: directory.appendingPathComponent("lookups.json"), transport: { _, _ in
+                throw URLError(.notConnectedToInternet)
+            })
+            let service = MetadataEnrichmentService(dataActor: actor, client: client)
+            let targetsBefore = try await actor.metadataEnrichmentTargets()
+            _ = await client.pendingTargets(targetsBefore)
+            await client.recordAttempts(targetsBefore.map { LookupCheckpoint(target: $0, retryIn: 7 * 24 * 60 * 60) })
+
+            let repair = ImportedMetadataRepair(
+                trackDataActor: actor,
+                tagReader: ScriptedTagReader(trackNumber: 3),
+                checkpointCarrier: carries ? service : nil,
+                defaults: defaults
+            )
+            defaults.removeObject(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey)
+            defaults.removeObject(forKey: ImportedMetadataRepair.stagedTitlesCompletedKey)
+            _ = await repair.runIfNeeded()
+
+            let targetsAfter = try await actor.metadataEnrichmentTargets()
+            XCTAssertEqual(targetsAfter.first { $0.kind == .album }?.songs.first?.number, 3)
+            let due = await client.pendingTargets(targetsAfter)
+            if carries {
+                XCTAssertTrue(due.isEmpty, "Filling song numbers alone does not make an album due again")
+            } else {
+                XCTAssertEqual(due.map(\.kind), [.album], "Without carrying, the backfill would trigger a new lookup")
+            }
+        }
+    }
+
     func testStagedNameParsingRequiresTheExactGeneratedForm() {
         let identifier = UUID()
         XCTAssertEqual(
@@ -228,16 +278,19 @@ final class ImportedMetadataRepairTests: XCTestCase {
 private actor ScriptedTagReader: EmbeddedTagReading {
     private let cancellingPath: String?
     private let returnsTags: Bool
+    private let trackNumber: Int?
     private(set) var readPaths: [String] = []
 
-    init(cancellingAt path: String? = nil, returnsTags: Bool = true) {
+    init(cancellingAt path: String? = nil, returnsTags: Bool = true, trackNumber: Int? = nil) {
         cancellingPath = path
         self.returnsTags = returnsTags
+        self.trackNumber = trackNumber
     }
 
     func extractEmbeddedTags(from url: URL) async throws -> EmbeddedTagValues {
         readPaths.append(url.path)
         if url.path == cancellingPath { throw CancellationError() }
-        return returnsTags ? EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)") : EmbeddedTagValues()
+        guard returnsTags else { return EmbeddedTagValues() }
+        return EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)", trackNumber: trackNumber)
     }
 }
