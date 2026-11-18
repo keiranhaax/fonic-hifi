@@ -221,6 +221,27 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertLessThan(processedUpdates.count, files.count, "Progress is not published once per file")
     }
 
+    func testThrottledProgressCatchesUpWhileTheNextFileIsSlow() async throws {
+        // Two files finish within one throttle interval, then the third blocks.
+        // The skipped update must still be published once the interval passes.
+        let extractor = PassThenBlockMetadataExtractor(passCount: 2)
+        let environment = try makeImportTestEnvironment(
+            metadataExtractor: extractor,
+            fileProcessingConcurrency: 1,
+            progressPublishInterval: .milliseconds(300)
+        )
+        let service = environment.service
+        let files = try makeTemporaryAudioFiles(count: 3, testCase: self)
+
+        service.importFiles(from: files)
+        try await waitUntil({ service.filesProcessed == 2 }, timeout: 3)
+        XCTAssertTrue(service.isImporting)
+
+        await extractor.releaseAll()
+        try await waitUntil({ !service.isImporting }, timeout: 5)
+        XCTAssertEqual(service.filesProcessed, 3)
+    }
+
     func testImportPipelineStreamsDiscoveryCounts() async throws {
         let environment = try makeImportTestEnvironment(metadataExtractor: SlowMetadataExtractor(delay: 0.01))
         let service = environment.service
@@ -417,6 +438,32 @@ private struct PartiallyFailingMetadataExtractor: MetadataExtracting {
 private struct SyntheticMetadataError: LocalizedError {
     var errorDescription: String? {
         String(repeating: "x", count: 80)
+    }
+}
+
+/// Lets the first `passCount` files through, then holds the rest until released.
+private actor PassThenBlockMetadataExtractor: MetadataExtracting {
+    private let passCount: Int
+    private var started = 0
+    private var isReleased = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(passCount: Int) {
+        self.passCount = passCount
+    }
+
+    func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
+        started += 1
+        if started > passCount, !isReleased {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        return try await TestMetadataExtractor().extractTrackMetadata(from: url)
+    }
+
+    func releaseAll() {
+        isReleased = true
+        waiters.forEach { $0.resume() }
+        waiters = []
     }
 }
 

@@ -95,6 +95,9 @@ public final class LibraryImportService: ObservableObject {
     private var processedFileCount = 0
     private var discoveredFileCount = 0
     private var lastProgressPublish: ContinuousClock.Instant?
+    /// Publishes counts a throttled update skipped, once the interval passes,
+    /// so the surface never stays behind while the next file takes long.
+    private var trailingProgressPublish: Task<Void, Never>?
 
     // MARK: - Initialization
 
@@ -155,6 +158,8 @@ public final class LibraryImportService: ObservableObject {
         processedFileCount = 0
         discoveredFileCount = 0
         lastProgressPublish = nil
+        trailingProgressPublish?.cancel()
+        trailingProgressPublish = nil
         isDiscoveringFiles = false
         isCancellationRequested = false
         importErrors.removeAll()
@@ -219,6 +224,8 @@ public final class LibraryImportService: ObservableObject {
         processedFileCount = 0
         discoveredFileCount = 0
         lastProgressPublish = nil
+        trailingProgressPublish?.cancel()
+        trailingProgressPublish = nil
         isDiscoveringFiles = false
         isCancellationRequested = false
         importErrors.removeAll()
@@ -492,8 +499,11 @@ public final class LibraryImportService: ObservableObject {
     private func publishProgress(force: Bool = false) {
         let now = ContinuousClock.now
         if !force, let lastProgressPublish, lastProgressPublish.duration(to: now) < progressPublishInterval {
+            scheduleTrailingProgressPublish(after: progressPublishInterval - lastProgressPublish.duration(to: now))
             return
         }
+        trailingProgressPublish?.cancel()
+        trailingProgressPublish = nil
         lastProgressPublish = now
         if totalFiles != discoveredFileCount { totalFiles = discoveredFileCount }
         if filesProcessed != processedFileCount { filesProcessed = processedFileCount }
@@ -504,6 +514,16 @@ public final class LibraryImportService: ObservableObject {
             ? ImportStatus.discovering(totalFiles)
             : ImportStatus.processed(filesProcessed, total: totalFiles)
         if statusMessage != message { statusMessage = message }
+    }
+
+    private func scheduleTrailingProgressPublish(after delay: Duration) {
+        guard trailingProgressPublish == nil else { return }
+        trailingProgressPublish = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.trailingProgressPublish = nil
+            self.publishProgress(force: true)
+        }
     }
 
     private func ownsImportState(_ generation: UUID?) -> Bool {
