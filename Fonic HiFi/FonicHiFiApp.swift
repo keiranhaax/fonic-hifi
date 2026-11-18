@@ -174,7 +174,7 @@ struct FonicHiFiApp: App {
             .onReceive(importService.$importOutcome) { outcome in
                 switch outcome {
                 case .completed, .cancelled:
-                    if !importService.recentlyImported.isEmpty {
+                    if importService.importedTrackCount > 0 {
                         dataManager.metadataEnrichmentService.requestRun()
                         dataManager.loudnessAnalysisCoordinator.requestRun()
                     }
