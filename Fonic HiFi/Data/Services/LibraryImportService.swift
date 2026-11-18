@@ -69,6 +69,10 @@ public final class LibraryImportService: ObservableObject {
     /// Recently imported track identifiers
     @Published public private(set) var recentlyImported: [PersistentIdentifier] = []
 
+    /// Tracks the most recent import added. It is not published per file;
+    /// read it when `importOutcome` changes.
+    public private(set) var importedTrackCount: Int = 0
+
     /// Session-identified lifecycle state for presentation surfaces.
     @Published public private(set) var importOutcome: ImportSessionOutcome = .idle
 
@@ -142,6 +146,7 @@ public final class LibraryImportService: ObservableObject {
         isCancellationRequested = false
         importErrors.removeAll()
         recentlyImported.removeAll()
+        importedTrackCount = 0
         isImporting = true
         statusMessage = ImportStatus.scanning
 
@@ -215,6 +220,7 @@ public final class LibraryImportService: ObservableObject {
             let file = FileImportProcessor.DiscoveredAudioFile(originalURL: url, securityScopedBookmark: bookmark)
             let identifier = try await self.fileProcessor.processAudioFile(file)
             self.recentlyImported.append(identifier)
+            self.importedTrackCount += 1
             statisticsInvalidator()
             return identifier
         } catch {
@@ -246,6 +252,7 @@ public final class LibraryImportService: ObservableObject {
         isCancellationRequested = false
         importErrors.removeAll()
         recentlyImported.removeAll()
+        importedTrackCount = 0
         isImporting = true
         statusMessage = ImportStatus.scanning
         importGeneration = sessionID
@@ -376,6 +383,7 @@ public final class LibraryImportService: ObservableObject {
 
                 if let identifier = result.identifier {
                     self.recentlyImported.append(identifier)
+                    self.importedTrackCount += 1
                     successes += 1
                     Metrics.increment(.importsCompleted, metadata: [
                         "file": LogPrivacy.filename(result.file.originalURL),
