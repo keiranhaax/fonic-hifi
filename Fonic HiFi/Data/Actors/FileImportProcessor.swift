@@ -914,13 +914,22 @@ actor FileImportProcessor {
             try Task.checkCancellation()
             // The staged copy has a generated name; untagged titles come from the source.
             // The validated format is passed on, so the file is not detected twice.
-            let trackMetadata = try await metadataExtractor.extractTrackMetadata(
+            let extraction = try await metadataExtractor.extractImportMetadata(
                 from: currentStagingURL,
                 source: ImportedFileSource(url: resolvedURL, folderNames: file.folderNames),
                 detectedFormat: formatInfo,
             )
+            let trackMetadata = extraction.metadata
             guard Self.isFinite(trackMetadata) else {
                 throw ImportValidationError.invalidMetadata
+            }
+            if !extraction.inferredNames.isEmpty {
+                // Recorded before the track exists, so a folder-derived name is
+                // never eligible for a lookup, even if a later step fails.
+                try await trackDataActor.recordLocallyInferredNames(
+                    extraction.inferredNames,
+                    sourceHash: file.originalURL.librarySourceHash()
+                )
             }
             try Task.checkCancellation()
             let destinationURL = try moveStagedFile(

@@ -15,12 +15,32 @@ public protocol MetadataExtracting: Sendable {
     /// Reads tags from `url`, usually a staged copy, and takes any value that
     /// falls back to the file system (such as an untagged title) from `source`.
     /// A `detectedFormat` the caller already validated is used instead of
-    /// detecting the format again.
-    func extractTrackMetadata(
+    /// detecting the format again. Names inferred from folders are reported so
+    /// they can be kept out of online lookups.
+    func extractImportMetadata(
         from url: URL,
         source: ImportedFileSource,
         detectedFormat: AudioFileInfo?
-    ) async throws -> TrackMetadata
+    ) async throws -> ExtractedImportMetadata
+}
+
+/// A name the import inferred from folder names because the file had no tag
+/// for it. Such names stay on the device: they are never used as search terms.
+public enum LocallyInferredName: String, Sendable, Hashable, CaseIterable {
+    case artist
+    case album
+}
+
+/// Track metadata for an import, with the names that came from folders
+/// rather than from the file's own tags.
+public struct ExtractedImportMetadata: Sendable {
+    public let metadata: TrackMetadata
+    public let inferredNames: Set<LocallyInferredName>
+
+    public init(metadata: TrackMetadata, inferredNames: Set<LocallyInferredName> = []) {
+        self.metadata = metadata
+        self.inferredNames = inferredNames
+    }
 }
 
 /// The file a person chose to import. The pipeline reads a staged copy with a
@@ -38,8 +58,10 @@ public struct ImportedFileSource: Sendable, Equatable {
 }
 
 /// Values an untagged file falls back to, from its own name and the folders
-/// it was picked in: "Artist/Album/CD 2/01 Title.flac" gives artist, album,
-/// disc 2, track 1 and the title "Title". Tags always win over these.
+/// it was picked in: "Music/Artist/Album/CD 2/01 Title.flac" picked at "Music"
+/// gives artist, album, disc 2, track 1 and the title "Title". The picked
+/// folder itself can name the album but never the artist, since it is often a
+/// general folder such as "Music". Tags always win over these.
 struct UntaggedFileNaming: Equatable {
     let title: String
     let trackNumber: Int?
@@ -61,7 +83,8 @@ struct UntaggedFileNaming: Equatable {
         trackNumber = parsed.track
         discNumber = parsed.disc ?? folderDisc
         album = folders.last
-        artist = folders.count >= 2 ? folders[folders.count - 2] : nil
+        // folders[0] is the folder the person picked.
+        artist = folders.count >= 3 ? folders[folders.count - 2] : nil
     }
 
     /// Splits a leading track number from a file name. Only unambiguous forms
@@ -216,17 +239,18 @@ private struct AVAssetMetadataLoader: MetadataAssetLoading {
 }
 
 extension MetadataExtracting {
-    /// Extractors without file-name fallbacks read the file they are given.
-    func extractTrackMetadata(
+    /// Extractors without file-name fallbacks read the file they are given
+    /// and infer nothing.
+    func extractImportMetadata(
         from url: URL,
         source _: ImportedFileSource,
         detectedFormat _: AudioFileInfo?
-    ) async throws -> TrackMetadata {
-        try await extractTrackMetadata(from: url)
+    ) async throws -> ExtractedImportMetadata {
+        ExtractedImportMetadata(metadata: try await extractTrackMetadata(from: url))
     }
 
     func extractTrackMetadata(from url: URL, source: ImportedFileSource) async throws -> TrackMetadata {
-        try await extractTrackMetadata(from: url, source: source, detectedFormat: nil)
+        try await extractImportMetadata(from: url, source: source, detectedFormat: nil).metadata
     }
 
 }
@@ -265,15 +289,15 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
     /// - Returns: TrackMetadata with extracted information
     /// - Throws: MetadataExtractionError if extraction fails
     public func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
-        try await extractTrackMetadata(from: url, source: ImportedFileSource(url: url), detectedFormat: nil)
+        try await extractImportMetadata(from: url, source: ImportedFileSource(url: url), detectedFormat: nil).metadata
     }
 
     /// Extract metadata from `url`, taking file-name fallbacks from `source`.
-    public func extractTrackMetadata(
+    public func extractImportMetadata(
         from url: URL,
         source: ImportedFileSource,
         detectedFormat: AudioFileInfo?
-    ) async throws -> TrackMetadata {
+    ) async throws -> ExtractedImportMetadata {
         // Start security-scoped access if needed (returns false for app container files)
         let startedAccessing = url.startAccessingSecurityScopedResource()
         defer {
@@ -344,7 +368,10 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
             replayGainAlbum: replayGain.album,
         )
 
-        return trackMetadata
+        var inferredNames: Set<LocallyInferredName> = []
+        if metadataValues.artist == nil, naming.artist != nil { inferredNames.insert(.artist) }
+        if metadataValues.album == nil, naming.album != nil { inferredNames.insert(.album) }
+        return ExtractedImportMetadata(metadata: trackMetadata, inferredNames: inferredNames)
     }
 
     // MARK: - Private Methods

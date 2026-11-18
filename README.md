@@ -81,7 +81,7 @@ Online metadata enrichment is **off by default**. Each source is a separate togg
 | [MusicBrainz](https://musicbrainz.org) and [Cover Art Archive](https://coverartarchive.org) | Artist/album names, barcodes, or MusicBrainz IDs | Metadata and artwork |
 | Apple Music (MusicKit) | Artist and album names, barcodes, or Apple Music IDs, after you grant MusicKit access | Fallback metadata and artwork |
 
-For a file without artist or album tags, those names come from the folders it was imported from.
+For a file without artist or album tags, Fonic shows names taken from the folders it was imported from. Those names stay on the device: they are never sent as search terms.
 
 Requests to TheAudioDB, MusicBrainz, and the Cover Art Archive, and artwork downloads from every source, are not made over a Low Data Mode connection; lookups resume when the connection allows them.
 

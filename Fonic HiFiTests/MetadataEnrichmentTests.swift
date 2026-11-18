@@ -281,6 +281,55 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Artist>()).first?.biography, "Fixture biography")
     }
 
+    func testFolderInferredNamesAreNeverSentAsSearchTerms() async throws {
+        let root = try makeTemporaryTestDirectory(named: "InferredNames", testCase: self)
+        let picked = root.appendingPathComponent("Music", isDirectory: true)
+        let folderAlbum = picked.appendingPathComponent("Folder Artist/Folder Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderAlbum, withIntermediateDirectories: true)
+        try makeValidPCMTestWAVData().write(to: folderAlbum.appendingPathComponent("01 Untagged.wav"))
+        let tagged = try TaggedAudioFixture.flac(
+            comments: [("TITLE", "Tagged Song"), ("ARTIST", "Tagged Artist"), ("ALBUM", "Tagged Album")],
+            testCase: self
+        )
+        try FileManager.default.copyItem(at: tagged, to: picked.appendingPathComponent("tagged.flac"))
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let actor = TrackDataActor(modelContainer: container)
+        let processor = FileImportProcessor(
+            trackDataActor: actor,
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: root.appendingPathComponent("Managed", isDirectory: true)
+        )
+        let results = await processor.processFiles(await processor.discoverAudioFiles(from: [picked]))
+        XCTAssertEqual(results.filter(\.succeeded).count, 2)
+
+        let targets = try await actor.metadataEnrichmentTargets()
+        XCTAssertFalse(targets.contains { $0.artist == "Folder Artist" || $0.title == "Folder Album" })
+        XCTAssertTrue(targets.contains { $0.kind == .album && $0.title == "Tagged Album" })
+
+        let requests = RequestRecorder()
+        let service = MetadataEnrichmentService(dataActor: actor, client: AudioDBClient(
+            interval: .zero, checkpointURL: root.appendingPathComponent("lookups.json"), transport: { request, _ in
+                await requests.record(request)
+                // Empty answers keep the run going, so every eligible target is tried.
+                switch request.url?.lastPathComponent {
+                case "searchalbum.php": return Data(#"{"album":null}"#.utf8)
+                case "track.php": return Data(#"{"track":null}"#.utf8)
+                default: return Data(#"{"artists":null}"#.utf8)
+                }
+            }
+        ))
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let sent = await requests.urls
+        XCTAssertTrue(sent.contains { $0.contains("Tagged%20Album") }, "The tagged album is still looked up")
+        XCTAssertTrue(sent.contains { $0.contains("searchalbum.php") == false && $0.contains("Tagged%20Artist") })
+        XCTAssertFalse(sent.contains { $0.contains("Folder") }, "Folder names never leave the device")
+    }
+
     func testOfflineFailureStopsOnceAndResumesOnNextActivation() async throws {
         let fixture = try makeFixture()
         let transport = FixtureTransport(image: makeImage(), failure: URLError(.notConnectedToInternet))
@@ -901,6 +950,11 @@ private actor AppleAuthorizationPrompt {
     }
     func answer(_ status: MusicAuthorization.Status) { continuation?.resume(returning: status); continuation = nil }
     func checkAccess() { accessChecks += 1 }
+}
+
+private actor RequestRecorder {
+    private(set) var urls: [String] = []
+    func record(_ request: URLRequest) { urls.append(request.url?.absoluteString ?? "") }
 }
 
 /// Blocks the first search for one album until released, and records the

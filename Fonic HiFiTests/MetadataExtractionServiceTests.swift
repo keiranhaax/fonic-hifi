@@ -602,9 +602,33 @@ final class MetadataExtractionServiceTests: XCTestCase {
         XCTAssertEqual(albumOnly.album, "Some Album")
         XCTAssertNil(albumOnly.artist)
 
+        // The picked folder ("Music") can name an album but never an artist.
+        let pickedRoot = UntaggedFileNaming(source: ImportedFileSource(url: url, folderNames: ["Music", "Some Album"]))
+        XCTAssertEqual(pickedRoot.album, "Some Album")
+        XCTAssertNil(pickedRoot.artist)
+
         let single = UntaggedFileNaming(source: ImportedFileSource(url: url))
         XCTAssertNil(single.album)
         XCTAssertNil(single.artist)
+    }
+
+    func testFolderNamesAreReportedAsInferredOnlyWhenTagsAreMissing() async throws {
+        let untagged = try makePCMTestAudioFile(fileExtension: "wav", testCase: self)
+        let tagged = try TaggedAudioFixture.flac(comments: [("ARTIST", "Tag Artist")], testCase: self)
+        let service = MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager())
+        let folders = ["Music", "Folder Artist", "Folder Album"]
+
+        let fromFolders = try await service.extractImportMetadata(
+            from: untagged, source: ImportedFileSource(url: untagged, folderNames: folders), detectedFormat: nil
+        )
+        let fromTags = try await service.extractImportMetadata(
+            from: tagged, source: ImportedFileSource(url: tagged, folderNames: folders), detectedFormat: nil
+        )
+
+        XCTAssertEqual(fromFolders.metadata.artist, "Folder Artist")
+        XCTAssertEqual(fromFolders.inferredNames, [.artist, .album])
+        XCTAssertEqual(fromTags.metadata.artist, "Tag Artist")
+        XCTAssertEqual(fromTags.inferredNames, [.album], "Only the missing album tag falls back to a folder")
     }
 
     func testTagsWinOverFileAndFolderNames() async throws {
