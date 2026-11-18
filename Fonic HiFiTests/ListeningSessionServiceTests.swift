@@ -152,6 +152,26 @@ struct ListeningSessionServiceTests {
         #expect(mockActor.incrementedTrackIds.contains(trackId))
     }
 
+    @Test("A completed track at the minimum length counts although measured slightly short")
+    @MainActor
+    func completedTrackAtTheMinimumCounts() async throws {
+        let mockActor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 1_000)
+        let service = makeService(mockActor: mockActor, now: { now })
+        let exactlyMinimum = UUID()
+        let slightlyLonger = UUID()
+
+        await service.startSession(trackId: exactlyMinimum, duration: 10)
+        now.addTimeInterval(9.95)
+        await service.endSession(wasSkipped: false, wasCompleted: true)
+        await service.startSession(trackId: slightlyLonger, duration: 12)
+        now.addTimeInterval(9.5)
+        await service.endSession(wasSkipped: false, wasCompleted: true)
+
+        #expect(mockActor.recordedSessions.map(\.trackId) == [exactlyMinimum, slightlyLonger])
+        #expect(mockActor.incrementedTrackIds == [exactlyMinimum, slightlyLonger])
+    }
+
     @Test("Short or seeked-through listens below the minimum are still not recorded")
     @MainActor
     func minimumStillAppliesToPartialListens() async {

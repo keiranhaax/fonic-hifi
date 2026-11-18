@@ -749,6 +749,36 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A play that supersedes Next at the end of the queue is not followed by a release")
+    @MainActor
+    func supersededQueueEndKeepsFocus() async throws {
+        let harness = try await TransportHarness.make(trackCount: 1)
+        let recorder = MockTrackDataActor()
+        harness.facade.configureSessionTracking(service: ListeningSessionService(
+            dataActor: recorder,
+            playCountThreshold: 0.5,
+            minimumSessionDuration: 0,
+            now: { Date(timeIntervalSinceReferenceDate: 0) }
+        ))
+        try await harness.facade.play(track: harness.tracks[0])
+        let deactivationsBeforeNext = harness.sessionManager.deactivationTransitionCount
+        recorder.shouldBlockRecording = true
+
+        // Next on the last track ends playback and records the session.
+        let next = Task { @MainActor in try await harness.facade.playNext() }
+        await recorder.waitForRecordAttempt()
+        // A play arrives while that record is still being written.
+        let replay = Task { @MainActor in try await harness.facade.play(track: harness.tracks[0]) }
+        await Task.yield()
+        recorder.releaseBlockedRecording()
+        try await next.value
+        try await replay.value
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext)
+        await harness.tearDown()
+    }
+
     @Test("Manual Next on the last track stops on the same surface and releases focus")
     @MainActor
     func manualNextAtEndOfQueueKeepsSurface() async throws {

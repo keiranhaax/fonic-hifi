@@ -1131,6 +1131,10 @@ public final class AudioEngineFacade: ObservableObject {
                     wasSkipped: true,
                     wasCompleted: false
                 )
+                // A command that superseded this one while the session was
+                // recorded owns the audio session now; releasing it would
+                // deactivate what that command is starting.
+                try Task.checkCancellation()
                 await self.releaseAudioSessionAfterPlaybackEnded()
             }
         }
@@ -1274,6 +1278,13 @@ public final class AudioEngineFacade: ObservableObject {
 
     public func replaceQueue(with tracks: [Track], startIndex: Int? = nil) {
         queueCoordinator.replaceQueue(with: tracks, startIndex: startIndex)
+    }
+
+    /// Call after a track's library favorite flag changes. Queued entries
+    /// keep the flag from when they were queued, and this brings every entry
+    /// of the track in step, so returning to it shows the stored value.
+    public func updateQueuedFavorite(_ isFavorite: Bool, forTrackID trackID: UUID) {
+        queueManager.setFavorite(isFavorite, forTrackID: trackID)
     }
 
     public func moveQueueItem(fromOffsets source: IndexSet, toOffset destination: Int) {
