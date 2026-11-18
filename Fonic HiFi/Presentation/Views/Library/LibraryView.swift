@@ -405,7 +405,7 @@ struct LibraryView: View {
                         isCurrent: audioEngine.currentTrack?.id == track.id,
                         isPlaying: audioEngine.isPlaying
                     ),
-                    onPlay: { playTracks(viewModel.tracks, startingAt: track.id) },
+                    onPlay: { playLibraryTracks(startingAt: track.id) },
                     onInfo: { selectedTrack = track }
                 )
                 .contextMenu {
@@ -440,7 +440,7 @@ struct LibraryView: View {
     @ViewBuilder
     private func trackActions(for track: TrackEntity) -> some View {
         Button("Play", systemImage: "play.fill") {
-            playTracks(viewModel.tracks, startingAt: track.id)
+            playLibraryTracks(startingAt: track.id)
         }
         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
             playNext(track)
@@ -569,7 +569,7 @@ struct LibraryView: View {
             isPaginating: viewModel.loadPhase(for: .tracks) == .pagination
         ) { track, size in
             Button {
-                playTracks(viewModel.tracks, startingAt: track.id)
+                playLibraryTracks(startingAt: track.id)
             } label: {
                 LazyArtworkView(
                     trackId: track.id,
@@ -824,6 +824,25 @@ struct LibraryView: View {
     /// instead of appending it to the old queue.
     private func playTracks(_ tracks: [TrackEntity], startingAt trackID: UUID) {
         playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: false))
+    }
+
+    /// A tap in the Tracks list plays the whole list in its current search and
+    /// sort, not only the pages loaded so far, so playback does not end at
+    /// the last loaded row.
+    private func playLibraryTracks(startingAt trackID: UUID) {
+        Task {
+            let tracks: [TrackEntity]
+            do {
+                tracks = try await viewModel.allTracksForPlayback()
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Failed to load the track list for playback: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+                return
+            }
+            playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: false))
+        }
     }
 
     /// The facade replaces the queue only once the chosen track has started, so

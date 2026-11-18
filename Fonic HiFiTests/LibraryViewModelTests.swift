@@ -630,6 +630,44 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.error(for: .tracks))
     }
 
+    // MARK: - Whole-list playback (L14)
+
+    func testPlaybackListIsTheWholeCollectionWhenPagesRemain() async throws {
+        let repository = MockLibraryRepository()
+        let first = makeTrackEntity(index: 0)
+        let rest = [makeTrackEntity(index: 1), makeTrackEntity(index: 2)]
+        await repository.configureTrackPages([
+            Page(items: [first], hasMore: true, nextPage: 1, totalCount: 3),
+            Page(items: rest, hasMore: false, nextPage: 2, totalCount: 3),
+        ])
+        let viewModel = LibraryViewModel(repository: repository, configuration: .init(pageSize: 1, prefetchThreshold: 1))
+        await viewModel.refresh(section: .tracks, query: nil)
+        XCTAssertEqual(viewModel.tracks.count, 1)
+
+        let playable = try await viewModel.allTracksForPlayback()
+        XCTAssertEqual(playable.map(\.id), ([first] + rest).map(\.id), "Playback continues past the loaded page")
+    }
+
+    func testRealRepositoryPlaybackListFollowsTheListsQueryAndSort() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        for (title, artist) in [("Zulu", "Signal"), ("Alpha", "Signal"), ("Mike", "Signal"), ("Other", "Noise")] {
+            context.insert(Track(url: URL(fileURLWithPath: "/tmp/\(title).flac"), title: title, artist: artist, album: "Album", audioFormat: "FLAC"))
+        }
+        try context.save()
+        let viewModel = LibraryViewModel(
+            repository: SwiftDataLibraryRepository(container: container),
+            configuration: .init(pageSize: 1, prefetchThreshold: 1)
+        )
+        let sorted = Task { await viewModel.setSort(.titleAscending, for: .tracks) }
+        await sorted.value
+        await viewModel.refresh(section: .tracks, query: "Signal")
+        XCTAssertEqual(viewModel.tracks.map(\.title), ["Alpha"])
+
+        let playable = try await viewModel.allTracksForPlayback()
+        XCTAssertEqual(playable.map(\.title), ["Alpha", "Mike", "Zulu"])
+    }
+
     // MARK: - Sort persistence (L10)
 
     func testLibrarySortChoiceSurvivesANewViewModel() async throws {

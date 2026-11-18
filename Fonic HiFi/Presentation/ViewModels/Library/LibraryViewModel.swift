@@ -237,6 +237,16 @@ final class LibraryViewModel: ObservableObject {
         try await repository.tracks(by: artist)
     }
 
+    /// Every track in the Tracks section's list, in its current search and
+    /// sort, for a row tap that plays the whole list. The loaded items serve
+    /// when every page is loaded; otherwise the repository reads the rest off
+    /// the main actor.
+    func allTracksForPlayback() async throws -> [TrackEntity] {
+        let state = state(for: .tracks)
+        guard let loaded = state.loaded, state.hasMore else { return tracks }
+        return try await repository.allTracks(searchQuery: loaded.query, sort: loaded.sort)
+    }
+
     func hasMoreResults(in section: Section) -> Bool {
         state(for: section).hasMore
     }
