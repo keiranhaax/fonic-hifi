@@ -171,6 +171,40 @@ final class HomeCompositionTests: XCTestCase {
         XCTAssertEqual(collections.first?.tracks.map(\.id), [hearted.id])
     }
 
+    func testForYouCardKeepsOnlyTracksThatStillExist() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let dataManager = DataManager(container: container, isFallback: false)
+        let kept = makeTracks(1, prefix: "Kept")[0]
+        let removed = makeTracks(1, prefix: "Removed")[0]
+        [kept, removed].forEach(container.mainContext.insert)
+        try container.mainContext.save()
+        let card = TimeBasedGreeting(
+            greeting: "Good Evening", trackIDs: [kept.id, removed.id], moodDescription: "Generated", source: .onDeviceModel
+        )
+        let removedID = removed.id
+        let other = ModelContext(container)
+        try other.fetch(FetchDescriptor<Track>(predicate: #Predicate { $0.id == removedID })).forEach(other.delete)
+        try other.save()
+        let local = TimeBasedGreeting(greeting: "Good Evening", trackIDs: [kept.id], moodDescription: "Local")
+
+        let keptTracks = try dataManager.fetchTracks(by: card.trackIDs)
+        let interim = HomeGreetingCard.interim(
+            current: card, keptTracks: keptTracks, local: local, localTracks: [kept], modelAvailable: true
+        )
+
+        XCTAssertEqual(interim.greeting?.source, .onDeviceModel, "The current card stays while the model refreshes")
+        XCTAssertEqual(interim.tracks.map(\.id), [kept.id], "A deleted track must not stay on the kept card")
+
+        let noneLeft = HomeGreetingCard.interim(
+            current: card, keptTracks: [Track](), local: local, localTracks: [kept], modelAvailable: true
+        )
+        XCTAssertEqual(noneLeft.greeting?.source, .local)
+    }
+
     func testMixNeedsListeningHistoryOfItsOwn() {
         let collections = HomeCollection.madeForYou(mostListened: [], favorites: [], rediscover: [])
 

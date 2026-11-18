@@ -165,6 +165,7 @@ struct HomeView: View {
     @State private var loadRequestGate = HomeLoadRequestGate()
     @State private var refreshTask: Task<Void, Never>?
     @State private var revisionTracker = HomeLibraryRevisionTracker()
+    @State private var isVisible = false
     @State private var selectedArtist: Artist?
     @State private var selectedAlbum: Album?
     @State private var selectedGenre: GenreSelection?
@@ -220,6 +221,7 @@ struct HomeView: View {
                 hasLoadedOnce = true
             }
             .onAppear {
+                isVisible = true
                 guard hasLoadedOnce else { return }
                 refreshTask?.cancel()
                 refreshTask = Task {
@@ -245,6 +247,7 @@ struct HomeView: View {
             }
         }
         .onDisappear {
+            isVisible = false
             refreshTask?.cancel()
             refreshTask = nil
             greetingTask?.cancel()
@@ -488,14 +491,23 @@ struct HomeView: View {
                 }
 
                 // The local mix shows at once when there is no card yet or the
-                // model can't run; otherwise the current card stays until the
-                // new one is ready.
-                if timeBasedGreeting == nil || !modelAvailable {
-                    timeBasedGreeting = localTracks.isEmpty ? nil : localGreeting
-                    greetingTracks = localTracks
-                }
+                // model can't run. Otherwise the current card stays until the
+                // new one is ready, with its tracks read again so a track
+                // deleted meanwhile is neither shown nor played.
+                let keptTracks = try timeBasedGreeting.map { try dataManager.fetchTracks(by: $0.trackIDs) } ?? []
+                let interim = HomeGreetingCard.interim(
+                    current: timeBasedGreeting,
+                    keptTracks: keptTracks,
+                    local: localGreeting,
+                    localTracks: localTracks,
+                    modelAvailable: modelAvailable
+                )
+                timeBasedGreeting = interim.greeting
+                greetingTracks = interim.tracks
 
-                guard modelAvailable else { return }
+                // The model runs only for Home on screen; a hidden reload keeps
+                // the local or cached card until Home appears again.
+                guard modelAvailable, isVisible else { return }
 
                 let sessions = try await dataManager.trackDataActor.getListeningSessions(limit: 50)
                 let greeting = try await recommendationService.generateTimeBasedGreeting(

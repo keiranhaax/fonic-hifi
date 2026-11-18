@@ -96,6 +96,26 @@ struct HomeCollection: Identifiable {
     }
 }
 
+/// What the For You card shows while a new recommendation is generated.
+enum HomeGreetingCard {
+    /// Keeps the current card when the model will refresh it, with `keptTracks`
+    /// (its tracks read again) so a deleted track drops out; falls back to the
+    /// local mix when there is no card, none of its tracks remain, or the model
+    /// cannot run.
+    static func interim<TrackValue>(
+        current: TimeBasedGreeting?,
+        keptTracks: [TrackValue],
+        local: TimeBasedGreeting,
+        localTracks: [TrackValue],
+        modelAvailable: Bool
+    ) -> (greeting: TimeBasedGreeting?, tracks: [TrackValue]) {
+        if modelAvailable, let current, !keptTracks.isEmpty {
+            return (current, keptTracks)
+        }
+        return (localTracks.isEmpty ? nil : local, localTracks)
+    }
+}
+
 /// Copy for the For You card. The header already carries the time of day, so
 /// the card describes the mix instead of repeating the greeting.
 struct HomeRecommendationCopy {
