@@ -359,7 +359,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             let absoluteFrame = currentAbsolutePlaybackFrame()
             let visibleFrame: AVAudioFramePosition
             if let suspendedPlaybackFrame {
+                // With no schedule at all (a failed rebuild) the recorded
+                // frame is the position itself, not a floor to catch up to.
                 if !isSuspendedWithPendingSchedule,
+                   playbackGeneration != nil,
                    absoluteFrame >= suspendedPlaybackFrame {
                     self.suspendedPlaybackFrame = nil
                     visibleFrame = absoluteFrame
@@ -525,10 +528,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         // The graph stopped under a captured or suspended transport: a route or
         // hardware change whose debounced rebuild has not run yet, an
-        // interruption, or a failed rebuild. The stop discarded the player's
-        // schedule, so rebuild from the recorded position now instead of
-        // resuming an empty node or restarting the track.
-        if pendingConfigurationRecoveryWasPlaying != nil || (!engine.isRunning && suspendedPlaybackFrame != nil) {
+        // interruption, or a failed rebuild, which leaves a recorded position
+        // with no schedule. The stop discarded the player's schedule, so
+        // rebuild from the recorded position now instead of resuming an empty
+        // node or restarting the track.
+        if pendingConfigurationRecoveryWasPlaying != nil
+            || (suspendedPlaybackFrame != nil && (!engine.isRunning || playbackGeneration == nil)) {
             pendingConfigurationRecoveryWasPlaying = true
             configurationRecoveryScheduler?.cancel()
             let fadeGeneration = UUID()
@@ -622,7 +627,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // render time; the captured position is authoritative.
         let pausedFrame = suspendedPlaybackFrame ?? pendingConfigurationRecoveryFrame ?? currentAbsolutePlaybackFrame()
         isSuspendedWithPendingSchedule = hasPendingSchedule
-        suspendedPlaybackFrame = hasPendingSchedule ? pausedFrame : nil
+        if hasPendingSchedule {
+            suspendedPlaybackFrame = pausedFrame
+        } else if audioFile == nil {
+            suspendedPlaybackFrame = nil
+        }
+        // A loaded file with no schedule keeps any recorded frame: after a
+        // failed rebuild it is the position the next play() rebuilds from.
         // A pause that lands between a configuration change and its debounced
         // recovery (for example route loss) must not be resumed by that rebuild.
         if pendingConfigurationRecoveryWasPlaying != nil {

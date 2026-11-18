@@ -416,6 +416,49 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testFailedRecoveryKeepsThePositionThroughAPauseAndResumesThere() async throws {
+        struct StartFailure: Error {}
+        var reportedFailures: [PlaybackHealthEvent.Kind] = []
+        let adapter = try AVAudioEngineAdapter(configurationRecoveryFailureHandler: { kind, _ in
+            reportedFailures.append(kind)
+        })
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        let observedTime = await adapter.currentTime
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.setEngineStarterForTesting { _ in
+            throw StartFailure()
+        }
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertEqual(reportedFailures, [.audioEngineConfigurationRecoveryFailed])
+        XCTAssertFalse(adapter.isEngineRunningForTesting)
+        let failedTime = await adapter.currentTime
+        XCTAssertEqual(failedTime, observedTime, accuracy: 1.0 / 44_100, "the failed rebuild keeps the captured position")
+
+        // The controller moves a failed recovery into a paused state.
+        await adapter.pause()
+        let pausedTime = await adapter.currentTime
+        XCTAssertEqual(pausedTime, observedTime, accuracy: 1.0 / 44_100, "the pause keeps the recorded position")
+
+        adapter.setEngineStarterForTesting { try $0.start() }
+        try await adapter.play()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(
+            resumedTime,
+            observedTime - 1.0 / 44_100,
+            "play rebuilds from the recorded position, not the track start"
+        )
+        await adapter.stop()
+    }
+
     func testConfigurationRecoveryDuringCrossfadeCancelsItAndKeepsTheSource() async throws {
         let sourceURL = try makePCMTestAudioFile(duration: 3, testCase: self)
         let targetURL = try makePCMTestAudioFile(duration: 3, testCase: self)
