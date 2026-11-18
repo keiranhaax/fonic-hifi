@@ -3,6 +3,7 @@ import Foundation
 import SwiftData
 import XCTest
 
+@MainActor
 final class LibraryRemovalTests: XCTestCase {
     func testRemovingATrackClearsPlaylistsAnalysisAndManagedFileButKeepsSharedAlbum() async throws {
         let environment = try makeEnvironment()
@@ -209,6 +210,7 @@ final class LibraryRemovalTests: XCTestCase {
 
     // MARK: - Helpers
 
+    @MainActor
     private struct Environment {
         let actor: TrackDataActor
         let container: ModelContainer
