@@ -938,28 +938,44 @@ public actor TrackDataActor {
         now: Date = Date(),
         documentsDirectory: URL? = nil
     ) async throws -> Int {
+        try await checkMissingFiles(
+            checker: checker,
+            policy: policy,
+            now: now,
+            documentsDirectory: documentsDirectory
+        ).removedCount
+    }
+
+    /// The same check as `cleanupMissingFiles`, reporting how many records it
+    /// changed, so callers refresh library consumers only when something did.
+    public func checkMissingFiles(
+        checker: TrackFileAvailabilityChecker = .live,
+        policy: MissingFileQuarantinePolicy = .default,
+        now: Date = Date(),
+        documentsDirectory: URL? = nil
+    ) async throws -> MissingFileCheckSummary {
         try requireMutationAllowed()
         try Task.checkCancellation()
         // Duplicate lifecycle triggers must not count the same transient miss twice.
-        guard !isCheckingMissingFiles else { return 0 }
+        guard !isCheckingMissingFiles else { return MissingFileCheckSummary() }
         isCheckingMissingFiles = true
         defer { isCheckingMissingFiles = false }
 
         do {
             // Snapshot IDs so deleting a batch cannot shift the next fetch offset.
             let ids = try missingFileCheckIDs()
-            var removedCount = 0
+            var summary = MissingFileCheckSummary()
             for offset in stride(from: 0, to: ids.count, by: 100) {
                 await Task.yield()
                 try Task.checkCancellation()
-                removedCount += try checkMissingFileBatch(
+                summary.add(try checkMissingFileBatch(
                     ids: Array(ids[offset ..< min(offset + 100, ids.count)]),
                     checker: checker, policy: policy, now: now,
                     documentsDirectory: documentsDirectory
-                )
+                ))
             }
             try Task.checkCancellation()
-            return removedCount
+            return summary
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -987,7 +1003,7 @@ public actor TrackDataActor {
         policy: MissingFileQuarantinePolicy,
         now: Date,
         documentsDirectory: URL?
-    ) throws -> Int {
+    ) throws -> MissingFileCheckSummary {
         // A batch owns its context, including rollback if saving fails.
         let context = ModelContext(modelContainer)
         context.autosaveEnabled = false
@@ -1002,16 +1018,24 @@ public actor TrackDataActor {
         // Finish checking before mutating, so cancellation never leaves half a batch.
         try Task.checkCancellation()
         var expiredTracks: [Track] = []
+        var changedCount = 0
         for (track, availableURL) in observations {
             if let availableURL {
-                if availableURL.standardizedFileURL != track.url.standardizedFileURL { track.url = availableURL }
+                var changed = false
+                if availableURL.standardizedFileURL != track.url.standardizedFileURL {
+                    track.url = availableURL
+                    changed = true
+                }
                 if track.unavailableCheckCount > 0 || track.unavailableSince != nil || track.availabilityLastCheckedAt != nil {
                     track.unavailableCheckCount = 0
                     track.unavailableSince = nil
                     track.availabilityLastCheckedAt = nil
+                    changed = true
                 }
+                changedCount += changed ? 1 : 0
                 continue
             }
+            changedCount += 1
             let unavailableSince = track.unavailableSince ?? now
             track.unavailableSince = unavailableSince
             track.unavailableCheckCount += 1
@@ -1029,7 +1053,7 @@ public actor TrackDataActor {
             context.rollback()
             throw error
         }
-        return expiredTracks.count
+        return MissingFileCheckSummary(removedCount: expiredTracks.count, changedCount: changedCount)
     }
 
     // MARK: - Track Updates
@@ -1376,6 +1400,24 @@ public actor TrackDataActor {
 // MARK: - Protocol Conformances
 
 extension TrackDataActor: ListeningSessionRecording {}
+
+/// What one missing-file check changed.
+public struct MissingFileCheckSummary: Equatable, Sendable {
+    /// Records removed after exceeding the quarantine policy.
+    public private(set) var removedCount = 0
+    /// Records whose availability, location or existence changed.
+    public private(set) var changedCount = 0
+
+    public init(removedCount: Int = 0, changedCount: Int = 0) {
+        self.removedCount = removedCount
+        self.changedCount = changedCount
+    }
+
+    mutating func add(_ other: MissingFileCheckSummary) {
+        removedCount += other.removedCount
+        changedCount += other.changedCount
+    }
+}
 
 private struct RelationshipLinkResult {
     let trackUpdated: Bool

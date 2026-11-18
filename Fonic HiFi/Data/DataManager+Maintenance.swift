@@ -15,16 +15,22 @@ public extension DataManager {
     internal static let emptyCollectionSweepAttemptsKey = "library.emptyAlbumArtistSweep.v1.incompleteAttempts"
 
     func cleanupMissingFiles() async throws -> Int {
-        // Quarantine/path repairs and batches saved before cancellation also affect consumers.
-        defer { invalidateLibrary() }
         do {
-            let removedCount = try await trackDataActor.cleanupMissingFiles()
-            logger.info("Cleanup completed: removed \(removedCount, privacy: .public) missing files")
-            await sweepEmptyAlbumsAndArtistsIfNeeded()
-            return removedCount
+            let summary = try await trackDataActor.checkMissingFiles()
+            logger.info("Cleanup completed: removed \(summary.removedCount, privacy: .public) missing files")
+            let sweptCollections = await sweepEmptyAlbumsAndArtistsIfNeeded()
+            // Every launch runs this check; a revision bump reloads every list,
+            // so bump only when a record or collection actually changed.
+            if summary.changedCount > 0 || sweptCollections {
+                invalidateLibrary()
+            }
+            return summary.removedCount
         } catch is CancellationError {
+            // Batches saved before cancellation may already have changed records.
+            invalidateLibrary()
             throw CancellationError()
         } catch {
+            invalidateLibrary()
             logger.error("Failed to cleanup missing files: \(error.localizedDescription, privacy: .private)")
             throw DataManagerError.cleanupFailed(error)
         }
@@ -32,13 +38,15 @@ public extension DataManager {
 
     /// Once per install: deletes albums and artists that earlier versions left
     /// without tracks. Later removals prune in their own transaction.
-    func sweepEmptyAlbumsAndArtistsIfNeeded() async {
+    /// - Returns: Whether anything was deleted.
+    @discardableResult
+    func sweepEmptyAlbumsAndArtistsIfNeeded() async -> Bool {
         let ledger = OneTimeRepairLedger(
             completionKey: Self.emptyCollectionSweepDefaultsKey,
             attemptsKey: Self.emptyCollectionSweepAttemptsKey
         )
         guard mutationPolicy == .normal, !ledger.isComplete else {
-            return
+            return false
         }
         do {
             let pruned = try await trackDataActor.sweepEmptyAlbumsAndArtists()
@@ -46,11 +54,14 @@ public extension DataManager {
             logger.info(
                 "Empty album and artist sweep removed albums=\(pruned.albumIDs.count, privacy: .public) artists=\(pruned.artistIDs.count, privacy: .public)"
             )
+            return !pruned.isEmpty
         } catch is CancellationError {
             logger.notice("Empty album and artist sweep cancelled; it will run again later")
+            return true
         } catch {
             _ = ledger.recordIncompleteAttempt()
             logger.error("Empty album and artist sweep failed: \(error.localizedDescription, privacy: .private)")
+            return true
         }
     }
 

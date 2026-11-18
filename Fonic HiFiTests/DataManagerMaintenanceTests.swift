@@ -28,6 +28,28 @@ final class DataManagerMaintenanceTests: XCTestCase {
         }
     }
 
+    func testLaunchCleanupBumpsTheLibraryRevisionOnlyWhenARecordChanged() async throws {
+        let manager = try makeManager()
+        let presentURL = try makeTemporaryFile(testCase: self)
+        manager.mainContext.insert(Track(url: presentURL, title: "Present", artist: "Artist", album: "Album", audioFormat: "FLAC"))
+        try manager.mainContext.save()
+        let initialRevision = manager.libraryRevision
+
+        let unchangedRemovals = try await manager.cleanupMissingFiles()
+
+        XCTAssertEqual(unchangedRemovals, 0)
+        XCTAssertEqual(manager.libraryRevision, initialRevision, "a check that changed nothing must not reload every list")
+
+        manager.mainContext.insert(
+            Track(url: URL(filePath: "/nonexistent/\(UUID().uuidString).flac"), title: "Missing", artist: "Artist", album: "Album", audioFormat: "FLAC")
+        )
+        try manager.mainContext.save()
+
+        _ = try await manager.cleanupMissingFiles()
+
+        XCTAssertGreaterThan(manager.libraryRevision, initialRevision, "a newly quarantined track changes availability")
+    }
+
     func testRecoveryLaunchWithAnEmptyStoreDoesNotMarkTheRepairComplete() async throws {
         let manager = try makeManager(mutationPolicy: .readOnly)
         let extractor = RepairMetadataExtractor(outcomes: [:])
