@@ -170,6 +170,31 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A failed engine recovery leaves playing for a surfaced, resumable error at the position")
+    @MainActor
+    func failedEngineRecoveryIsSurfacedAndResumable() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.currentTimeValue = 0.1
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState.isError)
+        #expect(harness.stateManager.currentState.currentTime == 0.1)
+        #expect(harness.facade.playbackError != nil)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        let loadsBefore = harness.engine.loadedURLs.count
+
+        try await harness.facade.resume()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.count == loadsBefore + 1)
+        #expect(harness.engine.loadedURLs.last == tracks[0].url)
+        #expect(harness.engine.seekPositions.last == 0.1)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")

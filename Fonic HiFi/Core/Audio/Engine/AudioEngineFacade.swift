@@ -219,12 +219,14 @@ public final class AudioEngineFacade: ObservableObject {
         self.validator = validator ?? BitPerfectValidator()
         let selectedMonitor = monitor ?? AudioMonitor()
         self.monitor = selectedMonitor
+        let recoveryFailureRelay = EngineRecoveryFailureRelay()
         if let engineFactory {
             self.engineFactory = engineFactory
         } else {
             self.engineFactory = AudioEngineFactory(
                 configurationRecoveryFailureHandler: { [weak selectedMonitor] kind, detail in
                     selectedMonitor?.recordPlaybackHealthEvent(kind, detail: detail)
+                    recoveryFailureRelay.reportFailure()
                 }
             )
         }
@@ -333,6 +335,8 @@ public final class AudioEngineFacade: ObservableObject {
                 await self.playbackController.setVolume(volume)
             }
         }
+
+        recoveryFailureRelay.facade = self
 
         logger.info("AudioEngineFacade initialised with configuration: \(String(describing: configuration.performanceMode), privacy: .public)")
     }
@@ -978,6 +982,20 @@ public final class AudioEngineFacade: ObservableObject {
     /// smart transitions can plan overlaps.
     public func setLoudnessProfileProvider(_ provider: any LoudnessProfileProviding) {
         playbackController.setLoudnessProfileProvider(provider)
+    }
+
+    /// An engine could not restart after a route or configuration change and
+    /// stopped rendering, while transport still showed playing. Move transport
+    /// to a resumable error state and tell the listener; Play reloads the
+    /// track at its position.
+    func handleEngineConfigurationRecoveryFailure() async {
+        guard await playbackController.handleEngineConfigurationRecoveryFailure() else { return }
+        sessionService?.pauseSession()
+        reportPlaybackControlError(
+            AudioError.playbackFailed(
+                reason: String(localized: "The audio output changed and playback stopped. Press Play to resume.")
+            )
+        )
     }
 
     /// Narrow route-recovery forwarding seam for StateCoordinator. Keep the
@@ -1728,6 +1746,21 @@ extension AudioEngineFacade: AudioSessionDelegate {
 public struct PlaybackErrorPresentation: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let message: String
+}
+
+/// Forwards an adapter's configuration-recovery failure to the facade. The
+/// factory that hands the handler to every adapter is built before the
+/// facade can refer to itself.
+@MainActor
+private final class EngineRecoveryFailureRelay {
+    weak var facade: AudioEngineFacade?
+
+    func reportFailure() {
+        guard let facade else { return }
+        Task { @MainActor in
+            await facade.handleEngineConfigurationRecoveryFailure()
+        }
+    }
 }
 
 private final class FacadeQueueDelegateBridge: AudioQueueDelegate {

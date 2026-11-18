@@ -629,6 +629,38 @@ final class PlaybackController {
         )
     }
 
+    /// The engine failed to restart after a configuration change and renders
+    /// nothing. Leave "playing" for an error state that keeps the position,
+    /// so Play reloads the track there (a full start renegotiates the new
+    /// route). Returns whether transport was active and changed.
+    @discardableResult
+    func handleEngineConfigurationRecoveryFailure() async -> Bool {
+        guard stateManager.currentState.isActive, let engine = engineManager.currentEngine else { return false }
+        crossfadeGeneration = nil
+        pendingCrossfadeCompletion = false
+        dropPreparedSuccessor()
+        transportGeneration &+= 1
+        progressTimer.stop()
+        let enginePosition = await engine.currentTime
+        let position = enginePosition.isFinite && enginePosition > 0
+            ? enginePosition
+            : stateManager.currentState.currentTime
+        let duration = stateManager.currentState.duration
+        stateManager.forceUpdateState(.error(
+            .playbackFailed(reason: "Audio engine could not restart after a configuration change"),
+            lastKnownTime: position
+        ))
+        if let track = uiState.currentTrack {
+            await updateNowPlayingInfo(
+                track: track,
+                duration: duration ?? track.duration,
+                currentTime: position ?? 0,
+                playbackRate: 0
+            )
+        }
+        return true
+    }
+
     /// Re-negotiate the active output request after the system changes
     /// output hardware. This intentionally does not activate or deactivate
     /// the session and is a no-op when no track owns transport.
