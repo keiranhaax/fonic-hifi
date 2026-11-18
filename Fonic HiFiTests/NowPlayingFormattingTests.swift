@@ -79,6 +79,29 @@ final class NowPlayingFormattingTests: XCTestCase {
         )
     }
 
+    func testEligibilityBesideThePillBelongsToTheTrackOnScreen() {
+        let current = UUID()
+        let previous = UUID()
+
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.eligible, measuredFor: current, currentTrackID: current),
+            .eligible
+        )
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.eligible, measuredFor: previous, currentTrackID: current),
+            .unavailable,
+            "A verdict left from the previous track must not show after a track change"
+        )
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.ineligible, measuredFor: nil, currentTrackID: current),
+            .unavailable
+        )
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.eligible, measuredFor: current, currentTrackID: nil),
+            .unavailable
+        )
+    }
+
     func testProgressValueNamesTheABLoop() {
         XCTAssertEqual(
             CustomProgressSlider.accessibilityValue(

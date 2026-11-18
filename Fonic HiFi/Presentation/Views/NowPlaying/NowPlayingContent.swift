@@ -90,7 +90,24 @@ struct NowPlayingContent: View {
     }
 
     private var signalPathEligibility: SignalPathEligibility {
-        audioService.diagnosticsStatus.signalPath?.eligibility ?? .unavailable
+        let signalPath = audioService.diagnosticsStatus.signalPath
+        return Self.signalPathEligibility(
+            signalPath?.eligibility,
+            measuredFor: signalPath?.trackID,
+            currentTrackID: audioService.currentTrack?.id
+        )
+    }
+
+    /// The verdict beside the quality pill, only while the snapshot was
+    /// measured for the track on screen, the same check the pill makes; a
+    /// snapshot still describing the previous track reads as unavailable.
+    nonisolated static func signalPathEligibility(
+        _ eligibility: SignalPathEligibility?,
+        measuredFor snapshotTrackID: UUID?,
+        currentTrackID: UUID?
+    ) -> SignalPathEligibility {
+        guard let eligibility, let currentTrackID, snapshotTrackID == currentTrackID else { return .unavailable }
+        return eligibility
     }
 
     /// Artwork accent kept legible on the always-dark listening surface.
