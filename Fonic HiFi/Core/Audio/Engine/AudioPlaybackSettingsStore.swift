@@ -14,6 +14,7 @@ public actor AudioPlaybackSettingsStore {
         static let fixedOutputSampleRate = "audio.fixedOutputSampleRate"
         static let positiveGainEnabled = "audio.positiveGainEnabled"
         static let headroomEnabled = "audio.headroomEnabled"
+        static let performanceMode = "audio.performanceMode"
     }
 
     private let defaults: UserDefaults
@@ -63,6 +64,13 @@ public actor AudioPlaybackSettingsStore {
         // Apply gapless setting (defaults to true if not explicitly set)
         config = config.with(enableGapless: isGaplessEnabled())
 
+        // Stores written before the performance mode was persisted keep the
+        // base configuration's mode.
+        if let storedMode = defaults.string(forKey: Keys.performanceMode),
+           let mode = PerformanceMode(rawValue: storedMode) {
+            config = config.with(performanceMode: mode)
+        }
+
         // Engine selection must see the persisted EQ capability requirement,
         // otherwise an AudioKit preference can win before the facade applies
         // the stored band configuration.
@@ -73,6 +81,10 @@ public actor AudioPlaybackSettingsStore {
 
     public func setCrossfadeDuration(_ duration: TimeInterval) {
         defaults.set(duration, forKey: Keys.crossfadeDuration)
+    }
+
+    public func setPerformanceMode(_ mode: PerformanceMode) {
+        defaults.set(mode.rawValue, forKey: Keys.performanceMode)
     }
 
     public func setReplayGainMode(_ mode: ReplayGainMode) {
