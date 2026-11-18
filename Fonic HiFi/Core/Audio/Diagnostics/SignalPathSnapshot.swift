@@ -113,6 +113,9 @@ public struct SignalPathSnapshot: Sendable, Equatable {
     /// an observation, not a stage: they change no grade or eligibility.
     public let outputOvers: OutputOverSummary?
     public let device: AudioDevice?
+    /// The library track the snapshot was measured for, when the producer
+    /// knows it. A consumer that vouches for the current track must match it.
+    public let trackID: UUID?
     /// One class per output of the graded route.
     public let outputRoutes: [OutputRouteClass]
     public let eligibility: SignalPathEligibility
@@ -125,6 +128,7 @@ public struct SignalPathSnapshot: Sendable, Equatable {
         context: BitPerfectEligibilityContext,
         validationResult: BitPerfectValidationResult,
         device: AudioDevice?,
+        trackID: UUID? = nil,
         updatedAt: Date = Date()
     ) {
         let engineEvidence = context.engineEvidence
@@ -186,6 +190,7 @@ public struct SignalPathSnapshot: Sendable, Equatable {
         )
 
         self.device = device
+        self.trackID = trackID
         outputRoutes = validationResult.outputRoutes
         mismatchReason = validationResult.mismatchReason
         validationIssues = validationResult.validationIssues

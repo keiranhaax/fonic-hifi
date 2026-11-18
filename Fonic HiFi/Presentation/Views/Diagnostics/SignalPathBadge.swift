@@ -9,9 +9,9 @@ struct TechnicalReadout: Equatable {
     let sampleRate: Double?
     let bitDepth: Int?
     let isLossless: Bool
-    /// The signal path grades eligible with its output measured at this
-    /// readout's source rate. Only then may the pill call the playback
-    /// lossless; otherwise it names the source.
+    /// The current track's own signal path grades eligible with its output
+    /// measured at this readout's source rate. Only then may the pill call
+    /// the playback lossless; otherwise it names the source.
     let pathIsLosslessAtSourceRate: Bool
 
     var codec: String? { format }
@@ -45,7 +45,7 @@ struct TechnicalReadout: Equatable {
         let trackDepth = currentTrack?.bitDepth ?? 0
         bitDepth = trackDepth > 0 ? trackDepth : ((source?.bitDepth ?? 0) > 0 ? source?.bitDepth : nil)
         isLossless = currentTrack?.isLossless == true
-        pathIsLosslessAtSourceRate = Self.pathIsLossless(signalPath, atSourceRate: sampleRate)
+        pathIsLosslessAtSourceRate = Self.pathIsLossless(signalPath, trackID: currentTrack?.id, atSourceRate: sampleRate)
     }
 
     init(
@@ -63,10 +63,13 @@ struct TechnicalReadout: Equatable {
     }
 
     /// Eligible is the only grade with no detected conversion, DSP stage or
-    /// unverifiable route. The measured output rate must also be the rate
-    /// this readout shows, so a snapshot of another track cannot vouch.
-    static func pathIsLossless(_ signalPath: SignalPathSnapshot?, atSourceRate sourceRate: Double?) -> Bool {
+    /// unverifiable route. The snapshot must belong to the current track (the
+    /// controller publishes a new track before its path is re-measured), and
+    /// its measured output rate must be the rate this readout shows.
+    static func pathIsLossless(_ signalPath: SignalPathSnapshot?, trackID: UUID?, atSourceRate sourceRate: Double?) -> Bool {
         guard let signalPath,
+              let trackID,
+              signalPath.trackID == trackID,
               signalPath.eligibility == .eligible,
               signalPath.outputFormat.sampleRateEvidence == .measured,
               let outputRate = signalPath.outputFormat.sampleRate,
