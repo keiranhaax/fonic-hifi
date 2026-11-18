@@ -178,7 +178,9 @@ struct SearchView: View {
         .onChange(of: searchText) { _, newValue in
             scheduleSearch(newValue)
         }
+        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
         // Recents hold what the listener searched for, not every typing pause.
+        // The submit action has to wrap the searchable modifier to receive it.
         .onSubmit(of: .search) {
             recordRecentSearchWhenFinished(searchText)
         }

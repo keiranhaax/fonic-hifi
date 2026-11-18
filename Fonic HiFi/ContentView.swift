@@ -92,7 +92,6 @@ struct ContentView: View {
                             searchText: $searchText,
                             viewModel: LibraryViewModel(repository: repository, configuration: .init(pageSize: 25))
                         )
-                        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
                         .environment(\.showingNowPlaying, $showingNowPlaying)
                         .audioEngine(audioService)
                     } else {
