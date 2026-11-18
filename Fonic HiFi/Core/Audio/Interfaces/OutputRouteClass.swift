@@ -53,6 +53,34 @@ public enum OutputRouteClass: String, Sendable, CaseIterable, Codable {
         }
     }
 
+    /// The device type an output of this class is described with.
+    public var deviceType: AudioDeviceType {
+        switch self {
+        case .builtIn: .builtIn
+        case .wiredHeadphones: .headphones
+        case .lineOut: .speakers
+        case .usbAudio: .usb
+        case .thunderbolt: .thunderbolt
+        case .bluetooth: .bluetooth
+        case .airPlay: .airPlay
+        case .hdmi: .hdmi
+        case .carAudio, .other: .unknown
+        }
+    }
+
+    /// The connection an output of this class is described with.
+    public var connectionType: AudioConnectionType {
+        switch self {
+        case .builtIn: .builtin
+        case .wiredHeadphones: .headphoneJack
+        case .usbAudio: .usb
+        case .thunderbolt: .thunderbolt
+        case .bluetooth: .bluetooth
+        case .airPlay: .airPlay
+        case .lineOut, .carAudio, .hdmi, .other: .unknown
+        }
+    }
+
     /// How far Fonic can see into this route.
     public var verification: OutputRouteVerification {
         switch self {

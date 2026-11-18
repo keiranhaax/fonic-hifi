@@ -277,12 +277,26 @@ public enum ProcessingType: String, Sendable {
     case crossfade
 }
 
-/// Severity levels for limitations
-public enum LimitationSeverity: String, Sendable {
+/// The one severity scale for validation issues, mismatch reasons, failure
+/// reasons and DAC issues, ordered from the least to the most severe.
+public enum LimitationSeverity: String, Sendable, Codable, CaseIterable, Comparable {
     case info
     case warning
     case error
     case critical
+
+    private var rank: Int {
+        switch self {
+        case .info: 0
+        case .warning: 1
+        case .error: 2
+        case .critical: 3
+        }
+    }
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rank < rhs.rank
+    }
 }
 
 /// Analysis of current audio session configuration

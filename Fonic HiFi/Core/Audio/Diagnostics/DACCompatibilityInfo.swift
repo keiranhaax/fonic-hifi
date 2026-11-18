@@ -219,7 +219,7 @@ public struct DACCompatibilityIssue: Sendable, Codable, Equatable {
     public let affectedVersions: [String]
 
     /// Severity of the issue
-    public let severity: IssueSeverity
+    public let severity: LimitationSeverity
 
     /// Known workarounds
     public let workarounds: [String]
@@ -230,7 +230,7 @@ public struct DACCompatibilityIssue: Sendable, Codable, Equatable {
     public init(
         description: String,
         affectedVersions: [String] = [],
-        severity: IssueSeverity,
+        severity: LimitationSeverity,
         workarounds: [String] = [],
         isResolved: Bool = false,
     ) {
@@ -240,14 +240,6 @@ public struct DACCompatibilityIssue: Sendable, Codable, Equatable {
         self.workarounds = workarounds
         self.isResolved = isResolved
     }
-}
-
-/// Severity levels for compatibility issues
-public enum IssueSeverity: String, Sendable, Codable {
-    case minor
-    case moderate
-    case major
-    case critical
 }
 
 /// Recommended settings for optimal DAC performance

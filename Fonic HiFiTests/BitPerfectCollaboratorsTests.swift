@@ -125,6 +125,16 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         XCTAssertEqual(capabilities.supportedSampleRates, [44100, 48000])
     }
 
+    func testHDMIHasOneBitDepthEstimate() {
+        let hdmi = BitPerfectDeviceManager.estimatedCapabilities(for: .hdmi)
+        XCTAssertEqual(hdmi.maxBitDepth, 24)
+        XCTAssertEqual(
+            BitPerfectDeviceManager.estimatedOutputBitDepth(for: .hdmi, capabilities: hdmi),
+            hdmi.maxBitDepth,
+            "a 24-bit source no longer passes the depth check and fails device support"
+        )
+    }
+
     func testEstimatedCapabilitiesKeepTheirPerRouteValues() {
         for route in [OutputRouteClass.builtIn, .bluetooth] {
             let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: route)

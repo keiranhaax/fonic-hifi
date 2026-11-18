@@ -37,6 +37,26 @@ final class OutputRouteClassTests: XCTestCase {
         }
     }
 
+    func testOneClassificationDescribesTheDevice() {
+        let expected: [(OutputRouteClass, AudioDeviceType, AudioConnectionType)] = [
+            (.builtIn, .builtIn, .builtin),
+            (.wiredHeadphones, .headphones, .headphoneJack),
+            (.lineOut, .speakers, .unknown),
+            (.usbAudio, .usb, .usb),
+            (.thunderbolt, .thunderbolt, .thunderbolt),
+            (.bluetooth, .bluetooth, .bluetooth),
+            (.airPlay, .airPlay, .airPlay),
+            (.carAudio, .unknown, .unknown),
+            (.hdmi, .hdmi, .unknown),
+            (.other, .unknown, .unknown),
+        ]
+        XCTAssertEqual(expected.count, OutputRouteClass.allCases.count)
+        for (route, deviceType, connection) in expected {
+            XCTAssertEqual(route.deviceType, deviceType, route.rawValue)
+            XCTAssertEqual(route.connectionType, connection, route.rawValue)
+        }
+    }
+
     func testTheLeastVerifiableOutputDecidesTheRoute() {
         XCTAssertEqual([OutputRouteClass.usbAudio].verification, .softwareVerifiable)
         XCTAssertEqual([OutputRouteClass.usbAudio, .hdmi].verification, .unverifiable)

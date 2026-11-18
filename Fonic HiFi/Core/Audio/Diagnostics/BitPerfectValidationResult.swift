@@ -565,8 +565,8 @@ public struct DeviceValidationInfo: Sendable, Equatable {
     /// Device-specific capabilities
     public let capabilities: DeviceCapabilities
 
-    /// Connection type (wired, wireless, etc.)
-    public let connectionType: DeviceConnectionType
+    /// Connection type, from the route's port classification
+    public let connectionType: AudioConnectionType
 
     public init(
         id: String,
@@ -574,7 +574,7 @@ public struct DeviceValidationInfo: Sendable, Equatable {
         type: AudioDeviceType,
         isDefault: Bool,
         capabilities: DeviceCapabilities,
-        connectionType: DeviceConnectionType,
+        connectionType: AudioConnectionType,
     ) {
         self.id = id
         self.name = name
@@ -582,30 +582,5 @@ public struct DeviceValidationInfo: Sendable, Equatable {
         self.isDefault = isDefault
         self.capabilities = capabilities
         self.connectionType = connectionType
-    }
-}
-
-/// Device connection types
-public enum DeviceConnectionType: String, Sendable {
-    case wired
-    case bluetooth
-    case airplay
-    case usb
-    case thunderbolt
-    case lightning
-    case builtin
-    case `internal`
-    case unknown
-
-    /// Whether this connection type typically supports bit-perfect audio
-    public var supportsBitPerfect: Bool {
-        switch self {
-        case .wired, .usb, .thunderbolt, .lightning, .internal:
-            true
-        case .builtin, .bluetooth, .airplay:
-            false
-        case .unknown:
-            false
-        }
     }
 }

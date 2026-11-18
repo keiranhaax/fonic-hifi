@@ -56,6 +56,14 @@ final class BitPerfectFailureReasonTests: XCTestCase {
         }
     }
 
+    func testFailureReasonsShareTheValidationSeverityScale() {
+        XCTAssertEqual(BitPerfectFailureReason.audioProcessingEnabled(effects: ["EQ"]).severity, .error)
+        XCTAssertEqual(BitPerfectFailureReason.clockSyncIssues.severity, .error)
+        XCTAssertTrue(LimitationSeverity.info < .warning)
+        XCTAssertTrue(LimitationSeverity.warning < .error)
+        XCTAssertTrue(LimitationSeverity.error < .critical)
+    }
+
     func testGroupingAndMostCriticalHelpers() {
         let reasons: [BitPerfectFailureReason] = [
             .volumeNotUnity(currentVolume: 0.7),

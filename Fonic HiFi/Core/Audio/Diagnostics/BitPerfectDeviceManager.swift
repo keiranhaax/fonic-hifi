@@ -50,17 +50,20 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
 
     public func availableDevices(using session: AVAudioSession) async -> [DeviceWithCapabilities] {
         session.currentRoute.outputs.map { output in
+            let route = OutputRouteClass(portType: output.portType)
+            let estimate = Self.estimatedCapabilities(for: route)
             let device = AudioDevice(
                 id: output.uid,
                 name: output.portName,
-                type: audioDeviceType(from: output.portType),
+                type: route.deviceType,
                 isOutput: true,
                 isAvailable: true,
-                connectionType: audioConnectionType(from: output.portType),
-                supportedSampleRates: getEstimatedSampleRates(for: output).map(Double.init),
-                supportedBitDepths: Array(Set([UInt16(16), UInt16(getEstimatedMaxBitDepth(for: output))])),
+                connectionType: route.connectionType,
+                supportedSampleRates: estimate.supportedSampleRates.map(Double.init),
+                supportedBitDepths: Array(Set([UInt16(16), UInt16(estimate.maxBitDepth)])),
                 maxChannels: UInt8(output.channels?.count ?? 2),
-                supportsBitPerfect: supportsBitPerfectType(audioDeviceType(from: output.portType)),
+                // The same classification that grades eligibility.
+                supportsBitPerfect: route.verification == .softwareVerifiable,
                 isDefault: session.currentRoute.outputs.first?.uid == output.uid,
             )
 
@@ -76,13 +79,14 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
     public func currentDeviceInfo(using session: AVAudioSession) async -> DeviceValidationInfo? {
         guard let output = session.currentRoute.outputs.first else { return nil }
         let capabilities = await currentCapabilities(using: session)
+        let route = OutputRouteClass(portType: output.portType)
         return DeviceValidationInfo(
             id: output.uid,
             name: output.portName,
-            type: audioDeviceType(from: output.portType),
+            type: route.deviceType,
             isDefault: true,
             capabilities: capabilities,
-            connectionType: connectionType(from: output.portType),
+            connectionType: route.connectionType,
         )
     }
 
@@ -157,7 +161,19 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
                 bufferSizeRange: 128 ... 4096,
                 supportsExclusiveMode: false,
             )
-        case .lineOut, .thunderbolt, .airPlay, .carAudio, .hdmi, .other:
+        case .hdmi:
+            // HDMI carries 24-bit PCM; the same estimate as
+            // estimatedOutputBitDepth(for:capabilities:).
+            DeviceCapabilities(
+                supportedSampleRates: [44100, 48000],
+                maxBitDepth: 24,
+                maxChannels: 2,
+                supportsHardwareVolume: true,
+                bypassesSystemMixer: false,
+                bufferSizeRange: 256 ... 2048,
+                supportsExclusiveMode: false,
+            )
+        case .lineOut, .thunderbolt, .airPlay, .carAudio, .other:
             defaultCapabilities
         }
     }
@@ -192,88 +208,6 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
             return Self.estimatedCapabilities(for: route)
         default:
             return Self.estimatedCapabilities(for: route)
-        }
-    }
-
-    private func getEstimatedSampleRates(for output: AVAudioSessionPortDescription) -> [Int] {
-        Self.estimatedCapabilities(for: OutputRouteClass(portType: output.portType)).supportedSampleRates
-    }
-
-    private func getEstimatedMaxBitDepth(for output: AVAudioSessionPortDescription) -> Int {
-        Self.estimatedCapabilities(for: OutputRouteClass(portType: output.portType)).maxBitDepth
-    }
-
-    private func audioDeviceType(from portType: AVAudioSession.Port) -> AudioDeviceType {
-        switch portType {
-        case .builtInSpeaker, .builtInReceiver:
-            .builtin
-        case .headphones:
-            .headphones
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            .bluetooth
-        case .airPlay:
-            .airPlay
-        case .usbAudio:
-            .usb
-        case .thunderbolt:
-            .thunderbolt
-        case .HDMI:
-            .hdmi
-        case .lineOut:
-            .speakers
-        default:
-            .unknown
-        }
-    }
-
-    private func audioConnectionType(from portType: AVAudioSession.Port) -> AudioConnectionType {
-        switch portType {
-        case .builtInSpeaker, .builtInReceiver:
-            .builtin
-        case .headphones:
-            .headphoneJack
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            .bluetooth
-        case .airPlay:
-            .airPlay
-        case .usbAudio:
-            .usb
-        case .thunderbolt:
-            .thunderbolt
-        case .lineIn, .lineOut:
-            .unknown
-        default:
-            .unknown
-        }
-    }
-
-    private func connectionType(from portType: AVAudioSession.Port) -> DeviceConnectionType {
-        switch portType {
-        case .builtInSpeaker, .builtInReceiver:
-            .builtin
-        case .headphones:
-            .wired
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            .bluetooth
-        case .airPlay:
-            .airplay
-        case .usbAudio:
-            .usb
-        case .thunderbolt:
-            .thunderbolt
-        case .lineOut:
-            .wired
-        default:
-            .unknown
-        }
-    }
-
-    private func supportsBitPerfectType(_ type: AudioDeviceType) -> Bool {
-        switch type {
-        case .usbDAC, .usb, .thunderbolt:
-            true
-        default:
-            false
         }
     }
 
