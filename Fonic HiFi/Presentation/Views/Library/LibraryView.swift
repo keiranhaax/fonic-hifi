@@ -331,6 +331,18 @@ struct LibraryView: View {
                     Text(mode.title).tag(mode)
                 }
             }
+
+            // Density without a pinch, for VoiceOver, Switch Control and
+            // one-handed use.
+            if viewMode(for: selectedTab.section) == .artwork {
+                Picker("Columns", systemImage: "square.grid.3x3", selection: columnsBinding(for: selectedTab.section)) {
+                    ForEach(LibraryMosaicColumns.range, id: \.self) { count in
+                        Text("\(count) Columns").tag(count)
+                    }
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("LibraryMosaicColumnsPicker")
+            }
         }
     }
 
@@ -667,23 +679,23 @@ struct LibraryView: View {
         switch section {
         case .tracks:
             Binding(
-                get: { max(2, min(6, tracksGridColumns)) },
-                set: { tracksGridColumns = max(2, min(6, $0)) }
+                get: { LibraryMosaicColumns.clamped(tracksGridColumns) },
+                set: { tracksGridColumns = LibraryMosaicColumns.clamped($0) }
             )
         case .albums:
             Binding(
-                get: { max(2, min(6, albumsGridColumns)) },
-                set: { albumsGridColumns = max(2, min(6, $0)) }
+                get: { LibraryMosaicColumns.clamped(albumsGridColumns) },
+                set: { albumsGridColumns = LibraryMosaicColumns.clamped($0) }
             )
         case .artists:
             Binding(
-                get: { max(2, min(6, artistsGridColumns)) },
-                set: { artistsGridColumns = max(2, min(6, $0)) }
+                get: { LibraryMosaicColumns.clamped(artistsGridColumns) },
+                set: { artistsGridColumns = LibraryMosaicColumns.clamped($0) }
             )
         case .playlists:
             Binding(
-                get: { max(2, min(6, playlistsGridColumns)) },
-                set: { playlistsGridColumns = max(2, min(6, $0)) }
+                get: { LibraryMosaicColumns.clamped(playlistsGridColumns) },
+                set: { playlistsGridColumns = LibraryMosaicColumns.clamped($0) }
             )
         }
     }
