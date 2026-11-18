@@ -76,21 +76,21 @@ struct HomeCollection: Identifiable {
     var subtitle: LocalizedStringKey {
         switch kind {
         case .mix: "Your most played"
-        case .favorites: "Albums you love"
+        case .favorites: "Tracks you love"
         case .rediscover: "Worth another listen"
         }
     }
 
     /// Home shows these sets only here: no other section repeats most played,
-    /// favorite album, or rediscover tracks.
+    /// favorite, or rediscover tracks.
     static func madeForYou(
         mostListened: [Track],
-        favoriteAlbums: [Album],
+        favorites: [Track],
         rediscover: [Track]
     ) -> [HomeCollection] {
         [
             HomeCollection(kind: .mix, tracks: mostListened),
-            HomeCollection(kind: .favorites, tracks: favoriteAlbums.flatMap(\.tracks)),
+            HomeCollection(kind: .favorites, tracks: favorites),
             HomeCollection(kind: .rediscover, tracks: rediscover),
         ].filter { !$0.tracks.isEmpty }
     }

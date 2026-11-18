@@ -145,7 +145,8 @@ struct HomeView: View {
     // Active library state (existing)
     @State private var recentlyPlayed: [Track] = []
     @State private var mostListened: [Track] = []
-    @State private var favoriteAlbums: [Album] = []
+    /// Hearted tracks, as display copies of the data layer's favorite query.
+    @State private var favoriteTracks: [Track] = []
 
     // History-based sections
     @State private var continueListening: [Track] = []
@@ -254,13 +255,13 @@ struct HomeView: View {
 
     private var isEmpty: Bool {
         recentlyAdded.isEmpty && artists.isEmpty && genres.isEmpty && albums.isEmpty &&
-        recentlyPlayed.isEmpty && mostListened.isEmpty && favoriteAlbums.isEmpty &&
+        recentlyPlayed.isEmpty && mostListened.isEmpty && favoriteTracks.isEmpty &&
         continueListening.isEmpty && rediscoverTracks.isEmpty
     }
 
     /// Every library set appears once: the newest additions lead the
     /// spotlight and the shelf continues after them, while most played,
-    /// favorite album, and rediscover tracks live only in Made for You.
+    /// favorite, and rediscover tracks live only in Made for You.
     @ViewBuilder
     private var contentView: some View {
         let recentAdditions = HomeRecentAdditions(
@@ -271,7 +272,7 @@ struct HomeView: View {
         )
         let collections = HomeCollection.madeForYou(
             mostListened: mostListened,
-            favoriteAlbums: favoriteAlbums,
+            favorites: favoriteTracks,
             rediscover: rediscoverTracks
         )
 
@@ -415,7 +416,8 @@ struct HomeView: View {
             // Active library data
             let loadedRecentlyPlayed = try await dataManager.getRecentlyPlayedTracks(limit: 10)
             let loadedMostListened = try await dataManager.getMostListenedTracks(limit: 10)
-            let loadedFavoriteAlbums = try await dataManager.getFavoriteAlbums(limit: 10)
+            let loadedFavoriteTracks = try await dataManager.getFavoriteTracks(limit: 10)
+                .map { $0.asTrackRepresentation() }
 
             guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
 
@@ -424,7 +426,7 @@ struct HomeView: View {
             albums = loadedAlbums
             recentlyPlayed = loadedRecentlyPlayed
             mostListened = loadedMostListened
-            favoriteAlbums = loadedFavoriteAlbums
+            favoriteTracks = loadedFavoriteTracks
             loadPhase.finishLibraryLoad()
 
             scheduleGreetingLoad(
