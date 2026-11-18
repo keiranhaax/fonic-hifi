@@ -44,16 +44,6 @@ public enum LibrarySortOption: String, CaseIterable, Hashable, Sendable {
         case .albums, .artists, .playlists: .titleAscending
         }
     }
-
-    public var displayName: String {
-        switch self {
-        case .titleAscending: "Title"
-        case .artistAscending: "Artist"
-        case .recentlyAdded: "Recently Added"
-        case .recentlyPlayed: "Recently Played"
-        case .mostPlayed: "Most Played"
-        }
-    }
 }
 
 public struct Page<Element>: Sendable where Element: Sendable {

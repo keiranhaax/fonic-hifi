@@ -924,8 +924,8 @@ struct LibraryView: View {
     }
 }
 
-/// The Library's sort names. `LibrarySortOption.displayName` belongs to the
-/// domain and is a plain `String`, which `Text` would show untranslated.
+/// The Library's sort names, localized here because the sort options belong
+/// to the domain layer.
 extension LibrarySortOption {
     var title: LocalizedStringResource {
         switch self {

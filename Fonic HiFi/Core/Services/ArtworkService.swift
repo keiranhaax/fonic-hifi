@@ -157,25 +157,6 @@ public final class ArtworkService: ObservableObject {
         return artwork
     }
 
-    /// Load artwork by album title and artist (for views using SwiftData models directly)
-    public func albumArtwork(title: String, artist: String) async -> Data? {
-        let key = "album:\(title):\(artist)"
-
-        if let cached = cache[key] {
-            return cached
-        }
-
-        let generation = cacheGeneration
-        let artwork = await fetcher.fetchArtworkByAlbumName(title: title, artist: artist)
-
-        if let artwork, generation == cacheGeneration {
-            maintainCacheSize()
-            cache[key] = artwork
-        }
-
-        return artwork
-    }
-
     /// Clear the cache
     public func clearCache() {
         cacheGeneration &+= 1

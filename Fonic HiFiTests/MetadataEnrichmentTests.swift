@@ -49,10 +49,10 @@ final class MetadataEnrichmentTests: XCTestCase {
 
         let artworkService = ArtworkService(container: fixture.container)
         let trackArtwork = await artworkService.artwork(for: track.id)
-        let nameArtwork = await artworkService.albumArtwork(title: album.title, artist: album.albumArtist)
+        let albumArtwork = await artworkService.albumArtwork(for: album.id)
         let artistArtwork = await artworkService.artistArtwork(for: artist.id)
         XCTAssertEqual(trackArtwork, album.artwork)
-        XCTAssertEqual(nameArtwork, album.artwork)
+        XCTAssertEqual(albumArtwork, album.artwork)
         XCTAssertEqual(artistArtwork, artist.artwork)
 
         let repository = SwiftDataLibraryRepository(container: fixture.container)
