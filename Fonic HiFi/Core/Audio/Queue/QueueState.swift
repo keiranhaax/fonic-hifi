@@ -39,9 +39,6 @@ public struct QueueState: Sendable, Equatable {
     /// Playback history
     public let history: [AudioTrack]
 
-    /// Current shuffle sequence (if shuffled)
-    public let shuffleSequence: [Int]?
-
     /// Timestamp when this state was created
     public let timestamp: Date
 
@@ -117,7 +114,6 @@ public struct QueueState: Sendable, Equatable {
         hasNext: Bool = false,
         hasPrevious: Bool = false,
         history: [AudioTrack] = [],
-        shuffleSequence: [Int]? = nil,
         timestamp: Date = Date(),
         lastPlaybackPosition: TimeInterval = 0,
     ) {
@@ -132,7 +128,6 @@ public struct QueueState: Sendable, Equatable {
         self.hasNext = hasNext
         self.hasPrevious = hasPrevious
         self.history = history
-        self.shuffleSequence = shuffleSequence
         self.timestamp = timestamp
         self.lastPlaybackPosition = lastPlaybackPosition
     }
@@ -152,14 +147,6 @@ public struct QueueState: Sendable, Equatable {
     /// - Returns: Index of the entry, nil if not found
     public func index(of track: AudioTrack) -> Int? {
         tracks.firstIndex { $0.entryID == track.entryID }
-    }
-
-    /// Get tracks in shuffle order (if shuffled)
-    public var shuffledTracks: [AudioTrack] {
-        guard let shuffleSequence else { return tracks }
-        return shuffleSequence.compactMap { index in
-            track(at: index)
-        }
     }
 
     /// Whether an explicit Next has an entry to move to. `hasNext` follows
@@ -201,7 +188,6 @@ public struct QueueState: Sendable, Equatable {
             lhs.hasNext == rhs.hasNext &&
             lhs.hasPrevious == rhs.hasPrevious &&
             lhs.history.map(\.id) == rhs.history.map(\.id) &&
-            lhs.shuffleSequence == rhs.shuffleSequence &&
             abs(lhs.lastPlaybackPosition - rhs.lastPlaybackPosition) < 0.001
     }
 }
@@ -333,13 +319,6 @@ extension QueueState {
             nil
         }
 
-        // Adjust shuffle sequence if needed
-        let validShuffleSequence: [Int]? = if let shuffleSequence {
-            shuffleSequence.filter { $0 < validTracks.count }
-        } else {
-            nil
-        }
-
         let hasNext = { () -> Bool in
             guard let index = validCurrentIndex else { return false }
             return index < validTracks.count - 1
@@ -364,7 +343,6 @@ extension QueueState {
                     documentsDirectory: documentsDirectory
                 )
             },
-            shuffleSequence: validShuffleSequence,
             timestamp: Date(),
             lastPlaybackPosition: lastPlaybackPosition
         )

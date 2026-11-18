@@ -137,10 +137,9 @@ final class AudioQueueManagerTests: XCTestCase {
         queue.enqueue(tracks: tracks)
         XCTAssertTrue(queue.setCurrentIndex(1))
 
-        // Enabling shuffle should notify and produce a sequence
+        // Enabling shuffle reorders the traversal around the current track
         queue.shuffleMode = .random
         XCTAssertTrue(queue.shuffleMode.isActive)
-        XCTAssertEqual(queue.queueState.shuffleSequence?.count, tracks.count)
 
         queue.shuffleMode = .off
 
@@ -157,7 +156,6 @@ final class AudioQueueManagerTests: XCTestCase {
             "currentIndex=\(String(describing: queue.currentIndex)); restored=\(restoredIDs)"
         )
         XCTAssertFalse(queue.shuffleMode.isActive)
-        XCTAssertNil(queue.queueState.shuffleSequence)
     }
 
     func testPreviousReturnsNilWhenAtBeginningWithoutRepeat() {
@@ -349,7 +347,6 @@ final class AudioQueueManagerTests: XCTestCase {
 
         queue.shuffleMode = .random
 
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         let index = try XCTUnwrap(queue.currentIndex)
         if queue.tracks.indices.contains(index + 1) {
             XCTAssertEqual(queue.peekNextAfterCompletion()?.id, queue.tracks[index + 1].id)

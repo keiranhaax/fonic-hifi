@@ -22,7 +22,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(queue.currentIndex, traversal.count)
         XCTAssertEqual(ids(queue.tracks), traversal + [missing.id])
         XCTAssertEqual(ids(queue.history), history)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         XCTAssertTrue(queue.validateState().isEmpty, "\(queue.validateState())")
     }
 
@@ -43,7 +42,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(queue.currentIndex, currentIndex)
         XCTAssertEqual(queue.currentTrack?.id, currentID)
         XCTAssertEqual(ids(queue.history), history)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         XCTAssertTrue(queue.validateState().isEmpty, "\(queue.validateState())")
     }
 
@@ -65,7 +63,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(queue.currentTrack?.id, currentID)
         XCTAssertEqual(ids(queue.history), history)
         XCTAssertEqual(queue.peekNextManually()?.id, playNext[0].id)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         XCTAssertTrue(queue.validateState().isEmpty, "\(queue.validateState())")
     }
 
@@ -126,7 +123,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         expected.insert(moved, at: 1)
         XCTAssertEqual(ids(queue.tracks), expected)
         XCTAssertEqual(queue.currentTrack?.id, currentID)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
 
         // A shuffled move edits the traversal only; the canonical order keeps
         // every surviving track in its original position.
@@ -281,7 +277,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(events.count, 1, file: file, line: line)
         XCTAssertEqual(events.first?.tracks.map(\.id), ids(queue.tracks), file: file, line: line)
         XCTAssertEqual(events.first?.currentTrack?.id, queue.currentTrack?.id, file: file, line: line)
-        XCTAssertEqual(events.first?.shuffleSequence, Array(queue.tracks.indices), file: file, line: line)
         XCTAssertEqual(persister.takeRequestedStates().count, 1, file: file, line: line)
     }
 

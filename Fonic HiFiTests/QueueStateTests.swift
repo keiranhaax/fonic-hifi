@@ -27,8 +27,7 @@ final class QueueStateTests: XCTestCase {
             shuffleMode: .random,
             repeatMode: .none,
             hasNext: true,
-            hasPrevious: true,
-            shuffleSequence: [2, 0, 1]
+            hasPrevious: true
         )
 
         XCTAssertEqual(state.nextTrack?.id, second.id)
@@ -44,8 +43,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: true,
             hasPrevious: true,
-            history: [tracks[0]],
-            shuffleSequence: nil
+            history: [tracks[0]]
         )
 
         XCTAssertFalse(state.isEmpty)
@@ -61,29 +59,6 @@ final class QueueStateTests: XCTestCase {
         XCTAssertEqual(state.index(of: tracks[2]), 2)
     }
 
-    func testShuffleAccessorsFollowSequence() {
-        let tracks = makeTracks(titles: ["A", "B", "C"])
-        let shuffleSequence = [2, 1, 0]
-        let state = QueueState(
-            tracks: tracks,
-            currentIndex: 1,
-            shuffleMode: .random,
-            repeatMode: .none,
-            hasNext: true,
-            hasPrevious: true,
-            history: [],
-            shuffleSequence: shuffleSequence
-        )
-
-        XCTAssertEqual(
-            state.shuffledTracks.map(\.id),
-            shuffleSequence.compactMap { tracks[$0].id }
-        )
-
-        XCTAssertEqual(state.nextTrack?.id, tracks[2].id)
-        XCTAssertEqual(state.previousTrack?.id, tracks[0].id)
-    }
-
     func testNextTrackWrapsWithRepeatAll() {
         let tracks = makeTracks(titles: ["Lead", "Bridge"])
         let state = QueueState(
@@ -93,8 +68,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .all,
             hasNext: true,
             hasPrevious: true,
-            history: [],
-            shuffleSequence: nil
+            history: []
         )
 
         XCTAssertEqual(state.nextTrack?.id, tracks.first?.id)
@@ -141,8 +115,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: false,
             hasPrevious: true,
-            history: [missingTrack],
-            shuffleSequence: nil
+            history: [missingTrack]
         )
 
         let validated = state.validatedForRestore()
@@ -161,8 +134,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: false,
             hasPrevious: false,
-            history: [],
-            shuffleSequence: nil
+            history: []
         )
 
         let description = state.debugDescription
@@ -186,7 +158,6 @@ final class QueueStateTests: XCTestCase {
             hasNext: false,
             hasPrevious: false,
             history: [],
-            shuffleSequence: nil,
             lastPlaybackPosition: 42.5
         )
 
@@ -321,8 +292,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: false,
             hasPrevious: false,
-            history: [],
-            shuffleSequence: nil
+            history: []
         )
 
         XCTAssertEqual(state.lastPlaybackPosition, 0)

@@ -77,9 +77,6 @@ public final class AudioQueueManager: AudioQueue {
     @ObservationIgnored
     private var unsavedParts: QueuePersistenceParts = []
 
-    /// Current shuffle sequence
-    private var shuffleSequence: [Int] = []
-
     /// Source of every shuffle permutation. Each regeneration draws fresh
     /// values, so equal-length queues never reuse an earlier permutation.
     @ObservationIgnored
@@ -166,7 +163,6 @@ public final class AudioQueueManager: AudioQueue {
             hasNext: _hasNext,
             hasPrevious: _hasPrevious,
             history: history,
-            shuffleSequence: shuffleMode.isActive ? shuffleSequence : nil,
             timestamp: Date(),
             lastPlaybackPosition: lastPlaybackPosition
         )
@@ -210,9 +206,6 @@ public final class AudioQueueManager: AudioQueue {
         let entries = distinctEntries(newTracks, alongside: tracks)
         tracks.append(contentsOf: entries)
         originalOrder.append(contentsOf: entries)
-        if shuffleMode.isActive {
-            shuffleSequence = Array(tracks.indices)
-        }
 
         markNavigationStateDirty()
         recordQueueMutation("enqueue", extra: [
@@ -547,7 +540,7 @@ public final class AudioQueueManager: AudioQueue {
         currentIndex = startIndex.flatMap { entries.indices.contains($0) ? $0 : nil }
 
         if shuffleMode.isActive {
-            updateShuffleSequence()
+            drawShuffledTraversal()
         }
         if previousCurrentEntryID != currentTrack?.entryID {
             lastPlaybackPosition = 0
@@ -578,7 +571,6 @@ public final class AudioQueueManager: AudioQueue {
             let canonicalIndex = canonicalInsertionIndex(forTraversalIndex: index)
             originalOrder.insert(contentsOf: entries, at: canonicalIndex)
             tracks.insert(contentsOf: entries, at: index)
-            shuffleSequence = Array(tracks.indices)
         } else {
             tracks.insert(contentsOf: entries, at: index)
             originalOrder = tracks
@@ -660,13 +652,13 @@ public final class AudioQueueManager: AudioQueue {
     private func handleShuffleModeChange(from oldMode: QueueShuffleMode, to newMode: QueueShuffleMode) {
         if newMode.isActive, !oldMode.isActive {
             // Turning shuffle on
-            updateShuffleSequence()
+            drawShuffledTraversal()
         } else if !newMode.isActive, oldMode.isActive {
             // Turning shuffle off - restore original order
             restoreOriginalOrder()
         } else if newMode.isActive, oldMode.isActive {
             // Changing shuffle type
-            updateShuffleSequence()
+            drawShuffledTraversal()
         }
 
         markNavigationStateDirty()
@@ -676,11 +668,8 @@ public final class AudioQueueManager: AudioQueue {
     /// first. Used when shuffle is turned on, its type changes, or the queue
     /// is replaced; incremental edits (enqueue, insert, and the Up Next
     /// removals and moves) keep the existing traversal instead.
-    private func updateShuffleSequence() {
-        guard shuffleMode.isActive else {
-            shuffleSequence.removeAll()
-            return
-        }
+    private func drawShuffledTraversal() {
+        guard shuffleMode.isActive else { return }
 
         let preservedTrack = currentTrack
         let preservedOriginalIndex = preservedTrack.flatMap { track in
@@ -707,16 +696,12 @@ public final class AudioQueueManager: AudioQueue {
             } else {
                 currentIndex = nil
             }
-            shuffleSequence = Array(tracks.indices)
-        } else {
-            shuffleSequence.removeAll()
         }
     }
 
     private func restoreOriginalOrder() {
         let currentTrack = currentTrack
         tracks = originalOrder
-        shuffleSequence.removeAll()
 
         // Find current track in original order
         if let track = currentTrack {
@@ -725,7 +710,6 @@ public final class AudioQueueManager: AudioQueue {
     }
 
     private func finishShuffledRemainingEdit() {
-        shuffleSequence = Array(tracks.indices)
         markNavigationStateDirty()
         markQueueStateEmissionPending()
     }
@@ -780,9 +764,8 @@ public final class AudioQueueManager: AudioQueue {
         Metrics.increment(.queueMutation, metadata: metadata)
     }
 
-    /// `tracks` is the traversal order in both shuffle modes (`shuffleSequence`
-    /// is the identity while shuffled), so navigation is plain index stepping
-    /// under the repeat mode. This keeps natural completion, repeat-one, and
+    /// `tracks` is the traversal order in both shuffle modes, so navigation
+    /// is plain index stepping under the repeat mode. This keeps natural completion, repeat-one, and
     /// `peekNextAfterCompletion(after:)` (the gapless successor) in agreement.
     private func calculateNextIndex(using navigationRepeatMode: QueueRepeatMode? = nil) -> Int? {
         (navigationRepeatMode ?? repeatMode).nextIndex(
@@ -865,7 +848,6 @@ public final class AudioQueueManager: AudioQueue {
             hasNext: hasNext,
             hasPrevious: hasPrevious,
             history: history,
-            shuffleSequence: shuffleMode.isActive ? shuffleSequence : nil,
             timestamp: Date(),
             lastPlaybackPosition: playbackPosition
         )
@@ -916,8 +898,6 @@ public final class AudioQueueManager: AudioQueue {
             currentIndex = validatedState.currentIndex
             lastPlaybackPosition = validatedState.lastPlaybackPosition
         }
-        shuffleSequence = shuffleMode.isActive ? Array(tracks.indices) : []
-
         // Restore history
         history = validatedState.history
 
@@ -945,9 +925,7 @@ public final class AudioQueueManager: AudioQueue {
 public extension AudioQueueManager {
     /// Get debug information about the queue state
     var debugInfo: String {
-        let shuffleInfo = shuffleMode.isActive ?
-            "Shuffle: \(shuffleMode.description) (sequence: \(shuffleSequence))" :
-            "Shuffle: Off"
+        let shuffleInfo = shuffleMode.isActive ? "Shuffle: \(shuffleMode.description)" : "Shuffle: Off"
 
         return """
         AudioQueueManager Debug Info:
@@ -971,8 +949,8 @@ public extension AudioQueueManager {
             issues.append("Track count mismatch: tracks=\(tracks.count), original=\(originalOrder.count)")
         }
 
-        if shuffleMode.isActive, shuffleSequence.count != tracks.count {
-            issues.append("Shuffle sequence count mismatch: sequence=\(shuffleSequence.count), tracks=\(tracks.count)")
+        if Set(tracks.map(\.entryID)) != Set(originalOrder.map(\.entryID)) {
+            issues.append("Canonical order does not hold the queued entries")
         }
 
         if let currentIndex {
