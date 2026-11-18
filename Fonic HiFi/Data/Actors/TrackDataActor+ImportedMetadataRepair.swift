@@ -54,6 +54,149 @@ extension TrackDataActor {
     }
 }
 
+/// A track's place in the embedded-tag backfill: oldest import first, with the
+/// identifier breaking ties so the order is total and a stored position is exact.
+struct ImportedTagBackfillPosition: Codable, Sendable, Comparable {
+    let dateAdded: Date
+    let trackID: UUID
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.dateAdded, lhs.trackID.uuidString) < (rhs.dateAdded, rhs.trackID.uuidString)
+    }
+}
+
+struct ImportedTagBackfillCandidate: Sendable {
+    let trackID: UUID
+    let url: URL
+}
+
+struct ImportedTagBackfillUpdate: Sendable {
+    let trackID: UUID
+    let tags: EmbeddedTagValues
+}
+
+extension TrackDataActor {
+    /// Every track in backfill order. Only identifiers and dates are loaded,
+    /// from a context that is discarded afterward.
+    func importedTagBackfillPositions() throws -> [ImportedTagBackfillPosition] {
+        try requireMutationAllowed()
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>()
+        descriptor.propertiesToFetch = [\Track.id, \Track.dateAdded]
+        var positions: [ImportedTagBackfillPosition] = []
+        do {
+            try context.enumerate(descriptor, batchSize: 500) { track in
+                try Task.checkCancellation()
+                positions.append(ImportedTagBackfillPosition(dateAdded: track.dateAdded, trackID: track.id))
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw TrackDataError.fetchFailed(error)
+        }
+        return positions.sorted()
+    }
+
+    /// The tracks among `ids` that still have an empty field a tag could fill,
+    /// with their managed file located in the current container.
+    func importedTagBackfillCandidates(ids: [UUID]) throws -> [ImportedTagBackfillCandidate] {
+        guard !ids.isEmpty else { return [] }
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(predicate: #Predicate { ids.contains($0.id) })
+        descriptor.propertiesToFetch = [
+            \Track.id, \Track.url, \Track.lyrics, \Track.trackNumber, \Track.totalTracks,
+            \Track.discNumber, \Track.totalDiscs, \Track.genre, \Track.year, \Track.composer,
+            \Track.conductor, \Track.comments, \Track.replayGainTrack, \Track.replayGainAlbum,
+        ]
+        let tracks: [Track]
+        do {
+            tracks = try context.fetch(descriptor)
+        } catch {
+            throw TrackDataError.fetchFailed(error)
+        }
+        return tracks.compactMap { track in
+            guard Self.hasEmptyTagField(track) else { return nil }
+            return ImportedTagBackfillCandidate(
+                trackID: track.id,
+                url: ManagedMediaURLResolver.resolveAvailableURL(track.url) ?? track.url
+            )
+        }
+    }
+
+    /// Fills only fields that are still empty, so edits, enrichment and values
+    /// set since the candidates were listed all stay. Returns the tracks changed.
+    func applyImportedTagBackfill(_ updates: [ImportedTagBackfillUpdate]) throws -> Int {
+        try requireMutationAllowed()
+        guard !updates.isEmpty else { return 0 }
+        let ids = updates.map(\.trackID)
+        let tagsByID = Dictionary(updates.map { ($0.trackID, $0.tags) }, uniquingKeysWith: { first, _ in first })
+        let tracks: [Track]
+        do {
+            tracks = try modelContext.fetch(FetchDescriptor<Track>(predicate: #Predicate { ids.contains($0.id) }))
+        } catch {
+            throw TrackDataError.fetchFailed(error)
+        }
+
+        var changedCount = 0
+        do {
+            for track in tracks {
+                try Task.checkCancellation()
+                guard let tags = tagsByID[track.id], Self.fillEmptyTagFields(of: track, from: tags) else { continue }
+                changedCount += 1
+            }
+            if modelContext.hasChanges {
+                try modelContext.save()
+            }
+        } catch {
+            modelContext.rollback()
+            if error is CancellationError { throw error }
+            throw TrackDataError.saveFailed(error)
+        }
+        return changedCount
+    }
+
+    private static func hasEmptyTagField(_ track: Track) -> Bool {
+        isBlank(track.lyrics) || track.trackNumber == nil || track.totalTracks == nil ||
+            track.discNumber == nil || track.totalDiscs == nil || isBlank(track.genre) ||
+            track.year == nil || isBlank(track.composer) || isBlank(track.conductor) ||
+            isBlank(track.comments) || track.replayGainTrack == nil || track.replayGainAlbum == nil
+    }
+
+    private static func fillEmptyTagFields(of track: Track, from tags: EmbeddedTagValues) -> Bool {
+        var changed = false
+        func fillText(_ keyPath: ReferenceWritableKeyPath<Track, String?>, _ value: String?) {
+            guard let value, isBlank(track[keyPath: keyPath]) else { return }
+            track[keyPath: keyPath] = value
+            changed = true
+        }
+        func fill<Value>(_ keyPath: ReferenceWritableKeyPath<Track, Value?>, _ value: Value?) {
+            guard let value, track[keyPath: keyPath] == nil else { return }
+            track[keyPath: keyPath] = value
+            changed = true
+        }
+
+        fillText(\.lyrics, tags.lyrics)
+        fill(\.trackNumber, tags.trackNumber)
+        fill(\.totalTracks, tags.totalTracks)
+        fill(\.discNumber, tags.discNumber)
+        fill(\.totalDiscs, tags.totalDiscs)
+        fillText(\.genre, tags.genre)
+        fill(\.year, tags.year)
+        fillText(\.composer, tags.composer)
+        fillText(\.conductor, tags.conductor)
+        fillText(\.comments, tags.comment)
+        fill(\.replayGainTrack, tags.replayGainTrack)
+        fill(\.replayGainAlbum, tags.replayGainAlbum)
+        return changed
+    }
+
+    private static func isBlank(_ value: String?) -> Bool {
+        value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+    }
+}
+
 /// One-time repairs for tracks imported before the pipeline read these values
 /// correctly. Started from the deferred startup list; each step records its own
 /// completion so a finished step never runs again. File reads and library
@@ -61,20 +204,36 @@ extension TrackDataActor {
 @MainActor
 struct ImportedMetadataRepair {
     static let stagedTitlesCompletedKey = "library.importedMetadataRepair.stagedTitles.v1.completed"
+    static let embeddedTagsCompletedKey = "library.importedMetadataRepair.embeddedTags.v1.completed"
+    static let embeddedTagsPositionKey = "library.importedMetadataRepair.embeddedTags.v1.position"
 
     private let trackDataActor: TrackDataActor
+    private let tagReader: any EmbeddedTagReading
     private let defaults: UserDefaults
+    private let batchSize: Int
     private let logger = Log.logger(.dataTrackActor)
 
-    init(trackDataActor: TrackDataActor, defaults: UserDefaults = .standard) {
+    init(
+        trackDataActor: TrackDataActor,
+        tagReader: any EmbeddedTagReading = MetadataExtractionService(
+            formatDetectionService: AudioFormatDetectionManager.shared
+        ),
+        defaults: UserDefaults = .standard,
+        batchSize: Int = 50
+    ) {
         self.trackDataActor = trackDataActor
+        self.tagReader = tagReader
         self.defaults = defaults
+        self.batchSize = max(1, batchSize)
     }
 
     /// Runs the steps that have not completed yet. Returns `true` when library
     /// rows changed, so the caller can refresh library views.
     func runIfNeeded() async -> Bool {
-        await repairStagedTitlesIfNeeded()
+        let titlesChanged = await repairStagedTitlesIfNeeded()
+        guard !Task.isCancelled else { return titlesChanged }
+        let tagsChanged = await backfillEmbeddedTagsIfNeeded()
+        return titlesChanged || tagsChanged
     }
 
     private func repairStagedTitlesIfNeeded() async -> Bool {
@@ -95,5 +254,77 @@ struct ImportedMetadataRepair {
             logger.error("Staged import title repair failed: \(error.localizedDescription, privacy: .private)")
             return false
         }
+    }
+
+    /// Fills lyrics, track and disc numbers, ReplayGain and the other tag fields
+    /// earlier imports did not read, from each track's managed file. Only empty
+    /// fields change. The position is saved after every batch, so a later
+    /// launch resumes where an interrupted run stopped.
+    private func backfillEmbeddedTagsIfNeeded() async -> Bool {
+        guard !defaults.bool(forKey: Self.embeddedTagsCompletedKey) else { return false }
+        var changedCount = 0
+        var unreadableCount = 0
+        var scannedCount = 0
+        do {
+            let resumePosition = storedBackfillPosition()
+            let positions = try await trackDataActor.importedTagBackfillPositions().filter { position in
+                resumePosition.map { position > $0 } ?? true
+            }
+            var start = positions.startIndex
+            while start < positions.endIndex {
+                try Task.checkCancellation()
+                let end = min(start + batchSize, positions.endIndex)
+                let batch = positions[start ..< end]
+                let candidates = try await trackDataActor.importedTagBackfillCandidates(ids: batch.map(\.trackID))
+                var updates: [ImportedTagBackfillUpdate] = []
+                for candidate in candidates {
+                    try Task.checkCancellation()
+                    do {
+                        let tags = try await tagReader.extractEmbeddedTags(from: candidate.url)
+                        if !tags.isEmpty {
+                            updates.append(ImportedTagBackfillUpdate(trackID: candidate.trackID, tags: tags))
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Retrying cannot help a missing or unreadable file, and missing
+                        // files follow the library's availability policy, so this does
+                        // not hold the backfill open.
+                        unreadableCount += 1
+                    }
+                }
+                changedCount += try await trackDataActor.applyImportedTagBackfill(updates)
+                scannedCount += batch.count
+                if let last = batch.last {
+                    storeBackfillPosition(last)
+                }
+                start = end
+            }
+            defaults.set(true, forKey: Self.embeddedTagsCompletedKey)
+            defaults.removeObject(forKey: Self.embeddedTagsPositionKey)
+            logger.info(
+                """
+                Embedded tag backfill complete scanned=\(scannedCount, privacy: .public) \
+                updated=\(changedCount, privacy: .public) unreadable=\(unreadableCount, privacy: .public)
+                """
+            )
+        } catch is CancellationError {
+            logger.notice("Embedded tag backfill paused; a later launch resumes it")
+        } catch DataMutationError.readOnly {
+            return false
+        } catch {
+            logger.error("Embedded tag backfill failed: \(error.localizedDescription, privacy: .private)")
+        }
+        return changedCount > 0
+    }
+
+    private func storedBackfillPosition() -> ImportedTagBackfillPosition? {
+        guard let data = defaults.data(forKey: Self.embeddedTagsPositionKey) else { return nil }
+        return try? JSONDecoder().decode(ImportedTagBackfillPosition.self, from: data)
+    }
+
+    private func storeBackfillPosition(_ position: ImportedTagBackfillPosition) {
+        guard let data = try? JSONEncoder().encode(position) else { return }
+        defaults.set(data, forKey: Self.embeddedTagsPositionKey)
     }
 }

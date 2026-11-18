@@ -30,7 +30,7 @@ final class ImportedMetadataRepairTests: XCTestCase {
         [staged, lookalike, normal].forEach(context.insert)
         try context.save()
 
-        let changed = await ImportedMetadataRepair(trackDataActor: store.actor, defaults: defaults).runIfNeeded()
+        let changed = await makeRepair(store.actor).runIfNeeded()
 
         XCTAssertTrue(changed)
         XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.stagedTitlesCompletedKey))
@@ -49,7 +49,7 @@ final class ImportedMetadataRepairTests: XCTestCase {
 
     func testCompletedRepairDoesNotRunAgain() async throws {
         let store = try makeStore()
-        let repair = ImportedMetadataRepair(trackDataActor: store.actor, defaults: defaults)
+        let repair = makeRepair(store.actor)
         let firstRun = await repair.runIfNeeded()
         XCTAssertFalse(firstRun, "An empty library has nothing to repair")
         XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.stagedTitlesCompletedKey))
@@ -73,12 +73,83 @@ final class ImportedMetadataRepairTests: XCTestCase {
         try context.save()
         let readOnlyActor = TrackDataActor(modelContainer: store.container, mutationPolicy: .readOnly)
 
-        let changed = await ImportedMetadataRepair(trackDataActor: readOnlyActor, defaults: defaults).runIfNeeded()
+        let changed = await makeRepair(readOnlyActor).runIfNeeded()
 
         XCTAssertFalse(changed)
         XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.stagedTitlesCompletedKey))
+        XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
         let title = try ModelContext(store.container).fetch(FetchDescriptor<Track>()).first?.title
         XCTAssertEqual(title, originalTitle)
+    }
+
+    func testEmbeddedTagBackfillFillsOnlyEmptyFieldsFromManagedFiles() async throws {
+        let store = try makeStore()
+        let taggedURL = try TaggedAudioFixture.flac(
+            comments: [
+                ("GENRE", "File genre"),
+                ("TRACKNUMBER", "3"),
+                ("TRACKTOTAL", "12"),
+                ("DISCNUMBER", "1"),
+                ("LYRICS", "File lyrics"),
+                ("REPLAYGAIN_TRACK_GAIN", "-6.50 dB"),
+            ],
+            testCase: self
+        )
+        let tagged = makeTrack(title: "Tagged", url: taggedURL)
+        tagged.genre = "Edited genre"
+        tagged.playCount = 9
+        let missing = makeTrack(title: "Missing")
+        let context = ModelContext(store.container)
+        [tagged, missing].forEach(context.insert)
+        try context.save()
+        let reader = MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager())
+
+        let changed = await makeRepair(store.actor, reader: reader).runIfNeeded()
+
+        XCTAssertTrue(changed)
+        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        XCTAssertNil(defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey))
+        let tracks = try ModelContext(store.container).fetch(FetchDescriptor<Track>())
+        let repaired = try XCTUnwrap(tracks.first { $0.id == tagged.id })
+        XCTAssertEqual(repaired.lyrics, "File lyrics")
+        XCTAssertEqual(repaired.trackNumber, 3)
+        XCTAssertEqual(repaired.totalTracks, 12)
+        XCTAssertEqual(repaired.discNumber, 1)
+        XCTAssertEqual(try XCTUnwrap(repaired.replayGainTrack), -6.5, accuracy: 0.001)
+        XCTAssertNil(repaired.replayGainAlbum)
+        XCTAssertEqual(repaired.genre, "Edited genre", "A value already in the library is never replaced")
+        XCTAssertEqual(repaired.playCount, 9)
+        XCTAssertEqual(repaired.title, "Tagged")
+        XCTAssertNil(tracks.first { $0.id == missing.id }?.lyrics)
+    }
+
+    func testEmbeddedTagBackfillResumesAfterAnInterruptionWithoutRereading() async throws {
+        let store = try makeStore()
+        let tracks = (1 ... 3).map { index in
+            let track = makeTrack(title: "Track \(index)")
+            track.dateAdded = Date(timeIntervalSince1970: TimeInterval(index))
+            return track
+        }
+        let context = ModelContext(store.container)
+        tracks.forEach(context.insert)
+        try context.save()
+        let interrupted = ScriptedTagReader(cancellingAt: tracks[1].url.path)
+
+        let firstChanged = await makeRepair(store.actor, reader: interrupted, batchSize: 1).runIfNeeded()
+
+        XCTAssertTrue(firstChanged)
+        XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        XCTAssertNotNil(defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey))
+
+        let resumed = ScriptedTagReader()
+        let secondChanged = await makeRepair(store.actor, reader: resumed, batchSize: 1).runIfNeeded()
+
+        XCTAssertTrue(secondChanged)
+        let readPaths = await resumed.readPaths
+        XCTAssertEqual(readPaths, [tracks[1].url.path, tracks[2].url.path])
+        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        let lyrics = try ModelContext(store.container).fetch(FetchDescriptor<Track>()).compactMap(\.lyrics)
+        XCTAssertEqual(lyrics.count, 3)
     }
 
     func testStagedNameParsingRequiresTheExactGeneratedForm() {
@@ -106,9 +177,17 @@ final class ImportedMetadataRepairTests: XCTestCase {
         return Store(container: container, actor: TrackDataActor(modelContainer: container))
     }
 
-    private func makeTrack(title: String) -> Track {
+    private func makeRepair(
+        _ actor: TrackDataActor,
+        reader: any EmbeddedTagReading = ScriptedTagReader(returnsTags: false),
+        batchSize: Int = 50
+    ) -> ImportedMetadataRepair {
+        ImportedMetadataRepair(trackDataActor: actor, tagReader: reader, defaults: defaults, batchSize: batchSize)
+    }
+
+    private func makeTrack(title: String, url: URL? = nil) -> Track {
         Track(
-            url: URL(filePath: "/imported-metadata-repair/\(UUID().uuidString).wav"),
+            url: url ?? URL(filePath: "/imported-metadata-repair/\(UUID().uuidString).wav"),
             title: title,
             artist: "Artist",
             album: "Album",
@@ -121,5 +200,24 @@ final class ImportedMetadataRepairTests: XCTestCase {
     /// extension. Each call generates a new staging identifier.
     private func stagedTitle(_ name: String) -> String {
         ImportStagingName.stagedFileName(for: name)
+    }
+}
+
+/// Returns lyrics named after each file, or nothing, and records what it read.
+/// Throws `CancellationError` for one path to model an interrupted launch.
+private actor ScriptedTagReader: EmbeddedTagReading {
+    private let cancellingPath: String?
+    private let returnsTags: Bool
+    private(set) var readPaths: [String] = []
+
+    init(cancellingAt path: String? = nil, returnsTags: Bool = true) {
+        cancellingPath = path
+        self.returnsTags = returnsTags
+    }
+
+    func extractEmbeddedTags(from url: URL) async throws -> EmbeddedTagValues {
+        readPaths.append(url.path)
+        if url.path == cancellingPath { throw CancellationError() }
+        return returnsTags ? EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)") : EmbeddedTagValues()
     }
 }
