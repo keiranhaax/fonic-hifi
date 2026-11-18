@@ -20,8 +20,9 @@ final class FileImportProcessorTests: XCTestCase {
         do {
             _ = try await environment.processor.processAudioFile(file)
             XCTFail("Expected metadata extraction to fail")
-        } catch is InjectedMetadataError {
-            // Expected.
+        } catch let error as FileImportProcessor.ProcessedFileError {
+            // The pipeline reports an unrecognized extraction error with the generic reason.
+            XCTAssertEqual(error.message, ImportFailureText.generic)
         } catch {
             XCTFail("Unexpected import error: \(error)")
         }
@@ -202,7 +203,8 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(results.count, 3)
         XCTAssertEqual(results.filter { $0.identifier != nil }.count, 2)
         XCTAssertEqual(results.filter { $0.error != nil }.count, 1)
-        XCTAssertTrue(results.contains { $0.error?.message.contains("metadata") == true })
+        // An unrecognized error is reported with the generic reason, not its internal text.
+        XCTAssertTrue(results.contains { $0.error?.message == ImportFailureText.generic })
     }
 
     func testDiscoverAudioFilesStreamEnumeratesDirectory() async throws {
@@ -269,6 +271,306 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(results.count, 2)
         XCTAssertEqual(results.filter { $0.identifier != nil }.count, 2)
         XCTAssertTrue(results.allSatisfy { $0.error == nil })
+    }
+
+    @MainActor
+    func testUntaggedFileTitleComesFromSourceNameRatherThanStagedCopy() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceDirectory = try makeTemporaryTestDirectory(named: "UntaggedTitle", testCase: self)
+        let sourceURL = sourceDirectory.appendingPathComponent("Morning Light.wav")
+        try makeValidPCMTestWAVData().write(to: sourceURL)
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let file = FileImportProcessor.DiscoveredAudioFile(originalURL: sourceURL, securityScopedBookmark: nil)
+
+        let results = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.title, "Morning Light")
+        XCTAssertEqual(track.url.lastPathComponent, "Morning Light.wav")
+    }
+
+    @MainActor
+    func testUntaggedFilesInAPickedFolderTakeNamesFromTheirFolders() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let root = try makeTemporaryTestDirectory(named: "FolderNames", testCase: self)
+        let pickedFolder = root.appendingPathComponent("Music", isDirectory: true)
+        let albumFolder = pickedFolder.appendingPathComponent("Some Artist/Some Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: albumFolder, withIntermediateDirectories: true)
+        try makeValidPCMTestWAVData().write(to: albumFolder.appendingPathComponent("01 First Light.wav"))
+        let looseAlbum = pickedFolder.appendingPathComponent("Loose Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: looseAlbum, withIntermediateDirectories: true)
+        try makeValidPCMTestWAVData().write(to: looseAlbum.appendingPathComponent("02 Second Light.wav"))
+        let container = try ModelContainer(
+            for: Schema(versionedSchema: SchemaV5.self),
+            configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
+        )
+        let processor = FileImportProcessor(
+            trackDataActor: TrackDataActor(modelContainer: container),
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: managedDirectory,
+        )
+
+        let discovered = await processor.discoverAudioFiles(from: [pickedFolder])
+        XCTAssertEqual(
+            Set(discovered.map(\.folderNames)), [["Music", "Some Artist", "Some Album"], ["Music", "Loose Album"]]
+        )
+        let results = await processor.processFiles(discovered, maxConcurrentTasks: 1)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 2)
+        let tracks = try ModelContext(container).fetch(FetchDescriptor<Track>())
+        let track = try XCTUnwrap(tracks.first { $0.title == "First Light" })
+        XCTAssertEqual(track.trackNumber, 1)
+        XCTAssertEqual(track.artist, "Some Artist")
+        XCTAssertEqual(track.album, "Some Album")
+        let loose = try XCTUnwrap(tracks.first { $0.title == "Second Light" })
+        XCTAssertEqual(loose.album, "Loose Album")
+        XCTAssertEqual(loose.artist, "Unknown Artist", "The picked folder is never an artist")
+    }
+
+    @MainActor
+    func testImportStoresEmbeddedLyricsNumbersAndReplayGain() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceURL = try TaggedAudioFixture.flac(
+            comments: [
+                ("TITLE", "Tagged Song"),
+                ("TRACKNUMBER", "5"),
+                ("TRACKTOTAL", "9"),
+                ("DISCNUMBER", "2"),
+                ("LYRICS", "First line\nSecond line"),
+                ("REPLAYGAIN_TRACK_GAIN", "-3.00 dB"),
+            ],
+            testCase: self
+        )
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let file = FileImportProcessor.DiscoveredAudioFile(originalURL: sourceURL, securityScopedBookmark: nil)
+
+        let results = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.title, "Tagged Song")
+        XCTAssertEqual(track.lyrics, "First line\nSecond line")
+        XCTAssertEqual(track.trackNumber, 5)
+        XCTAssertEqual(track.totalTracks, 9)
+        XCTAssertEqual(track.discNumber, 2)
+        XCTAssertEqual(try XCTUnwrap(track.replayGainTrack), -3, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testManagedSourceIsADuplicateWithoutAnotherCopy() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let schema = Schema([Track.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let trackActor = TrackDataActor(modelContainer: container)
+        let copiedSources = MaterializedURLRecorder()
+        let processor = FileImportProcessor(
+            trackDataActor: trackActor,
+            metadataExtractor: StubMetadataExtractor(),
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: managedDirectory,
+            coordinatedCopy: { source, destination in
+                copiedSources.record(source)
+                try FileImportProcessor.copyFileContents(from: source, to: destination)
+            },
+        )
+        let source = try XCTUnwrap(makeTemporaryFiles(count: 1, testCase: self).first)
+        let first = await processor.processFiles(
+            [FileImportProcessor.DiscoveredAudioFile(originalURL: source, securityScopedBookmark: nil)],
+            maxConcurrentTasks: 1
+        )
+        XCTAssertEqual(first.filter(\.succeeded).count, 1)
+        let managedURL = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<Track>()).first?.url)
+
+        // Picking the library's own copy, for example through the Files app.
+        let second = await processor.processFiles(
+            [FileImportProcessor.DiscoveredAudioFile(originalURL: managedURL, securityScopedBookmark: nil)],
+            maxConcurrentTasks: 1
+        )
+
+        XCTAssertTrue(second.first?.isDuplicate == true)
+        XCTAssertEqual(copiedSources.urls.count, 1, "The managed file is recognized before it is copied")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).count, 1)
+        let trackCount = try await trackActor.getTracksCount()
+        XCTAssertEqual(trackCount, 1)
+    }
+
+    @MainActor
+    func testDamagedFileFailsWithOneReasonThatNeverNamesTheStagedCopy() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceDirectory = try makeTemporaryTestDirectory(named: "DamagedImport", testCase: self)
+        let sourceURL = sourceDirectory.appendingPathComponent("Damaged Song.wav")
+        // A real WAV whose payload was cut short, as an interrupted download leaves it.
+        try makeValidPCMTestWAVData().dropLast(4_000).write(to: sourceURL)
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let file = FileImportProcessor.DiscoveredAudioFile(originalURL: sourceURL, securityScopedBookmark: nil)
+
+        let results = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+        let message = try XCTUnwrap(results.first?.error?.message)
+        XCTAssertEqual(message, ImportFailureText.damaged)
+        XCTAssertFalse(message.contains(ImportStagingName.prefix))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).isEmpty)
+    }
+
+    func testFailureReasonsAreUserFacing() {
+        let staged = URL(filePath: "/Music/" + ImportStagingName.stagedFileName(for: "Song.flac"))
+        XCTAssertEqual(
+            FileImportProcessor.importFailureReason(for: MetadataExtractionError.invalidFormat(staged)),
+            ImportFailureText.undecodable
+        )
+        XCTAssertEqual(FileImportProcessor.importFailureReason(for: CocoaError(.fileWriteOutOfSpace)), ImportFailureText.outOfSpace)
+        XCTAssertEqual(
+            FileImportProcessor.importFailureReason(for: FileImportProcessor.UbiquitousDownloadError.stalled),
+            FileImportProcessor.UbiquitousDownloadError.stalled.errorDescription
+        )
+        XCTAssertEqual(FileImportProcessor.importFailureReason(for: POSIXError(.ENOSPC)), ImportFailureText.outOfSpace)
+        XCTAssertEqual(FileImportProcessor.importFailureReason(for: URLError(.badURL)), ImportFailureText.generic)
+    }
+
+    @MainActor
+    func testEachImportedFileIsFormatDetectedOnce() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let detector = CountingFormatDetector()
+        let schema = Schema([Track.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let processor = FileImportProcessor(
+            trackDataActor: TrackDataActor(modelContainer: container),
+            metadataExtractor: MetadataExtractionService(formatDetectionService: detector),
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: managedDirectory,
+            formatValidator: { url in try await detector.detectFormat(at: url) },
+        )
+        let files = try makeTemporaryFiles(count: 3, testCase: self).map {
+            FileImportProcessor.DiscoveredAudioFile(originalURL: $0, securityScopedBookmark: nil)
+        }
+
+        let results = await processor.processFiles(files, maxConcurrentTasks: 2)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 3)
+        let detections = await detector.detectionCount
+        XCTAssertEqual(detections, 3, "Validation's result is reused by metadata extraction")
+    }
+
+    func testCopiesKeepTheSourceDatesWhetherClonedOrCopied() throws {
+        let directory = try makeTemporaryTestDirectory(named: "CopyDates", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        try Data((0 ..< 10_000).map { UInt8($0 % 251) }).write(to: source)
+        let modified = Date(timeIntervalSince1970: 1_000_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: source.path)
+
+        for allowsClone in [true, false] {
+            let destination = directory.appendingPathComponent("copy-\(allowsClone).bin")
+            try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 4_096, allowsClone: allowsClone)
+
+            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            let copiedDate = try XCTUnwrap(attributes[.modificationDate] as? Date)
+            XCTAssertEqual(copiedDate.timeIntervalSince1970, modified.timeIntervalSince1970, accuracy: 1, "clone: \(allowsClone)")
+            XCTAssertEqual(try Data(contentsOf: destination), try Data(contentsOf: source))
+        }
+    }
+
+    @MainActor
+    func testImportedTrackKeepsTheSourceFileModificationDate() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let source = try XCTUnwrap(makeTemporaryFiles(count: 1, testCase: self).first)
+        let modified = Date(timeIntervalSince1970: 1_000_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: source.path)
+        let environment = try makeTestEnvironment(musicContainerURL: managedDirectory)
+
+        let results = await environment.processor.processFiles(
+            [FileImportProcessor.DiscoveredAudioFile(originalURL: source, securityScopedBookmark: nil)],
+            maxConcurrentTasks: 1
+        )
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.dateModified.timeIntervalSince1970, modified.timeIntervalSince1970, accuracy: 1)
+    }
+
+    func testWriteErrorDuringTheByteCopyEndsTheCopyWithThatError() throws {
+        let directory = try makeTemporaryTestDirectory(named: "CopyWriteError", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        try Data(repeating: 7, count: 8 * 1_048_576).write(to: source)
+        let destination = directory.appendingPathComponent("copy.bin")
+
+        // A file-size limit makes copyfile's writes fail partway, like a full
+        // disk. Without stopping on the error, copyfile would retry forever.
+        let previousHandler = signal(SIGXFSZ, SIG_IGN)
+        var previousLimit = rlimit()
+        getrlimit(RLIMIT_FSIZE, &previousLimit)
+        var limit = rlimit(rlim_cur: 1_048_576, rlim_max: previousLimit.rlim_max)
+        setrlimit(RLIMIT_FSIZE, &limit)
+        let outcome = Result {
+            try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 65_536, allowsClone: false)
+        }
+        setrlimit(RLIMIT_FSIZE, &previousLimit)
+        signal(SIGXFSZ, previousHandler)
+
+        XCTAssertThrowsError(try outcome.get()) { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .EFBIG)
+            XCTAssertEqual(FileImportProcessor.importFailureReason(for: error), ImportFailureText.notCopied)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
+    func testChunkedCopyCopiesEveryByte() throws {
+        let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        let payload = Data((0 ..< 10_000).map { UInt8($0 % 251) })
+        try payload.write(to: source)
+        let destination = directory.appendingPathComponent("copy.bin")
+        var chunkSizes: [Int] = []
+
+        try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 4_096, allowsClone: false) {
+            chunkSizes.append($0)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertEqual(chunkSizes, [4_096, 8_192, 10_000], "Progress arrives per block as bytes copied so far")
+    }
+
+    func testCancelledCopyStopsAtTheNextChunkAndRemovesThePartialFile() async throws {
+        let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        // 4 MiB in 64 KiB blocks: well above the volume block size, so the
+        // copy really runs in many blocks and a stop is a mid-file stop.
+        let fileSize = 4 * 1_048_576
+        try Data((0 ..< fileSize).map { UInt8($0 % 251) }).write(to: source)
+        let destination = directory.appendingPathComponent("copy.bin")
+
+        let copy = Task { () -> (reported: [Int], cancelled: Bool) in
+            var reported: [Int] = []
+            do {
+                try FileImportProcessor.copyFileContents(
+                    from: source, to: destination, chunkSize: 65_536, allowsClone: false
+                ) { copied in
+                    reported.append(copied)
+                    // Cancel as if the person tapped Cancel during the first block.
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                return (reported, false)
+            } catch {
+                return (reported, error is CancellationError)
+            }
+        }
+        let outcome = await copy.value
+
+        XCTAssertTrue(outcome.cancelled)
+        XCTAssertEqual(outcome.reported.count, 1, "The copy stops at the next block")
+        XCTAssertLessThan(outcome.reported.first ?? fileSize, fileSize, "It stopped before the end of the file")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
     }
 
     @MainActor
@@ -380,14 +682,28 @@ private struct StubMetadataExtractor: MetadataExtracting {
             sourceURL: url
         )
     }
+}
 
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
+/// Real detection that counts how often it runs.
+private actor CountingFormatDetector: FormatDetectionService {
+    private let detector = AudioFormatDetectionManager()
+    private(set) var detectionCount = 0
+
+    func detectFormat(at url: URL) async throws -> AudioFileInfo {
+        detectionCount += 1
+        return try await detector.detectFormat(at: url)
+    }
+
+    func validateFile(at url: URL) async -> Bool {
+        await detector.validateFile(at: url)
+    }
+
+    func isFormatSupported(_: AudioFormat) -> Bool {
+        true
+    }
+
+    func getFormatCapabilities(_: AudioFormat) -> FormatCapabilities? {
+        nil
     }
 }
 
@@ -418,15 +734,6 @@ private struct ConditionalMetadataExtractor: MetadataExtracting, Sendable {
         }
         return try await StubMetadataExtractor().extractTrackMetadata(from: url)
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 private enum InjectedMetadataError: Error {
@@ -435,10 +742,6 @@ private enum InjectedMetadataError: Error {
 
 private struct AlwaysFailingMetadataExtractor: MetadataExtracting {
     func extractTrackMetadata(from _: URL) async throws -> TrackMetadata {
-        throw InjectedMetadataError.failure
-    }
-
-    func extractMetadata(from _: [URL], maxConcurrentTasks _: Int) async throws -> [TrackMetadata] {
         throw InjectedMetadataError.failure
     }
 }
@@ -482,15 +785,6 @@ private actor BlockingMetadataExtractor: MetadataExtracting {
             }
             throw error
         }
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks _: Int) async throws -> [TrackMetadata] {
-        var metadata: [TrackMetadata] = []
-        metadata.reserveCapacity(urls.count)
-        for url in urls {
-            metadata.append(try await extractTrackMetadata(from: url))
-        }
-        return metadata
     }
 
     func snapshot() -> Snapshot {

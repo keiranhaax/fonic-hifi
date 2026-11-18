@@ -355,6 +355,28 @@ final class FileManagerViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.isRootDirectory)
     }
 
+    func testCancelledLoadKeepsTheListWithoutAnAlert() async throws {
+        try Data(repeating: 1, count: 4).write(to: rootDirectory.appendingPathComponent("Alpha.mp3"))
+        let service = GatedListFileSystemService(rootDirectory: rootDirectory)
+        let viewModel = FileManagerViewModel(rootDirectory: rootDirectory, service: service)
+        await viewModel.loadDirectoryContents()
+        XCTAssertEqual(viewModel.directoryContents.map(\.name), ["Alpha.mp3"])
+
+        await service.holdNextList()
+        let reload = Task { await viewModel.loadDirectoryContents() }
+        await service.waitUntilHeld()
+        XCTAssertTrue(viewModel.isLoading)
+        XCTAssertEqual(viewModel.directoryContents.map(\.name), ["Alpha.mp3"], "The list stays while a reload runs")
+
+        reload.cancel()
+        await service.releaseHeldList()
+        await reload.value
+
+        XCTAssertNil(viewModel.failure, "A cancelled load must not raise an alert")
+        XCTAssertFalse(viewModel.isLoading)
+        XCTAssertEqual(viewModel.directoryContents.map(\.name), ["Alpha.mp3"])
+    }
+
     func testCopyCancellationSurfacesTypedState() async {
         let viewModel = FileManagerViewModel(
             rootDirectory: rootDirectory,
@@ -412,6 +434,57 @@ private struct SuspendedFileSystemService: FileSystemServicing {
     }
 
     func deleteItems(at _: [URL]) async throws {}
+}
+
+/// Lists the real folder, but can hold one listing until released.
+private actor GatedListFileSystemService: FileSystemServicing {
+    private let service: FileSystemService
+    private var holdsNextList = false
+    private var heldList: CheckedContinuation<Void, Never>?
+    private var holdObservers: [CheckedContinuation<Void, Never>] = []
+
+    init(rootDirectory: URL) {
+        service = FileSystemService(rootDirectory: rootDirectory)
+    }
+
+    func holdNextList() {
+        holdsNextList = true
+    }
+
+    func waitUntilHeld() async {
+        guard heldList == nil else { return }
+        await withCheckedContinuation { holdObservers.append($0) }
+    }
+
+    func releaseHeldList() {
+        heldList?.resume()
+        heldList = nil
+    }
+
+    func listDirectory(at directory: URL) async throws -> [FileItem] {
+        if holdsNextList {
+            holdsNextList = false
+            await withCheckedContinuation { continuation in
+                heldList = continuation
+                holdObservers.forEach { $0.resume() }
+                holdObservers = []
+            }
+        }
+        try Task.checkCancellation()
+        return try await service.listDirectory(at: directory)
+    }
+
+    func createDirectory(named name: String, in directory: URL) async throws {
+        try await service.createDirectory(named: name, in: directory)
+    }
+
+    func copyItems(at sourceURLs: [URL], to directory: URL) async throws {
+        try await service.copyItems(at: sourceURLs, to: directory)
+    }
+
+    func deleteItems(at urls: [URL]) async throws {
+        try await service.deleteItems(at: urls)
+    }
 }
 
 private struct LibraryOwnedFailureFileSystemService: FileSystemServicing {

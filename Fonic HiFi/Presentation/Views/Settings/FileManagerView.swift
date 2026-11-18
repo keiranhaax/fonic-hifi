@@ -23,14 +23,15 @@ struct FileManagerView: View {
     var body: some View {
         @Bindable var viewModel = viewModel
 
-        Group {
-            if viewModel.isLoading {
-                ProgressView("Loading...")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                fileList(selection: $viewModel.selectedItems)
+        // The list stays mounted while a folder reloads, so its scroll position
+        // and the pull-to-refresh that started the reload survive.
+        fileList(selection: $viewModel.selectedItems)
+            .overlay {
+                if viewModel.isLoading, viewModel.directoryContents.isEmpty {
+                    ProgressView("Loading...")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
-        }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(
@@ -238,10 +239,11 @@ struct FileManagerView: View {
 
     private func actionsMenu(sortOption: Binding<SortOption>) -> some View {
         Menu {
+            // Copies picked files into this folder; "Import" means adding to the library.
             Button {
                 viewModel.showingFileImporter = true
             } label: {
-                Label("Import Files", systemImage: "square.and.arrow.down")
+                Label("Copy Files Here", systemImage: "doc.on.doc")
             }
 
             Button {

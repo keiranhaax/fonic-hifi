@@ -178,7 +178,7 @@ struct FonicHiFiApp: App {
             .onReceive(importService.$importOutcome) { outcome in
                 switch outcome {
                 case .completed, .cancelled:
-                    if !importService.recentlyImported.isEmpty {
+                    if importService.importedTrackCount > 0 {
                         dataManager.metadataEnrichmentService.requestRun()
                         dataManager.loudnessAnalysisCoordinator.requestRun()
                     }
@@ -367,6 +367,15 @@ struct FonicHiFiApp: App {
                     guard !dataManager.isFallback else { return }
                     await widgetCoordinator?.removeOrphanedArtwork { trackIds in
                         Set(try dataManager.fetchTracks(by: trackIds).map(\.id))
+                    }
+                },
+                DeferredStartupOperation(delay: .seconds(14)) {
+                    let repair = ImportedMetadataRepair(
+                        trackDataActor: dataManager.trackDataActor,
+                        checkpointCarrier: dataManager.metadataEnrichmentService
+                    )
+                    if await repair.runIfNeeded() {
+                        dataManager.invalidateLibrary()
                     }
                 },
             ]

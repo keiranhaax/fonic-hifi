@@ -20,7 +20,7 @@ final class ImportValidationScenarioTests: XCTestCase {
 
         XCTAssertEqual(environment.service.totalFiles, scenario.totalFiles)
         XCTAssertEqual(environment.service.filesProcessed, scenario.totalFiles)
-        XCTAssertEqual(environment.service.recentlyImported.count, scenario.totalFiles)
+        XCTAssertEqual(environment.service.importedTrackCount, scenario.totalFiles)
         XCTAssertTrue(environment.service.importErrors.isEmpty)
         XCTAssertEqual(environment.invalidationCount(), 1)
         XCTAssertEqual(environment.service.importProgress, 1.0, accuracy: 0.0001)
@@ -48,7 +48,7 @@ final class ImportValidationScenarioTests: XCTestCase {
         let expectedNewImports = scenario.totalFiles - scenario.duplicateCandidates.count
         XCTAssertEqual(environment.service.totalFiles, scenario.totalFiles)
         XCTAssertEqual(environment.service.filesProcessed, scenario.totalFiles)
-        XCTAssertEqual(environment.service.recentlyImported.count, expectedNewImports)
+        XCTAssertEqual(environment.service.importedTrackCount, expectedNewImports)
         XCTAssertEqual(environment.invalidationCount(), 1)
         XCTAssertTrue(environment.service.importErrors.isEmpty)
         XCTAssertTrue(
