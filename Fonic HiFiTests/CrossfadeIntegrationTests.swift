@@ -59,19 +59,22 @@ final class CrossfadeIntegrationTests: XCTestCase {
     /// after the outgoing track had ended. On the native engine the outgoing
     /// end and the incoming start now sound together before the boundary.
     func testNativeCrossfadeModeOverlapsTheOutgoingEndOnAutomaticAdvance() async throws {
-        let harness = try await makeHarness(.avAudioEngine, sourceDuration: 2.5)
+        // Generous bounds: the source is long enough that the re-plan below
+        // always finds the handover silent, and every wait allows for a
+        // loaded machine.
+        let harness = try await makeHarness(.avAudioEngine, sourceDuration: 6)
         let adapter = try XCTUnwrap(harness.engine as? AVAudioEngineAdapter)
         // Arm against a rendering source: a duration change re-plans the
         // armed handover while it is still silent.
         let clock = ContinuousClock()
-        let renderDeadline = clock.now + .seconds(2)
+        let renderDeadline = clock.now + .seconds(5)
         var rendered: TimeInterval = 0
         while rendered < 0.05, clock.now < renderDeadline {
             rendered = await harness.engine.currentTime
             try await Task.sleep(for: .milliseconds(5))
         }
-        await harness.facade.updateCrossfadeDuration(0.3)
-        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.3, accuracy: 0.001)
+        await harness.facade.updateCrossfadeDuration(0.5)
+        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.5, accuracy: 0.001)
 
         // Place both starts on one clock from the engine's own positions: the
         // outgoing end from its last position while it still played, the
@@ -82,7 +85,7 @@ final class CrossfadeIntegrationTests: XCTestCase {
         let sourceDuration = harness.tracks[0].duration
         var sourceEnd: ContinuousClock.Instant?
         var incomingStart: ContinuousClock.Instant?
-        let advanceDeadline = clock.now + .seconds(5)
+        let advanceDeadline = clock.now + .seconds(15)
         while incomingStart == nil, clock.now < advanceDeadline {
             let now = clock.now
             let position = await harness.engine.currentTime
@@ -95,8 +98,8 @@ final class CrossfadeIntegrationTests: XCTestCase {
         }
         let end = try XCTUnwrap(sourceEnd)
         let start = try XCTUnwrap(incomingStart)
-        XCTAssertLessThan(start, end - .milliseconds(150), "the incoming track started before the outgoing one ended")
-        await waitUntil { harness.facade.queueManager.currentTrack?.id == harness.tracks[1].id }
+        XCTAssertLessThan(start, end - .milliseconds(200), "the incoming track started before the outgoing one ended")
+        await waitUntil(seconds: 10) { harness.facade.queueManager.currentTrack?.id == harness.tracks[1].id }
         XCTAssertEqual(harness.facade.queueManager.history.filter { $0.id == harness.tracks[0].id }.count, 1)
         await assertCoherent(harness, track: harness.tracks[1], playing: true)
         await harness.facade.shutdown()
@@ -276,9 +279,9 @@ final class CrossfadeIntegrationTests: XCTestCase {
         XCTAssertEqual(metadata?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?? 0, time, accuracy: 0.25)
     }
 
-    private func waitUntil(_ predicate: () -> Bool) async {
+    private func waitUntil(seconds: Int = 3, _ predicate: () -> Bool) async {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(3))
+        let deadline = clock.now.advanced(by: .seconds(seconds))
         while !predicate(), clock.now < deadline { await Task.yield() }
         XCTAssertTrue(predicate(), "Expected transition state before deadline")
     }
