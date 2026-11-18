@@ -326,6 +326,7 @@ public final class AudioEngineFacade: ObservableObject {
     /// Installs a prepared session service; tests use it to inject a recorder
     /// and clock.
     func configureSessionTracking(service: ListeningSessionService) {
+        service.observePlaybackRate({ [weak self] in self?.playbackRate ?? 1 }, changes: playbackRatePublisher)
         sessionService = service
         logger.info("Session tracking configured")
     }

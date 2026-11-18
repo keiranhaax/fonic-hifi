@@ -206,6 +206,34 @@ struct ListeningSessionServiceTests {
         #expect(changed.completionPercentage == 0.6)
     }
 
+    @Test("Session tracking follows the facade's playback rate")
+    @MainActor
+    func facadeFeedsPlaybackRateToSessions() async throws {
+        let suiteName = "ListeningSessionServiceTests.rate.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(notificationCenter: NotificationCenter()),
+            queueManager: AudioQueueManager(queueStateSuiteName: suiteName),
+            playbackSettingsStore: AudioPlaybackSettingsStore(suiteName: suiteName),
+            runtimeMonitoringEnabled: false
+        )
+        let mockActor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 1_000)
+        let service = makeService(mockActor: mockActor, now: { now })
+        facade.configureSessionTracking(service: service)
+
+        await facade.updatePlaybackRate(2)
+        await service.startSession(trackId: UUID(), duration: 200)
+        now.addTimeInterval(50)
+        await facade.updatePlaybackRate(1)
+        now.addTimeInterval(50)
+        await service.endSession(wasSkipped: true, wasCompleted: false)
+
+        let session = try #require(mockActor.recordedSessions.first)
+        #expect(session.durationListened == 150)
+        await facade.shutdown()
+    }
+
     @MainActor
     private func makeService(
         mockActor: MockTrackDataActor,
