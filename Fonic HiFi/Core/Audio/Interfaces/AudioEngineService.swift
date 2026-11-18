@@ -220,9 +220,6 @@ public protocol AudioEngineService: Sendable {
     /// substitute zero-valued metrics and present them as measurements.
     func availableMetrics() async -> AudioMetrics?
 
-    /// Collect and store audio metrics for analysis
-    func collectMetrics() async
-
     /// Tell the engine whether runtime diagnostics monitoring is active.
     /// Engines that measure through render-path taps install them only while
     /// monitoring is active and remove them as soon as it stops.
@@ -283,11 +280,6 @@ public extension AudioEngineService {
 
     /// Default playback rate setter does nothing
     func setPlaybackRate(_: Double) async {
-        // Optional implementation
-    }
-
-    /// Default implementation does nothing for collectMetrics
-    func collectMetrics() async {
         // Optional implementation
     }
 
