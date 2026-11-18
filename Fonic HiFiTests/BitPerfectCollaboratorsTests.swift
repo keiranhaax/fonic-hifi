@@ -126,6 +126,25 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         XCTAssertFalse(builtInSupports)
     }
 
+    func testWiredHeadphoneBitDepthComesFromTheRouteClassNotThePortName() {
+        let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: .wiredHeadphones)
+        XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: .wiredHeadphones, capabilities: capabilities), 24)
+        XCTAssertEqual(capabilities.maxBitDepth, 24, "the table and the estimate agree")
+        XCTAssertEqual(capabilities.supportedSampleRates, [44100, 48000])
+    }
+
+    func testEstimatedCapabilitiesKeepTheirPerRouteValues() {
+        for route in [OutputRouteClass.builtIn, .bluetooth] {
+            let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: route)
+            XCTAssertEqual(capabilities.supportedSampleRates, [44100, 48000], route.rawValue)
+            XCTAssertEqual(capabilities.maxBitDepth, 16, route.rawValue)
+            XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: route, capabilities: capabilities), 16)
+        }
+        let usb = BitPerfectDeviceManager.estimatedCapabilities(for: .usbAudio)
+        XCTAssertEqual(usb.supportedSampleRates, [44100, 48000, 88200, 96000, 176_400, 192_000])
+        XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: .usbAudio, capabilities: usb), 24)
+    }
+
     func testRecommendationEngineProducesOptimalSettings() {
         let engine = BitPerfectRecommendationEngine()
         let format = AudioFileInfo(

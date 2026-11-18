@@ -115,35 +115,35 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
 
     public func estimateOutputBitDepth(for session: AVAudioSession, capabilities: DeviceCapabilities) -> Int {
         guard let output = session.currentRoute.outputs.first else { return 16 }
+        return Self.estimatedOutputBitDepth(for: OutputRouteClass(portType: output.portType), capabilities: capabilities)
+    }
 
-        self.logger.debug("Estimating bit depth for device: \(output.portName, privacy: .private(mask: .hash))")
-
-        switch output.portType {
-        case .builtInSpeaker, .builtInReceiver:
-            return 16
-        case .headphones:
-            return output.portName.contains("USB") || output.portName.contains("Lightning") ? 24 : 16
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            return 16
+    /// Estimated output word length for a route class. iOS reports no
+    /// hardware bit depth, so this is never measured. Wired headphones on
+    /// iPhone always pass through a Lightning or USB-C converter, which
+    /// takes 24-bit samples; the port name is localized and not consulted.
+    static func estimatedOutputBitDepth(for route: OutputRouteClass, capabilities: DeviceCapabilities) -> Int {
+        switch route {
+        case .builtIn, .bluetooth, .carAudio, .airPlay, .lineOut, .other:
+            16
+        case .wiredHeadphones:
+            24
         case .usbAudio:
-            return min(capabilities.maxBitDepth, 24)
+            min(capabilities.maxBitDepth, 24)
         case .thunderbolt:
-            return capabilities.maxBitDepth
-        case .carAudio:
-            return 16
-        case .HDMI:
-            return 24
-        default:
-            return 16
+            capabilities.maxBitDepth
+        case .hdmi:
+            24
         }
     }
 
-    // MARK: - Private Helpers
-
-    private func determineDeviceCapabilities(from output: AVAudioSessionPortDescription) -> DeviceCapabilities {
-        switch output.portType {
-        case .builtInSpeaker, .builtInReceiver:
-            return DeviceCapabilities(
+    /// Estimated capabilities for a route class when no DAC record exists.
+    /// They are estimates: the validator lets measured engine output override
+    /// them where the two disagree.
+    static func estimatedCapabilities(for route: OutputRouteClass) -> DeviceCapabilities {
+        switch route {
+        case .builtIn:
+            DeviceCapabilities(
                 supportedSampleRates: [44100, 48000],
                 maxBitDepth: 16,
                 maxChannels: 2,
@@ -152,20 +152,19 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
                 bufferSizeRange: 256 ... 2048,
                 supportsExclusiveMode: false,
             )
-
-        case .headphones:
-            return DeviceCapabilities(
+        case .wiredHeadphones:
+            DeviceCapabilities(
                 supportedSampleRates: [44100, 48000],
-                maxBitDepth: 16,
+                // The same estimate as estimatedOutputBitDepth(for:capabilities:).
+                maxBitDepth: 24,
                 maxChannels: 2,
                 supportsHardwareVolume: false,
                 bypassesSystemMixer: false,
                 bufferSizeRange: 256 ... 1024,
                 supportsExclusiveMode: false,
             )
-
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            return DeviceCapabilities(
+        case .bluetooth:
+            DeviceCapabilities(
                 supportedSampleRates: [44100, 48000],
                 maxBitDepth: 16,
                 maxChannels: 2,
@@ -174,7 +173,37 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
                 bufferSizeRange: 512 ... 2048,
                 supportsExclusiveMode: false,
             )
+        case .usbAudio:
+            // Both rate families: Settings offers 88.2 and 176.4 kHz too.
+            DeviceCapabilities(
+                supportedSampleRates: [44100, 48000, 88200, 96000, 176_400, 192_000],
+                maxBitDepth: 24,
+                maxChannels: 2,
+                supportsHardwareVolume: true,
+                bypassesSystemMixer: false,
+                bufferSizeRange: 128 ... 4096,
+                supportsExclusiveMode: false,
+            )
+        case .lineOut, .thunderbolt, .airPlay, .carAudio, .hdmi, .other:
+            defaultCapabilities
+        }
+    }
 
+    private static let defaultCapabilities = DeviceCapabilities(
+        supportedSampleRates: [44100, 48000],
+        maxBitDepth: 16,
+        maxChannels: 2,
+        supportsHardwareVolume: true,
+        bypassesSystemMixer: false,
+        bufferSizeRange: 256 ... 2048,
+        supportsExclusiveMode: false,
+    )
+
+    // MARK: - Private Helpers
+
+    private func determineDeviceCapabilities(from output: AVAudioSessionPortDescription) -> DeviceCapabilities {
+        let route = OutputRouteClass(portType: output.portType)
+        switch route {
         case .usbAudio:
             if let dacInfo = self.dacCompatibilityCache[output.uid] {
                 return DeviceCapabilities(
@@ -187,46 +216,18 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
                     supportsExclusiveMode: dacInfo.supportsExclusiveMode,
                 )
             }
-
-            return DeviceCapabilities(
-                supportedSampleRates: [44100, 48000, 96000, 192_000],
-                maxBitDepth: 24,
-                maxChannels: 2,
-                supportsHardwareVolume: true,
-                bypassesSystemMixer: false,
-                bufferSizeRange: 128 ... 4096,
-                supportsExclusiveMode: false,
-            )
-
+            return Self.estimatedCapabilities(for: route)
         default:
-            return defaultDeviceCapabilities()
+            return Self.estimatedCapabilities(for: route)
         }
     }
 
     private func getEstimatedSampleRates(for output: AVAudioSessionPortDescription) -> [Int] {
-        switch output.portType {
-        case .usbAudio:
-            [44100, 48000, 96000, 192_000]
-        case .builtInSpeaker, .builtInReceiver, .headphones:
-            [44100, 48000]
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            [44100, 48000]
-        default:
-            [44100, 48000]
-        }
+        Self.estimatedCapabilities(for: OutputRouteClass(portType: output.portType)).supportedSampleRates
     }
 
     private func getEstimatedMaxBitDepth(for output: AVAudioSessionPortDescription) -> Int {
-        switch output.portType {
-        case .usbAudio:
-            24
-        case .builtInSpeaker, .builtInReceiver, .headphones:
-            16
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            16
-        default:
-            16
-        }
+        Self.estimatedCapabilities(for: OutputRouteClass(portType: output.portType)).maxBitDepth
     }
 
     private func audioDeviceType(from portType: AVAudioSession.Port) -> AudioDeviceType {
@@ -317,14 +318,6 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
     }
 
     private func defaultDeviceCapabilities() -> DeviceCapabilities {
-        DeviceCapabilities(
-            supportedSampleRates: [44100, 48000],
-            maxBitDepth: 16,
-            maxChannels: 2,
-            supportsHardwareVolume: true,
-            bypassesSystemMixer: false,
-            bufferSizeRange: 256 ... 2048,
-            supportsExclusiveMode: false,
-        )
+        Self.defaultCapabilities
     }
 }

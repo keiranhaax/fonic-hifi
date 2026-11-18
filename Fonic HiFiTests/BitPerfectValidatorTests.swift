@@ -818,6 +818,90 @@ final class BitPerfectValidatorTests: XCTestCase {
         return (result, snapshot)
     }
 
+    private func validateUSBPath(
+        capabilities: DeviceCapabilities,
+        sourceRate: Double,
+        sourceBitDepth: UInt16,
+        measuredOutputRate: Double,
+        bitDepthEstimate: Int = 24
+    ) async -> BitPerfectValidationResult {
+        let validator = BitPerfectValidator(
+            audioSession: AVAudioSession.sharedInstance(),
+            deviceManager: MockDeviceManager(capabilities: capabilities, deviceInfo: nil, bitDepthEstimate: bitDepthEstimate),
+            processingAnalyzer: MockProcessingAnalyzer(
+                detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [], outputRoutes: [.usbAudio])
+            ),
+            recommendationEngine: MockRecommendationEngine(
+                recommendedSettings: BitPerfectSettings(),
+                alternatives: [],
+                performanceImpact: .low,
+                confidence: 0.9
+            )
+        )
+        return await validator.validateBitPerfectPlayback(
+            sourceFormat: AudioFileInfo(
+                url: URL(fileURLWithPath: "/music/family.flac"),
+                format: .flac,
+                duration: 180,
+                bitDepth: sourceBitDepth,
+                sampleRate: sourceRate,
+                channels: 2,
+                fileSize: 42_000_000
+            ),
+            outputDevice: nil,
+            context: makeEvidenceContext(evidence: AudioEngineFormatEvidence(
+                isTrackLoaded: true,
+                loadedSampleRate: sourceRate,
+                loadedChannelCount: 2,
+                engineOutputSampleRate: measuredOutputRate,
+                engineOutputChannelCount: 2,
+                hasEngineProcessing: false
+            ))
+        )
+    }
+
+    func testMeasuredSourceRateOverridesAnEstimatedTableThatLacksIt() async {
+        // The table shipped before the 44.1 kHz family was added.
+        let oldTable = DeviceCapabilities(supportedSampleRates: [44100, 48000, 96000, 192_000], maxBitDepth: 24, maxChannels: 2)
+        for rate in [88200.0, 176_400] {
+            let measured = await validateUSBPath(
+                capabilities: oldTable, sourceRate: rate, sourceBitDepth: 24, measuredOutputRate: rate
+            )
+            XCTAssertTrue(measured.deviceSupportsFormat, "\(rate)")
+            XCTAssertFalse(measured.validationIssues.contains { $0.type == .deviceLimitation }, "\(rate)")
+            XCTAssertTrue(measured.isValid, "\(rate)")
+            XCTAssertNil(measured.mismatchReason, "\(rate)")
+
+            let resampled = await validateUSBPath(
+                capabilities: oldTable, sourceRate: rate, sourceBitDepth: 24, measuredOutputRate: 48000
+            )
+            XCTAssertFalse(resampled.deviceSupportsFormat, "nothing measured contradicts the estimate: \(rate)")
+            XCTAssertEqual(resampled.mismatchReason, .sampleRateMismatch, "\(rate)")
+        }
+    }
+
+    func testUSBEstimateCoversBothRateFamilies() async {
+        let table = BitPerfectDeviceManager.estimatedCapabilities(for: .usbAudio)
+        for rate in [44100, 48000, 88200, 96000, 176_400, 192_000] {
+            XCTAssertTrue(table.supportedSampleRates.contains(rate), "\(rate)")
+        }
+        let resampled = await validateUSBPath(
+            capabilities: table, sourceRate: 176_400, sourceBitDepth: 24, measuredOutputRate: 48000
+        )
+        XCTAssertTrue(resampled.deviceSupportsFormat, "the estimate lists 176.4 kHz")
+        XCTAssertEqual(resampled.mismatchReason, .sampleRateMismatch)
+    }
+
+    func testEstimatedBitDepthStillLimitsBecauseNothingMeasuresIt() async {
+        let table = BitPerfectDeviceManager.estimatedCapabilities(for: .usbAudio)
+        let result = await validateUSBPath(
+            capabilities: table, sourceRate: 96000, sourceBitDepth: 32, measuredOutputRate: 96000, bitDepthEstimate: 24
+        )
+        XCTAssertFalse(result.bitDepthMatches)
+        XCTAssertFalse(result.deviceSupportsFormat)
+        XCTAssertEqual(result.mismatchReason, .bitDepthMismatch)
+    }
+
     func testUnverifiableRoutesCannotGradeEligibleOnAMatchingPath() async {
         let cases: [[OutputRouteClass]] = [[.airPlay], [.carAudio], [.hdmi], [.builtIn], [.other], [], [.usbAudio, .hdmi]]
         for routes in cases {

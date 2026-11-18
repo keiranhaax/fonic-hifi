@@ -328,9 +328,16 @@ final class BitPerfectValidationEngine {
             )
         }
 
-        let deviceSupportsFormat = deviceCapabilities.supportedSampleRates.contains(Int(sourceFormat.sampleRate)) &&
-            sourceFormat.bitDepth <= deviceCapabilities.maxBitDepth &&
-            sourceChannels <= deviceCapabilities.maxChannels
+        // The capability table is an estimate. Where the output is observed
+        // at the source rate or channel count, the device demonstrably runs
+        // that format, so the estimate cannot veto it. Bit depth is never
+        // reported by iOS, so the estimate stands there.
+        let deviceSupportsSampleRate = sampleRateMatches ||
+            deviceCapabilities.supportedSampleRates.contains(targetSampleRate)
+        let deviceSupportsChannels = channelCountMatches || sourceChannels <= deviceCapabilities.maxChannels
+        let deviceSupportsFormat = deviceSupportsSampleRate &&
+            Int(sourceFormat.bitDepth) <= deviceCapabilities.maxBitDepth &&
+            deviceSupportsChannels
 
         if !deviceSupportsFormat {
             validationIssues.append(
