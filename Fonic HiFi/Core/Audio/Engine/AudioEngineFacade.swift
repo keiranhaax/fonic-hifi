@@ -1117,6 +1117,13 @@ public final class AudioEngineFacade: ObservableObject {
         queueCoordinator.replaceQueue(with: tracks, startIndex: startIndex)
     }
 
+    /// Call after a track's library favorite flag changes. Queued entries
+    /// keep the flag from when they were queued, and this brings every entry
+    /// of the track in step, so returning to it shows the stored value.
+    public func updateQueuedFavorite(_ isFavorite: Bool, forTrackID trackID: UUID) {
+        queueManager.setFavorite(isFavorite, forTrackID: trackID)
+    }
+
     public func moveQueueItem(fromOffsets source: IndexSet, toOffset destination: Int) {
         queueCoordinator.moveItem(fromOffsets: source, toOffset: destination)
     }
