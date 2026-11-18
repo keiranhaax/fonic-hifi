@@ -386,6 +386,39 @@ final class SignalPathSnapshotTests: XCTestCase {
         XCTAssertEqual(fading.eligibility, .ineligible, "processing Fonic sees outranks the route cap")
     }
 
+    func testRouteCapRequiresTheRestOfThePathToBeClean() {
+        let evidence = AudioEngineFormatEvidence(
+            isTrackLoaded: true,
+            loadedSampleRate: 96_000,
+            loadedChannelCount: 2,
+            engineOutputSampleRate: 96_000,
+            engineOutputChannelCount: 2,
+            hasEngineProcessing: false
+        )
+        // App volume below unity adds no stage, so only the clean check sees it.
+        let lowAppVolume = BitPerfectValidationResult(
+            isValid: false,
+            measurementEvidence: [.sourceFormat, .actualEngineOutputFormat],
+            expectedSampleRate: 96_000,
+            actualSampleRate: 96_000,
+            expectedBitDepth: 24,
+            actualBitDepth: 24,
+            outputRoutes: [.airPlay],
+            applicationVolume: 0.8
+        )
+        XCTAssertEqual(lowAppVolume.mismatchReason, .outputRouteUnverifiable)
+        XCTAssertFalse(lowAppVolume.softwarePathIsClean)
+
+        let snapshot = SignalPathSnapshot(
+            sourceFormat: makeSourceFormat(),
+            context: makeContext(evidence: evidence),
+            validationResult: lowAppVolume,
+            device: nil,
+            updatedAt: Date(timeIntervalSince1970: 100)
+        )
+        XCTAssertEqual(snapshot.eligibility, .ineligible)
+    }
+
     func testSnapshotPreservesMeasuredOutputMismatchAndEstimatedBitDepth() {
         let evidence = AudioEngineFormatEvidence(
             isTrackLoaded: true,

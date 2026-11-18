@@ -148,7 +148,11 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         let sampleRateMatches = expectedSampleRate == actualSampleRate
         let bitDepthMatches = expectedBitDepth <= actualBitDepth
         let channelCountMatches = expectedChannels == actualChannels
-        let inferredMismatchReason: BitPerfectMismatchReason? = if !sampleRateMatches {
+        // The route ranks first and fails closed: a result with no graded
+        // route is not eligible.
+        let inferredMismatchReason: BitPerfectMismatchReason? = if let routeReason = outputRoutes.verification.mismatchReason {
+            routeReason
+        } else if !sampleRateMatches {
             .sampleRateMismatch
         } else if !bitDepthMatches {
             .bitDepthMismatch
@@ -163,8 +167,7 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         } else if hasAudioProcessing {
             .audioProcessingActive
         } else {
-            // Fails closed: a result with no graded route is not eligible.
-            outputRoutes.verification.mismatchReason
+            nil
         }
         let resolvedMismatchReason = inferredMismatchReason ?? mismatchReason
 
@@ -207,6 +210,19 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         if hasAudioProcessing { score -= 0.1 }
 
         return max(0.0, score)
+    }
+
+    /// Whether everything Fonic sees outside the route allows eligibility:
+    /// formats, device support, both volumes and processing. With a
+    /// verifiable route this is the eligibility; otherwise the route decides.
+    public var softwarePathIsClean: Bool {
+        sampleRateMatches &&
+            bitDepthMatches &&
+            channelCountMatches &&
+            deviceSupportsFormat &&
+            systemVolume == 1 &&
+            applicationVolume == 1 &&
+            !hasAudioProcessing
     }
 
     /// Whether all critical parameters match

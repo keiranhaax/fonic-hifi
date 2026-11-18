@@ -200,8 +200,11 @@ public struct SignalPathSnapshot: Sendable, Equatable {
             eligibility = .unavailable
         } else if validationResult.isValid, processing.isBypassed {
             eligibility = .eligible
-        } else if validationResult.mismatchReason == .outputRouteUnverifiable, processing.isBypassed {
+        } else if validationResult.mismatchReason == .outputRouteUnverifiable,
+                  validationResult.softwarePathIsClean,
+                  processing.isBypassed {
             // Nothing Fonic can see changes the samples, but the route can.
+            // The route ranks first, so the rest of the path is checked here.
             eligibility = .unavailable
         } else {
             eligibility = .ineligible

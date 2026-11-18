@@ -400,7 +400,10 @@ final class BitPerfectValidationEngine {
             )
         }
 
+        // The route ranks first: a route that can never become eligible is
+        // the reason to show, not a volume or format the user could change.
         let mismatchReason: BitPerfectMismatchReason? = {
+            if let routeReason { return routeReason }
             if !sampleRateMatches { return .sampleRateMismatch }
             if !bitDepthMatches { return .bitDepthMismatch }
             if !channelCountMatches { return .channelCountMismatch }
@@ -410,7 +413,7 @@ final class BitPerfectValidationEngine {
             if processingDetection.hasProcessing || context.hasDSP || engineProcessingActive {
                 return .audioProcessingActive
             }
-            return routeReason
+            return nil
         }()
 
         let isValid = sampleRateMatches &&
