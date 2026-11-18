@@ -967,6 +967,20 @@ actor FileImportProcessor {
 
             try Task.checkCancellation()
             let claimResult = try await trackDataActor.claimImportedTrack(from: enrichedMetadata)
+            if case .created = claimResult {
+                // This source now has a new track; its record must describe only
+                // what this import inferred. A duplicate keeps the old record,
+                // since the existing track still carries its folder names.
+                do {
+                    try await trackDataActor.replaceLocallyInferredNames(
+                        extraction.inferredNames,
+                        sourceHash: file.originalURL.librarySourceHash()
+                    )
+                } catch {
+                    // Leaving a stale record only keeps names out of lookups.
+                    logger.warning("Could not update inferred-name record: \(error.localizedDescription, privacy: .private)")
+                }
+            }
             if case let .duplicate(existingManagedURL) = claimResult {
                 managedFileURL = nil
                 // Only remove a duplicate destination when it is distinct

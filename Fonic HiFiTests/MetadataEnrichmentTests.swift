@@ -330,6 +330,63 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertFalse(sent.contains { $0.contains("Folder") }, "Folder names never leave the device")
     }
 
+    func testReimportWithRealTagsMakesTheSourceSearchableAgain() async throws {
+        let root = try makeTemporaryTestDirectory(named: "InferredNamesCleared", testCase: self)
+        let picked = root.appendingPathComponent("Music", isDirectory: true)
+        let folder = picked.appendingPathComponent("Folder Artist/Folder Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("01 Song.flac")
+        try FileManager.default.copyItem(at: try TaggedAudioFixture.flac(comments: [], testCase: self), to: source)
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let actor = TrackDataActor(modelContainer: container)
+        let processor = FileImportProcessor(
+            trackDataActor: actor,
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: root.appendingPathComponent("Managed", isDirectory: true)
+        )
+        func importPicked() async -> [FileImportProcessor.ProcessedFileResult] {
+            await processor.processFiles(await processor.discoverAudioFiles(from: [picked]))
+        }
+        func searchable() async throws -> [MetadataEnrichmentTarget] {
+            try await actor.metadataEnrichmentTargets()
+        }
+
+        let untagged = await importPicked()
+        XCTAssertEqual(untagged.filter(\.succeeded).count, 1)
+        let afterUntagged = try await searchable()
+        XCTAssertTrue(afterUntagged.isEmpty, "Folder names are not searchable")
+
+        // Tagged later and picked again: a duplicate, so the old track and its record stay.
+        try FileManager.default.removeItem(at: source)
+        let tagged = try TaggedAudioFixture.flac(comments: [("ARTIST", "Tag Artist"), ("ALBUM", "Tag Album")], testCase: self)
+        try FileManager.default.copyItem(at: tagged, to: source)
+        let duplicate = await importPicked()
+        XCTAssertTrue(duplicate.first?.isDuplicate == true)
+        let afterDuplicate = try await searchable()
+        XCTAssertTrue(afterDuplicate.isEmpty)
+
+        // Once the old track is gone, its artist row alone is never searched.
+        let context = ModelContext(container)
+        for track in try context.fetch(FetchDescriptor<Track>()) { context.delete(track) }
+        try context.save()
+        let afterRemoval = try await searchable()
+        XCTAssertTrue(afterRemoval.isEmpty, "An artist named only by folders stays local without its tracks")
+
+        // A new import of the now-tagged source clears the record.
+        let reimported = await importPicked()
+        XCTAssertEqual(reimported.filter(\.succeeded).count, 1)
+        let targets = try await searchable()
+        XCTAssertTrue(targets.contains { $0.kind == .album && $0.title == "Tag Album" })
+        XCTAssertTrue(targets.contains { $0.kind == .artist && $0.artist == "Tag Artist" })
+        XCTAssertFalse(targets.contains { $0.artist == "Folder Artist" })
+        let records = try ModelContext(container).fetch(FetchDescriptor<MetadataEnrichmentState>())
+            .filter { $0.key.hasPrefix(TrackDataActor.locallyInferredNamesKeyPrefix) }
+        XCTAssertTrue(records.isEmpty)
+    }
+
     func testOfflineFailureStopsOnceAndResumesOnNextActivation() async throws {
         let fixture = try makeFixture()
         let transport = FixtureTransport(image: makeImage(), failure: URLError(.notConnectedToInternet))

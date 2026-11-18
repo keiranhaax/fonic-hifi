@@ -135,6 +135,30 @@ extension TrackDataActor {
         }
     }
 
+    /// Makes the record match what a new import of this source inferred,
+    /// after that import created its track. A re-import that found real tags
+    /// clears the record, so its names become eligible for lookups again.
+    func replaceLocallyInferredNames(_ names: Set<LocallyInferredName>, sourceHash: String) throws {
+        try requireMutationAllowed()
+        let key = Self.locallyInferredNamesKeyPrefix + sourceHash
+        var descriptor = FetchDescriptor<MetadataEnrichmentState>(predicate: #Predicate { $0.key == key })
+        descriptor.fetchLimit = 1
+        do {
+            let existing = try modelContext.fetch(descriptor).first
+            if names.isEmpty {
+                guard let existing else { return }
+                modelContext.delete(existing)
+            } else {
+                let state = try existing ?? enrichmentState(key: key)
+                state.sources = Dictionary(uniqueKeysWithValues: names.map { ($0.rawValue, "Folder name") })
+            }
+            if modelContext.hasChanges { try modelContext.save() }
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+    }
+
     /// Only value snapshots leave the model actor. Artwork blobs aren't loaded to build the work list.
     func metadataEnrichmentTargets() throws -> [MetadataEnrichmentTarget] {
         try Task.checkCancellation()
@@ -166,9 +190,9 @@ extension TrackDataActor {
 
         // Names inferred from folders stay local. An album is not searchable
         // when its title or album artist was inferred for any of its tracks;
-        // an artist is not searchable when no track names it in a tag.
+        // an artist is searchable only while some track names it in a tag, so
+        // an artist left without tracks is never searched either.
         var inferredAlbumKeys: Set<String> = []
-        var inferredArtistNames: Set<String> = []
         var taggedArtistNames: Set<String> = []
         for track in libraryTracks {
             let inferred = track.sourceURLHash.flatMap { inferredBySource[$0] } ?? []
@@ -176,9 +200,7 @@ extension TrackDataActor {
             if inferred.contains(LocallyInferredName.album.rawValue) || (artistInferred && track.albumArtist == nil) {
                 inferredAlbumKeys.insert(enrichmentAlbumKey(track.album, track.albumArtist ?? track.artist))
             }
-            if artistInferred {
-                inferredArtistNames.insert(enrichmentNameKey(track.artist))
-            } else {
+            if !artistInferred {
                 taggedArtistNames.insert(enrichmentNameKey(track.artist))
             }
             if let albumArtist = track.albumArtist {
@@ -193,7 +215,7 @@ extension TrackDataActor {
             return MetadataEnrichmentTarget(
                 id: artist.id, kind: .artist, artist: artist.name, title: "", year: nil,
                 needsArtwork: !artistsWithArtwork.contains(artist.id), songs: [],
-                hasLocallyInferredName: inferredArtistNames.contains(nameKey) && !taggedArtistNames.contains(nameKey)
+                hasLocallyInferredName: !taggedArtistNames.contains(nameKey)
             )
         }
         var albums = FetchDescriptor<Album>(sortBy: [SortDescriptor(\.title)])
