@@ -69,6 +69,42 @@ struct PlaybackHealthSummary: Equatable {
     }
 }
 
+/// The event log records privacy-safe `key=value` details ("position=37.042",
+/// "reason=AudioError"). Known keys are worded and localized here; anything
+/// else is shown as recorded.
+struct PlaybackHealthEventDetailText: Equatable {
+    let text: String
+    let isRaw: Bool
+
+    init(_ detail: String, locale: Locale = .current) {
+        let parts = detail.split(separator: "=", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else {
+            self.init(text: detail, isRaw: true)
+            return
+        }
+        switch parts[0] {
+        case "position":
+            guard let seconds = Double(parts[1]), seconds.isFinite, seconds >= 0 else {
+                self.init(text: detail, isRaw: true)
+                return
+            }
+            let pattern: Duration.TimeFormatStyle.Pattern = seconds >= 3600 ? .hourMinuteSecond : .minuteSecond
+            let position = Duration.seconds(seconds).formatted(.time(pattern: pattern).locale(locale))
+            self.init(text: String(localized: "Position \(position)"), isRaw: false)
+        case "reason":
+            // A Swift type name: an identifier, not prose, so it is not translated.
+            self.init(text: String(localized: "Error type: \(parts[1])"), isRaw: false)
+        default:
+            self.init(text: detail, isRaw: true)
+        }
+    }
+
+    private init(text: String, isRaw: Bool) {
+        self.text = text
+        self.isRaw = isRaw
+    }
+}
+
 private struct PlaybackHealthEventRow: View {
     let event: PlaybackHealthEvent
 
@@ -83,8 +119,9 @@ private struct PlaybackHealthEventRow: View {
                     .foregroundStyle(.secondary)
 
                 if let detail = event.detail {
-                    Text(detail)
-                        .font(.caption.monospaced())
+                    let presented = PlaybackHealthEventDetailText(detail)
+                    Text(presented.text)
+                        .font(presented.isRaw ? .caption.monospaced() : .caption)
                         .foregroundStyle(.secondary)
                 }
             }

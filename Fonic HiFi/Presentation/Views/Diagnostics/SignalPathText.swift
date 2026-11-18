@@ -175,6 +175,23 @@ enum SignalPathText {
         }
     }
 
+    // MARK: - Session negotiation
+
+    /// The negotiator reports why a session went unverified as English text.
+    /// Its known reasons are worded here; any other reason is not shown raw.
+    static func negotiationUnverified(reason: String) -> String {
+        switch reason {
+        case "Audio session is not active":
+            String(localized: "Session unverified: the audio session is not active")
+        case "Audio session reported no sample rate":
+            String(localized: "Session unverified: the audio session reported no sample rate")
+        case "Negotiation cancelled":
+            String(localized: "Session unverified: negotiation was cancelled")
+        default:
+            String(localized: "Session unverified")
+        }
+    }
+
     // MARK: - Route and device
 
     static func route(_ route: OutputRouteClass) -> String {

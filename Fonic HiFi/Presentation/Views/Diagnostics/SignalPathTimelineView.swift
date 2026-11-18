@@ -231,7 +231,7 @@ struct SignalPathTimelineModel: Equatable {
         case let .channelsReduced(sessionChannels):
             outcome = String(localized: "Session reduced to \(channelDescription(sessionChannels))")
         case let .unverified(reason):
-            return String(localized: "Session unverified: \(reason)")
+            return SignalPathText.negotiationUnverified(reason: reason)
         }
         let attempts = String(localized: "Settle attempts: \(negotiation.attempts)")
         let settled = String(localized: "Settled in \(negotiation.settledAfter.formatted(.number.precision(.fractionLength(2)))) s")

@@ -134,6 +134,22 @@ final class SignalPathTextTests: XCTestCase {
         )
     }
 
+    func testUnverifiedSessionReasonsAreWordedAndUnknownOnesAreNotShownRaw() {
+        XCTAssertEqual(
+            SignalPathText.negotiationUnverified(reason: "Audio session is not active"),
+            "Session unverified: the audio session is not active"
+        )
+        XCTAssertEqual(
+            SignalPathText.negotiationUnverified(reason: "Audio session reported no sample rate"),
+            "Session unverified: the audio session reported no sample rate"
+        )
+        XCTAssertEqual(
+            SignalPathText.negotiationUnverified(reason: "Negotiation cancelled"),
+            "Session unverified: negotiation was cancelled"
+        )
+        XCTAssertEqual(SignalPathText.negotiationUnverified(reason: "Some new English text"), "Session unverified")
+    }
+
     func testEveryMismatchReasonHasAPresentedTitle() {
         for reason in BitPerfectMismatchReason.allCases {
             XCTAssertFalse(SignalPathText.mismatchReason(reason).isEmpty, reason.rawValue)
