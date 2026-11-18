@@ -436,12 +436,6 @@ struct HomeView: View {
             genres = loadedGenres
             continueListening = loadedContinueListening
             rediscoverTracks = loadedRediscoverTracks
-
-            // Pre-cache visible album artwork colors for smoother overlay theming work.
-            let albumsToPrewarm = Array((loadedAlbums + loadedFavoriteAlbums).prefix(12))
-            Task(priority: .utility) {
-                await DominantColorService.shared.prewarmColorCache(for: albumsToPrewarm)
-            }
         } catch is CancellationError {
             return
         } catch {

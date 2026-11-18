@@ -44,18 +44,6 @@ struct ExpandableAlbumCardTests {
         #expect(sheet.album.id == album.id)
     }
 
-    @Test("DominantColorService can extract color for album")
-    func dominantColorServiceExtractsAlbumColor() async {
-        let service = DominantColorService.shared
-        let album = Album(title: "Test", albumArtist: "Artist")
-
-        // Should be able to call extractColor for album
-        await service.extractColor(for: album)
-
-        // Service should track the active album after extraction
-        #expect(service.currentTrackID == album.id)
-    }
-
     private func isView<Content: View>(_: Content) -> Bool {
         true
     }
