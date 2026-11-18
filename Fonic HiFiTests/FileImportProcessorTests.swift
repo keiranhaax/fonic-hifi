@@ -524,6 +524,15 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
     }
 
+    func testCopyStopsOnDataErrorsButSkipsAttributesItCannotSet() {
+        let action = FileImportProcessor.copyStatusAction
+        XCTAssertEqual(action(COPYFILE_COPY_DATA, COPYFILE_ERR, false), COPYFILE_QUIT, "A failed write is not retried")
+        XCTAssertEqual(action(COPYFILE_COPY_XATTR, COPYFILE_ERR, false), COPYFILE_SKIP, "An attribute error skips that attribute")
+        XCTAssertEqual(action(COPYFILE_COPY_XATTR, COPYFILE_ERR, true), COPYFILE_QUIT, "Cancellation stops any step")
+        XCTAssertEqual(action(COPYFILE_COPY_DATA, COPYFILE_PROGRESS, false), COPYFILE_CONTINUE)
+        XCTAssertEqual(action(COPYFILE_COPY_DATA, COPYFILE_PROGRESS, true), COPYFILE_QUIT)
+    }
+
     func testChunkedCopyCopiesEveryByte() throws {
         let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
         let source = directory.appendingPathComponent("source.bin")
