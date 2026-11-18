@@ -772,6 +772,38 @@ struct PlaybackControllerTests {
         #expect(harness.engine.scheduledTransitions.count == 2)
     }
 
+    @Test("a rate change re-arms the successor on the new clock unless its boundary may be sounding")
+    @MainActor
+    func rateChangeRearmsTheSuccessor() async throws {
+        // Remaining owner time at the new rate decides whether the armed
+        // boundary may already be sounding.
+        let states: [(name: String, position: TimeInterval, rearms: Bool)] = [
+            ("well before the boundary", 10, true),
+            ("inside the margin at the new rate", 119, false),
+        ]
+        for state in states {
+            let label = Comment(rawValue: state.name)
+            let first = makeAudioTrack(name: "rate-first", duration: 120)
+            let second = makeAudioTrack(name: "rate-second", duration: 200)
+            let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 0, mode: .off)
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+            #expect(harness.engine.scheduledTransitions.map(\.url) == [second.url], label)
+
+            harness.engine.currentTimeValue = state.position
+            await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(playbackRate: 2))
+            await harness.controller.reapplyPlaybackParameters()
+
+            #expect(harness.engine.scheduledTransitions.count == (state.rearms ? 2 : 1), label)
+            #expect(harness.engine.invalidateCallCount == (state.rearms ? 1 : 0), label)
+            if state.rearms {
+                // The re-armed successor carries the new rate, so a second
+                // reapply at the same rate leaves it armed.
+                await harness.controller.reapplyPlaybackParameters()
+                #expect(harness.engine.scheduledTransitions.count == 2, label)
+            }
+        }
+    }
+
     @Test("a Replay Gain change never re-arms an overlap that may be sounding or a boundary that committed")
     @MainActor
     func reapplyNeverRearmsASoundingOverlap() async throws {

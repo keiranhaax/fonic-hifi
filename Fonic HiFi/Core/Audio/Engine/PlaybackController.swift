@@ -1383,9 +1383,12 @@ final class PlaybackController {
     }
 
     /// Re-arms the successor when a setting changed what it would render
-    /// (its trim or boost) or the handover itself, and only while its chain
-    /// is certainly still silent. A new request or limit that renders the
-    /// same keeps the armed chain, and adoption re-plans it anyway.
+    /// (its trim or boost), the handover itself, or the playback rate, and
+    /// only while its chain is certainly still silent. The engine schedules
+    /// the incoming chain against the clock at the rate it was armed with,
+    /// so a rate change moves the real boundary away from that schedule. A
+    /// new request or limit that renders the same keeps the armed chain, and
+    /// adoption re-plans it anyway.
     private func rearmPreparedSuccessorIfReplanned() async {
         guard let prepared = preparedSuccessor,
               crossfadeGeneration == nil,
@@ -1397,7 +1400,8 @@ final class PlaybackController {
         }
         let replanned = await transitionPlan(from: prepared.ownerID, to: next, engine: engine)
         guard replanned.plan != prepared.transition
-            || !Self.rendersAlike(replanned.nextGainStage.plan, prepared.gainStage.plan),
+            || !Self.rendersAlike(replanned.nextGainStage.plan, prepared.gainStage.plan)
+            || prepared.playbackRate != engineManager.configuration.playbackRate,
             preparedSuccessor == prepared
         else {
             return
