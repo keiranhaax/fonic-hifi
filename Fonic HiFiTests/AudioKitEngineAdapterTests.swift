@@ -154,6 +154,36 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testSeekToInfinityFinishesTheTrackAndNaNIsRejected() async throws {
+        let adapter = try makeInitializedAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 1, testCase: self))
+        try await adapter.play()
+
+        do {
+            try await adapter.seek(to: .nan)
+            XCTFail("Expected a NaN seek to throw, as on the native engine")
+        } catch let error as AudioError {
+            guard case .invalidSeekPosition = error else {
+                return XCTFail("Expected invalidSeekPosition, got \(error)")
+            }
+        }
+        let stillPlaying = await adapter.isPlaying
+        XCTAssertTrue(stillPlaying, "a rejected seek leaves playback alone")
+        XCTAssertEqual(completionCount, 0)
+
+        let duration = await adapter.duration
+        try await adapter.seek(to: .infinity)
+
+        XCTAssertEqual(completionCount, 1)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 0.001)
+        await adapter.stop()
+    }
+
     func testAudioKitNeverReportsAnArmedHandover() async throws {
         let adapter = try makeInitializedAdapter()
         let engine: any AudioEngineService = adapter

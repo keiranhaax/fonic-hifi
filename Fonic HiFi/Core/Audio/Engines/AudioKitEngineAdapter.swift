@@ -316,6 +316,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService {
     }
 
     public func seek(to time: TimeInterval) async throws {
+        // NaN names no position; the native adapter rejects it too. Checked
+        // first, so a rejected seek leaves the transport untouched.
+        guard !time.isNaN else {
+            throw AudioError.invalidSeekPosition(time)
+        }
         transportFadeGeneration = nil
         guard currentFile != nil else {
             throw AudioError.playbackFailed(reason: "No file loaded")

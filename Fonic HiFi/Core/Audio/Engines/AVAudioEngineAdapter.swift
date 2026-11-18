@@ -709,13 +709,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let sampleRate = file.processingFormat.sampleRate
         let fileDuration = Double(file.length) / sampleRate
         guard sampleRate > 0,
-              time.isFinite,
+              !time.isNaN,
               time >= 0
         else {
             throw AudioError.invalidSeekPosition(time)
         }
-        // A seek to or past the end (a scrubber dragged fully right) finishes
-        // the track rather than being rejected, as the AudioKit adapter does.
+        // A seek to or past the end (a scrubber dragged fully right, or
+        // +infinity) finishes the track rather than being rejected, as the
+        // AudioKit adapter does.
         let framePosition = time < fileDuration ? AVAudioFramePosition(time * sampleRate) : file.length
         guard framePosition >= 0 else {
             throw AudioError.invalidSeekPosition(time)

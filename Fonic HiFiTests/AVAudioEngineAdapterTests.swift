@@ -1463,7 +1463,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         try await adapter.load(url: url)
 
-        for position in [-1.0, -TimeInterval.infinity, TimeInterval.infinity, TimeInterval.nan] {
+        for position in [-1.0, -TimeInterval.infinity, TimeInterval.nan] {
             do {
                 try await adapter.seek(to: position)
                 XCTFail("Expected a seek to \(position) to throw")
@@ -1519,6 +1519,25 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         XCTAssertEqual(completionCount, 1)
         XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testSeekToInfinityIsTreatedAsTheEnd() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.5, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: .infinity)
+
+        XCTAssertEqual(completionCount, 1, "+infinity finishes the track, as on the AudioKit engine")
         let time = await adapter.currentTime
         XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
         await adapter.stop()
