@@ -187,7 +187,7 @@ struct SearchView: View {
             AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
         }
         .sheet(item: $selectedArtist) { artist in
-            ArtistDetailView(artist: artist, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
+            ArtistDetailView(artist: artist, onPlay: playAlbum, onShuffle: shuffleAlbum)
         }
         .sheet(item: $selectedPlaylist) { playlist in
             NavigationStack {
@@ -403,19 +403,6 @@ struct SearchView: View {
         }
     }
 
-    private func playTrack(_ track: Track) {
-        Task {
-            do {
-                try await audioService.play(track: track)
-            } catch is CancellationError {
-                // A newer playback request superseded this one.
-                return
-            } catch {
-                logger.error("Search track playback failed: \(error.localizedDescription, privacy: .private)")
-                audioService.reportPlaybackControlError(error)
-            }
-        }
-    }
 }
 
 private struct StandardSearchFailureView: View {

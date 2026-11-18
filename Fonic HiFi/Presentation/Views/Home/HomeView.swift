@@ -237,7 +237,7 @@ struct HomeView: View {
                 scheduleLibraryChangeRefresh()
             }
             .sheet(item: $selectedArtist) { artist in
-                ArtistDetailView(artist: artist, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
+                ArtistDetailView(artist: artist, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
             .sheet(item: $selectedAlbum) { album in
                 AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
