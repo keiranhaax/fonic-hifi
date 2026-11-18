@@ -244,8 +244,9 @@ public final class StateCoordinator {
             // when playback is no longer running; otherwise an interruption
             // .ended(shouldResume:) would resume onto the new route.
             shouldResumeAfterInterruption = false
-            guard stateManager.currentState.isPlaying, let facade else { return }
-            await facade.pause()
+            if stateManager.currentState.isPlaying, let facade {
+                await facade.pause()
+            }
         case .newDeviceAvailable:
             // New device connected
             logger.info("New output device available")

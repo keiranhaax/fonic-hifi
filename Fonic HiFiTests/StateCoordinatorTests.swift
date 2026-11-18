@@ -271,6 +271,29 @@ struct StateCoordinatorTests {
         #expect(owner.renegotiateOutputCount == 2)
     }
 
+    @Test("Losing the output while not playing still re-measures the signal path and does not pause")
+    @MainActor
+    func routeLossWhilePausedRemeasuresTheSignalPath() async {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let owner = StateCoordinatorOwnerSpy(stateManager: stateManager)
+        let coordinator = StateCoordinator(
+            stateManager: stateManager,
+            queueManager: AudioQueueManager(),
+            sessionManager: AudioSessionManager(),
+            uiStateStore: AudioUIState(),
+            facade: owner,
+            monitor: StateCoordinatorMonitorStub()
+        )
+        stateManager.forceUpdateState(.paused(currentTime: 4, duration: 120))
+
+        await coordinator.handleRouteChange(
+            AudioRouteChange(reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker")
+        )
+
+        #expect(owner.pauseCount == 0)
+        #expect(owner.diagnosticsRefreshCount == 1)
+    }
+
     @Test("Every route change asks for the signal path to be re-measured")
     @MainActor
     func routeChangesRemeasureTheSignalPath() async {
