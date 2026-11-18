@@ -402,6 +402,76 @@ final class QueueCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordination.playback.finishQueueCalls, 1)
     }
 
+    func testRepeatOneNavigationThroughATrackQueuedTwiceFollowsEntries() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 2)
+        queueManager.enqueue(tracks: [tracks[0], tracks[1], tracks[0]])
+        XCTAssertTrue(queueManager.setCurrentIndex(0))
+        queueManager.repeatMode = .one
+        let entries = queueManager.tracks.map(\.entryID)
+
+        // Explicit Next escapes repeat-one and reaches the second copy.
+        try await coordination.coordinator.playNext()
+        try await coordination.coordinator.playNext()
+        XCTAssertEqual(queueManager.currentIndex, 2)
+
+        // Completion repeats the copy that is playing, not the first one.
+        try await coordination.coordinator.playNextAfterCompletion()
+        XCTAssertEqual(queueManager.currentIndex, 2)
+        XCTAssertEqual(coordination.playback.playCalls.last?.queueEntry?.entryID, entries[2])
+
+        // Previous steps back from that copy, and Next on it ends the queue.
+        try await coordination.coordinator.playPrevious()
+        XCTAssertEqual(queueManager.currentIndex, 1)
+        try await coordination.coordinator.playNext()
+        let didAdvancePastEnd = try await coordination.coordinator.playNext()
+
+        XCTAssertFalse(didAdvancePastEnd)
+        XCTAssertEqual(queueManager.currentIndex, 2)
+        XCTAssertEqual(coordination.playback.finishQueueCalls, 1)
+        XCTAssertEqual(
+            coordination.playback.playCalls.compactMap { $0.queueEntry?.entryID },
+            [entries[1], entries[2], entries[2], entries[1], entries[2]]
+        )
+    }
+
+    func testShuffledNavigationThroughATrackQueuedTwiceVisitsEveryEntryOnce() async throws {
+        let queueManager = AudioQueueManager(
+            queueStatePersister: CoordinatorTestPersister(),
+            randomNumberGenerator: QueueSeededRandomNumberGenerator(seed: 21)
+        )
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 3)
+        queueManager.enqueue(tracks: [tracks[0], tracks[1], tracks[2], tracks[1]])
+        XCTAssertTrue(queueManager.setCurrentIndex(0))
+        queueManager.shuffleMode = .random
+        let traversal = queueManager.tracks.map(\.entryID)
+        let start = try XCTUnwrap(queueManager.currentIndex)
+
+        var visited: [UUID] = []
+        for _ in traversal.indices {
+            guard try await coordination.coordinator.playNext() else { break }
+            visited.append(try XCTUnwrap(queueManager.currentTrack?.entryID))
+        }
+
+        XCTAssertEqual(visited, Array(traversal[(start + 1)...]))
+        XCTAssertEqual(coordination.playback.finishQueueCalls, 1)
+
+        // Turning shuffle off keeps the copy that ended the walk current.
+        let last = try XCTUnwrap(queueManager.currentTrack?.entryID)
+        queueManager.shuffleMode = .off
+        XCTAssertEqual(queueManager.currentTrack?.entryID, last)
+    }
+
     func testJumpToTheLaterCopyOfATrackSelectsThatEntry() async throws {
         let queueManager = AudioQueueManager()
         let coordination = makeCoordinator(
@@ -629,6 +699,15 @@ final class QueueCoordinatorTests: XCTestCase {
 }
 
 // MARK: - Test Doubles
+
+@MainActor
+private final class CoordinatorTestPersister: QueueStatePersisting {
+    func requestSave(_: QueueState) {}
+    func save(_: QueueState) async {}
+    func load() async -> QueueState? { nil }
+    func clear() async {}
+    func flush() async {}
+}
 
 private final class QueueCoordinatorSnapshotCounter {
     private(set) var count = 0
