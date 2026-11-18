@@ -329,6 +329,9 @@ public final class AudioEngineFacade: ObservableObject {
                 await self?.pause()
             }
         }
+        self.sleepTimerManager.isPlaybackActive = { [weak self] in
+            self?.stateManager.currentState.isPlaying ?? false
+        }
         self.sleepTimerManager.onVolumeChange = { [weak self] volume in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1042,15 +1045,17 @@ public final class AudioEngineFacade: ObservableObject {
         await playbackController.renegotiateOutput()
     }
 
+    /// Starts the sleep timer. It runs without a loaded engine too (a
+    /// launch-restored, paused track): an engine created later starts at
+    /// unity volume, which is then the fade's reference.
     @discardableResult
     public func startSleepTimer(seconds: Int, fadeOutDuration: Int) async -> Bool {
         assertMainThread()
-        guard let engine = engineManager.currentEngine else {
-            logger.warning("Cannot start sleep timer: engine not ready")
-            return false
+        let currentVolume: Float = if let engine = engineManager.currentEngine {
+            await engine.volume
+        } else {
+            1
         }
-
-        let currentVolume = await engine.volume
         sleepTimerManager.fadeOutDuration = min(max(0, fadeOutDuration), max(1, seconds))
         sleepTimerManager.start(seconds: seconds, currentVolume: currentVolume)
         return true
