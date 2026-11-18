@@ -875,6 +875,9 @@ public final class AudioQueueManager: AudioQueue {
         restoreLoadsInFlight -= 1
 
         guard let validatedState = loadedState, !validatedState.isEmpty else {
+            // Whatever is stored was not adopted, so it no longer matches the
+            // queue in memory; the next save must write every record.
+            unsavedParts.formUnion([.body, .history])
             saveChangesDeferredByRestoreIfNeeded()
             return false
         }
@@ -916,9 +919,11 @@ public final class AudioQueueManager: AudioQueue {
         return true
     }
 
-    /// Clear persisted queue state
+    /// Clear persisted queue state. The next save then writes every record,
+    /// not only what changed since the last one, so the queue can be restored.
     public func clearSavedState() async {
         await queueStatePersister.clear()
+        unsavedParts.formUnion([.body, .history])
     }
 
     /// Waits for the current coalesced automatic write, primarily for lifecycle and test synchronization.

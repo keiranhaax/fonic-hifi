@@ -221,6 +221,43 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: QueueState.cursorPersistenceKey))
     }
 
+    func testTheFirstSaveAfterClearingWritesTheWholeQueue() async throws {
+        let queue = AudioQueueManager(queueStateSuiteName: suiteName)
+        let tracks = try ["A", "B"].map { try makeStoredTrack(title: $0) }
+        queue.enqueue(tracks: tracks)
+        XCTAssertTrue(queue.setCurrentIndex(0))
+        await queue.flushPendingPersistence()
+
+        await queue.clearSavedState()
+        // Navigation alone changes only the cursor.
+        XCTAssertTrue(queue.setCurrentIndex(1))
+        await queue.flushPendingPersistence()
+
+        let restored = AudioQueueManager(queueStateSuiteName: suiteName)
+        let didRestore = await restored.restoreState()
+        XCTAssertTrue(didRestore)
+        XCTAssertEqual(restored.tracks.map(\.entryID), tracks.map(\.entryID))
+        XCTAssertEqual(restored.currentIndex, 1)
+    }
+
+    func testAFailedRestoreLeavesNoStaleHistoryRecordBehind() async throws {
+        let missing = makeTrack(title: "Missing")
+        let played = makeTrack(title: "Played before")
+        try QueueState(tracks: [missing], currentIndex: 0, history: [played]).save(to: defaults)
+        let queue = AudioQueueManager(queueStateSuiteName: suiteName)
+        let didRestore = await queue.restoreState()
+        XCTAssertFalse(didRestore)
+
+        // A new queue whose history never changes.
+        queue.enqueue(tracks: [try makeStoredTrack(title: "New")])
+        XCTAssertTrue(queue.setCurrentIndex(0))
+        await queue.flushPendingPersistence()
+
+        let stored = try XCTUnwrap(QueueState.load(from: defaults))
+        XCTAssertEqual(stored.tracks.count, 1)
+        XCTAssertTrue(stored.history.isEmpty)
+    }
+
     // MARK: - Restore while the queue is edited
 
     func testEntriesQueuedWhileTheStoredQueueLoadsFollowIt() async throws {
