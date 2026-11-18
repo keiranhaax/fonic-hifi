@@ -902,6 +902,70 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testArmRightAfterPlayArmsTheOverlap() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+
+        // The controller arms straight after starting a track.
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        let armed = await adapter.armedTransitionOverlap
+        XCTAssertEqual(armed ?? -1, 0.5, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testArmedTransitionOverlapReportsWhatTheArmRendered() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let shortURL = try makePCMTestAudioFile(duration: 0.4, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        let engine: any AudioEngineService = adapter
+        try await adapter.load(url: sourceURL)
+
+        // Loaded but not started: there is nothing to place the boundary against.
+        await engine.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+        let beforePlay = await engine.armedTransitionOverlap
+        XCTAssertNil(beforePlay, "an arm that falls back says so")
+        XCTAssertTrue(adapter.hasNextPrepared, "the next file is still prepared for the fallback")
+
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        await engine.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+        let overlap = await engine.armedTransitionOverlap
+        XCTAssertEqual(overlap ?? -1, 0.5, accuracy: 0.001)
+
+        await engine.scheduleTransition(to: shortURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+        let capped = await engine.armedTransitionOverlap
+        XCTAssertEqual(capped ?? -1, 0.2, accuracy: 0.001, "the overlap actually rendered, capped by the incoming track")
+
+        await engine.prepareNext(url: targetURL)
+        let gapless = await engine.armedTransitionOverlap
+        XCTAssertEqual(gapless ?? -1, 0, accuracy: 0.001, "a gapless boundary reads 0, not nil")
+
+        await adapter.pause()
+        let afterPause = await engine.armedTransitionOverlap
+        XCTAssertNil(afterPause, "a pause disarms the handover")
+        await adapter.stop()
+    }
+
+    func testArmedTransitionOverlapIsNilAcrossAProcessingFormatChange() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, sampleRate: 44_100, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, sampleRate: 48_000, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        let armed = await adapter.armedTransitionOverlap
+        XCTAssertNil(armed, "a format change cannot be armed at the render boundary")
+        await adapter.stop()
+    }
+
     func testOverlapWeightsSumToUnityPower() {
         let start = AVAudioEngineAdapter.overlapWeights(progress: 0)
         XCTAssertEqual(start.source, 1, accuracy: 0.0001)

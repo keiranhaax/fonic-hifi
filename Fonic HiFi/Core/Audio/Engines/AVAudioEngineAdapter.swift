@@ -870,6 +870,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         invalidateArmedInactivePlayer()
     }
 
+    /// The armed handover's overlap. An arm falls back to the normal
+    /// transition, and this reads `nil`, when the source has not started or
+    /// has no render time to place the boundary against, or when the next
+    /// track's processing format differs.
+    public var armedTransitionOverlap: TimeInterval? {
+        get async { preparedTransition?.overlap }
+    }
+
     public func consumePreparedTransition(to url: URL) async -> PreparedTrackTransition {
         guard unconsumedPreparedURL == url, audioFile?.url == url else {
             return .none

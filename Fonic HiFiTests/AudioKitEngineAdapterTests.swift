@@ -154,6 +154,20 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testAudioKitNeverReportsAnArmedHandover() async throws {
+        let adapter = try makeInitializedAdapter()
+        let engine: any AudioEngineService = adapter
+        let nextURL = try makePCMTestAudioFile(duration: 2, testCase: self)
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await engine.scheduleTransition(to: nextURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        let armed = await engine.armedTransitionOverlap
+        XCTAssertNil(armed, "AudioKit prepares a stop/start fallback, never a render-boundary handover")
+        await adapter.stop()
+    }
+
     func testTimePitchBypassFollowsPlaybackRate() async {
         let adapter = AudioKitEngineAdapter()
         XCTAssertEqual(adapter.timePitchBypassForTesting.primary, true)
