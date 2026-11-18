@@ -37,33 +37,31 @@ final class BitPerfectValidationEngine {
         }
         if context.replayGainActive {
             let gain = String(format: "%+.1f", context.appliedGainDB)
-            let cap = if case .truePeak = context.gainLimit, context.appliedGainDB > 0 {
-                " (capped at true peak)"
-            } else {
-                ""
-            }
+            let isCapped = if case .truePeak = context.gainLimit, context.appliedGainDB > 0 { true } else { false }
+            let cap = isCapped ? " (capped at true peak)" : ""
             stages.append(
                 AudioProcessingStage(
                     type: .replayGain,
                     description: "Replay Gain \(gain) dB\(cap)",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.05
+                    performanceImpact: 0.05,
+                    detail: .replayGain(db: context.appliedGainDB, cappedAtTruePeak: isCapped)
                 )
             )
         }
         if context.limiterEngaged {
-            let description = if case .unknownPeak = context.gainLimit {
-                "Peak limiter engaged (peak level unknown)"
-            } else {
-                "Peak limiter in path (measured peak stays below full scale)"
-            }
+            let peakKnown = if case .unknownPeak = context.gainLimit { false } else { true }
+            let description = peakKnown
+                ? "Peak limiter in path (measured peak stays below full scale)"
+                : "Peak limiter engaged (peak level unknown)"
             stages.append(
                 AudioProcessingStage(
                     type: .peakLimiter,
                     description: description,
                     affectsBitPerfect: true,
                     performanceImpact: 0.05,
-                    quality: .high
+                    quality: .high,
+                    detail: .peakLimiter(peakKnown: peakKnown)
                 )
             )
         }
@@ -75,7 +73,8 @@ final class BitPerfectValidationEngine {
                     description: "Headroom \(headroom) dB",
                     affectsBitPerfect: true,
                     performanceImpact: 0,
-                    quality: .high
+                    quality: .high,
+                    detail: .headroom(db: context.headroomDB)
                 )
             )
         }
@@ -86,7 +85,8 @@ final class BitPerfectValidationEngine {
                     type: .sampleRateConversion,
                     description: "Playback rate \(rate)x",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.2
+                    performanceImpact: 0.2,
+                    detail: .playbackRate(context.playbackRate)
                 )
             )
         }
@@ -103,24 +103,38 @@ final class BitPerfectValidationEngine {
         return stages
     }
 
-    /// Names only the actions that would clear the active causes.
-    static func applicationProcessingResolution(for context: BitPerfectEligibilityContext) -> String {
-        var actions: [String] = []
+    /// Only the actions that would clear the active causes. Headroom has no
+    /// action of its own: it disappears with its cause.
+    static func applicationProcessingActions(for context: BitPerfectEligibilityContext) -> [ApplicationProcessingAction] {
+        var actions: [ApplicationProcessingAction] = []
         if context.equalizerEnabled {
-            actions.append("disable EQ")
+            actions.append(.disableEqualizer)
         }
         if context.replayGainActive {
-            actions.append("set Replay Gain to Off")
+            actions.append(.turnOffReplayGain)
         }
-        // Headroom has no action of its own: it disappears with its cause.
         if context.limiterEngaged {
-            actions.append("turn off Raise Quiet Tracks")
+            actions.append(.turnOffRaiseQuietTracks)
         }
         if context.playbackRate != 1 {
-            actions.append("set the playback rate to 1.00x")
+            actions.append(.resetPlaybackRate)
         }
         if context.crossfadeActive {
-            actions.append("let the crossfade finish")
+            actions.append(.letCrossfadeFinish)
+        }
+        return actions
+    }
+
+    /// The same actions in English, for logs and the detailed report.
+    static func applicationProcessingResolution(for context: BitPerfectEligibilityContext) -> String {
+        let actions = applicationProcessingActions(for: context).map { action in
+            switch action {
+            case .disableEqualizer: "disable EQ"
+            case .turnOffReplayGain: "set Replay Gain to Off"
+            case .turnOffRaiseQuietTracks: "turn off Raise Quiet Tracks"
+            case .resetPlaybackRate: "set the playback rate to 1.00x"
+            case .letCrossfadeFinish: "let the crossfade finish"
+            }
         }
         let joined = actions.joined(separator: ", ")
         return joined.prefix(1).uppercased() + joined.dropFirst()
@@ -155,7 +169,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Active processing: \(processingDetection.stages.map(\.description).joined(separator: ", "))",
                     severity: .warning,
                     suggestedResolution: "Disable audio processing features",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .sessionProcessing(stages: processingDetection.stages.map(\.type))
                 )
             )
         }
@@ -168,7 +183,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "The audio session reported other audio when output was negotiated",
                     severity: .warning,
                     suggestedResolution: "Pause other audio apps before judging the output",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .otherAudioPlaying
                 )
             )
         }
@@ -183,7 +199,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: applicationStages.map(\.description).joined(separator: ", "),
                     severity: .warning,
                     suggestedResolution: Self.applicationProcessingResolution(for: context),
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .applicationProcessing(actions: Self.applicationProcessingActions(for: context))
                 )
             )
         }
@@ -204,7 +221,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "The active engine reports a processing stage in its graph",
                     severity: .warning,
                     suggestedResolution: "Disable playback-rate, EQ, and gain stages",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .engineProcessing
                 )
             )
         }
@@ -227,7 +245,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Sample rate conversion will be applied, preventing bit-perfect playback",
                     severity: .error,
                     suggestedResolution: "Configure output device to match source sample rate",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .sampleRateMismatch(sourceHz: sourceFormat.sampleRate, outputHz: Double(actualSampleRate))
                 )
             )
 
@@ -236,7 +255,8 @@ final class BitPerfectValidationEngine {
                     type: .sampleRateConversion,
                     description: "Sample rate conversion from \(sourceFormat.sampleRate)Hz to \(actualSampleRate)Hz",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.3
+                    performanceImpact: 0.3,
+                    detail: .sampleRateConversion(fromHz: sourceFormat.sampleRate, toHz: Double(actualSampleRate))
                 )
             )
         }
@@ -252,7 +272,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Bit depth conversion or truncation may occur",
                     severity: .warning,
                     suggestedResolution: "Use a DAC that supports \(sourceFormat.bitDepth)-bit audio",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .bitDepthLimit(sourceBits: Int(sourceFormat.bitDepth), outputBits: estimatedBitDepth)
                 )
             )
         }
@@ -275,7 +296,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Channel mixing will be applied, preventing bit-perfect playback",
                     severity: .error,
                     suggestedResolution: "Use a source and output path with matching channel counts",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .channelMismatch(source: sourceChannels, output: actualChannels)
                 )
             )
 
@@ -284,7 +306,8 @@ final class BitPerfectValidationEngine {
                     type: .channelMixing,
                     description: "Channel mixing from \(sourceChannels) to \(actualChannels) channels",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.1
+                    performanceImpact: 0.1,
+                    detail: .channelMixing(from: sourceChannels, to: actualChannels)
                 )
             )
         }
@@ -301,7 +324,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Current volume: \(Int(systemVolume * 100))%",
                     severity: .warning,
                     suggestedResolution: "Set system volume to 100%",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .systemVolume(systemVolume)
                 )
             )
 
@@ -310,7 +334,8 @@ final class BitPerfectValidationEngine {
                     type: .volumeControl,
                     description: "Digital volume scaling at \(Int(systemVolume * 100))%",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.1
+                    performanceImpact: 0.1,
+                    detail: .volume(systemVolume)
                 )
             )
         }
@@ -323,7 +348,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Current application volume: \(Int(context.applicationVolume * 100))%",
                     severity: .warning,
                     suggestedResolution: "Set application volume to 100%",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .applicationVolume(context.applicationVolume)
                 )
             )
         }
@@ -347,7 +373,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Device max: \(deviceCapabilities.maxBitDepth)-bit, \(deviceCapabilities.supportedSampleRates.max() ?? 0)Hz",
                     severity: .error,
                     suggestedResolution: "Use a DAC that supports the source format natively",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .deviceFormatUnsupported
                 )
             )
         }
@@ -365,7 +392,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Route: \(outputRoutes.map(\.rawValue).joined(separator: ", "))",
                     severity: .warning,
                     suggestedResolution: "Use wired headphones, a USB DAC, or a line output to assess eligibility",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .outputRouteUnverifiable
                 )
             )
         }

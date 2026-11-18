@@ -62,7 +62,7 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
                 isAvailable: true,
                 connectionType: audioConnectionType(from: output.portType),
                 supportedSampleRates: getEstimatedSampleRates(for: output).map(Double.init),
-                supportedBitDepths: [UInt16(16), UInt16(getEstimatedMaxBitDepth(for: output))],
+                supportedBitDepths: Array(Set([UInt16(16), UInt16(getEstimatedMaxBitDepth(for: output))])),
                 maxChannels: UInt8(output.channels?.count ?? 2),
                 supportsBitPerfect: supportsBitPerfectType(audioDeviceType(from: output.portType)),
                 isDefault: session.currentRoute.outputs.first?.uid == output.uid,

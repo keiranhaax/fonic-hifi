@@ -131,8 +131,15 @@ final class SignalPathTimelineModelTests: XCTestCase {
         let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
         XCTAssertTrue(dsp.summary.contains("Lossy"), dsp.summary)
         // The route codec has its own row rather than a generic stage row.
-        XCTAssertEqual(dsp.evidence.first { $0.id == "route-0" }?.value, "Bluetooth codec · Lossy")
-        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-0" }?.value, "Movie mode · Lossless")
+        // Rows are worded from the stage type, not the model's free text.
+        XCTAssertEqual(
+            dsp.evidence.first { $0.id == "route-0" }?.value,
+            "Bluetooth audio codec compression (AAC/SBC) · Lossy"
+        )
+        XCTAssertEqual(
+            dsp.evidence.first { $0.id == "stage-0" }?.value,
+            "Movie playback mode - may apply dynamic range processing · Lossless"
+        )
         XCTAssertTrue(dsp.isProblem)
 
         let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })

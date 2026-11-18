@@ -211,21 +211,23 @@ struct SignalPathBadge: View {
         switch eligibility {
         case .eligible:
             Presentation(
-                title: "Eligible",
+                title: String(localized: "Eligible"),
                 systemImage: "checkmark.seal.fill",
-                accessibilityValue: "Eligible based on measured engine evidence. Physical output is not measured."
+                accessibilityValue: String(
+                    localized: "Eligible based on measured engine evidence. Physical output is not measured."
+                )
             )
         case .ineligible:
             Presentation(
-                title: "Needs Changes",
+                title: String(localized: "Needs Changes"),
                 systemImage: "exclamationmark.triangle.fill",
-                accessibilityValue: "Not eligible. Open the signal path for details."
+                accessibilityValue: String(localized: "Not eligible. Open the signal path for details.")
             )
         case .unavailable:
             Presentation(
-                title: "Unverified",
+                title: String(localized: "Unverified"),
                 systemImage: "questionmark.circle.fill",
-                accessibilityValue: "Signal path has not been verified for the loaded track."
+                accessibilityValue: String(localized: "Signal path has not been verified for the loaded track.")
             )
         }
     }

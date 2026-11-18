@@ -471,6 +471,11 @@ public struct ValidationIssue: Sendable, Equatable {
     /// Whether this issue can be automatically resolved
     public let canAutoResolve: Bool
 
+    /// The typed cause, with the values the view formats and localizes. The
+    /// English `description` and `suggestedResolution` serve logs and the
+    /// detailed report. `nil` for an issue built from free text.
+    public let cause: ValidationIssueCause?
+
     public init(
         type: ValidationIssueType,
         description: String,
@@ -478,6 +483,7 @@ public struct ValidationIssue: Sendable, Equatable {
         severity: LimitationSeverity,
         suggestedResolution: String,
         canAutoResolve: Bool = false,
+        cause: ValidationIssueCause? = nil,
     ) {
         self.type = type
         self.description = description
@@ -485,7 +491,34 @@ public struct ValidationIssue: Sendable, Equatable {
         self.severity = severity
         self.suggestedResolution = suggestedResolution
         self.canAutoResolve = canAutoResolve
+        self.cause = cause
     }
+}
+
+/// What raised a validation issue, with typed values for presentation.
+public enum ValidationIssueCause: Sendable, Equatable {
+    /// Session-level processing, with the stage types the session reported.
+    case sessionProcessing(stages: [ProcessingType])
+    case otherAudioPlaying
+    /// Application processing, with the actions that would clear it.
+    case applicationProcessing(actions: [ApplicationProcessingAction])
+    case engineProcessing
+    case sampleRateMismatch(sourceHz: Double, outputHz: Double)
+    case bitDepthLimit(sourceBits: Int, outputBits: Int)
+    case channelMismatch(source: Int, output: Int)
+    case systemVolume(Float)
+    case applicationVolume(Float)
+    case deviceFormatUnsupported
+    case outputRouteUnverifiable
+}
+
+/// A user action that clears one application-side processing cause.
+public enum ApplicationProcessingAction: Sendable, Equatable, CaseIterable {
+    case disableEqualizer
+    case turnOffReplayGain
+    case turnOffRaiseQuietTracks
+    case resetPlaybackRate
+    case letCrossfadeFinish
 }
 
 /// Types of validation issues

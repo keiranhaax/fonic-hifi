@@ -360,19 +360,37 @@ public struct AudioProcessingStage: Sendable, Equatable {
     /// is `lossless`.
     public let quality: StageQuality
 
+    /// Typed values the view formats and localizes; `type` alone names a
+    /// stage without values. The English `description` serves logs and the
+    /// detailed report.
+    public let detail: AudioProcessingStageDetail?
+
     public init(
         type: ProcessingType,
         description: String,
         affectsBitPerfect: Bool,
         performanceImpact: Double,
-        quality: StageQuality? = nil
+        quality: StageQuality? = nil,
+        detail: AudioProcessingStageDetail? = nil
     ) {
         self.type = type
         self.description = description
         self.affectsBitPerfect = affectsBitPerfect
         self.performanceImpact = performanceImpact
         self.quality = quality ?? (affectsBitPerfect ? .high : .lossless)
+        self.detail = detail
     }
+}
+
+/// The values behind a processing stage, for presentation.
+public enum AudioProcessingStageDetail: Sendable, Equatable {
+    case replayGain(db: Float, cappedAtTruePeak: Bool)
+    case peakLimiter(peakKnown: Bool)
+    case headroom(db: Float)
+    case playbackRate(Double)
+    case sampleRateConversion(fromHz: Double, toHz: Double)
+    case channelMixing(from: Int, to: Int)
+    case volume(Float)
 }
 
 /// Types of audio processing

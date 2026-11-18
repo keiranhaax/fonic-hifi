@@ -120,9 +120,10 @@ struct SignalPathTimelineModel: Equatable {
             SignalPathTimelineNode(
                 kind: .routeDevice,
                 title: String(localized: "Route / Device"),
-                summary: Self.deviceSummary(device),
+                summary: Self.deviceSummary(device, routes: snapshot.outputRoutes),
                 systemImage: Self.deviceSystemImage(device),
-                evidence: Self.deviceEvidence(device) + Self.routeVerificationEvidence(snapshot.outputRoutes),
+                evidence: Self.deviceEvidence(device, routes: snapshot.outputRoutes)
+                    + Self.routeVerificationEvidence(snapshot.outputRoutes),
                 issues: ownership[.routeDevice] ?? [],
                 isProblem: !(ownership[.routeDevice] ?? []).isEmpty
             ),
@@ -284,13 +285,13 @@ struct SignalPathTimelineModel: Equatable {
         ] + routeStages.enumerated().map { index, stage in
             SignalPathTimelineEvidence(
                 id: "route-\(index)",
-                value: "\(stage.description) · \(qualityLabel(stage.quality))",
+                value: "\(SignalPathText.stage(stage)) · \(qualityLabel(stage.quality))",
                 level: .reported
             )
         } + otherStages.enumerated().map { index, stage in
             SignalPathTimelineEvidence(
                 id: "stage-\(index)",
-                value: "\(stage.description) · \(qualityLabel(stage.quality))",
+                value: "\(SignalPathText.stage(stage)) · \(qualityLabel(stage.quality))",
                 level: stage.affectsBitPerfect ? .measured : .reported
             )
         }
@@ -377,7 +378,7 @@ struct SignalPathTimelineModel: Equatable {
         var parts = [node.problemLabel, node.summary].compactMap(\.self)
         if isExpanded {
             parts += node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
-            parts += node.issues.map(\.description)
+            parts += node.issues.map { SignalPathText.issue($0) }
             parts += [node.footnote].compactMap(\.self)
         }
         parts.append(isExpanded ? String(localized: "Expanded") : String(localized: "Collapsed"))
@@ -412,16 +413,21 @@ struct SignalPathTimelineModel: Equatable {
         }
     }
 
-    private static func deviceSummary(_ device: AudioDevice?) -> String {
+    /// The full device name (the card wraps it), the connection from the
+    /// graded route, and the estimated capability in the readout's style.
+    private static func deviceSummary(_ device: AudioDevice?, routes: [OutputRouteClass]) -> String {
         guard let device else { return String(localized: "Not available") }
-        let connection = device.connectionType.description
         let capability = device.isAvailable
-            ? device.capabilityString
+            ? SignalPathText.deviceCapability(device)
             : String(localized: "Not available")
-        return "\(device.displayName) · \(connection) · \(capability)"
+        return "\(device.name) · \(connectionName(device, routes: routes)) · \(capability)"
     }
 
-    private static func deviceEvidence(_ device: AudioDevice?) -> [SignalPathTimelineEvidence] {
+    private static func connectionName(_ device: AudioDevice, routes: [OutputRouteClass]) -> String {
+        routes.first.map(SignalPathText.route) ?? SignalPathText.connection(device.connectionType)
+    }
+
+    private static func deviceEvidence(_ device: AudioDevice?, routes: [OutputRouteClass]) -> [SignalPathTimelineEvidence] {
         guard let device else {
             return [
                 SignalPathTimelineEvidence(
@@ -434,7 +440,7 @@ struct SignalPathTimelineModel: Equatable {
         return [
             SignalPathTimelineEvidence(
                 id: "connection",
-                value: device.connectionType.description,
+                value: connectionName(device, routes: routes),
                 level: .reported
             ),
             SignalPathTimelineEvidence(
@@ -448,7 +454,7 @@ struct SignalPathTimelineModel: Equatable {
                 id: "bit-depths",
                 value: device.supportedBitDepths.isEmpty
                     ? String(localized: "Not available")
-                    : device.supportedBitDepths.map { String(localized: "\($0)-bit") }.joined(separator: ", "),
+                    : SignalPathText.bitDepths(device.supportedBitDepths),
                 level: device.supportedBitDepths.isEmpty ? .unavailable : .estimated
             ),
             SignalPathTimelineEvidence(
@@ -519,14 +525,7 @@ struct SignalPathTimelineModel: Equatable {
     }
 
     private static func channelDescription(_ channels: Int) -> String {
-        switch channels {
-        case 1:
-            String(localized: "Mono")
-        case 2:
-            String(localized: "Stereo")
-        default:
-            String(localized: "\(channels) channels")
-        }
+        SignalPathText.channels(channels)
     }
 }
 
@@ -720,7 +719,7 @@ struct SignalPathTimelineView: View {
             }
 
             ForEach(Array(node.issues.enumerated()), id: \.offset) { _, issue in
-                Label(issue.description, systemImage: "exclamationmark.triangle.fill")
+                Label(SignalPathText.issue(issue), systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -740,7 +739,7 @@ struct SignalPathTimelineView: View {
         case .eligible:
             String(localized: "No detected conversion")
         case .ineligible:
-            snapshot.mismatchReason?.userFriendlyDescription ?? String(localized: "Conversion or processing detected")
+            snapshot.mismatchReason.map(SignalPathText.mismatchReason) ?? String(localized: "Conversion or processing detected")
         case .unavailable:
             String(localized: "Signal path unverified")
         }

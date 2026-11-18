@@ -98,13 +98,13 @@ private struct PlaybackHealthEventRow: View {
     private var eventTitle: String {
         switch event.kind {
         case .mediaServicesResetDetected:
-            "Media services reset detected"
+            String(localized: "Media services reset detected")
         case .mediaServicesResetRecoverySucceeded:
-            "Playback recovery succeeded"
+            String(localized: "Playback recovery succeeded")
         case .mediaServicesResetRecoveryFailed:
-            "Playback recovery failed"
+            String(localized: "Playback recovery failed")
         case .audioEngineConfigurationRecoveryFailed:
-            "Audio route recovery failed"
+            String(localized: "Audio route recovery failed")
         }
     }
 
