@@ -52,4 +52,16 @@ final class QueueFeedbackTests: XCTestCase {
         center.dismiss(try XCTUnwrap(center.message?.id))
         XCTAssertNil(center.message)
     }
+
+    func testOnlyPostsTriggerTheHapticNotTheAutomaticDismissal() throws {
+        let center = QueueFeedbackCenter()
+        center.post(.addToQueue, subject: "One")
+        XCTAssertEqual(center.postCount, 1)
+
+        center.dismiss(try XCTUnwrap(center.message?.id))
+        XCTAssertEqual(center.postCount, 1, "Dismissing must not count as another confirmation")
+
+        center.post(.playNext, subject: "Two")
+        XCTAssertEqual(center.postCount, 2)
+    }
 }

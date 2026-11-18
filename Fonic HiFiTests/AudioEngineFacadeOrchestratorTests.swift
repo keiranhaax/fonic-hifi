@@ -1128,6 +1128,43 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(facade.currentTrack?.id == first.id)
     }
 
+    @Test("Removing the playing library track moves playback to the next entry")
+    @MainActor
+    func removingThePlayingLibraryTrackPlaysTheNextEntry() async throws {
+        let suiteName = "RemovePlayingLibraryTrack.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let firstURL = try makeValidPCMTestAudioFile(name: "remove-playing-A", fileExtension: "wav")
+        let secondURL = try makeValidPCMTestAudioFile(name: "remove-playing-B", fileExtension: "wav")
+        defer {
+            try? FileManager.default.removeItem(at: firstURL)
+            try? FileManager.default.removeItem(at: secondURL)
+        }
+        let first = Track(url: firstURL, title: "A", artist: "Artist", album: "Album", audioFormat: "WAV", duration: 0.25)
+        let second = Track(url: secondURL, title: "B", artist: "Artist", album: "Album", audioFormat: "WAV", duration: 0.25)
+        let queueManager = AudioQueueManager(queueStateSuiteName: suiteName)
+        let facade = AudioEngineFacade(
+            configuration: .default.with(performanceMode: .efficiency),
+            stateManager: PlaybackStateManager(enableTransitionValidation: false),
+            queueManager: queueManager,
+            monitor: FacadeMonitorStub(),
+            playbackSettingsStore: AudioPlaybackSettingsStore(suiteName: suiteName),
+            runtimeMonitoringEnabled: false
+        )
+        try await facade.initialize()
+        facade.setCurrentEngine(FacadeEngineStub(durationValue: 0.25), type: .avAudioEngine, format: .wav)
+        try await facade.playCollection([first, second], startIndex: 0, shuffled: false)
+        #expect(facade.isPlaying)
+        #expect(facade.currentTrack?.id == first.id)
+
+        await facade.removeLibraryTracks([first.id])
+
+        #expect(facade.currentTrack?.id == second.id)
+        #expect(facade.isPlaying, "Playback continues on the next entry")
+        #expect(queueManager.tracks.map(\.id) == [second.id])
+        #expect(!queueManager.history.contains { $0.id == first.id })
+        await facade.shutdown()
+    }
+
     @Test("Removing the paused current library track shows the next entry, paused")
     @MainActor
     func removingThePausedCurrentLibraryTrackPresentsTheNextEntry() async throws {

@@ -1,6 +1,6 @@
 import XCTest
 
-/// Favorites set from a track menu show in the Library's Favorites list.
+/// The Library's Favorites list follows the favorite toggle in track menus.
 @MainActor
 final class FavoritesUITests: XCTestCase {
     override func setUpWithError() throws {
@@ -8,7 +8,29 @@ final class FavoritesUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    func testFavoriteFromTheMenuAppearsInFavoritesAndLeavesWhenRemoved() {
+    private func openFavorites(_ app: XCUIApplication) {
+        app.buttons["LibraryMoreMenu"].tap()
+        app.buttons["LibraryFavoritesMenuItem"].tap()
+        XCTAssertTrue(app.navigationBars["Favorites"].waitForExistence(timeout: 5))
+    }
+
+    /// The fixture's seeded favorite state may change (Home's Favorites card
+    /// uses it), so the test starts by making the track a favorite either way.
+    private func makeFavorite(_ row: XCUIElement, in app: XCUIApplication) {
+        row.press(forDuration: 1.2)
+        let add = app.buttons["Add to Favorites"]
+        let remove = app.buttons["Remove from Favorites"]
+        XCTAssertTrue(add.waitForExistence(timeout: 3) || remove.exists)
+        if add.exists {
+            add.tap()
+        } else {
+            // Already a favorite: close the menu without changing anything.
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+            XCTAssertTrue(remove.waitForNonExistence(timeout: 3))
+        }
+    }
+
+    func testFavoritesListFollowsTheMenuToggle() {
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchArguments = [
@@ -22,14 +44,9 @@ final class FavoritesUITests: XCTestCase {
 
         let row = app.buttons["Play Semantic Track by Semantic Artist"]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
-        row.press(forDuration: 1.2)
-        let favorite = app.buttons["Add to Favorites"]
-        XCTAssertTrue(favorite.waitForExistence(timeout: 3))
-        favorite.tap()
+        makeFavorite(row, in: app)
 
-        app.buttons["LibraryMoreMenu"].tap()
-        app.buttons["LibraryFavoritesMenuItem"].tap()
-        XCTAssertTrue(app.navigationBars["Favorites"].waitForExistence(timeout: 5))
+        openFavorites(app)
         XCTAssertTrue(row.waitForExistence(timeout: 5))
 
         row.press(forDuration: 1.2)
@@ -38,5 +55,15 @@ final class FavoritesUITests: XCTestCase {
         unfavorite.tap()
         XCTAssertTrue(row.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["No Favorites"].waitForExistence(timeout: 5))
+
+        // Back in the Library, the track's menu offers Add to Favorites again.
+        app.navigationBars["Favorites"].buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.press(forDuration: 1.2)
+        let favorite = app.buttons["Add to Favorites"]
+        XCTAssertTrue(favorite.waitForExistence(timeout: 3))
+        favorite.tap()
+        openFavorites(app)
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
     }
 }

@@ -88,9 +88,11 @@ struct PlaylistEditorView: View {
         .sheet(isPresented: $showingTrackPicker) {
             PlaylistTrackPickerView(
                 tracks: viewModel.availableTracks,
-                isLoading: viewModel.candidates == nil,
+                isLoading: viewModel.candidates == nil && viewModel.candidateLoadFailure == nil,
+                loadFailure: viewModel.candidateLoadFailure,
                 isSaving: viewModel.isSaving,
-                failure: $viewModel.alert
+                failure: $viewModel.alert,
+                onRetry: { await viewModel.loadCandidates() }
             ) { trackIDs in
                 await viewModel.addTracks(trackIDs)
             }
@@ -344,8 +346,11 @@ private struct PlaylistTrackPickerView: View {
     let tracks: [PlaylistTrackSnapshot]
     /// The library list is still loading; nothing is known to be missing yet.
     let isLoading: Bool
+    /// Why the library list did not load.
+    let loadFailure: String?
     let isSaving: Bool
     @Binding var failure: PlaylistEditorAlert?
+    let onRetry: () async -> Void
     let onAdd: ([UUID]) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
@@ -371,7 +376,18 @@ private struct PlaylistTrackPickerView: View {
         let visibleTracks = visibleTracks
         return NavigationStack {
             Group {
-                if isLoading {
+                if let loadFailure {
+                    ContentUnavailableView {
+                        Label("Unable to Load Tracks", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(loadFailure)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await onRetry() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else if isLoading {
                     ProgressView("Loading tracks…")
                 } else if tracks.isEmpty {
                     ContentUnavailableView(

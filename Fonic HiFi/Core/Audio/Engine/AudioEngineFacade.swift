@@ -1318,7 +1318,16 @@ public final class AudioEngineFacade: ObservableObject {
             }
         }
 
+        let removedEntryID = queueManager.currentTrack?.entryID
         await stop()
+        // stop() suspends; a track started meanwhile owns the cursor and the
+        // surface now, so only the removed tracks' other entries go.
+        let stillOnRemovedTrack = queueManager.currentTrack?.entryID == removedEntryID
+            && uiStateStore.currentTrack.map { trackIDs.contains($0.id) } != false
+        guard stillOnRemovedTrack else {
+            queueManager.removeEntries(forTrackIDs: trackIDs)
+            return
+        }
         let following = queueManager.peekNextManually().flatMap { trackIDs.contains($0.id) ? nil : $0 }
         if let following {
             queueManager.setCurrentTrack(following)

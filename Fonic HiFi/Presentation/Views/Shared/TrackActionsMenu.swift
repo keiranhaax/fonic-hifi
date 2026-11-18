@@ -133,9 +133,6 @@ enum TrackFavorites {
     /// flag on every queued and history entry and on the track on the
     /// playback surface, which carry the value from when they were queued.
     /// The library revision bump refreshes lists that show favorites.
-    ///
-    /// The queue is updated through `queueManager.setFavorite` because the
-    /// facade has no passthrough for it yet.
     static func set(
         _ isFavorite: Bool,
         trackID: UUID,
@@ -143,7 +140,7 @@ enum TrackFavorites {
         audioEngine: AudioEngineFacade
     ) async throws {
         let stored = try await dataManager.trackDataActor.setFavorite(trackUUID: trackID, isFavorite: isFavorite)
-        audioEngine.queueManager.setFavorite(stored, forTrackID: trackID)
+        audioEngine.updateQueuedFavorite(stored, forTrackID: trackID)
         if let current = audioEngine.currentTrack, current.id == trackID {
             current.isFavorite = stored
         }

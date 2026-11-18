@@ -13,6 +13,8 @@ final class PlaylistEditorViewModel: ObservableObject {
     @Published private(set) var playlist: PlaylistMutationSnapshot?
     /// The library tracks the Add Tracks picker offers, loaded when it opens.
     @Published private(set) var candidates: [PlaylistTrackSnapshot]?
+    /// Why the picker's list could not load; the picker offers Try Again.
+    @Published private(set) var candidateLoadFailure: String?
     @Published private(set) var isLoading = false
     @Published private(set) var isSaving = false
     /// Increments after each saved change, so observers such as the Library's
@@ -56,10 +58,13 @@ final class PlaylistEditorViewModel: ObservableObject {
     /// Loads the picker's library list. Called when the picker opens, so the
     /// list is current and mutations never fetch it.
     func loadCandidates() async {
+        candidateLoadFailure = nil
         do {
             candidates = try await store.playlistCandidateTracks()
+        } catch is CancellationError {
+            return
         } catch {
-            present(error)
+            candidateLoadFailure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 

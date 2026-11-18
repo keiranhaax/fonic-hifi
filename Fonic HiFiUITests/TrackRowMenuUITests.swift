@@ -56,8 +56,10 @@ final class TrackRowMenuUITests: XCTestCase {
         XCTAssertTrue(add.waitForExistence(timeout: 3))
         add.tap()
 
+        // Checked at once: waitForExistence first polls after a second, and
+        // the message is brief by design.
         let banner = app.descendants(matching: .any)["QueueFeedbackBanner"]
-        XCTAssertTrue(banner.waitForExistence(timeout: 3))
+        XCTAssertTrue(banner.exists || banner.waitForExistence(timeout: 2))
         XCTAssertTrue(banner.waitForNonExistence(timeout: 6), "The message leaves on its own")
     }
 
