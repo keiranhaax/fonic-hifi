@@ -124,11 +124,13 @@ final class LibraryViewModel: ObservableObject {
         await loadFirstPage(section: section, target: target(for: section, query: normalized(query)))
     }
 
-    /// Loads the section unless its items already reflect `query`, the current
-    /// sort and `libraryRevision`, for example when the listener returns to
-    /// the tab or switches sections. A matching request already in flight is
-    /// joined rather than restarted.
-    func refreshIfNeeded(section: Section, query: String?, libraryRevision revision: UInt64) async {
+    /// Reloads the section in the background, keeping its items and scroll
+    /// position until the replacement commits, for example when the listener
+    /// returns to the tab or switches sections. Play counts, last-played
+    /// dates, favorites and playlist counts change without a library revision,
+    /// so a section that looks current is still fetched again; only a request
+    /// already in flight for the same query, sort and revision is joined.
+    func refreshInBackground(section: Section, query: String?, libraryRevision revision: UInt64) async {
         libraryRevision = max(libraryRevision ?? revision, revision)
         let target = RequestTarget(
             query: normalized(query),
@@ -136,12 +138,6 @@ final class LibraryViewModel: ObservableObject {
             libraryRevision: revision
         )
         if loadPhase(for: section) == .initial, pendingTargets[section] == target {
-            return
-        }
-        let state = state(for: section)
-        // A failed first page has nothing to keep, so it loads again; a
-        // failed next page keeps its own retry row.
-        if state.loaded == target, sectionErrors[section] == nil || state.count > 0 {
             return
         }
         await loadFirstPage(section: section, target: target)

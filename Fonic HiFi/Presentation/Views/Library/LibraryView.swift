@@ -767,8 +767,8 @@ struct LibraryView: View {
             .eraseToAnyPublisher()
     }
 
-    /// Runs each time the tab appears; items that still match the search,
-    /// sort and library revision stay as they are.
+    /// Runs each time the tab appears. The shown items stay while the section
+    /// is fetched again in the background.
     private func ensureInitialLoad() async {
         await refreshIfNeeded(for: selectedTab, clearsSelection: false)
         await viewModel.ensureStatisticsLoaded()
@@ -780,7 +780,7 @@ struct LibraryView: View {
         clearsSelection: Bool = true
     ) async {
         let query = normalized(searchText)
-        await viewModel.refreshIfNeeded(
+        await viewModel.refreshInBackground(
             section: tab.section,
             query: query,
             libraryRevision: libraryRevision ?? dataManager?.libraryRevision ?? 0
