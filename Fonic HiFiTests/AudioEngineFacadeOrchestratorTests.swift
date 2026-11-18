@@ -1107,6 +1107,52 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(PlaybackErrorBanner.presentationAnimation(reduceMotion: false) != nil)
     }
 
+    @Test("Removing a library track drops its queue entries and keeps the current one")
+    @MainActor
+    func removingAnUpcomingLibraryTrackKeepsTheCurrentTrack() async throws {
+        let queueManager = AudioQueueManager()
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(enableTransitionValidation: false),
+            queueManager: queueManager,
+            monitor: FacadeMonitorStub()
+        )
+        let first = makeTrack(name: "removal-first")
+        let second = makeTrack(name: "removal-second")
+        facade.replaceQueue(with: [first, second], startIndex: 0)
+        facade.setCurrentTrack(first)
+
+        await facade.removeLibraryTracks([second.id])
+
+        #expect(queueManager.tracks.map(\.id) == [first.id])
+        #expect(facade.currentTrack?.id == first.id)
+    }
+
+    @Test("Removing the paused current library track shows the next entry, paused")
+    @MainActor
+    func removingThePausedCurrentLibraryTrackPresentsTheNextEntry() async throws {
+        let queueManager = AudioQueueManager()
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(enableTransitionValidation: false),
+            queueManager: queueManager,
+            monitor: FacadeMonitorStub()
+        )
+        let first = makeTrack(name: "removal-current")
+        let second = makeTrack(name: "removal-following")
+        facade.replaceQueue(with: [first, second], startIndex: 0)
+        facade.setCurrentTrack(first)
+
+        await facade.removeLibraryTracks([first.id])
+
+        #expect(queueManager.tracks.map(\.id) == [second.id])
+        #expect(queueManager.currentTrack?.id == second.id)
+        #expect(facade.currentTrack?.id == second.id)
+        #expect(!facade.isPlaying)
+
+        await facade.removeLibraryTracks([second.id])
+        #expect(queueManager.tracks.isEmpty)
+        #expect(facade.currentTrack == nil)
+    }
+
     @Test("Remote command failures are surfaced by facade")
     @MainActor
     func remoteCommandFailuresAreSurfaced() async throws {
