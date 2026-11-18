@@ -130,6 +130,12 @@ public final class DataManager: ObservableObject {
 
 extension DataManager: LibraryRepositoryFactory {
     public func makeLibraryRepository() -> LibraryRepository {
+        swiftDataLibraryRepository
+    }
+
+    /// The concrete repository, for queries the `LibraryRepository` protocol
+    /// does not declare.
+    var swiftDataLibraryRepository: SwiftDataLibraryRepository {
         if let libraryRepositoryCache {
             return libraryRepositoryCache
         }

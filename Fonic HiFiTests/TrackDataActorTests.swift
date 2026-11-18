@@ -796,6 +796,33 @@ final class TrackDataActorTests: XCTestCase {
 
     // MARK: - Listening Sessions
 
+    func testSetFavoriteIsExplicitAndIdempotent() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let context = ModelContext(environment.container)
+        let track = makeTrack(title: "Hearted", playCount: 0, lastPlayed: nil)
+        context.insert(track)
+        try context.save()
+
+        let first = try await environment.actor.setFavorite(trackUUID: track.id, isFavorite: true)
+        let repeated = try await environment.actor.setFavorite(trackUUID: track.id, isFavorite: true)
+        XCTAssertTrue(first)
+        XCTAssertTrue(repeated, "a repeated request must not flip the state back")
+        XCTAssertTrue(try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first).isFavorite)
+
+        let cleared = try await environment.actor.setFavorite(trackUUID: track.id, isFavorite: false)
+        XCTAssertFalse(cleared)
+        XCTAssertFalse(try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first).isFavorite)
+
+        do {
+            try await environment.actor.setFavorite(trackUUID: UUID(), isFavorite: true)
+            XCTFail("An unknown track must be reported")
+        } catch {
+            guard case .trackUUIDNotFound = error as? TrackDataError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+        }
+    }
+
     func testRecordListeningSession() async throws {
         let environment = try makeEnvironment(testCase: self)
         let trackId = UUID()

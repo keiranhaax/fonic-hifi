@@ -229,6 +229,28 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         try makeContext().uniqueLibraryGenres()
     }
 
+    /// Hearted tracks as Sendable entities, for the Home Favorites card and a
+    /// Favorites list. Only the columns `TrackEntity` reads are loaded.
+    public func favoriteTracks(
+        page: Int,
+        pageSize: Int,
+        sort: LibrarySortOption = .recentlyAdded
+    ) async throws -> Page<TrackEntity> {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(
+            predicate: #Predicate { $0.isFavorite },
+            sortBy: trackSortDescriptors(for: sort)
+        )
+        descriptor.propertiesToFetch = Self.trackEntityProperties
+        let result = try PaginatedModelFetch(descriptor: descriptor, page: page, pageSize: pageSize)
+            .execute(in: context)
+        return Page(items: result.items.map(TrackEntity.init(track:)), hasMore: result.hasMore, nextPage: page + 1)
+    }
+
+    public func favoriteTrackCount() async throws -> Int {
+        try makeContext().fetchCount(FetchDescriptor<Track>(predicate: #Predicate { $0.isFavorite }))
+    }
+
     nonisolated func invalidateLibraryStatisticsCache() {
         invalidationGeneration.withLock { $0 &+= 1 }
     }
@@ -238,6 +260,20 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
     }
 
     // MARK: - Helpers
+
+    /// The `Track` columns `TrackEntity(track:)` reads. Artwork, lyrics and
+    /// bookmarks stay unloaded.
+    static var trackEntityProperties: [PartialKeyPath<Track>] {
+        [
+            \Track.id, \Track.title, \Track.artist, \Track.album, \Track.albumArtist,
+            \Track.duration, \Track.trackNumber, \Track.discNumber, \Track.genre, \Track.year,
+            \Track.audioFormat, \Track.url, \Track.fileSize, \Track.bitDepth, \Track.sampleRate,
+            \Track.channels, \Track.bitrate, \Track.isLossless, \Track.dateAdded,
+            \Track.replayGainTrack, \Track.replayGainAlbum, \Track.unavailableCheckCount,
+            \Track.unavailableSince, \Track.availabilityLastCheckedAt, \Track.isFavorite,
+            \Track.playCount, \Track.lastPlayed, \Track.composer,
+        ]
+    }
 
     private typealias TrackTotals = (count: Int, plays: Int, duration: TimeInterval)
 

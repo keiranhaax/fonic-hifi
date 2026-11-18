@@ -45,6 +45,32 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertTrue(representation.isFavorite)
     }
 
+    func testFavoriteTracksListOnlyHeartedTracksAsEntities() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let older = Track(url: URL(fileURLWithPath: "/tmp/fav-older.flac"), title: "Older", audioFormat: "FLAC")
+        older.isFavorite = true
+        older.dateAdded = Date(timeIntervalSince1970: 1_700_000_000)
+        let newer = Track(url: URL(fileURLWithPath: "/tmp/fav-newer.flac"), title: "Newer", audioFormat: "FLAC")
+        newer.isFavorite = true
+        newer.dateAdded = Date(timeIntervalSince1970: 1_700_000_100)
+        let plain = Track(url: URL(fileURLWithPath: "/tmp/plain.flac"), title: "Plain", audioFormat: "FLAC")
+        [older, newer, plain].forEach(context.insert)
+        try context.save()
+        let repository = SwiftDataLibraryRepository(container: container)
+
+        let firstPage = try await repository.favoriteTracks(page: 0, pageSize: 1)
+        let secondPage = try await repository.favoriteTracks(page: 1, pageSize: 1)
+        let count = try await repository.favoriteTrackCount()
+
+        XCTAssertEqual(firstPage.items.map(\.id), [newer.id])
+        XCTAssertTrue(firstPage.hasMore)
+        XCTAssertEqual(secondPage.items.map(\.id), [older.id])
+        XCTAssertFalse(secondPage.hasMore)
+        XCTAssertTrue(firstPage.items.allSatisfy(\.isFavorite))
+        XCTAssertEqual(count, 2)
+    }
+
     func testTenThousandTrackStoreReturnsPrefetchedAlbumAndArtistCounts() async throws {
         let storeDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

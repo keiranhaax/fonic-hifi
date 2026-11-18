@@ -91,6 +91,30 @@ public extension DataManager {
         }
     }
 
+    /// Hearted tracks, most recently added first, as Sendable entities for the
+    /// Home Favorites card. `Track.isFavorite` is what the Now Playing heart
+    /// sets; `getFavoriteAlbums` reads the separate album flag.
+    func getFavoriteTracks(limit: Int = 50) async throws -> [TrackEntity] {
+        guard limit > 0 else { return [] }
+        return try await getFavoriteTracks(page: 0, pageSize: limit).items
+    }
+
+    /// One page of hearted tracks, for a Favorites list.
+    func getFavoriteTracks(
+        page: Int,
+        pageSize: Int,
+        sort: LibrarySortOption = .recentlyAdded
+    ) async throws -> Page<TrackEntity> {
+        do {
+            return try await swiftDataLibraryRepository.favoriteTracks(page: page, pageSize: pageSize, sort: sort)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logger.error("Failed to get favorite tracks: \(error.localizedDescription, privacy: .private)")
+            throw DataManagerError.fetchFailed(error)
+        }
+    }
+
     func getAllArtists(limit: Int = 50) async throws -> [Artist] {
         var descriptor = FetchDescriptor<Artist>(
             sortBy: [SortDescriptor(\.sortName, order: .forward)]

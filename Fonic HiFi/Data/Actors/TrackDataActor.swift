@@ -1028,6 +1028,25 @@ public actor TrackDataActor {
         return try toggleFavorite(try resolveTrack(withUUID: trackUUID))
     }
 
+    /// Sets the favorite state explicitly, so a repeated or delayed request
+    /// cannot flip it back the way a second toggle would.
+    /// - Returns: The persisted favorite status.
+    @discardableResult
+    public func setFavorite(trackUUID: UUID, isFavorite: Bool) throws -> Bool {
+        try requireMutationAllowed()
+        let track = try resolveTrack(withUUID: trackUUID)
+        guard track.isFavorite != isFavorite else { return track.isFavorite }
+        track.isFavorite = isFavorite
+
+        do {
+            try modelContext.saveOrRollback()
+            return track.isFavorite
+        } catch {
+            logger.error("Failed to set favorite: \(error.localizedDescription, privacy: .private)")
+            throw TrackDataError.updateFailed(error)
+        }
+    }
+
     private func toggleFavorite(_ track: Track) throws -> Bool {
         track.isFavorite.toggle()
 
