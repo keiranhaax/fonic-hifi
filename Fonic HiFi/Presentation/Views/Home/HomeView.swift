@@ -5,6 +5,7 @@
 //  iOS 26+ Home tab with data-driven sections
 //
 
+import Combine
 import OSLog
 import SwiftData
 import SwiftUI
@@ -24,6 +25,25 @@ struct HomeLoadRequestGate {
 
     mutating func invalidate() {
         generation &+= 1
+    }
+}
+
+/// Decides when a library change reloads Home. Each load records the revision
+/// it reads, so the publisher's replay of that revision is skipped, and so are
+/// changes made while Home is hidden, because its next appearance reloads.
+struct HomeLibraryRevisionTracker: Equatable {
+    private(set) var loadedRevision: UInt64?
+
+    mutating func recordLoad(at revision: UInt64) {
+        loadedRevision = revision
+    }
+
+    /// Whether a quiet reload should follow `revision`. Nothing reloads before
+    /// the first load has started, since that load reads the current library.
+    mutating func shouldReload(for revision: UInt64, isVisible: Bool) -> Bool {
+        guard isVisible, let loadedRevision, revision != loadedRevision else { return false }
+        self.loadedRevision = revision
+        return true
     }
 }
 
@@ -138,6 +158,8 @@ struct HomeView: View {
     @State private var loadPresentation = HomeLoadPresentationState()
     @State private var loadRequestGate = HomeLoadRequestGate()
     @State private var refreshTask: Task<Void, Never>?
+    @State private var revisionTracker = HomeLibraryRevisionTracker()
+    @State private var isVisible = false
     @State private var selectedArtist: Artist?
     @State private var selectedAlbum: Album?
     @State private var selectedGenre: GenreSelection?
@@ -193,11 +215,18 @@ struct HomeView: View {
                 hasLoadedOnce = true
             }
             .onAppear {
+                isVisible = true
                 guard hasLoadedOnce else { return }
                 refreshTask?.cancel()
                 refreshTask = Task {
                     await loadData(showLoading: false)
                 }
+            }
+            // An import or library edit while Home is showing (for example from
+            // the empty state's Import Music) refreshes it in place.
+            .onReceive(libraryRevisionPublisher) { revision in
+                guard revisionTracker.shouldReload(for: revision, isVisible: isVisible) else { return }
+                scheduleLibraryChangeRefresh()
             }
             .sheet(item: $selectedArtist) { artist in
                 ArtistDetailView(artist: artist, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
@@ -217,6 +246,7 @@ struct HomeView: View {
             }
         }
         .onDisappear {
+            isVisible = false
             refreshTask?.cancel()
             refreshTask = nil
             greetingTask?.cancel()
@@ -339,6 +369,25 @@ struct HomeView: View {
         }
     }
 
+    private var libraryRevisionPublisher: AnyPublisher<UInt64, Never> {
+        guard let dataManager else { return Empty(completeImmediately: false).eraseToAnyPublisher() }
+        return dataManager.$libraryRevision.eraseToAnyPublisher()
+    }
+
+    /// Imports and enrichment change the library in bursts, so a short pause
+    /// lets one quiet reload cover the burst.
+    private func scheduleLibraryChangeRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            await loadData(showLoading: false)
+        }
+    }
+
     private func loadData(showLoading: Bool) async {
         let request = loadRequestGate.begin()
         let hasContent = !isEmpty
@@ -358,6 +407,7 @@ struct HomeView: View {
             }
             return
         }
+        revisionTracker.recordLoad(at: dataManager.libraryRevision)
 
         do {
             // Fresh library data

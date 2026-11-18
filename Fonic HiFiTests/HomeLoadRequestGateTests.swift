@@ -35,6 +35,48 @@ final class HomeLoadRequestGateTests: XCTestCase {
         )
     }
 
+    // MARK: - Library revisions
+
+    func testRevisionBeforeTheFirstLoadDoesNotReload() {
+        var tracker = HomeLibraryRevisionTracker()
+
+        XCTAssertFalse(
+            tracker.shouldReload(for: 3, isVisible: true),
+            "The first load reads the current library, so nothing reloads before it starts"
+        )
+    }
+
+    func testReplayedRevisionOfTheLoadedLibraryDoesNotReload() {
+        var tracker = HomeLibraryRevisionTracker()
+        tracker.recordLoad(at: 4)
+
+        XCTAssertFalse(tracker.shouldReload(for: 4, isVisible: true))
+    }
+
+    func testImportFinishingWhileHomeIsVisibleReloadsOnce() {
+        var tracker = HomeLibraryRevisionTracker()
+        tracker.recordLoad(at: 0)
+
+        XCTAssertTrue(
+            tracker.shouldReload(for: 1, isVisible: true),
+            "An import from the empty state must replace the welcome screen without leaving the tab"
+        )
+        XCTAssertFalse(tracker.shouldReload(for: 1, isVisible: true))
+        XCTAssertTrue(tracker.shouldReload(for: 2, isVisible: true))
+    }
+
+    func testRevisionWhileHomeIsHiddenWaitsForTheNextAppearance() {
+        var tracker = HomeLibraryRevisionTracker()
+        tracker.recordLoad(at: 0)
+
+        XCTAssertFalse(tracker.shouldReload(for: 1, isVisible: false))
+        XCTAssertEqual(tracker.loadedRevision, 0)
+
+        // The appearance reload records what it read; no second reload follows.
+        tracker.recordLoad(at: 1)
+        XCTAssertFalse(tracker.shouldReload(for: 1, isVisible: true))
+    }
+
     func testUnavailableGreetingFallbackCanFinishIndependently() {
         var phase = HomeLoadPhase()
 
