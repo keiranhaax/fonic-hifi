@@ -22,6 +22,11 @@ public final class PlaybackStateManager {
     /// Whether state changes should be logged
     public var loggingEnabled: Bool = false
 
+    /// Largest forward step a progress update may take and still count as
+    /// continuous. The playback controller scales it with the playback rate
+    /// and its poll interval, so a background tick at 2x is not a seek.
+    @ObservationIgnored public var continuousProgressThreshold: TimeInterval = PlaybackStateChange.defaultContinuityThreshold
+
     // MARK: - Publishers
 
     /// Private publisher for state changes
@@ -86,6 +91,7 @@ public final class PlaybackStateManager {
             from: oldState,
             to: newState,
             timestamp: timestamp,
+            continuityThreshold: continuousProgressThreshold
         )
 
         // Emit notifications
@@ -169,14 +175,25 @@ public final class PlaybackProgressStore: ObservableObject {
 
 /// Represents a state change event
 public struct PlaybackStateChange: Sendable {
+    /// Continuity threshold at 1x with the foreground poll.
+    public static let defaultContinuityThreshold: TimeInterval = 2
+
     public let from: PlaybackState
     public let nextState: PlaybackState
     public let timestamp: Date
+    /// Largest forward step that still counts as continuous progress.
+    public let continuityThreshold: TimeInterval
 
-    public init(from: PlaybackState, to nextState: PlaybackState, timestamp: Date) {
+    public init(
+        from: PlaybackState,
+        to nextState: PlaybackState,
+        timestamp: Date,
+        continuityThreshold: TimeInterval = PlaybackStateChange.defaultContinuityThreshold
+    ) {
         self.from = from
         self.nextState = nextState
         self.timestamp = timestamp
+        self.continuityThreshold = continuityThreshold
     }
 
     public var duration: TimeInterval {
@@ -194,6 +211,6 @@ public struct PlaybackStateChange: Sendable {
         }
 
         let delta = nextTime - previousTime
-        return previousDuration == nextDuration && delta >= 0 && delta < 2
+        return previousDuration == nextDuration && delta >= 0 && delta < continuityThreshold
     }
 }

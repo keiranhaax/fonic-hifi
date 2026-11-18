@@ -33,25 +33,22 @@ public enum WidgetConstants {
         /// Maximum cache size in bytes (50MB)
         public static let maxCacheSize: Int64 = 50 * 1024 * 1024
 
-        /// Thumbnail size for widget artwork
-        public static let thumbnailSize: CGFloat = 200
+        /// Longest edge of widget artwork thumbnails, in pixels. Covers are drawn
+        /// at up to 120 points (StandBy), which is 360 pixels on 3x screens.
+        public static let thumbnailSize: CGFloat = 360
 
         /// JPEG compression quality for thumbnails
         public static let compressionQuality: CGFloat = 0.7
-
-        /// Live Activity thumbnail size (must be tiny for 4KB limit)
-        public static let liveActivityThumbnailSize: CGFloat = 100
-
-        /// Live Activity compression quality
-        public static let liveActivityCompressionQuality: CGFloat = 0.6
     }
 
     /// Timeline refresh configuration
     public enum Timeline {
-        /// Minimum interval between timeline reloads (seconds)
+        /// Shortest delay before a fallback timeline reload the widget schedules
+        /// itself (seconds)
         public static let minimumRefreshInterval: TimeInterval = 60
 
-        /// Debounce interval for state changes before triggering reload
+        /// Debounce the app applies to state changes before requesting a reload
+        /// (seconds)
         public static let debounceInterval: TimeInterval = 0.5
     }
 }

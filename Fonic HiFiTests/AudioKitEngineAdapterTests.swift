@@ -108,6 +108,96 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
     }
 
+    func testSeekDuringPauseFadeRestoresTheChainLevel() async throws {
+        let adapter = try makeInitializedAdapter()
+        let interrupter = AudioKitFadeStepInterrupter(afterSleeps: 3)
+        adapter.setTransportFadeSleeperForTesting { _ in
+            // Two fade steps have lowered the chain when the seek lands.
+            try await interrupter.sleep { try await adapter.seek(to: 0.5) }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        try await adapter.play()
+        let gain = Float(pow(10.0, -6.0 / 20.0))
+
+        await adapter.pause()
+
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing, "the seek that landed mid-fade keeps playing")
+        XCTAssertEqual(
+            adapter.playerVolumesForTesting.active,
+            gain,
+            accuracy: 0.001,
+            "playback continues at the chain's level, not where the fade stopped"
+        )
+        await adapter.stop()
+    }
+
+    func testCrossfadeDuringPauseFadeHandsTheIncomingChainItsFullLevel() async throws {
+        let adapter = try makeInitializedAdapter()
+        let targetURL = try makePCMTestAudioFile(duration: 2, testCase: self)
+        let interrupter = AudioKitFadeStepInterrupter(afterSleeps: 3)
+        adapter.setTransportFadeSleeperForTesting { _ in
+            try await interrupter.sleep {
+                try await adapter.crossfade(to: targetURL, duration: 0, playbackRate: 1, gainStage: .unity)
+            }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await adapter.pause()
+
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL)
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing, "the crossfade that landed mid-fade owns the transport")
+        XCTAssertEqual(adapter.playerVolumesForTesting.active, 1, accuracy: 0.001, "the incoming track plays at its full level")
+        await adapter.stop()
+    }
+
+    func testSeekToInfinityFinishesTheTrackAndNaNIsRejected() async throws {
+        let adapter = try makeInitializedAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 1, testCase: self))
+        try await adapter.play()
+
+        do {
+            try await adapter.seek(to: .nan)
+            XCTFail("Expected a NaN seek to throw, as on the native engine")
+        } catch let error as AudioError {
+            guard case .invalidSeekPosition = error else {
+                return XCTFail("Expected invalidSeekPosition, got \(error)")
+            }
+        }
+        let stillPlaying = await adapter.isPlaying
+        XCTAssertTrue(stillPlaying, "a rejected seek leaves playback alone")
+        XCTAssertEqual(completionCount, 0)
+
+        let duration = await adapter.duration
+        try await adapter.seek(to: .infinity)
+
+        XCTAssertEqual(completionCount, 1)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testAudioKitNeverReportsAnArmedHandover() async throws {
+        let adapter = try makeInitializedAdapter()
+        let engine: any AudioEngineService = adapter
+        let nextURL = try makePCMTestAudioFile(duration: 2, testCase: self)
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await engine.scheduleTransition(to: nextURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        let armed = await engine.armedTransitionOverlap
+        XCTAssertNil(armed, "AudioKit prepares a stop/start fallback, never a render-boundary handover")
+        await adapter.stop()
+    }
+
     func testTimePitchBypassFollowsPlaybackRate() async {
         let adapter = AudioKitEngineAdapter()
         XCTAssertEqual(adapter.timePitchBypassForTesting.primary, true)
@@ -1059,6 +1149,24 @@ private final class AudioKitFadeSleepLog {
 
     func record(_ duration: Duration) {
         durations.append(duration)
+    }
+}
+
+/// Runs an action from inside the fade sleeper once a given number of fade
+/// steps have slept, so the action supersedes a fade already under way.
+@MainActor
+private final class AudioKitFadeStepInterrupter {
+    private let afterSleeps: Int
+    private var sleeps = 0
+
+    init(afterSleeps: Int) {
+        self.afterSleeps = afterSleeps
+    }
+
+    func sleep(_ action: @MainActor () async throws -> Void) async throws {
+        sleeps += 1
+        guard sleeps == afterSleeps else { return }
+        try await action()
     }
 }
 

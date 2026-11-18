@@ -37,33 +37,31 @@ final class BitPerfectValidationEngine {
         }
         if context.replayGainActive {
             let gain = String(format: "%+.1f", context.appliedGainDB)
-            let cap = if case .truePeak = context.gainLimit, context.appliedGainDB > 0 {
-                " (capped at true peak)"
-            } else {
-                ""
-            }
+            let isCapped = if case .truePeak = context.gainLimit, context.appliedGainDB > 0 { true } else { false }
+            let cap = isCapped ? " (capped at true peak)" : ""
             stages.append(
                 AudioProcessingStage(
                     type: .replayGain,
                     description: "Replay Gain \(gain) dB\(cap)",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.05
+                    performanceImpact: 0.05,
+                    detail: .replayGain(db: context.appliedGainDB, cappedAtTruePeak: isCapped)
                 )
             )
         }
         if context.limiterEngaged {
-            let description = if case .unknownPeak = context.gainLimit {
-                "Peak limiter engaged (peak level unknown)"
-            } else {
-                "Peak limiter in path (measured peak stays below full scale)"
-            }
+            let peakKnown = if case .unknownPeak = context.gainLimit { false } else { true }
+            let description = peakKnown
+                ? "Peak limiter in path (measured peak stays below full scale)"
+                : "Peak limiter engaged (peak level unknown)"
             stages.append(
                 AudioProcessingStage(
                     type: .peakLimiter,
                     description: description,
                     affectsBitPerfect: true,
                     performanceImpact: 0.05,
-                    quality: .high
+                    quality: .high,
+                    detail: .peakLimiter(peakKnown: peakKnown)
                 )
             )
         }
@@ -75,7 +73,8 @@ final class BitPerfectValidationEngine {
                     description: "Headroom \(headroom) dB",
                     affectsBitPerfect: true,
                     performanceImpact: 0,
-                    quality: .high
+                    quality: .high,
+                    detail: .headroom(db: context.headroomDB)
                 )
             )
         }
@@ -86,7 +85,8 @@ final class BitPerfectValidationEngine {
                     type: .sampleRateConversion,
                     description: "Playback rate \(rate)x",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.2
+                    performanceImpact: 0.2,
+                    detail: .playbackRate(context.playbackRate)
                 )
             )
         }
@@ -103,24 +103,38 @@ final class BitPerfectValidationEngine {
         return stages
     }
 
-    /// Names only the actions that would clear the active causes.
-    static func applicationProcessingResolution(for context: BitPerfectEligibilityContext) -> String {
-        var actions: [String] = []
+    /// Only the actions that would clear the active causes. Headroom has no
+    /// action of its own: it disappears with its cause.
+    static func applicationProcessingActions(for context: BitPerfectEligibilityContext) -> [ApplicationProcessingAction] {
+        var actions: [ApplicationProcessingAction] = []
         if context.equalizerEnabled {
-            actions.append("disable EQ")
+            actions.append(.disableEqualizer)
         }
         if context.replayGainActive {
-            actions.append("set Replay Gain to Off")
+            actions.append(.turnOffReplayGain)
         }
-        // Headroom has no action of its own: it disappears with its cause.
         if context.limiterEngaged {
-            actions.append("turn off Raise Quiet Tracks")
+            actions.append(.turnOffRaiseQuietTracks)
         }
         if context.playbackRate != 1 {
-            actions.append("set the playback rate to 1.00x")
+            actions.append(.resetPlaybackRate)
         }
         if context.crossfadeActive {
-            actions.append("let the crossfade finish")
+            actions.append(.letCrossfadeFinish)
+        }
+        return actions
+    }
+
+    /// The same actions in English, for logs and the detailed report.
+    static func applicationProcessingResolution(for context: BitPerfectEligibilityContext) -> String {
+        let actions = applicationProcessingActions(for: context).map { action in
+            switch action {
+            case .disableEqualizer: "disable EQ"
+            case .turnOffReplayGain: "set Replay Gain to Off"
+            case .turnOffRaiseQuietTracks: "turn off Raise Quiet Tracks"
+            case .resetPlaybackRate: "set the playback rate to 1.00x"
+            case .letCrossfadeFinish: "let the crossfade finish"
+            }
         }
         let joined = actions.joined(separator: ", ")
         return joined.prefix(1).uppercased() + joined.dropFirst()
@@ -155,7 +169,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Active processing: \(processingDetection.stages.map(\.description).joined(separator: ", "))",
                     severity: .warning,
                     suggestedResolution: "Disable audio processing features",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .sessionProcessing(stages: processingDetection.stages.map(\.type))
                 )
             )
         }
@@ -168,7 +183,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "The audio session reported other audio when output was negotiated",
                     severity: .warning,
                     suggestedResolution: "Pause other audio apps before judging the output",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .otherAudioPlaying
                 )
             )
         }
@@ -183,7 +199,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: applicationStages.map(\.description).joined(separator: ", "),
                     severity: .warning,
                     suggestedResolution: Self.applicationProcessingResolution(for: context),
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .applicationProcessing(actions: Self.applicationProcessingActions(for: context))
                 )
             )
         }
@@ -204,7 +221,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "The active engine reports a processing stage in its graph",
                     severity: .warning,
                     suggestedResolution: "Disable playback-rate, EQ, and gain stages",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .engineProcessing
                 )
             )
         }
@@ -227,7 +245,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Sample rate conversion will be applied, preventing bit-perfect playback",
                     severity: .error,
                     suggestedResolution: "Configure output device to match source sample rate",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .sampleRateMismatch(sourceHz: sourceFormat.sampleRate, outputHz: Double(actualSampleRate))
                 )
             )
 
@@ -236,7 +255,8 @@ final class BitPerfectValidationEngine {
                     type: .sampleRateConversion,
                     description: "Sample rate conversion from \(sourceFormat.sampleRate)Hz to \(actualSampleRate)Hz",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.3
+                    performanceImpact: 0.3,
+                    detail: .sampleRateConversion(fromHz: sourceFormat.sampleRate, toHz: Double(actualSampleRate))
                 )
             )
         }
@@ -252,7 +272,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Bit depth conversion or truncation may occur",
                     severity: .warning,
                     suggestedResolution: "Use a DAC that supports \(sourceFormat.bitDepth)-bit audio",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .bitDepthLimit(sourceBits: Int(sourceFormat.bitDepth), outputBits: estimatedBitDepth)
                 )
             )
         }
@@ -275,7 +296,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Channel mixing will be applied, preventing bit-perfect playback",
                     severity: .error,
                     suggestedResolution: "Use a source and output path with matching channel counts",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .channelMismatch(source: sourceChannels, output: actualChannels)
                 )
             )
 
@@ -284,12 +306,13 @@ final class BitPerfectValidationEngine {
                     type: .channelMixing,
                     description: "Channel mixing from \(sourceChannels) to \(actualChannels) channels",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.1
+                    performanceImpact: 0.1,
+                    detail: .channelMixing(from: sourceChannels, to: actualChannels)
                 )
             )
         }
 
-        let systemVolume = session.outputVolume
+        let systemVolume = processingDetection.systemVolume
         let volumeIsOptimal = systemVolume == 1.0
         let applicationVolumeIsOptimal = context.applicationVolume == 1.0
 
@@ -301,7 +324,8 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Current volume: \(Int(systemVolume * 100))%",
                     severity: .warning,
                     suggestedResolution: "Set system volume to 100%",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .systemVolume(systemVolume)
                 )
             )
 
@@ -310,7 +334,8 @@ final class BitPerfectValidationEngine {
                     type: .volumeControl,
                     description: "Digital volume scaling at \(Int(systemVolume * 100))%",
                     affectsBitPerfect: true,
-                    performanceImpact: 0.1
+                    performanceImpact: 0.1,
+                    detail: .volume(systemVolume)
                 )
             )
         }
@@ -323,14 +348,22 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Current application volume: \(Int(context.applicationVolume * 100))%",
                     severity: .warning,
                     suggestedResolution: "Set application volume to 100%",
-                    canAutoResolve: true
+                    canAutoResolve: true,
+                    cause: .applicationVolume(context.applicationVolume)
                 )
             )
         }
 
-        let deviceSupportsFormat = deviceCapabilities.supportedSampleRates.contains(Int(sourceFormat.sampleRate)) &&
-            sourceFormat.bitDepth <= deviceCapabilities.maxBitDepth &&
-            sourceChannels <= deviceCapabilities.maxChannels
+        // The capability table is an estimate. Where the output is observed
+        // at the source rate or channel count, the device demonstrably runs
+        // that format, so the estimate cannot veto it. Bit depth is never
+        // reported by iOS, so the estimate stands there.
+        let deviceSupportsSampleRate = sampleRateMatches ||
+            deviceCapabilities.supportedSampleRates.contains(targetSampleRate)
+        let deviceSupportsChannels = channelCountMatches || sourceChannels <= deviceCapabilities.maxChannels
+        let deviceSupportsFormat = deviceSupportsSampleRate &&
+            Int(sourceFormat.bitDepth) <= deviceCapabilities.maxBitDepth &&
+            deviceSupportsChannels
 
         if !deviceSupportsFormat {
             validationIssues.append(
@@ -340,12 +373,37 @@ final class BitPerfectValidationEngine {
                     technicalDetails: "Device max: \(deviceCapabilities.maxBitDepth)-bit, \(deviceCapabilities.supportedSampleRates.max() ?? 0)Hz",
                     severity: .error,
                     suggestedResolution: "Use a DAC that supports the source format natively",
-                    canAutoResolve: false
+                    canAutoResolve: false,
+                    cause: .deviceFormatUnsupported
                 )
             )
         }
 
+        // One port classification grades the route, failing closed: only a
+        // software-verifiable route can be eligible. A lossy route normally
+        // also contributes its codec stage, but does not rely on it; an
+        // empty or unrecognized route cannot be verified.
+        let outputRoutes = processingDetection.outputRoutes
+        let routeVerification = outputRoutes.verification
+        let routeReason = routeVerification.mismatchReason
+        if routeVerification == .unverifiable {
+            validationIssues.append(
+                ValidationIssue(
+                    type: .deviceLimitation,
+                    description: "This output route can't be verified",
+                    technicalDetails: "Route: \(outputRoutes.map(\.rawValue).joined(separator: ", "))",
+                    severity: .warning,
+                    suggestedResolution: "Use wired headphones, a USB DAC, or a line output to assess eligibility",
+                    canAutoResolve: false,
+                    cause: .outputRouteUnverifiable
+                )
+            )
+        }
+
+        // The route ranks first: a route that can never become eligible is
+        // the reason to show, not a volume or format the user could change.
         let mismatchReason: BitPerfectMismatchReason? = {
+            if let routeReason { return routeReason }
             if !sampleRateMatches { return .sampleRateMismatch }
             if !bitDepthMatches { return .bitDepthMismatch }
             if !channelCountMatches { return .channelCountMismatch }
@@ -366,20 +424,8 @@ final class BitPerfectValidationEngine {
             applicationVolumeIsOptimal &&
             !processingDetection.hasProcessing &&
             !context.hasDSP &&
-            !engineProcessingActive
-
-        let recommendedSettings = recommendationEngine.recommendedSettings(
-            sourceFormat: sourceFormat,
-            deviceCapabilities: deviceCapabilities
-        )
-        let alternatives = recommendationEngine.alternatives(
-            sourceFormat: sourceFormat,
-            deviceCapabilities: deviceCapabilities
-        )
-        let performanceImpact = recommendationEngine.performanceImpact(
-            processingStages: processingStages,
-            sourceFormat: sourceFormat
-        )
+            !engineProcessingActive &&
+            routeReason == nil
 
         let hasKnownDAC = if let deviceInfo {
             await deviceManager.dacCompatibility(for: deviceInfo.id) != nil
@@ -415,123 +461,11 @@ final class BitPerfectValidationEngine {
             deviceInfo: deviceInfo,
             deviceSupportsFormat: deviceSupportsFormat,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: outputRoutes,
             hasAudioProcessing: processingDetection.hasProcessing || context.hasDSP || engineProcessingActive,
             processingStages: processingStages,
             systemVolume: systemVolume,
-            applicationVolume: context.applicationVolume,
-            recommendedSettings: recommendedSettings,
-            alternatives: alternatives,
-            performanceImpact: performanceImpact
-        )
-    }
-
-    func analyzeAudioPath(session: AVAudioSession) async -> AudioPathAnalysis {
-        let deviceInfo = await deviceManager.currentDeviceInfo(using: session)
-        let processingDetection = await processingAnalyzer.detectProcessing(in: session)
-
-        var limitations: [AudioPathLimitation] = []
-        var qualityScore = 1.0
-
-        if let deviceInfo {
-            let supportsBitPerfect = [AudioDeviceType.usbDAC, .usb, .thunderbolt].contains(deviceInfo.type)
-            if !supportsBitPerfect {
-                limitations.append(
-                    AudioPathLimitation(
-                        type: .deviceLimitation,
-                        description: "Output device doesn't support bit-perfect audio",
-                        resolution: "Connect a high-quality external DAC",
-                        severity: .error
-                    )
-                )
-                qualityScore -= 0.4
-            }
-
-            if deviceInfo.connectionType == .bluetooth {
-                limitations.append(
-                    AudioPathLimitation(
-                        type: .systemLimitation,
-                        description: "Bluetooth audio uses lossy compression",
-                        resolution: "Use wired or USB audio connection",
-                        severity: .warning
-                    )
-                )
-                qualityScore -= 0.3
-            }
-        }
-
-        if session.outputVolume < 1.0 {
-            limitations.append(
-                AudioPathLimitation(
-                    type: .configurationIssue,
-                    description: "System volume is not at maximum",
-                    resolution: "Set system volume to 100%",
-                    severity: .warning
-                )
-            )
-            qualityScore -= 0.1
-        }
-
-        if processingDetection.hasProcessing {
-            qualityScore -= Double(processingDetection.stages.count) * 0.1
-        }
-
-        qualityScore = max(0.0, qualityScore)
-
-        return AudioPathAnalysis(
-            isBitPerfect: qualityScore >= 0.9 && !processingDetection.hasProcessing,
-            processingStages: processingDetection.stages,
-            limitations: limitations,
-            qualityScore: qualityScore
-        )
-    }
-
-    func optimalConfiguration(
-        session: AVAudioSession,
-        sourceFormat: AudioFileInfo
-    ) async -> BitPerfectRecommendations {
-        let deviceCapabilities = await deviceManager.currentCapabilities(using: session)
-        let recommendedSettings = recommendationEngine.recommendedSettings(
-            sourceFormat: sourceFormat,
-            deviceCapabilities: deviceCapabilities
-        )
-
-        var requiredChanges: [ConfigurationChange] = []
-
-        if Int(session.sampleRate) != recommendedSettings.sampleRate {
-            requiredChanges.append(
-                ConfigurationChange(
-                    setting: "Sample Rate",
-                    currentValue: "\(Int(session.sampleRate))Hz",
-                    recommendedValue: "\(recommendedSettings.sampleRate)Hz",
-                    reason: "Match source format for bit-perfect playback"
-                )
-            )
-        }
-
-        if session.outputVolume < 1.0 {
-            requiredChanges.append(
-                ConfigurationChange(
-                    setting: "System Volume",
-                    currentValue: "\(Int(session.outputVolume * 100))%",
-                    recommendedValue: "100%",
-                    reason: "Prevent digital volume scaling"
-                )
-            )
-        }
-
-        let sessionSettings: [String: String] = [
-            "sampleRate": String(recommendedSettings.sampleRate),
-            "bufferDuration": "0.005",
-            "category": AVAudioSession.Category.playback.rawValue,
-            "mode": session.mode.rawValue
-        ]
-
-        return BitPerfectRecommendations(
-            sessionSettings: sessionSettings,
-            bufferSize: recommendedSettings.bufferSize,
-            recommendedDevice: nil,
-            requiredChanges: requiredChanges,
-            expectedImprovement: recommendationEngine.expectedImprovementDescription(for: requiredChanges)
+            applicationVolume: context.applicationVolume
         )
     }
 
@@ -593,97 +527,5 @@ final class BitPerfectValidationEngine {
             issues: issues,
             recommendations: recommendations
         )
-    }
-
-    func supportedOutputFormats(session: AVAudioSession) async -> [AudioOutputFormat] {
-        let capabilities = await deviceManager.currentCapabilities(using: session)
-        var formats: [AudioOutputFormat] = []
-
-        for sampleRate in capabilities.supportedSampleRates {
-            for bitDepth in [16, 24, 32] where bitDepth <= capabilities.maxBitDepth {
-                for channels in [1, 2] where channels <= capabilities.maxChannels {
-                    formats.append(
-                        AudioOutputFormat(
-                            sampleRate: sampleRate,
-                            bitDepth: bitDepth,
-                            channels: channels,
-                            isFloatingPoint: bitDepth == 32
-                        )
-                    )
-                }
-            }
-        }
-
-        return formats
-    }
-
-    func audioDevice(from output: AVAudioSessionPortDescription) -> AudioDevice {
-        AudioDevice(
-            id: output.uid,
-            name: output.portName,
-            type: audioDeviceType(for: output.portType),
-            isOutput: true,
-            isAvailable: true,
-            connectionType: audioConnectionType(for: output.portType),
-            supportedSampleRates: [44100, 48000].map(Double.init),
-            supportedBitDepths: [UInt16(16), UInt16(24)],
-            maxChannels: UInt8(output.channels?.count ?? 2),
-            supportsBitPerfect: false,
-            isDefault: true
-        )
-    }
-
-    func conversionAnalysis(
-        sourceFormat: AudioFileInfo,
-        outputCapabilities: DeviceCapabilities
-    ) -> ConversionAnalysis {
-        recommendationEngine.conversionAnalysis(
-            sourceFormat: sourceFormat,
-            outputCapabilities: outputCapabilities
-        )
-    }
-
-    private func audioDeviceType(for portType: AVAudioSession.Port) -> AudioDeviceType {
-        switch portType {
-        case .builtInSpeaker, .builtInReceiver:
-            return .builtin
-        case .headphones:
-            return .headphones
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            return .bluetooth
-        case .airPlay:
-            return .airPlay
-        case .usbAudio:
-            return .usb
-        case .thunderbolt:
-            return .thunderbolt
-        case .HDMI:
-            return .hdmi
-        case .lineOut:
-            return .speakers
-        default:
-            return .unknown
-        }
-    }
-
-    private func audioConnectionType(for portType: AVAudioSession.Port) -> AudioConnectionType {
-        switch portType {
-        case .builtInSpeaker, .builtInReceiver:
-            return .builtin
-        case .headphones:
-            return .headphoneJack
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            return .bluetooth
-        case .airPlay:
-            return .airPlay
-        case .usbAudio:
-            return .usb
-        case .thunderbolt:
-            return .thunderbolt
-        case .lineIn, .lineOut:
-            return .unknown
-        default:
-            return .unknown
-        }
     }
 }

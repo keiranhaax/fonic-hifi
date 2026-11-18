@@ -28,6 +28,18 @@ struct SignalPathTimelineNode: Identifiable {
 
     var id: SignalPathTimelineNodeKind { kind }
 
+    /// The marker a problem node shows inside its card and speaks in its
+    /// value, so the problem never depends on the icon or its color.
+    var problemLabel: String? {
+        guard isProblem else { return nil }
+        guard !issues.isEmpty else { return String(localized: "Needs attention") }
+        return Self.issueCountLabel(issues.count)
+    }
+
+    static func issueCountLabel(_ count: Int) -> String {
+        String(AttributedString(localized: "^[\(count) issue](inflect: true)").characters)
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.kind == rhs.kind &&
             lhs.title == rhs.title &&
@@ -86,19 +98,7 @@ struct SignalPathTimelineModel: Equatable {
                 title: String(localized: "DSP"),
                 summary: Self.processingSummary(processing),
                 systemImage: "slider.vertical.3",
-                evidence: [
-                    SignalPathTimelineEvidence(
-                        id: "processing",
-                        value: Self.processingDescription(processing),
-                        level: processing.engineProcessingActive == nil ? .unavailable : .measured
-                    ),
-                ] + processing.stages.enumerated().map { index, stage in
-                    SignalPathTimelineEvidence(
-                        id: "stage-\(index)",
-                        value: "\(stage.description) · \(Self.qualityLabel(stage.quality))",
-                        level: stage.affectsBitPerfect ? .measured : .reported
-                    )
-                },
+                evidence: Self.processingEvidence(processing),
                 issues: ownership[.dsp] ?? [],
                 isProblem: processing.stages.contains(where: \.affectsBitPerfect) ||
                     !(ownership[.dsp] ?? []).isEmpty
@@ -120,9 +120,10 @@ struct SignalPathTimelineModel: Equatable {
             SignalPathTimelineNode(
                 kind: .routeDevice,
                 title: String(localized: "Route / Device"),
-                summary: Self.deviceSummary(device),
+                summary: Self.deviceSummary(device, routes: snapshot.outputRoutes),
                 systemImage: Self.deviceSystemImage(device),
-                evidence: Self.deviceEvidence(device),
+                evidence: Self.deviceEvidence(device, routes: snapshot.outputRoutes)
+                    + Self.routeVerificationEvidence(snapshot.outputRoutes),
                 issues: ownership[.routeDevice] ?? [],
                 isProblem: !(ownership[.routeDevice] ?? []).isEmpty
             ),
@@ -230,7 +231,7 @@ struct SignalPathTimelineModel: Equatable {
         case let .channelsReduced(sessionChannels):
             outcome = String(localized: "Session reduced to \(channelDescription(sessionChannels))")
         case let .unverified(reason):
-            return String(localized: "Session unverified: \(reason)")
+            return SignalPathText.negotiationUnverified(reason: reason)
         }
         let attempts = String(localized: "Settle attempts: \(negotiation.attempts)")
         let settled = String(localized: "Settled in \(negotiation.settledAfter.formatted(.number.precision(.fractionLength(2)))) s")
@@ -265,6 +266,43 @@ struct SignalPathTimelineModel: Equatable {
     private static func isValidChannels(_ channels: Int?) -> Bool {
         guard let channels else { return false }
         return channels > 0
+    }
+
+    /// The DSP rows: Fonic's own state, then volume and the route codec each
+    /// in a row of their own, then every other stage. The volume stage is
+    /// carried by the volume row, so it is not listed again.
+    static func processingEvidence(_ processing: SignalPathProcessingSnapshot) -> [SignalPathTimelineEvidence] {
+        let stages = processing.stages.filter { $0.type != .volumeControl }
+        let routeStages = stages.filter { $0.type == .bluetoothCodec }
+        let otherStages = stages.filter { $0.type != .bluetoothCodec }
+        return [
+            SignalPathTimelineEvidence(
+                id: "processing",
+                value: processingDescription(processing),
+                level: processing.engineProcessingActive == nil ? .unavailable : .measured
+            ),
+            SignalPathTimelineEvidence(id: "volume", value: volumeDescription(processing), level: .reported),
+        ] + routeStages.enumerated().map { index, stage in
+            SignalPathTimelineEvidence(
+                id: "route-\(index)",
+                value: "\(SignalPathText.stage(stage)) · \(qualityLabel(stage.quality))",
+                level: .reported
+            )
+        } + otherStages.enumerated().map { index, stage in
+            SignalPathTimelineEvidence(
+                id: "stage-\(index)",
+                value: "\(SignalPathText.stage(stage)) · \(qualityLabel(stage.quality))",
+                level: stage.affectsBitPerfect ? .measured : .reported
+            )
+        }
+    }
+
+    /// Software volume below unity scales every sample, which grades high.
+    static func volumeDescription(_ processing: SignalPathProcessingSnapshot) -> String {
+        let system = String(localized: "System volume \(Int((processing.systemVolume * 100).rounded()))%")
+        let app = String(localized: "App volume \(Int((processing.applicationVolume * 100).rounded()))%")
+        let atUnity = processing.systemVolume == 1 && processing.applicationVolume == 1
+        return "\(system) · \(app) · \(qualityLabel(atUnity ? .lossless : .high))"
     }
 
     private static func processingSummary(_ processing: SignalPathProcessingSnapshot) -> String {
@@ -332,26 +370,65 @@ struct SignalPathTimelineModel: Equatable {
         )
     }
 
-    private static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
-        if processing.isBypassed {
-            String(localized: "Bypassed")
-        } else if processing.applicationDSPActive || processing.engineProcessingActive == true {
+    /// The card is one element whose label and value replace its children's,
+    /// so the value carries what a sighted user sees: the problem marker, the
+    /// summary and, when expanded, each evidence row with its level, the
+    /// issues and the footnote. The expanded state closes the value.
+    static func accessibilityValue(for node: SignalPathTimelineNode, isExpanded: Bool) -> String {
+        var parts = [node.problemLabel, node.summary].compactMap(\.self)
+        if isExpanded {
+            parts += node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
+            parts += node.issues.flatMap { [SignalPathText.issue($0)] + SignalPathText.resolutions(for: $0) }
+            parts += [node.footnote].compactMap(\.self)
+        }
+        parts.append(isExpanded ? String(localized: "Expanded") : String(localized: "Collapsed"))
+        // Sentences that end in a period would otherwise join as "..".
+        return parts.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }.joined(separator: ". ")
+    }
+
+    /// Reported evidence is file metadata on the source node; on every other
+    /// node it is state another layer reported (the session, a stage).
+    static func evidenceDescription(_ level: SignalPathEvidenceLevel, in kind: SignalPathTimelineNodeKind) -> String {
+        switch level {
+        case .measured:
+            String(localized: "Measured")
+        case .reported:
+            kind == .source ? String(localized: "File metadata") : String(localized: "Reported")
+        case .estimated:
+            String(localized: "Estimated")
+        case .unavailable:
+            String(localized: "Not available")
+        }
+    }
+
+    /// Fonic's own processing, from application and engine state only:
+    /// volume, the route and session modes have rows of their own and never
+    /// turn a measured bypass into "Unverified".
+    static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
+        if processing.applicationDSPActive || processing.engineProcessingActive == true {
             String(localized: "Active")
+        } else if processing.engineProcessingActive == false {
+            String(localized: "Bypassed")
         } else {
             String(localized: "Unverified")
         }
     }
 
-    private static func deviceSummary(_ device: AudioDevice?) -> String {
+    /// The full device name (the card wraps it), the connection from the
+    /// graded route, and the estimated capability in the readout's style.
+    private static func deviceSummary(_ device: AudioDevice?, routes: [OutputRouteClass]) -> String {
         guard let device else { return String(localized: "Not available") }
-        let connection = device.connectionType.description
         let capability = device.isAvailable
-            ? device.capabilityString
+            ? SignalPathText.deviceCapability(device)
             : String(localized: "Not available")
-        return "\(device.displayName) · \(connection) · \(capability)"
+        return "\(device.name) · \(connectionName(device, routes: routes)) · \(capability)"
     }
 
-    private static func deviceEvidence(_ device: AudioDevice?) -> [SignalPathTimelineEvidence] {
+    private static func connectionName(_ device: AudioDevice, routes: [OutputRouteClass]) -> String {
+        routes.first.map(SignalPathText.route) ?? SignalPathText.connection(device.connectionType)
+    }
+
+    private static func deviceEvidence(_ device: AudioDevice?, routes: [OutputRouteClass]) -> [SignalPathTimelineEvidence] {
         guard let device else {
             return [
                 SignalPathTimelineEvidence(
@@ -364,7 +441,7 @@ struct SignalPathTimelineModel: Equatable {
         return [
             SignalPathTimelineEvidence(
                 id: "connection",
-                value: device.connectionType.description,
+                value: connectionName(device, routes: routes),
                 level: .reported
             ),
             SignalPathTimelineEvidence(
@@ -378,7 +455,7 @@ struct SignalPathTimelineModel: Equatable {
                 id: "bit-depths",
                 value: device.supportedBitDepths.isEmpty
                     ? String(localized: "Not available")
-                    : device.supportedBitDepths.map { String(localized: "\($0)-bit") }.joined(separator: ", "),
+                    : SignalPathText.bitDepths(device.supportedBitDepths),
                 level: device.supportedBitDepths.isEmpty ? .unavailable : .estimated
             ),
             SignalPathTimelineEvidence(
@@ -390,14 +467,61 @@ struct SignalPathTimelineModel: Equatable {
                     : String(localized: "Not available"),
                 level: device.maxChannels > 0 ? .estimated : .unavailable
             ),
-            SignalPathTimelineEvidence(
-                id: "capability-status",
-                value: device.isAvailable
-                    ? String(localized: device.supportsBitPerfect ? "Bit-perfect capable" : "Standard output")
-                    : String(localized: "Not available"),
-                level: device.isAvailable ? .estimated : .unavailable
-            ),
         ]
+    }
+
+    /// How far Fonic can see into the route, from the one port
+    /// classification that also grades eligibility. The port type is
+    /// reported by the session; nothing past it is measured.
+    static func routeVerificationEvidence(_ routes: [OutputRouteClass]) -> [SignalPathTimelineEvidence] {
+        guard !routes.isEmpty else { return [] }
+        let value = switch routes.verification {
+        case .softwareVerifiable:
+            String(localized: "Eligibility can be assessed on this route")
+        case .unverifiable:
+            String(localized: "This route can't be verified")
+        case .lossyCodec:
+            String(localized: "Lossy codec in this route")
+        }
+        return [SignalPathTimelineEvidence(id: "route-verification", value: value, level: .reported)]
+    }
+
+    /// The banner's explanation. "No conversion in Fonic's path" is said only
+    /// when the route alone caps the verdict; an unverified path that lacks
+    /// engine evidence says so, and names an unverifiable route as well.
+    static func assessmentDetail(for snapshot: SignalPathSnapshot) -> String {
+        switch snapshot.eligibility {
+        case .eligible:
+            return String(
+                localized: "The measured engine output matches the source, tracked DSP is bypassed, and software volumes are at unity."
+            )
+        case .ineligible:
+            return String(localized: "At least one measured or reported condition prevents eligibility.")
+        case .unavailable where snapshot.routeCapsEligibility:
+            return String(localized: "Fonic detects no conversion or processing in its own path.")
+                + " " + unverifiableRouteDetail(snapshot.outputRoutes)
+        case .unavailable:
+            let evidence = String(localized: "Post-load engine output evidence is required before Fonic can assess eligibility.")
+            guard snapshot.outputRoutes.verification == .unverifiable else { return evidence }
+            return evidence + " " + unverifiableRouteDetail(snapshot.outputRoutes)
+        }
+    }
+
+    /// Why an unverifiable route keeps the verdict unverified, for the route
+    /// that decides it.
+    static func unverifiableRouteDetail(_ routes: [OutputRouteClass]) -> String {
+        switch routes.first(where: { $0.verification == .unverifiable }) {
+        case .builtIn:
+            String(localized: "iOS processes the built-in speaker's output, and Fonic can't observe that processing.")
+        case .airPlay:
+            String(localized: "The AirPlay receiver decides the format and processing, and Fonic can't observe them.")
+        case .carAudio:
+            String(localized: "The car's audio system decides the format and processing, and Fonic can't observe them.")
+        case .hdmi:
+            String(localized: "The connected display or receiver decides the format and processing, and Fonic can't observe them.")
+        default:
+            String(localized: "Fonic can't identify this output, so it can't assess eligibility.")
+        }
     }
 
     private static func deviceSampleRatesValue(_ sampleRates: [Double]) -> String {
@@ -423,28 +547,25 @@ struct SignalPathTimelineModel: Equatable {
     }
 
     private static func channelDescription(_ channels: Int) -> String {
-        switch channels {
-        case 1:
-            String(localized: "Mono")
-        case 2:
-            String(localized: "Stereo")
-        default:
-            String(localized: "\(channels) channels")
-        }
+        SignalPathText.channels(channels)
     }
 }
 
 @MainActor
 struct SignalPathTimelineView: View {
     let snapshot: SignalPathSnapshot
+    /// Projected once per snapshot: body passes, including every expansion
+    /// toggle, reuse it instead of rebuilding it for each node.
+    private let model: SignalPathTimelineModel
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedNodes: Set<SignalPathTimelineNodeKind> = []
 
-    private var model: SignalPathTimelineModel {
-        SignalPathTimelineModel(snapshot: snapshot)
+    init(snapshot: SignalPathSnapshot) {
+        self.snapshot = snapshot
+        model = SignalPathTimelineModel(snapshot: snapshot)
     }
 
     var body: some View {
@@ -496,9 +617,10 @@ struct SignalPathTimelineView: View {
     }
 
     private var timelineNodes: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(model.nodes.enumerated()), id: \.element.id) { index, node in
-                timelineNode(node, isLast: index == model.nodes.count - 1)
+        let nodes = model.nodes
+        return VStack(spacing: 0) {
+            ForEach(Array(nodes.enumerated()), id: \.element.id) { index, node in
+                timelineNode(node, isLast: index == nodes.count - 1)
             }
         }
     }
@@ -556,6 +678,13 @@ struct SignalPathTimelineView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
 
+                if let problemLabel = node.problemLabel {
+                    // Glyph and text inside the card, in both layouts.
+                    Label(problemLabel, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+
                 if expandedNodes.contains(node.kind) {
                     evidenceDetails(for: node)
                 }
@@ -574,18 +703,14 @@ struct SignalPathTimelineView: View {
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title)
-        .accessibilityValue(accessibilityValue(for: node))
-        .accessibilityHint("Double tap for evidence details")
-    }
-
-    /// The card is one element whose label and value replace its children's,
-    /// so expanded details are spoken through the value: the summary, then
-    /// each evidence row with its level, the issues, and the footnote.
-    private func accessibilityValue(for node: SignalPathTimelineNode) -> String {
-        guard expandedNodes.contains(node.kind) else { return node.summary }
-        let evidence = node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
-        let details = [node.summary] + evidence + node.issues.map(\.description) + [node.footnote].compactMap(\.self)
-        return details.joined(separator: ". ")
+        .accessibilityValue(
+            SignalPathTimelineModel.accessibilityValue(for: node, isExpanded: expandedNodes.contains(node.kind))
+        )
+        .accessibilityHint(
+            expandedNodes.contains(node.kind)
+                ? String(localized: "Double tap to hide evidence details")
+                : String(localized: "Double tap to show evidence details")
+        )
     }
 
     private func nodeIcon(_ node: SignalPathTimelineNode) -> some View {
@@ -614,16 +739,25 @@ struct SignalPathTimelineView: View {
                         }
                     Text(item.value)
                         .font(.caption)
-                    Text(evidenceDescription(item.level, in: node.kind))
+                    Text(SignalPathTimelineModel.evidenceDescription(item.level, in: node.kind))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
 
             ForEach(Array(node.issues.enumerated()), id: \.offset) { _, issue in
-                Label(issue.description, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+                    Label(SignalPathText.issue(issue), systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    // What would clear the issue, from the validator's causes.
+                    ForEach(SignalPathText.resolutions(for: issue), id: \.self) { resolution in
+                        Label(resolution, systemImage: "arrow.turn.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
 
             if let footnote = node.footnote {
@@ -641,21 +775,14 @@ struct SignalPathTimelineView: View {
         case .eligible:
             String(localized: "No detected conversion")
         case .ineligible:
-            snapshot.mismatchReason?.userFriendlyDescription ?? String(localized: "Conversion or processing detected")
+            snapshot.mismatchReason.map(SignalPathText.mismatchReason) ?? String(localized: "Conversion or processing detected")
         case .unavailable:
             String(localized: "Signal path unverified")
         }
     }
 
     private var assessmentDetail: String {
-        switch snapshot.eligibility {
-        case .eligible:
-            String(localized: "The measured engine output matches the source, tracked DSP is bypassed, and software volumes are at unity.")
-        case .ineligible:
-            String(localized: "At least one measured or reported condition prevents eligibility.")
-        case .unavailable:
-            String(localized: "Post-load engine output evidence is required before Fonic can assess eligibility.")
-        }
+        SignalPathTimelineModel.assessmentDetail(for: snapshot)
     }
 
     private var assessmentTint: Color {
@@ -666,21 +793,6 @@ struct SignalPathTimelineView: View {
             .orange
         case .unavailable:
             .secondary
-        }
-    }
-
-    /// Reported evidence is file metadata on the source node; on every other
-    /// node it is state another layer reported (the session, a stage).
-    private func evidenceDescription(_ level: SignalPathEvidenceLevel, in kind: SignalPathTimelineNodeKind) -> String {
-        switch level {
-        case .measured:
-            String(localized: "Measured")
-        case .reported:
-            kind == .source ? String(localized: "File metadata") : String(localized: "Reported")
-        case .estimated:
-            String(localized: "Estimated")
-        case .unavailable:
-            String(localized: "Not available")
         }
     }
 

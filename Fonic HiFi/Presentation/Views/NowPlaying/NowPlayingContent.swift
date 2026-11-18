@@ -940,9 +940,9 @@ struct NowPlayingContent: View {
         if audioService.abLoopState.isEnabled {
             audioService.clearLoop()
         } else if audioService.abLoopState.pointA != nil {
-            audioService.setLoopPointB()
+            Task { await audioService.setLoopPointB() }
         } else {
-            audioService.setLoopPointA()
+            Task { await audioService.setLoopPointA() }
         }
     }
 

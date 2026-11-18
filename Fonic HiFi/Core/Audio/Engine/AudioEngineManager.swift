@@ -21,6 +21,19 @@ public final class AudioEngineManager {
 
     private(set) var currentEngine: AudioEngineService?
     private(set) var currentEngineType: AudioEngineType?
+
+    /// Whether an engine switch is deferred to the next track load. While it
+    /// is, nothing may keep the current engine across a boundary (adopting an
+    /// armed successor, crossfading), or the old engine plays on.
+    var hasPendingEngineSwitch: Bool {
+        pendingEngineSwitch
+    }
+
+    /// Whether the current engine renders an armed overlap. AudioKit renders
+    /// none: its scheduled transition is a stop/start fallback.
+    var currentEngineRendersOverlap: Bool {
+        currentEngineType == .avAudioEngine
+    }
     private(set) var currentFormat: AudioFormat?
     private var pendingEngineSwitch: Bool = false
     private(set) var equalizerConfiguration: EqualizerConfiguration = .default

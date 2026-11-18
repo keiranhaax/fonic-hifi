@@ -343,7 +343,7 @@ struct ContentView: View {
             throw QuickActionError.libraryUnavailable
         }
 
-        let allTracks = try await dataManager.fetchAllTracksInBatches()
+        let allTracks = try await dataManager.libraryTracksForPlayback().map { $0.asTrackRepresentation() }
         guard !allTracks.isEmpty else {
             throw QuickActionError.noPlayableTracks
         }

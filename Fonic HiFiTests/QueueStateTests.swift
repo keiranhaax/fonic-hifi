@@ -27,8 +27,7 @@ final class QueueStateTests: XCTestCase {
             shuffleMode: .random,
             repeatMode: .none,
             hasNext: true,
-            hasPrevious: true,
-            shuffleSequence: [2, 0, 1]
+            hasPrevious: true
         )
 
         XCTAssertEqual(state.nextTrack?.id, second.id)
@@ -44,8 +43,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: true,
             hasPrevious: true,
-            history: [tracks[0]],
-            shuffleSequence: nil
+            history: [tracks[0]]
         )
 
         XCTAssertFalse(state.isEmpty)
@@ -61,29 +59,6 @@ final class QueueStateTests: XCTestCase {
         XCTAssertEqual(state.index(of: tracks[2]), 2)
     }
 
-    func testShuffleAccessorsFollowSequence() {
-        let tracks = makeTracks(titles: ["A", "B", "C"])
-        let shuffleSequence = [2, 1, 0]
-        let state = QueueState(
-            tracks: tracks,
-            currentIndex: 1,
-            shuffleMode: .random,
-            repeatMode: .none,
-            hasNext: true,
-            hasPrevious: true,
-            history: [],
-            shuffleSequence: shuffleSequence
-        )
-
-        XCTAssertEqual(
-            state.shuffledTracks.map(\.id),
-            shuffleSequence.compactMap { tracks[$0].id }
-        )
-
-        XCTAssertEqual(state.nextTrack?.id, tracks[2].id)
-        XCTAssertEqual(state.previousTrack?.id, tracks[0].id)
-    }
-
     func testNextTrackWrapsWithRepeatAll() {
         let tracks = makeTracks(titles: ["Lead", "Bridge"])
         let state = QueueState(
@@ -93,32 +68,35 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .all,
             hasNext: true,
             hasPrevious: true,
-            history: [],
-            shuffleSequence: nil
+            history: []
         )
 
         XCTAssertEqual(state.nextTrack?.id, tracks.first?.id)
     }
 
-    func testPositionAndDurationText() {
-        let tracks = makeTracks(titles: ["Intro", "Verse"])
-        let state = QueueState(
-            tracks: tracks,
-            currentIndex: 0,
-            shuffleMode: .off,
-            repeatMode: .none,
-            hasNext: true,
-            hasPrevious: false,
-            history: [],
-            shuffleSequence: nil
-        )
+    func testManualNextEscapesRepeatOneButNotTheEndOfTheQueue() {
+        let tracks = makeTracks(titles: ["First", "Last"])
+        func state(current: Int?, repeatMode: QueueRepeatMode, tracks: [AudioTrack] = tracks) -> QueueState {
+            QueueState(tracks: tracks, currentIndex: current, repeatMode: repeatMode)
+        }
 
-        XCTAssertEqual(state.positionText, "1 of 2")
-        XCTAssertFalse(state.remainingText.isEmpty)
-        XCTAssertTrue(state.durationText.contains(":"))
+        // Repeat-one repeats on completion, but an explicit Next on the last
+        // track has nowhere to go.
+        let queue = AudioQueueManager()
+        queue.replaceQueue(with: tracks, startIndex: 1)
+        queue.repeatMode = .one
+        XCTAssertTrue(queue.queueState.hasNext)
+        XCTAssertFalse(queue.queueState.hasManualNext)
+        XCTAssertNil(queue.peekNextManually())
+        XCTAssertFalse(state(current: 1, repeatMode: .one).hasManualNext)
+        XCTAssertTrue(state(current: 0, repeatMode: .one).hasManualNext)
+        XCTAssertFalse(state(current: 1, repeatMode: .none).hasManualNext)
+        XCTAssertTrue(state(current: 1, repeatMode: .all).hasManualNext)
+        XCTAssertTrue(state(current: nil, repeatMode: .one).hasManualNext)
+        XCTAssertFalse(state(current: nil, repeatMode: .none, tracks: []).hasManualNext)
     }
 
-    func testValidateForPersistenceFiltersMissingFiles() throws {
+    func testValidatedForRestoreFiltersMissingFiles() throws {
         let tempDir = FileManager.default.temporaryDirectory
         let existingURL = tempDir.appendingPathComponent(UUID().uuidString).appendingPathExtension("flac")
         FileManager.default.createFile(atPath: existingURL.path, contents: Data("audio".utf8), attributes: nil)
@@ -137,11 +115,10 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: false,
             hasPrevious: true,
-            history: [missingTrack],
-            shuffleSequence: nil
+            history: [missingTrack]
         )
 
-        let validated = state.validateForPersistence()
+        let validated = state.validatedForRestore()
 
         XCTAssertEqual(validated.tracks.map(\.id), [existingTrack.id])
         XCTAssertNil(validated.currentIndex)
@@ -157,8 +134,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: false,
             hasPrevious: false,
-            history: [],
-            shuffleSequence: nil
+            history: []
         )
 
         let description = state.debugDescription
@@ -182,7 +158,6 @@ final class QueueStateTests: XCTestCase {
             hasNext: false,
             hasPrevious: false,
             history: [],
-            shuffleSequence: nil,
             lastPlaybackPosition: 42.5
         )
 
@@ -235,7 +210,7 @@ final class QueueStateTests: XCTestCase {
         track.isAvailable = false
         let state = QueueState(tracks: [track], currentIndex: 0)
 
-        let validated = state.validateForPersistence(documentsDirectory: documentsDirectory)
+        let validated = state.validatedForRestore(documentsDirectory: documentsDirectory)
 
         XCTAssertEqual(validated.currentTrack?.url, currentURL.standardizedFileURL)
         XCTAssertEqual(validated.currentTrack?.id, track.id)
@@ -317,8 +292,7 @@ final class QueueStateTests: XCTestCase {
             repeatMode: .none,
             hasNext: false,
             hasPrevious: false,
-            history: [],
-            shuffleSequence: nil
+            history: []
         )
 
         XCTAssertEqual(state.lastPlaybackPosition, 0)

@@ -89,39 +89,24 @@ struct LibraryStatisticsCache: Sendable {
 private extension LibraryStatisticsAggregator {
     func aggregateTracks(in context: ModelContext) throws -> TrackAggregate {
         var stats = TrackAggregate()
-        var offset = 0
-
-        let baseDescriptor = FetchDescriptor<Track>(
-            sortBy: [SortDescriptor(\.id)]
-        )
-
-        while true {
+        // Only the summed columns; artwork and lyrics stay unloaded.
+        var descriptor = FetchDescriptor<Track>()
+        descriptor.propertiesToFetch = [
+            \Track.duration, \Track.fileSize, \Track.isLossless, \Track.sampleRate, \Track.bitDepth,
+        ]
+        try Task.checkCancellation()
+        try context.enumerate(descriptor, batchSize: batchSize) { track in
             try Task.checkCancellation()
-            var descriptor = baseDescriptor
-            descriptor.fetchOffset = offset
-            descriptor.fetchLimit = batchSize
+            stats.count += 1
+            stats.totalDuration += track.duration
+            stats.totalFileSize += track.fileSize
 
-            let batch = try context.fetch(descriptor)
-            if batch.isEmpty { break }
-
-            stats.count += batch.count
-            for track in batch {
-                stats.totalDuration += track.duration
-                stats.totalFileSize += track.fileSize
-
-                if track.isLossless {
-                    stats.losslessCount += 1
-                    if track.sampleRate > 48_000 || track.bitDepth > 16 {
-                        stats.hiResCount += 1
-                    }
+            if track.isLossless {
+                stats.losslessCount += 1
+                if track.sampleRate > 48_000 || track.bitDepth > 16 {
+                    stats.hiResCount += 1
                 }
             }
-
-            if batch.count < batchSize {
-                break
-            }
-
-            offset += batch.count
         }
 
         return stats

@@ -172,6 +172,66 @@ final class PlaylistMutationTests: XCTestCase {
         XCTAssertTrue(state.playlist.tracks.isEmpty)
     }
 
+    func testMutationsReturnThePlaylistAndThePickerListLoadsSeparately() async throws {
+        let container = try makeInMemoryContainer()
+        let banana = makeTrack(title: "Banana")
+        let apple = makeTrack(title: "Apple")
+        let cherry = makeTrack(title: "Cherry")
+        [banana, apple, cherry].forEach(container.mainContext.insert)
+        try container.mainContext.save()
+        let actor = TrackDataActor(modelContainer: container)
+        let playlist = try await actor.createPlaylist(name: "Fruit", description: nil, isSmart: false)
+
+        let added = try await actor.addTracks([banana.id, apple.id], toPlaylist: playlist.id)
+        let removed = try await actor.removeTracks([banana.id], fromPlaylist: playlist.id)
+        let snapshot = try await actor.playlistSnapshot(playlistID: playlist.id)
+        let pickerTracks = try await actor.playlistCandidateTracks()
+
+        XCTAssertEqual(added.tracks.map(\.id), [banana.id, apple.id])
+        XCTAssertEqual(removed.tracks.map(\.id), [apple.id])
+        XCTAssertEqual(snapshot, removed)
+        XCTAssertEqual(pickerTracks.map(\.title), ["Apple", "Banana", "Cherry"])
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Track>()), 3)
+    }
+
+    func testMoveByTrackIDStaysCorrectWhenARowWasRemovedFirst() async throws {
+        let container = try makeInMemoryContainer()
+        let tracks = ["A", "B", "C", "D"].map(makeTrack(title:))
+        tracks.forEach(container.mainContext.insert)
+        try container.mainContext.save()
+        let ids = tracks.map(\.id)
+        let actor = TrackDataActor(modelContainer: container)
+        let playlist = try await actor.createPlaylist(name: "Order", description: nil, isSmart: false)
+        _ = try await actor.addTracks(ids, toPlaylist: playlist.id)
+
+        // The user drags D above B while a removal of A is still saving. By
+        // offset that would be "row 3 to row 1", which no longer exists.
+        _ = try await actor.removeTracks([ids[0]], fromPlaylist: playlist.id)
+        let moved = try await actor.moveTracks([ids[3]], inPlaylist: playlist.id, before: ids[1])
+        XCTAssertEqual(moved.tracks.map(\.id), [ids[3], ids[1], ids[2]])
+
+        let toEnd = try await actor.moveTracks([ids[3]], inPlaylist: playlist.id, before: nil)
+        XCTAssertEqual(toEnd.tracks.map(\.id), [ids[1], ids[2], ids[3]])
+
+        let ontoItself = try await actor.moveTracks([ids[2]], inPlaylist: playlist.id, before: ids[2])
+        XCTAssertEqual(ontoItself.tracks.map(\.id), [ids[1], ids[2], ids[3]])
+
+        do {
+            _ = try await actor.moveTracks([ids[0]], inPlaylist: playlist.id, before: ids[1])
+            XCTFail("Moving a track that left the playlist must be rejected")
+        } catch {
+            XCTAssertEqual(error as? PlaylistMutationError, .invalidMove)
+        }
+        do {
+            _ = try await actor.moveTracks([ids[1]], inPlaylist: playlist.id, before: ids[0])
+            XCTFail("An anchor that left the playlist must be rejected")
+        } catch {
+            XCTAssertEqual(error as? PlaylistMutationError, .invalidMove)
+        }
+        let stored = try await actor.playlistSnapshot(playlistID: playlist.id)
+        XCTAssertEqual(stored.tracks.map(\.id), [ids[1], ids[2], ids[3]])
+    }
+
     func testViewModelUsesMutationResultWithoutSecondRefresh() async {
         let playlistID = UUID()
         let firstTrack = makeTrackSnapshot(title: "First")
@@ -320,6 +380,34 @@ private actor PlaylistMutationStoreSpy: PlaylistMutationStore {
     func playlistEditorState(playlistID _: UUID) async throws -> PlaylistEditorState {
         loadCount += 1
         return initialState
+    }
+
+    func renamePlaylist(playlistID _: UUID, to _: String) async throws -> PlaylistMutationSnapshot {
+        mutationState.playlist
+    }
+
+    func deletePlaylist(playlistID _: UUID) async throws {}
+
+    func playlistSnapshot(playlistID _: UUID) async throws -> PlaylistMutationSnapshot {
+        loadCount += 1
+        return initialState.playlist
+    }
+
+    func playlistCandidateTracks() async throws -> [PlaylistTrackSnapshot] {
+        initialState.libraryTracks
+    }
+
+    func addTracks(_: [UUID], toPlaylist _: UUID) async throws -> PlaylistMutationSnapshot {
+        addCount += 1
+        return mutationState.playlist
+    }
+
+    func removeTracks(_: [UUID], fromPlaylist _: UUID) async throws -> PlaylistMutationSnapshot {
+        mutationState.playlist
+    }
+
+    func moveTracks(_: [UUID], inPlaylist _: UUID, before _: UUID?) async throws -> PlaylistMutationSnapshot {
+        mutationState.playlist
     }
 
     func addTracks(

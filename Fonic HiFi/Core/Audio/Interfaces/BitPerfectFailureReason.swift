@@ -167,8 +167,8 @@ public enum BitPerfectFailureReason: Sendable, Equatable, CaseIterable {
         }
     }
 
-    /// Severity level of this failure
-    public var severity: FailureSeverity {
+    /// Severity of this failure, on the shared validation scale.
+    public var severity: LimitationSeverity {
         switch self {
         case .sampleRateMismatch, .bitDepthMismatch, .channelMismatch:
             .critical
@@ -180,10 +180,10 @@ public enum BitPerfectFailureReason: Sendable, Equatable, CaseIterable {
             .warning
 
         case .audioProcessingEnabled:
-            .moderate
+            .error
 
         case .systemMixerActive, .exclusiveAccessBlocked:
-            .moderate
+            .error
 
         case .hardwareNotSupported:
             .critical
@@ -192,10 +192,10 @@ public enum BitPerfectFailureReason: Sendable, Equatable, CaseIterable {
             .warning
 
         case .clockSyncIssues, .bufferConfigurationIssue:
-            .moderate
+            .error
 
         default:
-            .moderate
+            .error
         }
     }
 
@@ -265,48 +265,6 @@ public enum BitPerfectFailureReason: Sendable, Equatable, CaseIterable {
     }
 }
 
-// MARK: - Supporting Types
-
-/// Severity classification for bit-perfect validation failures
-public enum FailureSeverity: Int, Sendable, CaseIterable {
-    case warning = 1
-    case moderate = 2
-    case critical = 3
-
-    public var description: String {
-        switch self {
-        case .warning:
-            "Warning"
-        case .moderate:
-            "Moderate"
-        case .critical:
-            "Critical"
-        }
-    }
-
-    public var emoji: String {
-        switch self {
-        case .warning:
-            "⚠️"
-        case .moderate:
-            "🔶"
-        case .critical:
-            "🔴"
-        }
-    }
-
-    public var color: String {
-        switch self {
-        case .warning:
-            "yellow"
-        case .moderate:
-            "orange"
-        case .critical:
-            "red"
-        }
-    }
-}
-
 // MARK: - Extensions
 
 public extension BitPerfectFailureReason {
@@ -345,13 +303,13 @@ public extension BitPerfectFailureReason {
     }
 
     /// Group multiple failure reasons by severity
-    static func groupBySeverity(_ reasons: [BitPerfectFailureReason]) -> [FailureSeverity: [BitPerfectFailureReason]] {
+    static func groupBySeverity(_ reasons: [BitPerfectFailureReason]) -> [LimitationSeverity: [BitPerfectFailureReason]] {
         Dictionary(grouping: reasons) { $0.severity }
     }
 
     /// Get the most critical failure from a list
     static func mostCritical(from reasons: [BitPerfectFailureReason]) -> BitPerfectFailureReason? {
-        reasons.max { $0.severity.rawValue < $1.severity.rawValue }
+        reasons.max { $0.severity < $1.severity }
     }
 }
 

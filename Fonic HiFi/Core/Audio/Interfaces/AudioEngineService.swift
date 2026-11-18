@@ -194,6 +194,14 @@ public protocol AudioEngineService: Sendable {
     /// prepares its honest fallback instead.
     func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async
 
+    /// Overlap, in seconds, of the handover armed against the engine's render
+    /// clock: `0` for a gapless boundary, otherwise the overlap the engine
+    /// renders (which can be shorter than requested). `nil` when nothing is
+    /// armed that way, including when the last arm fell back; the caller's
+    /// own fallback (a completion-time crossfade or a normal load) then owns
+    /// the handover.
+    var armedTransitionOverlap: TimeInterval? { get async }
+
     /// Invalidate any next-track preparation after the queue changes.
     func invalidatePreparedTransition() async
 
@@ -219,9 +227,6 @@ public protocol AudioEngineService: Sendable {
     /// Engines that declare `.unavailable` return `nil`; callers must not
     /// substitute zero-valued metrics and present them as measurements.
     func availableMetrics() async -> AudioMetrics?
-
-    /// Collect and store audio metrics for analysis
-    func collectMetrics() async
 
     /// Tell the engine whether runtime diagnostics monitoring is active.
     /// Engines that measure through render-path taps install them only while
@@ -277,17 +282,17 @@ public extension AudioEngineService {
         await prepareNext(url: url)
     }
 
+    /// Engines without render-boundary arming never report an armed handover.
+    var armedTransitionOverlap: TimeInterval? {
+        get async { nil }
+    }
+
     func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {
         .none
     }
 
     /// Default playback rate setter does nothing
     func setPlaybackRate(_: Double) async {
-        // Optional implementation
-    }
-
-    /// Default implementation does nothing for collectMetrics
-    func collectMetrics() async {
         // Optional implementation
     }
 

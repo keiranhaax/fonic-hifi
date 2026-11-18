@@ -1,4 +1,5 @@
 // Fonic HiFi/Core/Audio/Analytics/ListeningSessionService.swift
+import Combine
 import Foundation
 import OSLog
 
@@ -39,14 +40,22 @@ public final class ListeningSessionService {
     private let now: () -> Date
     private var sessionGeneration: UInt = 0
 
+    /// Reads the playback rate when a listening segment starts. Listened
+    /// time is media time, so a full listen at 2x counts as a full listen.
+    private var playbackRate: @MainActor () -> Double = { 1 }
+    private var playbackRateSubscription: AnyCancellable?
+
     // MARK: - Types
 
     public struct ActiveSession {
         let trackId: UUID
         let startedAt: Date
         let trackDuration: TimeInterval
+        /// Media time listened, accrued at each segment's playback rate.
         fileprivate var durationListened: TimeInterval
         fileprivate var resumedAt: Date?
+        /// Playback rate of the running listening segment.
+        fileprivate var segmentRate: Double
     }
 
     // MARK: - Initialization
@@ -68,6 +77,19 @@ public final class ListeningSessionService {
         self.playCountThreshold = playCountThreshold
         self.minimumSessionDuration = minimumSessionDuration
         self.now = now
+    }
+
+    /// Accrues listened time at the playback rate. `rate` is read whenever
+    /// a listening segment starts; each value from `changes` closes the
+    /// running segment at the old rate and continues at the new one.
+    func observePlaybackRate(
+        _ rate: @escaping @MainActor () -> Double,
+        changes: AnyPublisher<Double, Never>
+    ) {
+        playbackRate = rate
+        playbackRateSubscription = changes.sink { [weak self] newRate in
+            self?.playbackRateDidChange(to: newRate)
+        }
     }
 
     // MARK: - Session Lifecycle
@@ -95,7 +117,8 @@ public final class ListeningSessionService {
             startedAt: startedAt,
             trackDuration: duration,
             durationListened: 0,
-            resumedAt: startedAt
+            resumedAt: startedAt,
+            segmentRate: currentPlaybackRate()
         )
 
         logger.debug("Started listening session")
@@ -113,6 +136,7 @@ public final class ListeningSessionService {
     public func resumeSession() {
         guard var session = activeSession, session.resumedAt == nil else { return }
         session.resumedAt = now()
+        session.segmentRate = currentPlaybackRate()
         activeSession = session
     }
 
@@ -176,8 +200,16 @@ public final class ListeningSessionService {
             ? min(1.0, durationListened / session.trackDuration)
             : 0.0
 
-        // Only record sessions that lasted at least minimum duration
-        guard durationListened >= minimumSessionDuration else {
+        // Only record sessions that lasted at least the minimum duration. A
+        // track that played to its end needs only the play-count share of its
+        // length when that is shorter, so a track at or below the minimum
+        // still counts although measured time falls a little short of its
+        // length. A long track reached by seeking to its end still needs the
+        // minimum.
+        let requiredDuration = wasCompleted && session.trackDuration > 0
+            ? min(minimumSessionDuration, session.trackDuration * playCountThreshold)
+            : minimumSessionDuration
+        guard durationListened >= requiredDuration else {
             logger.debug("Session too short to record: \(durationListened, privacy: .private)s")
             return
         }
@@ -225,7 +257,22 @@ public final class ListeningSessionService {
     private func accrueListeningTime(in session: inout ActiveSession) {
         guard let resumedAt = session.resumedAt else { return }
         let timestamp = now()
-        session.durationListened += max(0, timestamp.timeIntervalSince(resumedAt))
+        session.durationListened += max(0, timestamp.timeIntervalSince(resumedAt)) * session.segmentRate
         session.resumedAt = timestamp
+    }
+
+    private func playbackRateDidChange(to rate: Double) {
+        guard var session = activeSession else { return }
+        accrueListeningTime(in: &session)
+        session.segmentRate = Self.validRate(rate)
+        activeSession = session
+    }
+
+    private func currentPlaybackRate() -> Double {
+        Self.validRate(playbackRate())
+    }
+
+    private static func validRate(_ rate: Double) -> Double {
+        rate.isFinite && rate > 0 ? rate : 1
     }
 }

@@ -3,12 +3,14 @@ import Foundation
 
 /// Result of measuring one track.
 struct LoudnessMeasurement: Sendable, Equatable {
-    /// Momentary loudness of each 400 ms block, one block every 100 ms, in
-    /// LUFS. Block `i` covers `[i * hop, i * hop + block]`. Silence is
-    /// `-Float.infinity`.
+    /// Momentary loudness of each 400 ms block, one block every 100 ms on the
+    /// sample clock, in LUFS. Block `i` covers `[i * hop, i * hop + block]`;
+    /// when the track does not end on the 100 ms grid, the last block ends
+    /// early at the final sample. Silence is `-Float.infinity`.
     let momentaryLUFS: [Float]
-    /// Integrated loudness after absolute and relative gating, or
-    /// `-Float.infinity` when nothing passed the absolute gate.
+    /// Integrated loudness after absolute and relative gating of the
+    /// complete blocks, or `-Float.infinity` when nothing passed the
+    /// absolute gate.
     let integratedLUFS: Float
     let duration: TimeInterval
 }
@@ -26,14 +28,24 @@ final class LoudnessMeter {
     private static let blockHops = 4
     private static let loudnessOffset = -0.691
 
+    /// Channel-weighted energy of one hop and the frames it spans.
+    private struct Hop {
+        let energy: Double
+        let frames: Int
+    }
+
     let sampleRate: Double
     let channelCount: Int
     private let channelWeights: [Double]
     private var filters: [vDSP.Biquad<Float>]
-    private let hopFrames: Int
     private var hopEnergy: [Double]
-    private var hopFill = 0
-    private var hopPowers: [Double] = []
+    /// Frame where the hop being filled starts and ends. Hop `i` ends at
+    /// `round((i + 1) * sampleRate * hopDuration)`, so hops stay on the
+    /// 100 ms grid at any rate rather than drifting by the rounding of a
+    /// fixed hop length (1,103 frames is 100.045 ms at 11,025 Hz).
+    private var hopStartFrame = 0
+    private var hopEndFrame: Int
+    private var hops: [Hop] = []
     private var framesSeen = 0
 
     init?(sampleRate: Double, channelCount: Int) {
@@ -41,7 +53,7 @@ final class LoudnessMeter {
         self.sampleRate = sampleRate
         self.channelCount = channelCount
         channelWeights = Self.channelWeights(for: channelCount)
-        hopFrames = max(1, Int((sampleRate * Self.hopDuration).rounded()))
+        hopEndFrame = max(1, Self.gridFrame(hops: 1, sampleRate: sampleRate))
         hopEnergy = Array(repeating: 0, count: channelCount)
         let coefficients = Self.kWeightingCoefficients(sampleRate: sampleRate)
         var filters: [vDSP.Biquad<Float>] = []
@@ -68,23 +80,29 @@ final class LoudnessMeter {
 
         var offset = 0
         while offset < frameCount {
-            let take = min(hopFrames - hopFill, frameCount - offset)
+            let take = min(hopEndFrame - framesSeen, frameCount - offset)
             for channel in 0 ..< channelCount {
                 let energy = weighted[channel][offset ..< offset + take].withUnsafeBufferPointer { vDSP.sumOfSquares($0) }
                 hopEnergy[channel] += Double(energy)
             }
-            hopFill += take
+            framesSeen += take
             offset += take
-            if hopFill == hopFrames {
+            if framesSeen == hopEndFrame {
                 emitHop()
             }
         }
-        framesSeen += frameCount
     }
 
     func finish() -> LoudnessMeasurement {
         let duration = Double(framesSeen) / sampleRate
-        let hops = hopPowers
+        // The trailing partial hop closes the curve, so its last block reaches
+        // the final sample. That block is shorter than 400 ms and stays out of
+        // the gated measurement, which uses complete blocks only.
+        var hops = self.hops
+        let tailFrames = framesSeen - hopStartFrame
+        if tailFrames > 0 {
+            hops.append(Hop(energy: weightedHopEnergy(), frames: tailFrames))
+        }
         guard hops.count >= Self.blockHops else {
             return LoudnessMeasurement(momentaryLUFS: [], integratedLUFS: -.infinity, duration: duration)
         }
@@ -93,11 +111,14 @@ final class LoudnessMeter {
         blockPowers.reserveCapacity(hops.count - Self.blockHops + 1)
         for end in Self.blockHops ... hops.count {
             let window = hops[(end - Self.blockHops) ..< end]
-            blockPowers.append(window.reduce(0, +) / Double(Self.blockHops))
+            let energy = window.reduce(0) { $0 + $1.energy }
+            let frames = window.reduce(0) { $0 + $1.frames }
+            blockPowers.append(energy / Double(frames))
         }
         let momentary = blockPowers.map(Self.loudness)
 
-        let absolutelyGated = blockPowers.filter { Self.loudness($0) > Self.absoluteGateLUFS }
+        let completeBlocks = tailFrames > 0 ? blockPowers.dropLast() : blockPowers[...]
+        let absolutelyGated = completeBlocks.filter { Self.loudness($0) > Self.absoluteGateLUFS }
         guard !absolutelyGated.isEmpty else {
             return LoudnessMeasurement(momentaryLUFS: momentary, integratedLUFS: -.infinity, duration: duration)
         }
@@ -110,13 +131,22 @@ final class LoudnessMeter {
     // MARK: - Helpers
 
     private func emitHop() {
-        var power = 0.0
+        hops.append(Hop(energy: weightedHopEnergy(), frames: hopEndFrame - hopStartFrame))
         for channel in 0 ..< channelCount {
-            power += channelWeights[channel] * (hopEnergy[channel] / Double(hopFrames))
             hopEnergy[channel] = 0
         }
-        hopPowers.append(power)
-        hopFill = 0
+        hopStartFrame = hopEndFrame
+        hopEndFrame = max(hopStartFrame + 1, Self.gridFrame(hops: hops.count + 1, sampleRate: sampleRate))
+    }
+
+    /// Channel-weighted energy accumulated for the hop being filled.
+    private func weightedHopEnergy() -> Double {
+        (0 ..< channelCount).reduce(0) { $0 + channelWeights[$1] * hopEnergy[$1] }
+    }
+
+    /// Frame at which `hops` whole hops end on the 100 ms grid.
+    private static func gridFrame(hops: Int, sampleRate: Double) -> Int {
+        Int((Double(hops) * sampleRate * hopDuration).rounded())
     }
 
     static func loudness(_ power: Double) -> Float {

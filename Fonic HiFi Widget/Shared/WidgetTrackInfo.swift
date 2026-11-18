@@ -105,19 +105,13 @@ public struct WidgetTrackInfo: Codable, Sendable, Hashable, Identifiable {
 // MARK: - Persistence
 
 public extension WidgetTrackInfo {
-    /// Save to App Group UserDefaults
-    func save() {
-        guard let defaults = UserDefaults.appGroup else { return }
-        save(to: defaults)
-    }
-
-    /// Save to an explicitly provided store.
-    func save(to defaults: UserDefaults) {
-        let encoder = JSONEncoder()
-
-        if let data = try? encoder.encode(self) {
-            defaults.set(data, forKey: WidgetConstants.Keys.trackInfo)
-        }
+    /// Save to the given store; the app writes the App Group through this.
+    /// - Returns: `false` when the track could not be encoded.
+    @discardableResult
+    func save(to defaults: UserDefaults) -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        defaults.set(data, forKey: WidgetConstants.Keys.trackInfo)
+        return true
     }
 
     /// Load from App Group UserDefaults
@@ -149,19 +143,14 @@ public extension WidgetTrackInfo {
 // MARK: - Up Next Tracks
 
 public extension [WidgetTrackInfo] {
-    /// Save up-next tracks to App Group UserDefaults
-    func saveAsUpNext() {
-        guard let defaults = UserDefaults.appGroup else { return }
-        saveAsUpNext(to: defaults)
-    }
-
-    /// Save up-next tracks to an explicitly provided store.
-    func saveAsUpNext(to defaults: UserDefaults) {
-        let encoder = JSONEncoder()
-
-        if let data = try? encoder.encode(self) {
-            defaults.set(data, forKey: WidgetConstants.Keys.upNextTracks)
-        }
+    /// Save up-next tracks to the given store; the app writes the App Group
+    /// through this.
+    /// - Returns: `false` when the tracks could not be encoded.
+    @discardableResult
+    func saveAsUpNext(to defaults: UserDefaults) -> Bool {
+        guard let data = try? JSONEncoder().encode(self) else { return false }
+        defaults.set(data, forKey: WidgetConstants.Keys.upNextTracks)
+        return true
     }
 
     /// Load up-next tracks from App Group UserDefaults

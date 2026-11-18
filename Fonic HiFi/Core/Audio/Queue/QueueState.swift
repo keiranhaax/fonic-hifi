@@ -39,9 +39,6 @@ public struct QueueState: Sendable, Equatable {
     /// Playback history
     public let history: [AudioTrack]
 
-    /// Current shuffle sequence (if shuffled)
-    public let shuffleSequence: [Int]?
-
     /// Timestamp when this state was created
     public let timestamp: Date
 
@@ -117,7 +114,6 @@ public struct QueueState: Sendable, Equatable {
         hasNext: Bool = false,
         hasPrevious: Bool = false,
         history: [AudioTrack] = [],
-        shuffleSequence: [Int]? = nil,
         timestamp: Date = Date(),
         lastPlaybackPosition: TimeInterval = 0,
     ) {
@@ -132,7 +128,6 @@ public struct QueueState: Sendable, Equatable {
         self.hasNext = hasNext
         self.hasPrevious = hasPrevious
         self.history = history
-        self.shuffleSequence = shuffleSequence
         self.timestamp = timestamp
         self.lastPlaybackPosition = lastPlaybackPosition
     }
@@ -147,19 +142,19 @@ public struct QueueState: Sendable, Equatable {
         return tracks[index]
     }
 
-    /// Find index of specific track
-    /// - Parameter track: Track to find
-    /// - Returns: Index of track, nil if not found
+    /// Find the index of a queue entry
+    /// - Parameter track: Entry to find
+    /// - Returns: Index of the entry, nil if not found
     public func index(of track: AudioTrack) -> Int? {
-        tracks.firstIndex { $0.id == track.id }
+        tracks.firstIndex { $0.entryID == track.entryID }
     }
 
-    /// Get tracks in shuffle order (if shuffled)
-    public var shuffledTracks: [AudioTrack] {
-        guard let shuffleSequence else { return tracks }
-        return shuffleSequence.compactMap { index in
-            track(at: index)
-        }
+    /// Whether an explicit Next has an entry to move to. `hasNext` follows
+    /// natural completion, which stays on the track under repeat-one; an
+    /// explicit skip escapes repeat-one, so on the last track it has nowhere
+    /// to go and would end playback instead.
+    public var hasManualNext: Bool {
+        repeatMode.manualNavigationMode.nextIndex(from: currentIndex, queueCount: tracks.count) != nil
     }
 
     /// Get the next track that would play
@@ -182,169 +177,121 @@ public struct QueueState: Sendable, Equatable {
         return previousIndex.flatMap { track(at: $0) }
     }
 
-    // MARK: - Queue Information
-
-    /// Get formatted string for queue position
-    public var positionText: String {
-        guard let position else { return "-- of \(count)" }
-        return "\(position) of \(count)"
-    }
-
-    /// Get formatted string for remaining tracks
-    public var remainingText: String {
-        let remaining = remainingCount
-        if remaining == 0 {
-            return "Last track"
-        } else if remaining == 1 {
-            return "1 track remaining"
-        } else {
-            return "\(remaining) tracks remaining"
-        }
-    }
-
-    /// Get formatted string for total duration
-    public var durationText: String {
-        formatDuration(totalDuration)
-    }
-
-    /// Get formatted string for remaining duration
-    public var remainingDurationText: String {
-        formatDuration(remainingDuration)
-    }
-
-    // MARK: - Helper Methods
-
-    private func formatDuration(_ duration: TimeInterval) -> String {
-        let hours = Int(duration) / 3600
-        let minutes = Int(duration) % 3600 / 60
-        let seconds = Int(duration) % 60
-
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
-        } else {
-            return String(format: "%d:%02d", minutes, seconds)
-        }
-    }
-
     // MARK: - Equatable
 
     public static func == (lhs: QueueState, rhs: QueueState) -> Bool {
-        lhs.tracks.map(\.id) == rhs.tracks.map(\.id) &&
-            lhs.originalTracks?.map(\.id) == rhs.originalTracks?.map(\.id) &&
+        lhs.tracks.map(\.entryID) == rhs.tracks.map(\.entryID) &&
+            lhs.originalTracks?.map(\.entryID) == rhs.originalTracks?.map(\.entryID) &&
             lhs.currentIndex == rhs.currentIndex &&
             lhs.shuffleMode == rhs.shuffleMode &&
             lhs.repeatMode == rhs.repeatMode &&
             lhs.hasNext == rhs.hasNext &&
             lhs.hasPrevious == rhs.hasPrevious &&
             lhs.history.map(\.id) == rhs.history.map(\.id) &&
-            lhs.shuffleSequence == rhs.shuffleSequence &&
             abs(lhs.lastPlaybackPosition - rhs.lastPlaybackPosition) < 0.001
-    }
-}
-
-// MARK: - Codable
-
-extension QueueState: Codable {
-    private enum CodingKeys: String, CodingKey {
-        case tracks
-        case originalTracks
-        case currentIndex
-        case shuffleMode
-        case repeatMode
-        case hasNext
-        case hasPrevious
-        case history
-        case shuffleSequence
-        case timestamp
-        case lastPlaybackPosition
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-
-        let tracks = try container.decode([AudioTrack].self, forKey: .tracks)
-        let currentIndex = try container.decodeIfPresent(Int.self, forKey: .currentIndex)
-
-        self.tracks = tracks
-        originalTracks = try container.decodeIfPresent([AudioTrack].self, forKey: .originalTracks)
-        self.currentIndex = currentIndex
-        shuffleMode = try container.decode(QueueShuffleMode.self, forKey: .shuffleMode)
-        repeatMode = try container.decode(QueueRepeatMode.self, forKey: .repeatMode)
-        hasNext = try container.decode(Bool.self, forKey: .hasNext)
-        hasPrevious = try container.decode(Bool.self, forKey: .hasPrevious)
-        history = try container.decode([AudioTrack].self, forKey: .history)
-        shuffleSequence = try container.decodeIfPresent([Int].self, forKey: .shuffleSequence)
-        timestamp = try container.decode(Date.self, forKey: .timestamp)
-        lastPlaybackPosition = try container.decodeIfPresent(TimeInterval.self, forKey: .lastPlaybackPosition) ?? 0
-
-        // Compute current track
-        currentTrack = currentIndex.flatMap { index in
-            index >= 0 && index < tracks.count ? tracks[index] : nil
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-
-        try container.encode(tracks, forKey: .tracks)
-        try container.encodeIfPresent(originalTracks, forKey: .originalTracks)
-        try container.encodeIfPresent(currentIndex, forKey: .currentIndex)
-        try container.encode(shuffleMode, forKey: .shuffleMode)
-        try container.encode(repeatMode, forKey: .repeatMode)
-        try container.encode(hasNext, forKey: .hasNext)
-        try container.encode(hasPrevious, forKey: .hasPrevious)
-        try container.encode(history, forKey: .history)
-        try container.encodeIfPresent(shuffleSequence, forKey: .shuffleSequence)
-        try container.encode(timestamp, forKey: .timestamp)
-        try container.encode(lastPlaybackPosition, forKey: .lastPlaybackPosition)
     }
 }
 
 // MARK: - Persistence
 
-public extension QueueState {
+/// The queue is stored as three UserDefaults records:
+/// - body, under the key older versions stored the whole queue in: entries,
+///   the canonical order as indices into them, the modes, and the selection
+///   and position as of the body write;
+/// - history, bounded by the history size;
+/// - cursor: the selection and playback position, a few bytes.
+///
+/// The body grows with the queue and is written only when it changed, so
+/// navigation and position saves write the cursor (and history) alone.
+/// Payloads from before the split decode from the body key.
+extension QueueState {
     private static let logger = Log.logger(.audioQueueState)
-    /// UserDefaults key for storing queue state
-    private static let persistenceKey = "com.fonichifi.queue.state"
+    static let bodyPersistenceKey = "com.fonichifi.queue.state"
+    static let historyPersistenceKey = "com.fonichifi.queue.history"
+    static let cursorPersistenceKey = "com.fonichifi.queue.cursor"
 
-    /// Save queue state to the supplied defaults store.
+    /// Writes every record to the supplied defaults store.
     func save(to defaults: UserDefaults = .standard) throws {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(self)
-        defaults.set(data, forKey: Self.persistenceKey)
+        try save(to: defaults, parts: .all)
     }
 
-    /// Load queue state from the supplied defaults store.
+    /// Writes the named records. Everything is encoded before anything is
+    /// stored, so a failed encode leaves the stored records as they were.
+    func save(to defaults: UserDefaults, parts: QueuePersistenceParts) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var records: [(key: String, data: Data)] = []
+        if parts.contains(.history) {
+            records.append((Self.historyPersistenceKey, try encoder.encode(history)))
+        }
+        if parts.contains(.body) {
+            records.append((Self.bodyPersistenceKey, try encoder.encode(PersistedQueueBody(state: self))))
+        }
+        if parts.contains(.cursor) {
+            records.append((Self.cursorPersistenceKey, try encoder.encode(PersistedQueueCursor(state: self))))
+        }
+        for record in records {
+            defaults.set(record.data, forKey: record.key)
+        }
+    }
+
+    /// Loads the stored queue from the supplied defaults store.
     /// - Returns: Saved queue state, or nil if not found or invalid
     static func load(from defaults: UserDefaults = .standard) -> QueueState? {
-        guard let data = defaults.data(forKey: persistenceKey) else {
+        guard let bodyData = defaults.data(forKey: bodyPersistenceKey) else {
             return nil
         }
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
+        let body: PersistedQueueBody
         do {
-            let state = try decoder.decode(QueueState.self, from: data)
-            return state
+            body = try decoder.decode(PersistedQueueBody.self, from: bodyData)
         } catch {
             logger.error(
                 "Failed to decode queue state: \(error.localizedDescription, privacy: .private)",
             )
+            return nil
         }
 
-        return nil
+        let tracks = body.tracks
+        var currentIndex = body.currentIndex.flatMap { tracks.indices.contains($0) ? $0 : nil }
+        var lastPlaybackPosition = body.lastPlaybackPosition
+        if let cursorData = defaults.data(forKey: cursorPersistenceKey),
+           let cursor = try? decoder.decode(PersistedQueueCursor.self, from: cursorData),
+           let selection = cursor.selection(in: tracks) {
+            currentIndex = selection.currentIndex
+            lastPlaybackPosition = selection.lastPlaybackPosition
+        }
+        let history = defaults.data(forKey: historyPersistenceKey)
+            .flatMap { try? decoder.decode([AudioTrack].self, from: $0) }
+            ?? body.legacyHistory
+            ?? []
+
+        return QueueState(
+            tracks: tracks,
+            originalTracks: body.canonicalEntries(),
+            currentIndex: currentIndex,
+            shuffleMode: body.shuffleMode,
+            repeatMode: body.repeatMode,
+            history: history,
+            timestamp: body.timestamp,
+            lastPlaybackPosition: lastPlaybackPosition
+        )
     }
 
     /// Clear saved queue state
     static func clear(from defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: persistenceKey)
+        defaults.removeObject(forKey: bodyPersistenceKey)
+        defaults.removeObject(forKey: historyPersistenceKey)
+        defaults.removeObject(forKey: cursorPersistenceKey)
     }
 
-    /// Create a persistence-safe version of the queue state
-    /// This excludes tracks that may no longer be available
-    func validateForPersistence(
+    /// The restorable part of a stored queue: entries whose file is missing
+    /// are dropped and managed media is rebased into the current container.
+    /// This is the only place the queue checks files; saves do not.
+    func validatedForRestore(
         fileManager: FileManager = .default,
         documentsDirectory: URL? = nil
     ) -> QueueState {
@@ -356,24 +303,18 @@ public extension QueueState {
                 documentsDirectory: documentsDirectory
             )
         }
-        let validOriginalTracks = originalTracks?.compactMap { track in
-            track.resolvingManagedURL(
-                fileManager: fileManager,
-                documentsDirectory: documentsDirectory
-            )
-        }
+        // The canonical order holds the same entries, so it reuses their
+        // resolution instead of checking each file again.
+        let validTracksByEntryID = Dictionary(
+            validTracks.map { ($0.entryID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let validOriginalTracks = originalTracks?.compactMap { validTracksByEntryID[$0.entryID] }
 
         // Adjust current index if needed
         let validCurrentIndex: Int? = if let currentTrack,
-                                         let newIndex = validTracks.firstIndex(where: { $0.id == currentTrack.id }) {
+                                         let newIndex = validTracks.firstIndex(where: { $0.entryID == currentTrack.entryID }) {
             newIndex
-        } else {
-            nil
-        }
-
-        // Adjust shuffle sequence if needed
-        let validShuffleSequence: [Int]? = if let shuffleSequence {
-            shuffleSequence.filter { $0 < validTracks.count }
         } else {
             nil
         }
@@ -402,10 +343,161 @@ public extension QueueState {
                     documentsDirectory: documentsDirectory
                 )
             },
-            shuffleSequence: validShuffleSequence,
             timestamp: Date(),
             lastPlaybackPosition: lastPlaybackPosition
         )
+    }
+}
+
+/// The body record. It also reads payloads stored before the queue was split
+/// into records, which held the canonical order as full records
+/// (`originalTracks`), the history, and keys that are now ignored
+/// (`hasNext`, `hasPrevious`, `shuffleSequence`).
+private struct PersistedQueueBody: Codable {
+    let tracks: [AudioTrack]
+    /// The canonical order as indices into `tracks`; absent while it equals
+    /// `tracks`, which it does whenever shuffle is off.
+    let canonicalOrder: [Int]?
+    let shuffleMode: QueueShuffleMode
+    let repeatMode: QueueRepeatMode
+    let currentIndex: Int?
+    let lastPlaybackPosition: TimeInterval
+    let timestamp: Date
+    let legacyOriginalTracks: [AudioTrack]?
+    let legacyHistory: [AudioTrack]?
+
+    private enum CodingKeys: String, CodingKey {
+        case tracks
+        case canonicalOrder
+        case shuffleMode
+        case repeatMode
+        case currentIndex
+        case lastPlaybackPosition
+        case timestamp
+        case legacyOriginalTracks = "originalTracks"
+        case legacyHistory = "history"
+    }
+
+    init(state: QueueState) {
+        tracks = state.tracks
+        canonicalOrder = Self.canonicalOrder(of: state.originalTracks, in: state.tracks)
+        shuffleMode = state.shuffleMode
+        repeatMode = state.repeatMode
+        currentIndex = state.currentIndex
+        lastPlaybackPosition = state.lastPlaybackPosition
+        timestamp = state.timestamp
+        legacyOriginalTracks = nil
+        legacyHistory = nil
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tracks = try container.decode([AudioTrack].self, forKey: .tracks)
+        canonicalOrder = try container.decodeIfPresent([Int].self, forKey: .canonicalOrder)
+        shuffleMode = try container.decodeIfPresent(QueueShuffleMode.self, forKey: .shuffleMode) ?? .off
+        repeatMode = try container.decodeIfPresent(QueueRepeatMode.self, forKey: .repeatMode) ?? .none
+        currentIndex = try container.decodeIfPresent(Int.self, forKey: .currentIndex)
+        lastPlaybackPosition = try container.decodeIfPresent(TimeInterval.self, forKey: .lastPlaybackPosition) ?? 0
+        timestamp = try container.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        legacyOriginalTracks = try container.decodeIfPresent([AudioTrack].self, forKey: .legacyOriginalTracks)
+        legacyHistory = try container.decodeIfPresent([AudioTrack].self, forKey: .legacyHistory)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(tracks, forKey: .tracks)
+        try container.encodeIfPresent(canonicalOrder, forKey: .canonicalOrder)
+        try container.encode(shuffleMode, forKey: .shuffleMode)
+        try container.encode(repeatMode, forKey: .repeatMode)
+        try container.encodeIfPresent(currentIndex, forKey: .currentIndex)
+        try container.encode(lastPlaybackPosition, forKey: .lastPlaybackPosition)
+        try container.encode(timestamp, forKey: .timestamp)
+    }
+
+    /// The canonical order as entries of `tracks`, or nil when it is the
+    /// traversal order.
+    func canonicalEntries() -> [AudioTrack]? {
+        if let canonicalOrder {
+            let records = canonicalOrder.compactMap { tracks.indices.contains($0) ? tracks[$0] : nil }
+            return Self.canonicalEntries(records, of: tracks)
+        }
+        return legacyOriginalTracks.map { Self.canonicalEntries($0, of: tracks) }
+    }
+
+    private static func canonicalOrder(of original: [AudioTrack]?, in tracks: [AudioTrack]) -> [Int]? {
+        guard let original, original.map(\.entryID) != tracks.map(\.entryID) else { return nil }
+        let traversalIndexByEntryID = Dictionary(
+            tracks.enumerated().map { ($1.entryID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return original.compactMap { traversalIndexByEntryID[$0.entryID] }
+    }
+
+    /// The canonical order as entries of `tracks`. Payloads stored before
+    /// entries had their own identity mint separate entry IDs for each list,
+    /// so their canonical records are paired with traversal entries of the
+    /// same track, in order. Traversal entries left unpaired keep their
+    /// order at the end, so the canonical order holds every queued entry.
+    private static func canonicalEntries(_ canonical: [AudioTrack], of tracks: [AudioTrack]) -> [AudioTrack] {
+        var traversalIndicesByTrackID: [UUID: [Int]] = [:]
+        for (index, track) in tracks.enumerated() {
+            traversalIndicesByTrackID[track.id, default: []].append(index)
+        }
+        let traversalIndexByEntryID = Dictionary(
+            tracks.enumerated().map { ($1.entryID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var paired = Set<Int>()
+        var nextPairing: [UUID: Int] = [:]
+        var entries: [AudioTrack] = []
+        entries.reserveCapacity(tracks.count)
+        for record in canonical {
+            if let index = traversalIndexByEntryID[record.entryID], paired.insert(index).inserted {
+                entries.append(tracks[index])
+                continue
+            }
+            guard let candidates = traversalIndicesByTrackID[record.id] else { continue }
+            var position = nextPairing[record.id, default: 0]
+            while position < candidates.count, paired.contains(candidates[position]) {
+                position += 1
+            }
+            nextPairing[record.id] = position + 1
+            guard position < candidates.count else { continue }
+            paired.insert(candidates[position])
+            entries.append(tracks[candidates[position]])
+        }
+        for (index, track) in tracks.enumerated() where !paired.contains(index) {
+            entries.append(track)
+        }
+        return entries
+    }
+}
+
+/// The cursor record: which entry is selected and where playback was.
+private struct PersistedQueueCursor: Codable {
+    let currentEntryID: UUID?
+    let currentIndex: Int?
+    let lastPlaybackPosition: TimeInterval
+
+    init(state: QueueState) {
+        currentEntryID = state.currentTrack?.entryID
+        currentIndex = state.currentIndex
+        lastPlaybackPosition = state.lastPlaybackPosition
+    }
+
+    /// The selection this cursor names in `tracks`, or nil when it names an
+    /// entry the body does not hold (the two records were not written
+    /// together), in which case the body's own selection applies.
+    func selection(in tracks: [AudioTrack]) -> (currentIndex: Int?, lastPlaybackPosition: TimeInterval)? {
+        guard let currentEntryID else {
+            return (nil, lastPlaybackPosition)
+        }
+        if let currentIndex, tracks.indices.contains(currentIndex), tracks[currentIndex].entryID == currentEntryID {
+            return (currentIndex, lastPlaybackPosition)
+        }
+        guard let index = tracks.firstIndex(where: { $0.entryID == currentEntryID }) else { return nil }
+        return (index, lastPlaybackPosition)
     }
 }
 
@@ -423,23 +515,7 @@ private extension LegacyTrack {
         }
 
         guard resolvedURL != url else { return self }
-
-        var resolvedTrack = LegacyTrack(
-            id: id,
-            title: title,
-            artist: artist,
-            album: album,
-            url: resolvedURL,
-            duration: duration,
-            audioFormat: audioFormat
-        )
-        resolvedTrack.replayGainTrack = replayGainTrack
-        resolvedTrack.replayGainAlbum = replayGainAlbum
-        resolvedTrack.isFavorite = isFavorite
-        resolvedTrack.isAvailable = isAvailable
-        resolvedTrack.trackNumber = trackNumber
-        resolvedTrack.discNumber = discNumber
-        return resolvedTrack
+        return replacingURL(resolvedURL)
     }
 }
 

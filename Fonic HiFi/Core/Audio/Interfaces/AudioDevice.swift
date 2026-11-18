@@ -5,7 +5,6 @@
 //  Created by Claude on 5/27/2025.
 //
 
-import AVFoundation
 import Foundation
 
 /// Represents an audio input or output device with its capabilities
@@ -257,6 +256,9 @@ public struct AudioDevice: Sendable, Equatable, Hashable, Codable, Identifiable 
 // MARK: - Supporting Enums
 
 /// Classification of audio device types
+/// `OutputRouteClass.deviceType` produces one case per route. `builtin` and
+/// `airplay` duplicate `builtIn` and `airPlay` and are kept only for the
+/// audio session manager's own port mapper.
 public enum AudioDeviceType: String, Sendable, CaseIterable, Codable {
     case builtIn = "Built-in"
     case builtin = "Builtin"
@@ -369,53 +371,6 @@ public enum DeviceQuality: Int, Sendable, CaseIterable, Codable {
 // MARK: - Extensions
 
 public extension AudioDevice {
-    /// Create a device from an AVAudioSessionPortDescription
-    static func from(port: AVAudioSessionPortDescription) -> AudioDevice {
-        let connectionType: AudioConnectionType
-        let deviceType: AudioDeviceType
-        let qualityRating: DeviceQuality
-
-        switch port.portType {
-        case .builtInSpeaker:
-            connectionType = .builtin
-            deviceType = .builtIn
-            qualityRating = .basic
-        case .headphones:
-            connectionType = .headphoneJack
-            deviceType = .headphones
-            qualityRating = .standard
-        case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE:
-            connectionType = .bluetooth
-            deviceType = .bluetooth
-            qualityRating = .standard
-        case .usbAudio:
-            connectionType = .usb
-            deviceType = .usbDAC
-            qualityRating = .excellent
-        case .airPlay:
-            connectionType = .airPlay
-            deviceType = .airPlay
-            qualityRating = .good
-        default:
-            connectionType = .unknown
-            deviceType = .unknown
-            qualityRating = .standard
-        }
-
-        return AudioDevice(
-            id: port.uid,
-            name: port.portName,
-            type: deviceType,
-            isOutput: true, // AVAudioSessionPortDescription is typically for outputs
-            connectionType: connectionType,
-            supportedSampleRates: [44100, 48000], // Conservative defaults
-            supportedBitDepths: [16],
-            maxChannels: UInt8(port.channels?.count ?? 2),
-            supportsBitPerfect: connectionType == .usb || connectionType == .headphoneJack,
-            qualityRating: qualityRating,
-        )
-    }
-
     /// Get a user-friendly description including capabilities
     var fullDescription: String {
         var components = [name]

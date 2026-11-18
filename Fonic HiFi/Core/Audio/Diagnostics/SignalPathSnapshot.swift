@@ -18,7 +18,8 @@ public enum SignalPathEligibility: Sendable, Equatable {
     /// blocker.
     case ineligible
 
-    /// No current track, validation, or verifiable post-load engine path.
+    /// No current track, validation, or verifiable post-load engine path, or
+    /// an output route that cannot be verified.
     case unavailable
 }
 
@@ -112,7 +113,16 @@ public struct SignalPathSnapshot: Sendable, Equatable {
     /// an observation, not a stage: they change no grade or eligibility.
     public let outputOvers: OutputOverSummary?
     public let device: AudioDevice?
+    /// The library track the snapshot was measured for, when the producer
+    /// knows it. A consumer that vouches for the current track must match it.
+    public let trackID: UUID?
+    /// One class per output of the graded route.
+    public let outputRoutes: [OutputRouteClass]
     public let eligibility: SignalPathEligibility
+    /// The verdict is unavailable because of the route alone: the measured
+    /// post-load path and everything Fonic sees are clean. False whenever
+    /// the verdict is unavailable for lack of engine evidence.
+    public let routeCapsEligibility: Bool
     public let mismatchReason: BitPerfectMismatchReason?
     public let validationIssues: [ValidationIssue]
     public let updatedAt: Date
@@ -122,6 +132,7 @@ public struct SignalPathSnapshot: Sendable, Equatable {
         context: BitPerfectEligibilityContext,
         validationResult: BitPerfectValidationResult,
         device: AudioDevice?,
+        trackID: UUID? = nil,
         updatedAt: Date = Date()
     ) {
         let engineEvidence = context.engineEvidence
@@ -183,6 +194,8 @@ public struct SignalPathSnapshot: Sendable, Equatable {
         )
 
         self.device = device
+        self.trackID = trackID
+        outputRoutes = validationResult.outputRoutes
         mismatchReason = validationResult.mismatchReason
         validationIssues = validationResult.validationIssues
         self.updatedAt = updatedAt
@@ -194,10 +207,20 @@ public struct SignalPathSnapshot: Sendable, Equatable {
 
         if !hasVerifiablePostLoadPath {
             eligibility = .unavailable
+            routeCapsEligibility = false
         } else if validationResult.isValid, processing.isBypassed {
             eligibility = .eligible
+            routeCapsEligibility = false
+        } else if validationResult.mismatchReason == .outputRouteUnverifiable,
+                  validationResult.softwarePathIsClean,
+                  processing.isBypassed {
+            // Nothing Fonic can see changes the samples, but the route can.
+            // The route ranks first, so the rest of the path is checked here.
+            eligibility = .unavailable
+            routeCapsEligibility = true
         } else {
             eligibility = .ineligible
+            routeCapsEligibility = false
         }
     }
 }

@@ -18,16 +18,30 @@ struct AudioSessionProcessingContext: Sendable, Equatable {
     let outputVolume: Float
     let mode: AVAudioSession.Mode
     let hasSpatialAudioEnabled: Bool
-    let hasBluetoothOutput: Bool
+    /// One class per output of the current route.
+    let outputRoutes: [OutputRouteClass]
 }
 
 public struct BitPerfectProcessingDetection: Sendable, Equatable {
     public let hasProcessing: Bool
     public let stages: [AudioProcessingStage]
+    /// The classes of the route the session reported while detecting. Empty
+    /// when the session reported no output, which cannot be verified.
+    public let outputRoutes: [OutputRouteClass]
+    /// The system output volume the session reported while detecting, so the
+    /// validator grades the same session read.
+    public let systemVolume: Float
 
-    public init(hasProcessing: Bool, stages: [AudioProcessingStage]) {
+    public init(
+        hasProcessing: Bool,
+        stages: [AudioProcessingStage],
+        outputRoutes: [OutputRouteClass] = [],
+        systemVolume: Float = 1
+    ) {
         self.hasProcessing = hasProcessing
         self.stages = stages
+        self.outputRoutes = outputRoutes
+        self.systemVolume = systemVolume
     }
 }
 
@@ -41,9 +55,7 @@ public final class BitPerfectProcessingAnalyzer: BitPerfectProcessingAnalyzing {
             outputVolume: session.outputVolume,
             mode: session.mode,
             hasSpatialAudioEnabled: session.currentRoute.outputs.contains(where: \.isSpatialAudioEnabled),
-            hasBluetoothOutput: session.currentRoute.outputs.contains { output in
-                [AVAudioSession.Port.bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains(output.portType)
-            },
+            outputRoutes: session.currentRoute.outputs.map { OutputRouteClass(portType: $0.portType) },
         )
 
         return detectProcessing(context: context)
@@ -61,14 +73,8 @@ public final class BitPerfectProcessingAnalyzer: BitPerfectProcessingAnalyzing {
             ))
         }
 
-        if context.outputVolume < 1.0 {
-            stages.append(AudioProcessingStage(
-                type: .volumeControl,
-                description: "Digital volume scaling at \(Int(context.outputVolume * 100))%",
-                affectsBitPerfect: true,
-                performanceImpact: 0.1,
-            ))
-        }
+        // System volume is graded once, by the validator, which owns both its
+        // issue and its stage; the analyzer only reports the level it read.
 
         switch context.mode {
         case .moviePlayback:
@@ -105,7 +111,7 @@ public final class BitPerfectProcessingAnalyzer: BitPerfectProcessingAnalyzing {
             ))
         }
 
-        if context.hasBluetoothOutput {
+        if context.outputRoutes.contains(where: { $0.verification == .lossyCodec }) {
             // The only perceptual codec in the chain: it grades the whole
             // path lossy, where every other stage is at worst high.
             stages.append(AudioProcessingStage(
@@ -117,6 +123,11 @@ public final class BitPerfectProcessingAnalyzer: BitPerfectProcessingAnalyzing {
             ))
         }
 
-        return BitPerfectProcessingDetection(hasProcessing: !stages.isEmpty, stages: stages)
+        return BitPerfectProcessingDetection(
+            hasProcessing: !stages.isEmpty,
+            stages: stages,
+            outputRoutes: context.outputRoutes,
+            systemVolume: context.outputVolume
+        )
     }
 }
