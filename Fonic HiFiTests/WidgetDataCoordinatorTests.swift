@@ -279,12 +279,405 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertEqual(manager.reloadCount, reloadCount + 3)
     }
 
+    func testTerminationPublishesPausedSnapshotAndReloadsImmediately() async throws {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let reloadGate = ReloadGate()
+        let termination = PassthroughSubject<Void, Never>()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            reloadDelay: { try await reloadGate.wait() },
+            terminationPublisher: termination.eraseToAnyPublisher()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Playing")
+        source.playbackState = .playing(currentTime: 42, duration: 180)
+        source.sendQueue(QueueState(tracks: [track], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+        try await reloadGate.waitForTotalWaitCount(1)
+        XCTAssertTrue(manager.playbackState.isPlaying)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        termination.send(())
+
+        // The process exits right after the notification, so the write and the
+        // reload must both happen synchronously rather than after the debounce.
+        XCTAssertFalse(manager.playbackState.isPlaying)
+        XCTAssertEqual(manager.playbackState.currentTime, 42)
+        XCTAssertEqual(manager.playbackState.duration, 180)
+        XCTAssertEqual(manager.playbackState.playbackRate, 0)
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertEqual(manager.reloadCount, 1)
+
+        await reloadGate.releaseAll()
+        await coordinator.waitForPendingReload()
+        let gateFailures = await reloadGate.failureMessages
+        XCTAssertEqual(manager.reloadCount, 1, "The cancelled debounced reload must not fire again")
+        XCTAssertTrue(gateFailures.isEmpty, gateFailures.joined(separator: "; "))
+    }
+
+    func testTerminationFlushesAChangeStillWaitingOnTheReloadDebounce() async throws {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let reloadGate = ReloadGate()
+        let termination = PassthroughSubject<Void, Never>()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            reloadDelay: { try await reloadGate.wait() },
+            terminationPublisher: termination.eraseToAnyPublisher()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        // A track change while paused is written, but its reload is still
+        // inside the debounce when the app terminates.
+        let track = makeTrack(title: "Changed Just Before Quit")
+        source.playbackState = .paused(currentTime: 30, duration: 180)
+        source.sendQueue(QueueState(tracks: [track], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+        try await reloadGate.waitForTotalWaitCount(1)
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        termination.send(())
+
+        // The playback payload is unchanged (already paused), yet the pending
+        // change must still reach the widget before the process exits.
+        XCTAssertEqual(manager.reloadCount, 1)
+
+        await reloadGate.releaseAll()
+        await coordinator.waitForPendingReload()
+        let gateFailures = await reloadGate.failureMessages
+        XCTAssertEqual(manager.reloadCount, 1)
+        XCTAssertTrue(gateFailures.isEmpty, gateFailures.joined(separator: "; "))
+    }
+
+    /// Once every write has reached the widget, a paused termination has nothing
+    /// to publish or reload.
+    func testTerminationWithNothingPendingLeavesThePublishedStateAlone() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let termination = PassthroughSubject<Void, Never>()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            terminationPublisher: termination.eraseToAnyPublisher()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        source.playbackState = .paused(currentTime: 30, duration: 180)
+        source.sendQueue(QueueState(tracks: [makeTrack(title: "Paused")], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+        manager.resetPlaybackRecording()
+        let reloadCount = manager.reloadCount
+
+        termination.send(())
+
+        XCTAssertTrue(manager.persistedPlaybackStates.isEmpty)
+        XCTAssertEqual(manager.reloadCount, reloadCount)
+    }
+
+    func testLaunchKeepsThePreviousPayloadUntilActivatedThenShowsTheSavedPosition() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let previousTrack = WidgetTrackInfo(
+            id: UUID(),
+            title: "Previous Session",
+            artist: "Artist",
+            album: "Album",
+            duration: 200,
+            artworkKey: nil,
+            audioFormat: "FLAC",
+            isLossless: true
+        )
+        manager.updateTrackInfo(previousTrack)
+        manager.resetPlaybackRecording()
+
+        // App.init builds the coordinator before the engine restores the queue.
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            waitsForActivation: true
+        )
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+
+        let restored = makeTrack(title: "Restored")
+        source.sendQueue(
+            QueueState(tracks: [restored], currentIndex: 0, lastPlaybackPosition: 130)
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        XCTAssertEqual(manager.trackInfo?.id, previousTrack.id, "No empty interim snapshot before activation")
+        XCTAssertTrue(manager.persistedPlaybackStates.isEmpty)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        coordinator.activate()
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+
+        // The restored track stays idle until its first play resumes at 130 s.
+        XCTAssertEqual(manager.trackInfo?.id, restored.id)
+        XCTAssertFalse(manager.playbackState.isPlaying)
+        XCTAssertEqual(manager.playbackState.currentTime, 130)
+        XCTAssertEqual(manager.playbackState.playbackRate, 0)
+        XCTAssertEqual(manager.reloadCount, 1)
+
+        coordinator.activate()
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+        XCTAssertEqual(manager.reloadCount, 1)
+    }
+
+    func testOnlyAnIdleRestoredTrackUsesTheSavedQueuePosition() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        source.sendQueue(
+            QueueState(tracks: [makeTrack(title: "Last")], currentIndex: 0, lastPlaybackPosition: 75)
+        )
+        await coordinator.waitForPendingQueueUpdate()
+        XCTAssertEqual(manager.playbackState.currentTime, 75)
+
+        // Stopped at the end of the queue: the saved position no longer applies.
+        source.sendPlayback(.stopped)
+        XCTAssertEqual(manager.playbackState.currentTime, 0)
+
+        source.sendPlayback(.paused(currentTime: 12, duration: 180))
+        XCTAssertEqual(manager.playbackState.currentTime, 12)
+    }
+
+    func testArtworkRefreshBeforeActivationWaitsAndIsReplayedByActivation() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let provider = StubArtworkProvider(artworkData: Data([0x0B]))
+        let previousTrack = WidgetTrackInfo(
+            id: UUID(),
+            title: "Previous Session",
+            artist: "Artist",
+            album: "Album",
+            duration: 200,
+            artworkKey: nil,
+            audioFormat: "FLAC",
+            isLossless: true
+        )
+        manager.updateTrackInfo(previousTrack)
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: cache,
+            artworkDataProvider: { trackId in provider.artwork(for: trackId) },
+            waitsForActivation: true
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        // An enrichment revision lands while the engine is still initializing
+        // and the queue is not restored yet.
+        await coordinator.syncCurrentState(refreshingArtwork: true)
+
+        XCTAssertEqual(manager.trackInfo?.id, previousTrack.id, "No empty snapshot before activation")
+        XCTAssertTrue(manager.persistedPlaybackStates.isEmpty)
+        XCTAssertEqual(manager.reloadCount, 0)
+        XCTAssertTrue(provider.requestedTrackIds.isEmpty)
+
+        let restored = makeTrack(title: "Restored")
+        await cache.seed([restored.id])
+        source.sendQueue(QueueState(tracks: [restored], currentIndex: 0))
+        coordinator.activate()
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+
+        let storedTrackIds = await cache.storedTrackIds
+        XCTAssertEqual(manager.trackInfo?.id, restored.id)
+        XCTAssertEqual(manager.trackInfo?.artworkKey, restored.id.uuidString)
+        XCTAssertEqual(provider.requestedTrackIds, [restored.id], "The missed refresh runs on activation")
+        XCTAssertEqual(storedTrackIds, [restored.id])
+    }
+
+    func testIntentSyncBeforeTheEngineIsReadyPublishesNothing() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let readiness = EngineReadiness()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            waitsForActivation: true,
+            isEngineReady: { readiness.isReady }
+        )
+        await coordinator.waitForPendingQueueUpdate()
+        let track = makeTrack(title: "Not Yet")
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+
+        await coordinator.syncCurrentState()
+        XCTAssertNil(manager.trackInfo)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        readiness.isReady = true
+        await coordinator.syncCurrentState()
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+    }
+
+    func testIntentSyncPublishesBeforeTheLaunchTaskActivates() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            waitsForActivation: true
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Intent Launch")
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+        source.playbackState = .playing(currentTime: 3, duration: 180)
+
+        await coordinator.syncCurrentState()
+
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertTrue(manager.playbackState.isPlaying)
+
+        source.sendPlayback(.paused(currentTime: 4, duration: 180))
+        XCTAssertFalse(manager.playbackState.isPlaying)
+    }
+
+    func testArtworkRefreshReplacesAnExistingThumbnailAndRedraws() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let provider = StubArtworkProvider(artworkData: Data([0x0A]))
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: cache,
+            artworkDataProvider: { trackId in provider.artwork(for: trackId) }
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Revised Cover")
+        await cache.seed([track.id])
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+
+        // An ordinary sync reuses the thumbnail that exists.
+        await coordinator.syncCurrentState()
+        await coordinator.waitForPendingReload()
+        XCTAssertEqual(manager.trackInfo?.artworkKey, track.id.uuidString)
+        XCTAssertTrue(provider.requestedTrackIds.isEmpty)
+        let reloadCount = manager.reloadCount
+
+        // After an artwork revision the cover behind it may have changed.
+        await coordinator.syncCurrentState(refreshingArtwork: true)
+        await coordinator.waitForPendingReload()
+
+        let storedTrackIds = await cache.storedTrackIds
+        XCTAssertEqual(provider.requestedTrackIds, [track.id])
+        XCTAssertEqual(storedTrackIds, [track.id])
+        XCTAssertEqual(manager.trackInfo?.artworkKey, track.id.uuidString)
+        XCTAssertEqual(
+            manager.reloadCount,
+            reloadCount + 1,
+            "The key is unchanged, so the widget needs an explicit redraw for the new image"
+        )
+    }
+
+    func testArtworkRefreshRemovesAThumbnailWhoseArtworkIsGone() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let provider = StubArtworkProvider(artworkData: nil)
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: cache,
+            artworkDataProvider: { trackId in provider.artwork(for: trackId) }
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Downloads Removed")
+        await cache.seed([track.id])
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+        await coordinator.syncCurrentState()
+        XCTAssertEqual(manager.trackInfo?.artworkKey, track.id.uuidString)
+
+        await coordinator.syncCurrentState(refreshingArtwork: true)
+
+        let removedTrackIds = await cache.removedTrackIds
+        XCTAssertEqual(removedTrackIds, [track.id])
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertNil(manager.trackInfo?.artworkKey)
+    }
+
+    func testOrphanSweepRemovesOnlyThumbnailsOfTracksThatLeftTheLibrary() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let coordinator = makeCoordinator(source: source, manager: manager, cache: cache)
+        await coordinator.waitForPendingQueueUpdate()
+
+        let inLibrary = (0 ..< 300).map { _ in UUID() }
+        let deleted = (0 ..< 150).map { _ in UUID() }
+        let shown = makeTrack(title: "Still Queued")
+        await cache.seed(inLibrary + deleted + [shown.id])
+        source.sendQueue(QueueState(tracks: [shown], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+
+        var batchSizes: [Int] = []
+        await coordinator.removeOrphanedArtwork { trackIds in
+            batchSizes.append(trackIds.count)
+            return Set(trackIds).intersection(inLibrary)
+        }
+
+        let removedTrackIds = await cache.removedTrackIds
+        XCTAssertEqual(removedTrackIds, Set(deleted), "A thumbnail the widget shows is kept")
+        XCTAssertEqual(batchSizes.reduce(0, +), 451)
+        XCTAssertLessThanOrEqual(batchSizes.max() ?? 0, 200)
+    }
+
+    func testOrphanSweepDeletesNothingWhenTheLibraryLookupFails() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let coordinator = makeCoordinator(source: source, manager: manager, cache: cache)
+        await coordinator.waitForPendingQueueUpdate()
+        await cache.seed((0 ..< 450).map { _ in UUID() })
+
+        var lookupCount = 0
+        await coordinator.removeOrphanedArtwork { _ in
+            lookupCount += 1
+            // The first batch reports nothing left; the second lookup fails.
+            if lookupCount > 1 { throw ArtworkLookupFailure() }
+            return []
+        }
+
+        let removedTrackIds = await cache.removedTrackIds
+        XCTAssertEqual(lookupCount, 2)
+        XCTAssertTrue(removedTrackIds.isEmpty)
+    }
+
     private func makeCoordinator(
         source: WidgetCoordinatorSource,
         manager: RecordingWidgetSharedStateManager,
         cache: RecordingWidgetArtworkCache,
         artworkDataProvider: (@MainActor @Sendable (UUID) async -> Data?)? = nil,
-        reloadDelay: @escaping @Sendable () async throws -> Void = {}
+        reloadDelay: @escaping @Sendable () async throws -> Void = {},
+        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
+        waitsForActivation: Bool = false,
+        isEngineReady: @escaping @MainActor @Sendable () -> Bool = { true }
     ) -> WidgetDataCoordinator {
         WidgetDataCoordinator(
             playbackStateProvider: { source.playbackState },
@@ -296,7 +689,10 @@ final class WidgetDataCoordinatorTests: XCTestCase {
             artworkDataProvider: artworkDataProvider,
             appGroupManager: manager,
             artworkCache: cache,
-            reloadDelay: reloadDelay
+            reloadDelay: reloadDelay,
+            terminationPublisher: terminationPublisher,
+            waitsForActivation: waitsForActivation,
+            isEngineReady: isEngineReady
         )
     }
 
@@ -421,6 +817,11 @@ private final class RecordingWidgetSharedStateManager: WidgetSharedStateManaging
 private actor RecordingWidgetArtworkCache: WidgetArtworkCaching {
     private var keys = Set<String>()
     private(set) var storedTrackIds: [UUID] = []
+    private(set) var removedTrackIds = Set<UUID>()
+
+    func seed(_ trackIds: [UUID]) {
+        keys.formUnion(trackIds.map(\.uuidString))
+    }
 
     func existingArtworkKeys(for trackIds: [UUID]) async -> Set<String> {
         keys.intersection(trackIds.map(\.uuidString))
@@ -432,6 +833,37 @@ private actor RecordingWidgetArtworkCache: WidgetArtworkCaching {
         keys.insert(trackId.uuidString)
         return trackId.uuidString
     }
+
+    func cachedTrackIds() async -> [UUID] {
+        keys.compactMap(UUID.init(uuidString:))
+    }
+
+    func removeArtwork(forTrackIds trackIds: Set<UUID>) async {
+        removedTrackIds.formUnion(trackIds)
+        keys.subtract(trackIds.map(\.uuidString))
+    }
+}
+
+@MainActor
+private final class StubArtworkProvider {
+    var artworkData: Data?
+    private(set) var requestedTrackIds: [UUID] = []
+
+    init(artworkData: Data?) {
+        self.artworkData = artworkData
+    }
+
+    func artwork(for trackId: UUID) -> Data? {
+        requestedTrackIds.append(trackId)
+        return artworkData
+    }
+}
+
+private struct ArtworkLookupFailure: Error {}
+
+@MainActor
+private final class EngineReadiness {
+    var isReady = false
 }
 
 private actor ArtworkDataGate {

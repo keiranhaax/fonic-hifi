@@ -42,6 +42,8 @@ struct AccessoryCircularView: View {
             // Center content - play/pause icon
             centerContent
         }
+        // One element: the ring's progress plus the spoken playback state.
+        .accessibilityElement(children: .combine)
         .widgetURL(URL(string: "fonichifi://nowplaying"))
     }
 
@@ -49,14 +51,18 @@ struct AccessoryCircularView: View {
         Group {
             if entry.hasContent {
                 // Play/pause indicator with app icon style
+                // The glyph shows what is happening, not what a tap does, so
+                // the state is spoken explicitly.
                 Image(systemName: entry.isPlaying ? "waveform" : "play.fill")
                     .font(.system(size: iconSize, weight: .medium))
                     .symbolEffect(.variableColor, isActive: entry.isPlaying)
+                    .accessibilityLabel(entry.isPlaying ? Text("Playing") : Text("Paused"))
             } else {
                 // No content - show app icon style
                 Image(systemName: "waveform")
                     .font(.system(size: iconSize, weight: .medium))
                     .opacity(0.5)
+                    .accessibilityLabel(Text("Nothing playing"))
             }
         }
     }

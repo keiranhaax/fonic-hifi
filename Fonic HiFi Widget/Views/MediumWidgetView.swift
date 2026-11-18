@@ -38,6 +38,9 @@ struct MediumWidgetView: View {
                     trackInfoSection
                     progressSection
                     controlsSection
+                        // The 44-point cells already space the glyphs from the
+                        // progress labels, so cancel the stack spacing.
+                        .padding(.top, -(isStandByMode ? 8 : 6))
                 } else {
                     emptyStateView
                 }
@@ -61,7 +64,7 @@ struct MediumWidgetView: View {
                 // Quality badge (hidden in vibrant mode for cleaner look)
                 if let badge = entry.trackInfo.qualityBadge, renderingMode == .fullColor {
                     Text(badge)
-                        .font(.system(size: isStandByMode ? 10 : 8, weight: .bold))
+                        .font(fonts.badge)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 2)
                         .background(colors.accent.opacity(0.2))
@@ -90,7 +93,7 @@ struct MediumWidgetView: View {
 
             WidgetPlaybackTimeLabels(
                 progress: entry.playbackProgress,
-                font: fonts.monospacedTime(size: 9),
+                font: fonts.time,
                 color: colors.secondary
             )
         }
@@ -99,32 +102,37 @@ struct MediumWidgetView: View {
     // MARK: - Controls
 
     private var controlsSection: some View {
-        HStack(spacing: isStandByMode ? 28 : 20) {
-            // Previous
+        // Equal-width cells give each button a hit area of the whole cell rather
+        // than its glyph.
+        HStack(spacing: 0) {
+            // Previous: restarts the track when there is no previous item, as the
+            // app and Lock Screen controls do, so it stays enabled.
             Button(intent: SkipPreviousIntent()) {
-                Image(systemName: "backward.fill")
-                    .font(.system(size: sizes.controlIcon))
-                    .foregroundStyle(entry.playbackState.hasPrevious ? colors.primary : colors.tertiary)
+                WidgetControlGlyph(systemName: "backward.fill", size: sizes.controlIcon, color: colors.primary)
             }
             .buttonStyle(.plain)
-            .disabled(!entry.playbackState.hasPrevious)
+            .accessibilityLabel(Text("Previous track"))
 
-            // Play/Pause
             Button(intent: PlayPauseIntent()) {
-                Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: sizes.playPauseIcon))
-                    .foregroundStyle(colors.primary)
+                WidgetControlGlyph(
+                    systemName: entry.isPlaying ? "pause.fill" : "play.fill",
+                    size: sizes.playPauseIcon,
+                    color: colors.primary
+                )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(entry.isPlaying ? Text("Pause") : Text("Play"))
 
-            // Next
             Button(intent: SkipNextIntent()) {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: sizes.controlIcon))
-                    .foregroundStyle(entry.playbackState.hasNext ? colors.primary : colors.tertiary)
+                WidgetControlGlyph(
+                    systemName: "forward.fill",
+                    size: sizes.controlIcon,
+                    color: entry.playbackState.hasNext ? colors.primary : colors.tertiary
+                )
             }
             .buttonStyle(.plain)
             .disabled(!entry.playbackState.hasNext)
+            .accessibilityLabel(Text("Next track"))
         }
     }
 
