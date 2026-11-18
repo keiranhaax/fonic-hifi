@@ -272,6 +272,26 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
         XCTAssertNotNil(facade.diagnosticsStatus.metrics)
     }
 
+    func testPerformanceModeUpdateAppliesTheCurrentConfigurationAndPersists() async {
+        let defaults = makeAudioEngineFacadeDefaults("performance-mode")
+        let store = AudioPlaybackSettingsStore(defaults: defaults)
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            monitor: AudioMonitor(),
+            playbackSettingsStore: store,
+        )
+
+        await facade.updatePerformanceMode(.quality)
+        await facade.updateCrossfadeDuration(4)
+
+        XCTAssertEqual(facade.performanceMode, .quality)
+        XCTAssertEqual(facade.crossfadeDuration, 4, "neither update overwrote the other")
+        let restored = await AudioPlaybackSettingsStore(defaults: defaults).configuration(merging: .default)
+        XCTAssertEqual(restored.performanceMode, .quality)
+        XCTAssertEqual(restored.crossfadeDuration, 4)
+    }
+
     func testPlayNextTriggersCrossfadeWithConfiguredParameters() async throws {
         let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults("crossfade"))
         let queueManager = AudioQueueManager()

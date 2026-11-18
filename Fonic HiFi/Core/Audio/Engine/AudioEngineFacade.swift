@@ -53,14 +53,7 @@ public final class AudioEngineFacade: ObservableObject {
     public var duration: TimeInterval { currentState.duration ?? 0.0 }
 
     public var performanceMode: PerformanceMode {
-        get { engineManager.configuration.performanceMode }
-        set {
-            let updated = engineManager.configuration.with(performanceMode: newValue)
-            Task { [weak self] in
-                guard let self else { return }
-                await engineManager.updateConfiguration(updated)
-            }
-        }
+        engineManager.configuration.performanceMode
     }
 
     public var crossfadeDuration: TimeInterval { engineManager.configuration.crossfadeDuration }
@@ -411,6 +404,16 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     // MARK: - Configuration Mutations
+
+    /// Takes effect the next time output is negotiated, like the sample-rate
+    /// policy. Applied from the configuration as it is now and persisted, as
+    /// the other settings are.
+    public func updatePerformanceMode(_ mode: PerformanceMode) async {
+        let updated = engineManager.configuration.with(performanceMode: mode)
+        await engineManager.updateConfiguration(updated)
+        await playbackSettingsStore.setPerformanceMode(mode)
+        objectWillChange.send()
+    }
 
     public func updateCrossfadeDuration(_ duration: TimeInterval) async {
         let updated = engineManager.configuration.with(crossfadeDuration: duration)
