@@ -122,18 +122,21 @@ public final class AudioMonitor: ObservableObject, AudioPerformanceMonitoring, P
         setupInterruptionHandling()
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            for token in interruptionObservationTokens {
-                NotificationCenter.default.removeObserver(token)
-            }
-            runtime.invalidate()
+    /// Isolated like the engine adapters' deinit, so a last release off the
+    /// main actor hops to it instead of trapping.
+    @MainActor deinit {
+        for token in interruptionObservationTokens {
+            NotificationCenter.default.removeObserver(token)
         }
+        runtime.invalidate()
     }
 
     // MARK: - Monitoring Control
 
+    /// System sampling, including battery monitoring, runs only while
+    /// runtime monitoring does, never from launch.
     public func startMonitoring(updateInterval: TimeInterval = 1.0) async {
+        await systemMetricsCollector.startMonitoring()
         await runtime.startMonitoring(updateInterval: updateInterval, engine: _currentEngine)
         engineHooks.startMonitoring(interval: updateInterval)
     }
@@ -141,6 +144,7 @@ public final class AudioMonitor: ObservableObject, AudioPerformanceMonitoring, P
     public func stopMonitoring() async {
         await runtime.stopMonitoring()
         engineHooks.stopMonitoring()
+        await systemMetricsCollector.stopMonitoring()
     }
 
     public func updateMonitoringInterval(_ interval: TimeInterval) async {
@@ -176,9 +180,8 @@ public final class AudioMonitor: ObservableObject, AudioPerformanceMonitoring, P
 
 private extension AudioMonitor {
     func setupMonitoring() {
-        // Set up system-level monitoring
+        // System metrics start with runtime monitoring; see startMonitoring.
         Task { @MainActor in
-            await systemMetricsCollector.startMonitoring()
             await thermalStateMonitor.startMonitoring()
         }
     }

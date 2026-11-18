@@ -17,8 +17,15 @@ import Darwin
 @MainActor
 public protocol SystemMetricsCollecting: Sendable {
     func startMonitoring() async
+    /// Releases what `startMonitoring()` switched on, such as battery
+    /// monitoring.
+    func stopMonitoring() async
     func collectCurrentMetrics() async -> SystemMetrics
     func collectSystemMetrics() async -> SystemAudioMetrics
+}
+
+public extension SystemMetricsCollecting {
+    func stopMonitoring() async {}
 }
 
 @MainActor
@@ -73,6 +80,9 @@ public final class SystemMetricsCollector: SystemMetricsCollecting {
 
     #if canImport(UIKit)
     private var previousBatterySample: BatterySample?
+    /// Battery monitoring is device-wide; switch off only what this
+    /// collector switched on.
+    private var enabledBatteryMonitoring = false
     #endif
 
     public init() {}
@@ -133,6 +143,16 @@ public final class SystemMetricsCollector: SystemMetricsCollecting {
         #if canImport(UIKit)
         enableBatteryMonitoringIfNeeded()
         previousBatterySample = captureBatterySample()
+        #endif
+    }
+
+    public func stopMonitoring() async {
+        #if canImport(UIKit)
+        previousBatterySample = nil
+        if enabledBatteryMonitoring {
+            UIDevice.current.isBatteryMonitoringEnabled = false
+            enabledBatteryMonitoring = false
+        }
         #endif
     }
 
@@ -592,6 +612,7 @@ private extension SystemMetricsCollector {
         let device = UIDevice.current
         if !device.isBatteryMonitoringEnabled {
             device.isBatteryMonitoringEnabled = true
+            enabledBatteryMonitoring = true
         }
     }
 

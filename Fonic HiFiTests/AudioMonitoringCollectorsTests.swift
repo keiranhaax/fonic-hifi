@@ -1,4 +1,5 @@
 @testable import Fonic_HiFi
+import UIKit
 import XCTest
 
 @MainActor
@@ -86,6 +87,25 @@ final class AudioMonitoringCollectorsTests: XCTestCase {
         if let batteryRate = metrics.batteryUsageRate {
             XCTAssertGreaterThanOrEqual(batteryRate, 0)
         }
+    }
+
+    func testStopMonitoringSwitchesOffOnlyTheBatteryMonitoringItEnabled() async {
+        let device = UIDevice.current
+        let original = device.isBatteryMonitoringEnabled
+        addTeardownBlock { @MainActor in device.isBatteryMonitoringEnabled = original }
+
+        device.isBatteryMonitoringEnabled = false
+        let collector = SystemMetricsCollector()
+        await collector.startMonitoring()
+        XCTAssertTrue(device.isBatteryMonitoringEnabled)
+        await collector.stopMonitoring()
+        XCTAssertFalse(device.isBatteryMonitoringEnabled, "the collector releases what it switched on")
+
+        device.isBatteryMonitoringEnabled = true
+        let borrowing = SystemMetricsCollector()
+        await borrowing.startMonitoring()
+        await borrowing.stopMonitoring()
+        XCTAssertTrue(device.isBatteryMonitoringEnabled, "someone else's battery monitoring stays on")
     }
 
     func testCPUSampleMapsMachTickOrder() {

@@ -74,12 +74,77 @@ final class AudioMonitorTests: XCTestCase {
         await engine.stop()
     }
 
+    func testSystemMetricsStartWithRuntimeMonitoringNotAtLaunch() async throws {
+        let system = CountingSystemMetricsCollector()
+        let monitor = AudioMonitor(
+            systemMetricsCollector: system,
+            alertManager: StubAlertManager(),
+            runtimeController: StubRuntime(),
+            engineHookController: StubEngineHooks()
+        )
+        // Let the setup work that init schedules run.
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(system.startCount, 0, "creating the monitor must not start system sampling")
+
+        await monitor.startMonitoring(updateInterval: 2)
+        XCTAssertEqual(system.startCount, 1)
+        XCTAssertEqual(system.stopCount, 0)
+
+        await monitor.stopMonitoring()
+        XCTAssertEqual(system.stopCount, 1)
+    }
+
+    func testReleasingTheMonitorOffTheMainActorTearsDownOnIt() async throws {
+        let runtime = StubRuntime()
+        // The last reference is dropped on a background thread. The old
+        // MainActor.assumeIsolated deinit trapped there.
+        await Task.detached {
+            let monitor = await MainActor.run {
+                AudioMonitor(
+                    alertManager: StubAlertManager(),
+                    runtimeController: runtime,
+                    engineHookController: StubEngineHooks()
+                )
+            }
+            // The setup task init schedules holds the monitor until it runs.
+            try? await Task.sleep(for: .milliseconds(100))
+            withExtendedLifetime(monitor) {}
+        }.value
+
+        for _ in 0 ..< 100 where runtime.invalidateCount == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(runtime.invalidateCount, 1)
+    }
+
     private func makeMonitor(runtime: StubRuntime, hooks: StubEngineHooks) -> AudioMonitor {
         AudioMonitor(
             alertManager: StubAlertManager(),
             runtimeController: runtime,
             engineHookController: hooks
         )
+    }
+}
+
+@MainActor
+private final class CountingSystemMetricsCollector: SystemMetricsCollecting {
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+
+    func startMonitoring() async {
+        startCount += 1
+    }
+
+    func stopMonitoring() async {
+        stopCount += 1
+    }
+
+    func collectCurrentMetrics() async -> SystemMetrics {
+        await SystemMetricsCollector().collectCurrentMetrics()
+    }
+
+    func collectSystemMetrics() async -> SystemAudioMetrics {
+        await SystemMetricsCollector().collectSystemMetrics()
     }
 }
 
@@ -92,6 +157,7 @@ private final class StubRuntime: AudioMonitorRuntimeControlling {
 
     private(set) var startMonitoringCalls: [StartCall] = []
     private(set) var updateEngineValues: [AudioEngineService?] = []
+    private(set) var invalidateCount = 0
     var updateInterval: TimeInterval = 1.0
     var isMonitoring = false
     var isProfiling = false
@@ -128,7 +194,9 @@ private final class StubRuntime: AudioMonitorRuntimeControlling {
         updateEngineValues.append(engine)
     }
 
-    func invalidate() {}
+    func invalidate() {
+        invalidateCount += 1
+    }
 }
 
 @MainActor
