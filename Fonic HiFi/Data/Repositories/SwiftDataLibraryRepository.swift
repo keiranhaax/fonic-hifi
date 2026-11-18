@@ -146,6 +146,10 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
             sortBy: [
                 SortDescriptor(\.discNumber),
                 SortDescriptor(\.trackNumber),
+                // Without track numbers the store's order is arbitrary; file
+                // names usually carry the position, and the ID makes it stable.
+                SortDescriptor(\.fileName),
+                SortDescriptor(\.id),
             ]
         )
         return try context.fetch(descriptor).map(TrackEntity.init(track:))

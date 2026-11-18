@@ -45,6 +45,23 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertTrue(representation.isFavorite)
     }
 
+    func testAlbumTracksWithoutNumbersFollowTheirFileNames() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let album = Album(title: "Unnumbered", albumArtist: "Artist")
+        context.insert(album)
+        for name in ["03 Gamma", "01 Alpha", "02 Beta"] {
+            let track = Track(url: URL(fileURLWithPath: "/tmp/unnumbered/\(name).flac"), title: name, audioFormat: "FLAC")
+            track.albumRelation = album
+            context.insert(track)
+        }
+        try context.save()
+
+        let tracks = try await SwiftDataLibraryRepository(container: container).tracks(inAlbum: album.id)
+
+        XCTAssertEqual(tracks.map(\.title), ["01 Alpha", "02 Beta", "03 Gamma"])
+    }
+
     func testLibraryStatisticsSumProjectedColumns() async throws {
         let container = try makeInMemoryContainer()
         let context = container.mainContext
