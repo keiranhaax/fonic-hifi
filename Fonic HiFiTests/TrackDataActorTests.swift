@@ -96,6 +96,54 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(track.albumRelation?.artistRelation?.name, "Sample Artist")
     }
 
+    func testSeparateImportsShareArtistAndAlbumAcrossCaseAndDiacriticVariants() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let variants: [(artist: String, album: String)] = [
+            ("Beyoncé", "Lemonade"),
+            ("Beyonce", "LEMONADE"),
+            ("AC/DC", "Back in Black"),
+            ("Ac/Dc", "back in black"),
+            ("Beyoncé Knowles", "Lemonade Live"),
+        ]
+        for (index, variant) in variants.enumerated() {
+            let fileURL = try makeTemporaryFile(named: "variant-\(index).flac", testCase: self)
+            let metadata = TrackMetadata(
+                url: fileURL,
+                title: "Track \(index)",
+                artist: variant.artist,
+                album: variant.album,
+                audioFormat: "FLAC",
+                duration: 60,
+                sampleRate: 44_100,
+                bitDepth: 16,
+                channels: 2,
+                isLossless: true,
+                sourceURL: fileURL
+            )
+            // Each claim uses fresh lookup caches, as real imports do.
+            guard case .created = try await environment.actor.claimImportedTrack(from: metadata) else {
+                return XCTFail("Expected a new track for \(variant.artist)")
+            }
+        }
+
+        let context = ModelContext(environment.container)
+        let artists = try context.fetch(FetchDescriptor<Artist>(sortBy: [SortDescriptor(\.name)]))
+        XCTAssertEqual(artists.map(\.name), ["AC/DC", "Beyoncé", "Beyoncé Knowles"])
+        let albums = try context.fetch(FetchDescriptor<Album>(sortBy: [SortDescriptor(\.title)]))
+        XCTAssertEqual(albums.map(\.title), ["Back in Black", "Lemonade", "Lemonade Live"])
+        let tracks = try context.fetch(FetchDescriptor<Track>())
+        XCTAssertEqual(
+            Set(tracks.filter { $0.album.lowercased() == "lemonade" }.compactMap { $0.albumRelation?.id }).count,
+            1,
+            "the variant spelling joins the existing album"
+        )
+        XCTAssertEqual(
+            tracks.first { $0.artist == "Beyonce" }?.artist,
+            "Beyonce",
+            "each track keeps its own tag text"
+        )
+    }
+
     func testBackfillAlbumArtistRelationshipsPopulatesMissingRelations() async throws {
         let environment = try makeEnvironment(testCase: self)
         let fileURL = try makeTemporaryFile(named: "legacy-track.flac", testCase: self)

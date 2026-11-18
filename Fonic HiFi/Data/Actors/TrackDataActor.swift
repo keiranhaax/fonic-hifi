@@ -195,15 +195,7 @@ public actor TrackDataActor {
             return (cached, false)
         }
 
-        var descriptor = FetchDescriptor<Artist>(
-            predicate: #Predicate<Artist> { artist in
-                artist.name == normalizedName
-            },
-            sortBy: [SortDescriptor(\Artist.id, order: .forward)]
-        )
-        descriptor.fetchLimit = 1
-
-        if let existing = try modelContext.fetch(descriptor).first {
+        if let existing = try existingArtist(named: normalizedName, key: key) {
             if let genre, !genre.isEmpty {
                 if existing.primaryGenre == nil {
                     existing.primaryGenre = genre
@@ -240,15 +232,7 @@ public actor TrackDataActor {
             return (cached, false)
         }
 
-        var descriptor = FetchDescriptor<Album>(
-            predicate: #Predicate<Album> { album in
-                album.title == normalizedTitle && album.albumArtist == normalizedAlbumArtist
-            },
-            sortBy: [SortDescriptor(\Album.id, order: .forward)]
-        )
-        descriptor.fetchLimit = 1
-
-        if let existing = try modelContext.fetch(descriptor).first {
+        if let existing = try existingAlbum(title: normalizedTitle, albumArtist: normalizedAlbumArtist, key: key) {
             if existing.year == nil {
                 existing.year = year
             }
@@ -285,6 +269,60 @@ public actor TrackDataActor {
         modelContext.insert(album)
         cache[key] = album
         return (album, true)
+    }
+
+    /// The stored artist whose name folds to `key` (case and diacritics
+    /// ignored, as in the per-call cache), so "Beyoncé" and "Beyonce" or
+    /// "AC/DC" and "Ac/Dc" share one row. An exact match wins, then the lowest
+    /// ID. The store cannot compare folded keys, so a case- and
+    /// diacritic-insensitive contains fetch narrows the candidates first.
+    private func existingArtist(named name: String, key: String) throws -> Artist? {
+        var exact = FetchDescriptor<Artist>(
+            predicate: #Predicate<Artist> { artist in
+                artist.name == name
+            },
+            sortBy: [SortDescriptor(\Artist.id, order: .forward)]
+        )
+        exact.fetchLimit = 1
+        if let match = try modelContext.fetch(exact).first {
+            return match
+        }
+
+        var candidates = FetchDescriptor<Artist>(
+            predicate: #Predicate<Artist> { artist in
+                artist.name.localizedStandardContains(name)
+            },
+            sortBy: [SortDescriptor(\Artist.id, order: .forward)]
+        )
+        candidates.propertiesToFetch = [\Artist.id, \Artist.name]
+        return try modelContext.fetch(candidates).first { normalizedArtistKey($0.name) == key }
+    }
+
+    /// The stored album whose title and album artist fold to `key`; see
+    /// `existingArtist(named:key:)`.
+    private func existingAlbum(title: String, albumArtist: String, key: String) throws -> Album? {
+        var exact = FetchDescriptor<Album>(
+            predicate: #Predicate<Album> { album in
+                album.title == title && album.albumArtist == albumArtist
+            },
+            sortBy: [SortDescriptor(\Album.id, order: .forward)]
+        )
+        exact.fetchLimit = 1
+        if let match = try modelContext.fetch(exact).first {
+            return match
+        }
+
+        var candidates = FetchDescriptor<Album>(
+            predicate: #Predicate<Album> { album in
+                album.title.localizedStandardContains(title) &&
+                    album.albumArtist.localizedStandardContains(albumArtist)
+            },
+            sortBy: [SortDescriptor(\Album.id, order: .forward)]
+        )
+        candidates.propertiesToFetch = [\Album.id, \Album.title, \Album.albumArtist]
+        return try modelContext.fetch(candidates).first {
+            normalizedAlbumKey(title: $0.title, albumArtist: $0.albumArtist) == key
+        }
     }
 
     private func linkAlbumArtistRelationships(
