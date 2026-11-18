@@ -414,6 +414,10 @@ public extension Track {
         track.isAvailable = isAvailable
         track.trackNumber = trackNumber
         track.discNumber = discNumber
+        track.sampleRate = sampleRate
+        track.bitDepth = bitDepth
+        track.channels = channels
+        track.isLossless = isLossless
         return track
     }
 }

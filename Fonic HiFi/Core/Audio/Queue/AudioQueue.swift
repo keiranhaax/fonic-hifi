@@ -62,39 +62,10 @@ public protocol AudioQueue: AnyObject, Sendable {
     /// - Parameter tracks: Tracks to play later
     func enqueueLater(tracks: [AudioTrack])
 
-    /// Remove track at specified index
-    /// - Parameter index: Index to remove
-    /// - Returns: The removed track, if any
-    @discardableResult
-    func remove(at index: Int) -> AudioTrack?
-
-    /// Remove specific track from queue
-    /// - Parameter track: Track to remove
-    /// - Returns: Whether track was found and removed
-    @discardableResult
-    func remove(track: AudioTrack) -> Bool
-
-    /// Move track from one position to another
-    /// - Parameters:
-    ///   - fromIndex: Source index
-    ///   - toIndex: Destination index
-    func move(from fromIndex: Int, to toIndex: Int)
-
-    /// Clear all tracks from queue
-    func clear()
-
     /// Clear history
     func clearHistory()
 
     // MARK: - Navigation
-
-    /// Get the next track to play
-    /// - Returns: Next track, respecting shuffle and repeat modes
-    func next() -> AudioTrack?
-
-    /// Get the previous track to play
-    /// - Returns: Previous track, respecting shuffle and repeat modes
-    func previous() -> AudioTrack?
 
     /// Set current track by index
     /// - Parameter index: Index to set as current
@@ -121,12 +92,6 @@ public protocol AudioQueue: AnyObject, Sendable {
     ///   - tracks: Tracks to insert
     ///   - index: Position to insert at
     func insert(tracks: [AudioTrack], at index: Int)
-
-    /// Shuffle the queue while preserving current track
-    func shuffle()
-
-    /// Restore original order (undo shuffle)
-    func restoreOrder()
 
     // MARK: - Queue State
 
@@ -168,62 +133,8 @@ public extension AudioQueue {
         return tracks[index]
     }
 
-    /// Find index of specific track
+    /// Find the index of a queue entry
     func index(of track: AudioTrack) -> Int? {
-        tracks.firstIndex { $0.id == track.id }
+        tracks.firstIndex { $0.entryID == track.entryID }
     }
-}
-
-// MARK: - Queue Delegate Protocol
-
-/// Delegate protocol for queue change notifications
-@MainActor
-public protocol AudioQueueDelegate: AnyObject, Sendable {
-    /// Called when the queue tracks change
-    /// - Parameters:
-    ///   - queue: The audio queue
-    ///   - tracks: New tracks array
-    func audioQueue(_ queue: AudioQueue, didUpdateTracks tracks: [AudioTrack])
-
-    /// Called when the current track changes
-    /// - Parameters:
-    ///   - queue: The audio queue
-    ///   - track: New current track (nil if none)
-    ///   - index: New current index (nil if none)
-    func audioQueue(_ queue: AudioQueue, didChangeCurrentTrack track: AudioTrack?, at index: Int?)
-
-    /// Called when shuffle mode changes
-    /// - Parameters:
-    ///   - queue: The audio queue
-    ///   - shuffleMode: New shuffle mode
-    func audioQueue(_ queue: AudioQueue, didChangeShuffleMode shuffleMode: QueueShuffleMode)
-
-    /// Called when repeat mode changes
-    /// - Parameters:
-    ///   - queue: The audio queue
-    ///   - repeatMode: New repeat mode
-    func audioQueue(_ queue: AudioQueue, didChangeRepeatMode repeatMode: QueueRepeatMode)
-
-    /// Called when a track is added to history
-    /// - Parameters:
-    ///   - queue: The audio queue
-    ///   - track: Track added to history
-    func audioQueue(_ queue: AudioQueue, didAddToHistory track: AudioTrack)
-
-    /// Called when an error occurs in queue operations
-    /// - Parameters:
-    ///   - queue: The audio queue
-    ///   - error: The error that occurred
-    func audioQueue(_ queue: AudioQueue, didEncounterError error: AudioError)
-}
-
-// MARK: - Default Delegate Implementations
-
-public extension AudioQueueDelegate {
-    func audioQueue(_: AudioQueue, didUpdateTracks _: [AudioTrack]) {}
-    func audioQueue(_: AudioQueue, didChangeCurrentTrack _: AudioTrack?, at _: Int?) {}
-    func audioQueue(_: AudioQueue, didChangeShuffleMode _: QueueShuffleMode) {}
-    func audioQueue(_: AudioQueue, didChangeRepeatMode _: QueueRepeatMode) {}
-    func audioQueue(_: AudioQueue, didAddToHistory _: AudioTrack) {}
-    func audioQueue(_: AudioQueue, didEncounterError _: AudioError) {}
 }

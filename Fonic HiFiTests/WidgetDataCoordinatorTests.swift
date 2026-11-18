@@ -51,6 +51,31 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertEqual(manager.playbackState.repeatMode, "one")
     }
 
+    func testNextIsDisabledOnTheLastTrackUnderRepeatOne() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        // The widget's Next runs SkipNextIntent, an explicit skip that escapes
+        // repeat-one, so it has nowhere to go on the last track.
+        source.sendQueue(
+            QueueState(
+                tracks: [makeTrack(title: "First"), makeTrack(title: "Last")],
+                currentIndex: 1,
+                repeatMode: .one,
+                hasNext: true
+            )
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        XCTAssertFalse(manager.playbackState.hasNext)
+    }
+
     func testIdleCoordinatorCreatesNoPeriodicSleeps() async {
         let source = WidgetCoordinatorSource()
         let manager = RecordingWidgetSharedStateManager()

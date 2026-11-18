@@ -326,6 +326,7 @@ public final class AudioEngineFacade: ObservableObject {
     /// Installs a prepared session service; tests use it to inject a recorder
     /// and clock.
     func configureSessionTracking(service: ListeningSessionService) {
+        service.observePlaybackRate({ [weak self] in self?.playbackRate ?? 1 }, changes: playbackRatePublisher)
         sessionService = service
         logger.info("Session tracking configured")
     }
@@ -712,7 +713,6 @@ public final class AudioEngineFacade: ObservableObject {
 
         preferenceObserver?.invalidate()
         preferenceObserver = nil
-        queueManager.delegate = nil
         // Remove all MPRemoteCommandCenter targets while the facade still owns
         // the delegate; no late command can reach a torn-down coordinator.
         await sessionManager.disableRemoteCommands()
@@ -980,10 +980,13 @@ public final class AudioEngineFacade: ObservableObject {
             }
             if !didStartTrack {
                 // End of queue: the skipped track stopped without a successor.
+                // This is the end of playback, so release audio focus as
+                // natural completion does.
                 await self.sessionService?.endSession(
                     wasSkipped: true,
                     wasCompleted: false
                 )
+                await self.releaseAudioSessionAfterPlaybackEnded()
             }
         }
     }
@@ -1094,10 +1097,20 @@ public final class AudioEngineFacade: ObservableObject {
 
     public func enqueue(_ tracks: [Track]) {
         queueCoordinator.enqueue(tracks)
+        presentQueuedSelectionIfSurfaceIsEmpty()
     }
 
     public func enqueueNext(_ track: Track) {
         queueCoordinator.enqueueNext(track)
+        presentQueuedSelectionIfSurfaceIsEmpty()
+    }
+
+    /// Queueing with nothing selected selects the first entry; with nothing
+    /// on the playback surface, show it there, paused, so Play starts it.
+    /// This starts no audio.
+    private func presentQueuedSelectionIfSurfaceIsEmpty() {
+        guard uiStateStore.currentTrack == nil, let entry = queueManager.currentTrack else { return }
+        uiStateStore.restorePersistedTrack(PlayableTrackSnapshot(audioTrack: entry).makeDisplayTrack())
     }
 
     public func replaceQueue(with tracks: [Track], startIndex: Int? = nil) {
@@ -1492,7 +1505,6 @@ public final class AudioEngineFacade: ObservableObject {
             setupStateBindings()
         }
 
-        queueManager.delegate = FacadeQueueDelegateBridge(stateManager: stateManager)
         if let engine = engineManager.currentEngine {
             await monitor.attachToEngine(engine)
             try ensureInitializationIsCurrent(initializationLifecycleID)
@@ -1641,20 +1653,4 @@ extension AudioEngineFacade: AudioSessionDelegate {
 public struct PlaybackErrorPresentation: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let message: String
-}
-
-private final class FacadeQueueDelegateBridge: AudioQueueDelegate {
-    private let stateManager: PlaybackStateManager
-
-    init(stateManager: PlaybackStateManager) {
-        self.stateManager = stateManager
-    }
-
-    func audioQueue(_: AudioQueue, didChangeCurrentTrack _: AudioTrack?, at _: Int?) {
-        // Facade manages state transitions directly via PlaybackController
-    }
-
-    func audioQueue(_: AudioQueue, didEncounterError error: AudioError) {
-        stateManager.handleEngineError(error)
-    }
 }

@@ -25,7 +25,9 @@ struct SkipNextIntent: AudioPlaybackIntent, LiveActivityIntent {
 
         try await IntentDependencyProvider.shared.performPlaybackAction("SkipNext") { engine in
             // Without a next track the queue coordinator would stop playback.
-            guard engine.queueState.hasNext else {
+            // An explicit skip escapes repeat-one, so ask the manual question:
+            // on the last track the repeating `hasNext` is still true.
+            guard engine.queueState.hasManualNext else {
                 Self.logger.info("SkipNextIntent: No next track available")
                 throw PlaybackIntentError.noNextTrack
             }
