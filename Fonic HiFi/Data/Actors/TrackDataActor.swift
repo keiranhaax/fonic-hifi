@@ -662,6 +662,7 @@ public actor TrackDataActor {
         var createdAlbums = 0
         var createdArtists = 0
         var pendingChanges = 0
+        var vacated = EmptyCollectionCandidates()
 
         for update in updates {
             try Task.checkCancellation()
@@ -670,6 +671,7 @@ public actor TrackDataActor {
             else {
                 continue
             }
+            vacated.insert(track)
 
             let resolvedAlbum = resolvedAlbumTitle(update.album)
             let resolvedArtist = resolvedArtistName(update.artist.isEmpty ? track.artist : update.artist)
@@ -717,13 +719,13 @@ public actor TrackDataActor {
             pendingChanges += 1
 
             if pendingChanges >= effectiveBatchSize {
-                try modelContext.saveOrRollback()
+                try saveRepairBatch(pruning: &vacated)
                 pendingChanges = 0
             }
         }
 
         if modelContext.hasChanges {
-            try modelContext.saveOrRollback()
+            try saveRepairBatch(pruning: &vacated)
         }
 
         return AlbumArtistBackfillResult(
@@ -732,6 +734,19 @@ public actor TrackDataActor {
             createdAlbums: createdAlbums,
             createdArtists: createdArtists
         )
+    }
+
+    /// Saves a repair batch together with the deletion of the albums and
+    /// artists its moves left without tracks.
+    private func saveRepairBatch(pruning vacated: inout EmptyCollectionCandidates) throws {
+        do {
+            _ = try modelContext.pruneEmptyAlbumsAndArtists(albumIDs: vacated.albumIDs, artistIDs: vacated.artistIDs)
+            try modelContext.saveOrRollback()
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+        vacated = EmptyCollectionCandidates()
     }
 
     private func normalizedMetadataValue(_ value: String?) -> String? {
@@ -962,7 +977,7 @@ public actor TrackDataActor {
         }
         // Finish checking before mutating, so cancellation never leaves half a batch.
         try Task.checkCancellation()
-        var removedCount = 0
+        var expiredTracks: [Track] = []
         for (track, availableURL) in observations {
             if let availableURL {
                 if availableURL.standardizedFileURL != track.url.standardizedFileURL { track.url = availableURL }
@@ -978,21 +993,19 @@ public actor TrackDataActor {
             track.unavailableCheckCount += 1
             track.availabilityLastCheckedAt = now
             if policy.permitsRemoval(consecutiveMisses: track.unavailableCheckCount, unavailableSince: unavailableSince, now: now) {
-                for playlist in track.playlists {
-                    playlist.trackIds.removeAll { $0 == track.id }
-                    playlist.dateModified = now
-                }
-                context.delete(track)
-                removedCount += 1
+                expiredTracks.append(track)
             }
         }
         do {
-            if context.hasChanges { try context.save() }
+            // Same transaction: playlist entries, analyses and albums or
+            // artists left empty go with the expired records.
+            _ = try context.deleteTrackRecords(expiredTracks, now: now)
+            if context.hasChanges { try context.saveOrRollback() }
         } catch {
             context.rollback()
             throw error
         }
-        return removedCount
+        return expiredTracks.count
     }
 
     // MARK: - Track Updates

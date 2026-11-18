@@ -10,11 +10,39 @@ final class DataManagerMaintenanceTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
         UserDefaults.standard.removeObject(forKey: completionKey)
+        UserDefaults.standard.removeObject(forKey: DataManager.emptyCollectionSweepDefaultsKey)
     }
 
     override func tearDown() async throws {
         UserDefaults.standard.removeObject(forKey: completionKey)
+        UserDefaults.standard.removeObject(forKey: DataManager.emptyCollectionSweepDefaultsKey)
         try await super.tearDown()
+    }
+
+    func testEmptyCollectionSweepRunsOnceAndNeverInReadOnlyMode() async throws {
+        let readOnly = try makeManager(mutationPolicy: .readOnly)
+        readOnly.mainContext.insert(Album(title: "Empty", albumArtist: "Nobody"))
+        try readOnly.mainContext.save()
+        await readOnly.sweepEmptyAlbumsAndArtistsIfNeeded()
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: DataManager.emptyCollectionSweepDefaultsKey))
+        XCTAssertEqual(try readOnly.mainContext.fetchCount(FetchDescriptor<Album>()), 1)
+
+        let manager = try makeManager()
+        manager.mainContext.insert(Album(title: "Empty", albumArtist: "Nobody"))
+        try manager.mainContext.save()
+        await manager.sweepEmptyAlbumsAndArtistsIfNeeded()
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: DataManager.emptyCollectionSweepDefaultsKey))
+        XCTAssertEqual(try ModelContext(manager.container).fetchCount(FetchDescriptor<Album>()), 0)
+
+        let later = Album(title: "Later", albumArtist: "Nobody")
+        manager.mainContext.insert(later)
+        try manager.mainContext.save()
+        await manager.sweepEmptyAlbumsAndArtistsIfNeeded()
+        XCTAssertEqual(
+            try ModelContext(manager.container).fetchCount(FetchDescriptor<Album>()),
+            1,
+            "the sweep is one-time; later removals prune in their own transaction"
+        )
     }
 
     func testCancellationLeavesBackfillPendingForLaterRetry() async throws {
@@ -114,7 +142,9 @@ final class DataManagerMaintenanceTests: XCTestCase {
     }
 
     private func makeManager(mutationPolicy: DataMutationPolicy = .normal) throws -> DataManager {
-        let schema = Schema([Track.self, Album.self, Artist.self, Playlist.self, RecentSearch.self, ListeningSession.self])
+        // The full production schema: the repair also prunes albums and
+        // artists it leaves empty, with their enrichment state.
+        let schema = Schema(versionedSchema: SchemaV5.self)
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
         let container = try ModelContainer(for: schema, configurations: [configuration])
         return DataManager(container: container, isFallback: false, mutationPolicy: mutationPolicy)

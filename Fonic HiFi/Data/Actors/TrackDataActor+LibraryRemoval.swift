@@ -85,27 +85,11 @@ extension TrackDataActor {
             return LibraryRemovalResult(missingTrackIDs: missingIDs)
         }
 
-        let removedSet = Set(removedIDs)
         let mediaURLs = removedIDs.compactMap { id in tracksByID[id].map { (id, $0.url) } }
-        let candidates = EmptyCollectionCandidates(tracks: tracks)
 
-        let updatedPlaylistIDs: [UUID]
-        let pruned: EmptyCollectionPruneResult
+        let removal: TrackRecordRemoval
         do {
-            updatedPlaylistIDs = try modelContext.removePlaylistMembership(of: removedSet, now: Date())
-            for analysis in try modelContext.fetch(
-                FetchDescriptor<TrackLoudnessAnalysis>(predicate: #Predicate { removedIDs.contains($0.trackID) })
-            ) {
-                modelContext.delete(analysis)
-            }
-            for track in tracks {
-                modelContext.delete(track)
-            }
-            pruned = try modelContext.pruneEmptyAlbumsAndArtists(
-                albumIDs: candidates.albumIDs,
-                artistIDs: candidates.artistIDs,
-                excludingTrackIDs: removedSet
-            )
+            removal = try modelContext.deleteTrackRecords(tracks, now: Date())
             try modelContext.saveOrRollback()
         } catch {
             modelContext.rollback()
@@ -118,19 +102,55 @@ extension TrackDataActor {
             """
             Removed tracks from the library \
             tracks=\(removedIDs.count, privacy: .public) \
-            albums=\(pruned.albumIDs.count, privacy: .public) \
-            artists=\(pruned.artistIDs.count, privacy: .public) \
+            albums=\(removal.pruned.albumIDs.count, privacy: .public) \
+            artists=\(removal.pruned.artistIDs.count, privacy: .public) \
             retainedFiles=\(retainedFileTrackIDs.count, privacy: .public)
             """
         )
         return LibraryRemovalResult(
             removedTrackIDs: removedIDs,
             missingTrackIDs: missingIDs,
-            updatedPlaylistIDs: updatedPlaylistIDs,
-            removedAlbumIDs: pruned.albumIDs,
-            removedArtistIDs: pruned.artistIDs,
+            updatedPlaylistIDs: removal.updatedPlaylistIDs,
+            removedAlbumIDs: removal.pruned.albumIDs,
+            removedArtistIDs: removal.pruned.artistIDs,
             retainedFileTrackIDs: retainedFileTrackIDs
         )
+    }
+
+    /// Deletes every album without tracks and every artist without tracks or
+    /// albums, with their enrichment state, in bounded batches. Used once to
+    /// clear rows left behind before removals pruned them.
+    func sweepEmptyAlbumsAndArtists(batchSize: Int = 200) throws -> EmptyCollectionPruneResult {
+        try requireMutationAllowed()
+        let effectiveBatchSize = max(1, batchSize)
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var albumDescriptor = FetchDescriptor<Album>(sortBy: [SortDescriptor(\.id)])
+        albumDescriptor.propertiesToFetch = [\Album.id]
+        var artistDescriptor = FetchDescriptor<Artist>(sortBy: [SortDescriptor(\.id)])
+        artistDescriptor.propertiesToFetch = [\Artist.id]
+        let albumIDs = try context.fetch(albumDescriptor).map(\.id)
+        let artistIDs = try context.fetch(artistDescriptor).map(\.id)
+
+        var result = EmptyCollectionPruneResult()
+        let batches = stride(from: 0, to: albumIDs.count, by: effectiveBatchSize).map {
+            (albums: Set(albumIDs[$0 ..< min($0 + effectiveBatchSize, albumIDs.count)]), artists: Set<UUID>())
+        } + stride(from: 0, to: artistIDs.count, by: effectiveBatchSize).map {
+            (albums: Set<UUID>(), artists: Set(artistIDs[$0 ..< min($0 + effectiveBatchSize, artistIDs.count)]))
+        }
+        for batch in batches {
+            try Task.checkCancellation()
+            do {
+                let pruned = try context.pruneEmptyAlbumsAndArtists(albumIDs: batch.albums, artistIDs: batch.artists)
+                if context.hasChanges { try context.saveOrRollback() }
+                result.albumIDs += pruned.albumIDs
+                result.artistIDs += pruned.artistIDs
+            } catch {
+                context.rollback()
+                throw error
+            }
+        }
+        return result
     }
 
     /// Deletes the managed copies of removed tracks. Returns the tracks whose
@@ -196,7 +216,39 @@ struct EmptyCollectionCandidates {
     }
 }
 
+/// What `ModelContext.deleteTrackRecords` changed besides the tracks.
+struct TrackRecordRemoval {
+    var updatedPlaylistIDs: [UUID] = []
+    var pruned = EmptyCollectionPruneResult()
+}
+
 extension ModelContext {
+    /// Deletes track records with everything that refers to them: their IDs
+    /// in playlists, their loudness analyses, and albums and artists left
+    /// empty. Never touches media files. The caller saves.
+    func deleteTrackRecords(_ tracks: [Track], now: Date) throws -> TrackRecordRemoval {
+        guard !tracks.isEmpty else { return TrackRecordRemoval() }
+        let trackIDs = tracks.map(\.id)
+        let trackIDSet = Set(trackIDs)
+        let candidates = EmptyCollectionCandidates(tracks: tracks)
+        var removal = TrackRecordRemoval()
+        removal.updatedPlaylistIDs = try removePlaylistMembership(of: trackIDSet, now: now)
+        for analysis in try fetch(
+            FetchDescriptor<TrackLoudnessAnalysis>(predicate: #Predicate { trackIDs.contains($0.trackID) })
+        ) {
+            delete(analysis)
+        }
+        for track in tracks {
+            delete(track)
+        }
+        removal.pruned = try pruneEmptyAlbumsAndArtists(
+            albumIDs: candidates.albumIDs,
+            artistIDs: candidates.artistIDs,
+            excludingTrackIDs: trackIDSet
+        )
+        return removal
+    }
+
     /// Removes `trackIDs` from every playlist's ordered IDs and membership.
     /// Returns the playlists that changed.
     func removePlaylistMembership(of trackIDs: Set<UUID>, now: Date) throws -> [UUID] {

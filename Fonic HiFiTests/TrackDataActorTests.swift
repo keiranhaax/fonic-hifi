@@ -499,14 +499,108 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertTrue(storedPlaylist.tracks.isEmpty)
         XCTAssertTrue(storedPlaylist.trackIds.isEmpty)
 
-        let storedAlbum = try XCTUnwrap(
-            verificationContext.fetch(FetchDescriptor<Album>()).first
+        // The album and artist lost their only track, so they go in the same
+        // transaction instead of lingering as "0 tracks" rows.
+        XCTAssertTrue(try verificationContext.fetch(FetchDescriptor<Album>()).isEmpty)
+        XCTAssertTrue(try verificationContext.fetch(FetchDescriptor<Artist>()).isEmpty)
+    }
+
+    func testCleanupMissingFilesKeepsAlbumAndArtistThatStillHaveTracks() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let missingURL = try makeTemporaryFile(named: "expired.flac", testCase: self)
+        let presentURL = try makeTemporaryFile(named: "present.flac", testCase: self)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: missingURL, title: "Expired"))
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: presentURL, title: "Present"))
+
+        let removed = try await environment.actor.cleanupMissingFiles(
+            checker: TrackFileAvailabilityChecker { $0 == presentURL },
+            policy: MissingFileQuarantinePolicy(requiredConsecutiveMisses: 1, minimumUnavailableDuration: 0),
+            now: Date(timeIntervalSince1970: 1_700_000_000)
         )
-        let storedArtist = try XCTUnwrap(
-            verificationContext.fetch(FetchDescriptor<Artist>()).first
+
+        XCTAssertEqual(removed, 1)
+        let context = ModelContext(environment.container)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Track>()).map(\.title), ["Present"])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Album>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Artist>()), 1)
+    }
+
+    func testRepairAlbumArtistDeletesThePerArtistAlbumItLeavesEmpty() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let fileURL = try makeTemporaryFile(named: "repair-vacates.flac", testCase: self)
+        _ = try await environment.actor.createTrack(
+            from: TrackMetadata(
+                url: fileURL,
+                title: "Compilation Track",
+                artist: "Guest Artist",
+                album: "Compilation Album",
+                audioFormat: "FLAC",
+                duration: 120,
+                sampleRate: 44_100,
+                bitDepth: 16,
+                channels: 2,
+                isLossless: true,
+                sourceURL: fileURL
+            )
         )
-        XCTAssertTrue(storedAlbum.tracks.isEmpty)
-        XCTAssertTrue(storedArtist.tracks.isEmpty)
+        let setup = ModelContext(environment.container)
+        let oldAlbum = try XCTUnwrap(setup.fetch(FetchDescriptor<Album>()).first)
+        XCTAssertEqual(oldAlbum.albumArtist, "Guest Artist")
+        let oldAlbumID = oldAlbum.id
+        let trackID = try XCTUnwrap(setup.fetch(FetchDescriptor<Track>()).first?.id)
+
+        _ = try await environment.actor.repairAlbumArtists([
+            AlbumArtistRepairUpdate(
+                trackID: trackID,
+                albumArtist: "Various Artists",
+                album: "Compilation Album",
+                artist: "Guest Artist"
+            ),
+        ])
+
+        let context = ModelContext(environment.container)
+        let albums = try context.fetch(FetchDescriptor<Album>())
+        XCTAssertEqual(albums.map(\.albumArtist), ["Various Artists"])
+        XCTAssertFalse(albums.contains { $0.id == oldAlbumID })
+        XCTAssertEqual(
+            Set(try context.fetch(FetchDescriptor<Artist>()).map(\.name)),
+            ["Guest Artist", "Various Artists"],
+            "the guest artist keeps the track; the album artist owns the album"
+        )
+    }
+
+    func testSweepRemovesOnlyAlbumsAndArtistsWithoutTracks() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let fileURL = try makeTemporaryFile(named: "sweep-kept.flac", testCase: self)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: fileURL, title: "Kept"))
+        let context = ModelContext(environment.container)
+        let emptyArtist = Artist(name: "Gone Artist")
+        let emptyAlbum = Album(title: "Gone Album", albumArtist: "Gone Artist")
+        emptyAlbum.artistRelation = emptyArtist
+        let unlinkedAlbum = Album(title: "Legacy Album", albumArtist: "Legacy Artist")
+        let legacyTrack = Track(url: URL(filePath: "/tmp/legacy-unlinked.flac"), title: "Legacy", artist: "Legacy Artist", album: "Legacy Album", audioFormat: "FLAC")
+        [emptyArtist].forEach(context.insert)
+        [emptyAlbum, unlinkedAlbum].forEach(context.insert)
+        context.insert(legacyTrack)
+        context.insert(MetadataEnrichmentState(key: "album:" + emptyAlbum.id.uuidString))
+        try context.save()
+
+        let pruned = try await environment.actor.sweepEmptyAlbumsAndArtists(batchSize: 1)
+
+        XCTAssertEqual(pruned.albumIDs, [emptyAlbum.id])
+        XCTAssertEqual(pruned.artistIDs, [emptyArtist.id])
+        let verification = ModelContext(environment.container)
+        XCTAssertEqual(
+            Set(try verification.fetch(FetchDescriptor<Album>()).map(\.title)),
+            ["Sample Album", "Legacy Album"],
+            "an album still named by an unlinked track is kept"
+        )
+        XCTAssertEqual(try verification.fetch(FetchDescriptor<Artist>()).map(\.name), ["Sample Artist"])
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<MetadataEnrichmentState>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<Track>()), 2)
+
+        let secondPass = try await environment.actor.sweepEmptyAlbumsAndArtists()
+        XCTAssertTrue(secondPass.isEmpty)
     }
 
     @MainActor

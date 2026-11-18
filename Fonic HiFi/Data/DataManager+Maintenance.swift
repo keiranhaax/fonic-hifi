@@ -10,6 +10,7 @@ import Foundation
 @MainActor
 public extension DataManager {
     private static let albumArtistBackfillDefaultsKey = "library.albumArtistMetadataBackfill.v1.completed"
+    internal static let emptyCollectionSweepDefaultsKey = "library.emptyAlbumArtistSweep.v1.completed"
 
     func cleanupMissingFiles() async throws -> Int {
         // Quarantine/path repairs and batches saved before cancellation also affect consumers.
@@ -17,12 +18,33 @@ public extension DataManager {
         do {
             let removedCount = try await trackDataActor.cleanupMissingFiles()
             logger.info("Cleanup completed: removed \(removedCount, privacy: .public) missing files")
+            await sweepEmptyAlbumsAndArtistsIfNeeded()
             return removedCount
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             logger.error("Failed to cleanup missing files: \(error.localizedDescription, privacy: .private)")
             throw DataManagerError.cleanupFailed(error)
+        }
+    }
+
+    /// Once per install: deletes albums and artists that earlier versions left
+    /// without tracks. Later removals prune in their own transaction.
+    func sweepEmptyAlbumsAndArtistsIfNeeded() async {
+        guard mutationPolicy == .normal,
+              !UserDefaults.standard.bool(forKey: Self.emptyCollectionSweepDefaultsKey) else {
+            return
+        }
+        do {
+            let pruned = try await trackDataActor.sweepEmptyAlbumsAndArtists()
+            UserDefaults.standard.set(true, forKey: Self.emptyCollectionSweepDefaultsKey)
+            logger.info(
+                "Empty album and artist sweep removed albums=\(pruned.albumIDs.count, privacy: .public) artists=\(pruned.artistIDs.count, privacy: .public)"
+            )
+        } catch is CancellationError {
+            logger.notice("Empty album and artist sweep cancelled; it will run again later")
+        } catch {
+            logger.error("Empty album and artist sweep failed: \(error.localizedDescription, privacy: .private)")
         }
     }
 
