@@ -1051,6 +1051,9 @@ public final class AudioEngineFacade: ObservableObject {
     /// to a resumable error state and tell the listener; Play reloads the
     /// track at its position.
     func handleEngineConfigurationRecoveryFailure() async {
+        // A command in flight (a resume restarting the engine) settles first,
+        // so it cannot publish playing on the abandoned transport afterwards.
+        await cancelPlaybackRequestAndWait()
         guard await playbackController.handleEngineConfigurationRecoveryFailure() else { return }
         sessionService?.pauseSession()
         reportPlaybackControlError(

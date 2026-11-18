@@ -660,23 +660,33 @@ final class PlaybackController {
         )
     }
 
-    /// The engine failed to restart after a configuration change and renders
-    /// nothing. Leave "playing" for an error state that keeps the position,
-    /// so Play reloads the track there (a full start renegotiates the new
-    /// route). Returns whether transport was active and changed.
+    /// The engine failed to restart after a configuration change while
+    /// transport showed playing, and renders nothing. Leave "playing" for an
+    /// error state that keeps the position, so Play reloads the track there
+    /// (a full start renegotiates the new route). A paused transport is left
+    /// alone: the listener heard nothing stop, and resuming surfaces any
+    /// failure that remains. A failure that a later command already overcame
+    /// (the engine plays again) is stale. Returns whether transport changed.
     @discardableResult
     func handleEngineConfigurationRecoveryFailure() async -> Bool {
-        guard stateManager.currentState.isActive, let engine = engineManager.currentEngine else { return false }
+        guard stateManager.currentState.isPlaying, let engine = engineManager.currentEngine else { return false }
+        guard !(await engine.isPlaying), stateManager.currentState.isPlaying,
+              Self.isSameEngine(engine, engineManager.currentEngine)
+        else {
+            return false
+        }
+        let statePosition = stateManager.currentState.currentTime
+        let duration = stateManager.currentState.duration
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
         dropPreparedSuccessor()
         transportGeneration = nextTransportGeneration()
         progressTimer.stop()
+        // Nothing may render under the error state, even if the graph comes
+        // back on its own.
+        await engine.pause()
         let enginePosition = await engine.currentTime
-        let position = enginePosition.isFinite && enginePosition > 0
-            ? enginePosition
-            : stateManager.currentState.currentTime
-        let duration = stateManager.currentState.duration
+        let position = enginePosition.isFinite && enginePosition > 0 ? enginePosition : statePosition
         stateManager.forceUpdateState(.error(
             .playbackFailed(reason: "Audio engine could not restart after a configuration change"),
             lastKnownTime: position

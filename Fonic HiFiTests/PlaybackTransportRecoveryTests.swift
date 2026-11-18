@@ -177,6 +177,8 @@ struct PlaybackTransportRecoveryTests {
         let tracks = harness.tracks
         try await harness.facade.play(track: tracks[0])
         harness.engine.currentTimeValue = 0.1
+        // The rebuild failed: the engine stopped rendering under "playing".
+        harness.engine.simulateRenderStop()
 
         await harness.facade.handleEngineConfigurationRecoveryFailure()
 
@@ -192,6 +194,38 @@ struct PlaybackTransportRecoveryTests {
         #expect(harness.engine.loadedURLs.count == loadsBefore + 1)
         #expect(harness.engine.loadedURLs.last == tracks[0].url)
         #expect(harness.engine.seekPositions.last == 0.1)
+        await harness.tearDown()
+    }
+
+    @Test("A failed engine recovery while paused changes nothing the listener can see")
+    @MainActor
+    func failedEngineRecoveryWhilePausedIsSilent() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.engine.currentTimeValue = 0.1
+        await harness.facade.pause()
+        let pausedState = harness.stateManager.currentState
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState == pausedState)
+        #expect(harness.facade.playbackError == nil, "no banner for a stop the listener did not hear")
+        await harness.tearDown()
+    }
+
+    @Test("A failed engine recovery that a later command already overcame is ignored")
+    @MainActor
+    func staleEngineRecoveryFailureIsIgnored() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        // The engine plays: a resume restarted it after the failure was reported.
+        #expect(harness.engine.isPlayingValue)
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.facade.playbackError == nil)
+        #expect(harness.engine.isPlayingValue)
         await harness.tearDown()
     }
 
@@ -873,6 +907,11 @@ private final class TransportEngineStub: AudioEngineService {
         await withCheckedContinuation { continuation in
             loadSuspensionWaiters.append(continuation)
         }
+    }
+
+    /// The engine stops rendering on its own, as after a failed rebuild.
+    func simulateRenderStop() {
+        isPlayingValue = false
     }
 
     /// Simulates the engine's natural end-of-track callback.
