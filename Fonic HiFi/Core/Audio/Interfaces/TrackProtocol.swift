@@ -54,6 +54,13 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
     /// stay gapless under smart transitions. Absent in older stored queues.
     public var trackNumber: Int?
     public var discNumber: Int?
+    /// Source format from the library, so a track reached through the queue
+    /// reports what it is rather than a default. Absent in older stored
+    /// queues and in entries built without library metadata.
+    public var sampleRate: Double?
+    public var bitDepth: Int?
+    public var channels: Int?
+    public var isLossless: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -70,6 +77,10 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         case isAvailable
         case trackNumber
         case discNumber
+        case sampleRate
+        case bitDepth
+        case channels
+        case isLossless
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +99,10 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         isAvailable = try container.decodeIfPresent(Bool.self, forKey: .isAvailable) ?? true
         trackNumber = try container.decodeIfPresent(Int.self, forKey: .trackNumber)
         discNumber = try container.decodeIfPresent(Int.self, forKey: .discNumber)
+        sampleRate = try container.decodeIfPresent(Double.self, forKey: .sampleRate)
+        bitDepth = try container.decodeIfPresent(Int.self, forKey: .bitDepth)
+        channels = try container.decodeIfPresent(Int.self, forKey: .channels)
+        isLossless = try container.decodeIfPresent(Bool.self, forKey: .isLossless)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -106,6 +121,10 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         try container.encode(isAvailable, forKey: .isAvailable)
         try container.encodeIfPresent(trackNumber, forKey: .trackNumber)
         try container.encodeIfPresent(discNumber, forKey: .discNumber)
+        try container.encodeIfPresent(sampleRate, forKey: .sampleRate)
+        try container.encodeIfPresent(bitDepth, forKey: .bitDepth)
+        try container.encodeIfPresent(channels, forKey: .channels)
+        try container.encodeIfPresent(isLossless, forKey: .isLossless)
     }
 
     /// Legacy format property for existing code
@@ -151,6 +170,10 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         isAvailable = true
         trackNumber = nil
         discNumber = nil
+        sampleRate = nil
+        bitDepth = nil
+        channels = nil
+        isLossless = nil
     }
 
     public init(
@@ -176,6 +199,10 @@ public struct LegacyTrack: TrackProtocol, Codable, Sendable {
         isAvailable = true
         trackNumber = nil
         discNumber = nil
+        sampleRate = nil
+        bitDepth = nil
+        channels = nil
+        isLossless = nil
     }
 }
 

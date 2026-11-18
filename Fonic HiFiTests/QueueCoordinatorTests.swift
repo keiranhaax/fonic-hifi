@@ -419,6 +419,31 @@ final class QueueCoordinatorTests: XCTestCase {
         XCTAssertEqual(queueManager.currentTrack?.entryID, laterCopy.entryID)
     }
 
+    func testQueueNavigationPresentsTheEntrySourceFormatAndFavorite() async throws {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        var tracks = makeQueue(count: 2)
+        tracks[1].sampleRate = 96_000
+        tracks[1].bitDepth = 24
+        tracks[1].channels = 2
+        tracks[1].isLossless = true
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentTrack(tracks[0]))
+        queueManager.setFavorite(true, forTrackID: tracks[1].id)
+
+        try await coordination.coordinator.playNext()
+
+        let displayed = try XCTUnwrap(coordination.playback.playCalls.last?.track)
+        XCTAssertEqual(displayed.sampleRate, 96_000)
+        XCTAssertEqual(displayed.bitDepth, 24)
+        XCTAssertTrue(displayed.isLossless)
+        XCTAssertTrue(displayed.isFavorite)
+    }
+
     func testPlayPreviousReportsNoMoveAtQueueStart() async throws {
         let queueManager = AudioQueueManager()
         let coordination = makeCoordinator(

@@ -415,6 +415,34 @@ public final class AudioQueueManager: AudioQueue {
         }
     }
 
+    /// Updates the favorite flag every entry of `trackID` carries, in the
+    /// queue, its canonical order, and history. Entries capture the flag
+    /// when they are queued, so call this whenever the library flag changes;
+    /// otherwise returning to the track shows the value from enqueue time.
+    public func setFavorite(_ isFavorite: Bool, forTrackID trackID: UUID) {
+        beginQueueStateMutation()
+        defer { endQueueStateMutation() }
+
+        func stale(_ entries: [AudioTrack]) -> [Int] {
+            entries.indices.filter { entries[$0].id == trackID && entries[$0].isFavorite != isFavorite }
+        }
+        let staleTracks = stale(tracks)
+        let staleOriginal = stale(originalOrder)
+        let staleHistory = stale(history)
+        guard !staleTracks.isEmpty || !staleOriginal.isEmpty || !staleHistory.isEmpty else { return }
+
+        for index in staleTracks {
+            tracks[index].isFavorite = isFavorite
+        }
+        for index in staleOriginal {
+            originalOrder[index].isFavorite = isFavorite
+        }
+        for index in staleHistory {
+            history[index].isFavorite = isFavorite
+        }
+        markQueueStateEmissionPending()
+    }
+
     public func clearHistory() {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
