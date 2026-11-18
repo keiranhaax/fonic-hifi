@@ -211,6 +211,11 @@ struct ImportedMetadataRepair {
     static let stagedTitlesCompletedKey = "library.importedMetadataRepair.stagedTitles.v1.completed"
     static let embeddedTagsCompletedKey = "library.importedMetadataRepair.embeddedTags.v1.completed"
     static let embeddedTagsPositionKey = "library.importedMetadataRepair.embeddedTags.v1.position"
+    static let embeddedTagsAttemptsKey = "library.importedMetadataRepair.embeddedTags.v1.incompleteAttempts"
+    static let embeddedTagsRetryKey = "library.importedMetadataRepair.embeddedTags.v1.retryTrackIDs"
+    /// Matches the other one-time library repairs.
+    static let maximumIncompleteAttempts = 3
+    private static let maximumStoredRetryTrackIDs = 1_000
 
     private let trackDataActor: TrackDataActor
     private let tagReader: any EmbeddedTagReading
@@ -270,57 +275,67 @@ struct ImportedMetadataRepair {
     /// Fills lyrics, track and disc numbers, ReplayGain and the other tag fields
     /// earlier imports did not read, from each track's managed file. Only empty
     /// fields change. The position is saved after every batch, so a later
-    /// launch resumes where an interrupted run stopped.
+    /// launch resumes where an interrupted run stopped. A pass that could not
+    /// read some files is retried for just those tracks on later launches, at
+    /// most `maximumIncompleteAttempts` times in all, and then counts as done.
     private func backfillEmbeddedTagsIfNeeded() async -> Bool {
         guard !defaults.bool(forKey: Self.embeddedTagsCompletedKey) else { return false }
         var changedCount = 0
-        var unreadableCount = 0
+        var unreadableTrackIDs: [UUID] = []
         var scannedCount = 0
         var targetsBefore: [MetadataEnrichmentTarget]?
+
+        func process(_ ids: [UUID]) async throws {
+            let candidates = try await trackDataActor.importedTagBackfillCandidates(ids: ids)
+            var updates: [ImportedTagBackfillUpdate] = []
+            for candidate in candidates {
+                try Task.checkCancellation()
+                do {
+                    let tags = try await tagReader.extractEmbeddedTags(from: candidate.url)
+                    if !tags.isEmpty {
+                        updates.append(ImportedTagBackfillUpdate(trackID: candidate.trackID, tags: tags))
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    unreadableTrackIDs.append(candidate.trackID)
+                }
+            }
+            changedCount += try await trackDataActor.applyImportedTagBackfill(updates)
+            scannedCount += ids.count
+        }
+
         do {
             if checkpointCarrier != nil {
                 targetsBefore = try? await trackDataActor.metadataEnrichmentTargets()
             }
-            let resumePosition = storedBackfillPosition()
-            let positions = try await trackDataActor.importedTagBackfillPositions().filter { position in
-                resumePosition.map { position > $0 } ?? true
-            }
-            var start = positions.startIndex
-            while start < positions.endIndex {
-                try Task.checkCancellation()
-                let end = min(start + batchSize, positions.endIndex)
-                let batch = positions[start ..< end]
-                let candidates = try await trackDataActor.importedTagBackfillCandidates(ids: batch.map(\.trackID))
-                var updates: [ImportedTagBackfillUpdate] = []
-                for candidate in candidates {
+            if let retryIDs = storedRetryTrackIDs() {
+                for start in stride(from: 0, to: retryIDs.count, by: batchSize) {
                     try Task.checkCancellation()
-                    do {
-                        let tags = try await tagReader.extractEmbeddedTags(from: candidate.url)
-                        if !tags.isEmpty {
-                            updates.append(ImportedTagBackfillUpdate(trackID: candidate.trackID, tags: tags))
-                        }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        // Retrying cannot help a missing or unreadable file, and missing
-                        // files follow the library's availability policy, so this does
-                        // not hold the backfill open.
-                        unreadableCount += 1
+                    try await process(Array(retryIDs[start ..< min(start + batchSize, retryIDs.count)]))
+                }
+            } else {
+                let resumePosition = storedBackfillPosition()
+                let positions = try await trackDataActor.importedTagBackfillPositions().filter { position in
+                    resumePosition.map { position > $0 } ?? true
+                }
+                var start = positions.startIndex
+                while start < positions.endIndex {
+                    try Task.checkCancellation()
+                    let end = min(start + batchSize, positions.endIndex)
+                    let batch = positions[start ..< end]
+                    try await process(batch.map(\.trackID))
+                    if let last = batch.last {
+                        storeBackfillPosition(last)
                     }
+                    start = end
                 }
-                changedCount += try await trackDataActor.applyImportedTagBackfill(updates)
-                scannedCount += batch.count
-                if let last = batch.last {
-                    storeBackfillPosition(last)
-                }
-                start = end
             }
-            defaults.set(true, forKey: Self.embeddedTagsCompletedKey)
-            defaults.removeObject(forKey: Self.embeddedTagsPositionKey)
+            finishBackfillPass(unreadableTrackIDs: unreadableTrackIDs)
             logger.info(
                 """
-                Embedded tag backfill complete scanned=\(scannedCount, privacy: .public) \
-                updated=\(changedCount, privacy: .public) unreadable=\(unreadableCount, privacy: .public)
+                Embedded tag backfill pass finished scanned=\(scannedCount, privacy: .public) \
+                updated=\(changedCount, privacy: .public) unreadable=\(unreadableTrackIDs.count, privacy: .public)
                 """
             )
         } catch is CancellationError {
@@ -334,6 +349,32 @@ struct ImportedMetadataRepair {
             await carryEnrichmentCheckpoints(from: targetsBefore)
         }
         return changedCount > 0
+    }
+
+    /// A clean pass completes the backfill. A pass with unreadable files is an
+    /// incomplete attempt: the next launch retries only those tracks, and after
+    /// the last allowed attempt the backfill completes anyway, so files that can
+    /// never be read do not keep it running on every launch.
+    private func finishBackfillPass(unreadableTrackIDs: [UUID]) {
+        defaults.removeObject(forKey: Self.embeddedTagsPositionKey)
+        let attempts = defaults.integer(forKey: Self.embeddedTagsAttemptsKey) + 1
+        guard !unreadableTrackIDs.isEmpty, attempts < Self.maximumIncompleteAttempts else {
+            defaults.set(true, forKey: Self.embeddedTagsCompletedKey)
+            defaults.removeObject(forKey: Self.embeddedTagsAttemptsKey)
+            defaults.removeObject(forKey: Self.embeddedTagsRetryKey)
+            return
+        }
+        defaults.set(attempts, forKey: Self.embeddedTagsAttemptsKey)
+        if unreadableTrackIDs.count <= Self.maximumStoredRetryTrackIDs {
+            defaults.set(unreadableTrackIDs.map(\.uuidString), forKey: Self.embeddedTagsRetryKey)
+        } else {
+            // Too many to list; the next attempt scans the whole library again.
+            defaults.removeObject(forKey: Self.embeddedTagsRetryKey)
+        }
+    }
+
+    private func storedRetryTrackIDs() -> [UUID]? {
+        defaults.stringArray(forKey: Self.embeddedTagsRetryKey).map { $0.compactMap(UUID.init(uuidString:)) }
     }
 
     /// The run may have been cancelled, so the library read that gives each

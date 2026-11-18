@@ -127,7 +127,10 @@ final class ImportedMetadataRepairTests: XCTestCase {
         let changed = await makeRepair(store.actor, reader: reader).runIfNeeded()
 
         XCTAssertTrue(changed)
-        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        // The missing file makes this pass an incomplete attempt, retried later.
+        XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        XCTAssertEqual(defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey), 1)
+        XCTAssertEqual(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey), [missing.id.uuidString])
         XCTAssertNil(defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey))
         let tracks = try ModelContext(store.container).fetch(FetchDescriptor<Track>())
         let repaired = try XCTUnwrap(tracks.first { $0.id == tagged.id })
@@ -141,6 +144,51 @@ final class ImportedMetadataRepairTests: XCTestCase {
         XCTAssertEqual(repaired.playCount, 9)
         XCTAssertEqual(repaired.title, "Tagged")
         XCTAssertNil(tracks.first { $0.id == missing.id }?.lyrics)
+    }
+
+    func testUnreadableFilesAreRetriedAFixedNumberOfTimes() async throws {
+        let store = try makeStore()
+        let readable = makeTrack(title: "Readable")
+        let unreadable = makeTrack(title: "Unreadable")
+        let context = ModelContext(store.container)
+        [readable, unreadable].forEach(context.insert)
+        try context.save()
+
+        var readsPerRun: [[String]] = []
+        for _ in 0 ..< ImportedMetadataRepair.maximumIncompleteAttempts {
+            XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+            let reader = ScriptedTagReader(failingAt: unreadable.url.path)
+            _ = await makeRepair(store.actor, reader: reader).runIfNeeded()
+            readsPerRun.append(await reader.readPaths)
+        }
+
+        XCTAssertEqual(Set(readsPerRun[0]), [readable.url.path, unreadable.url.path])
+        XCTAssertEqual(readsPerRun[1], [unreadable.url.path], "A retry reads only the files that failed")
+        XCTAssertEqual(readsPerRun[2], [unreadable.url.path])
+        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey), "Done after the last attempt")
+        XCTAssertNil(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey))
+
+        let finalReader = ScriptedTagReader()
+        _ = await makeRepair(store.actor, reader: finalReader).runIfNeeded()
+        let finalReads = await finalReader.readPaths
+        XCTAssertTrue(finalReads.isEmpty, "A completed backfill does not run again")
+    }
+
+    func testRetriedFileThatBecomesReadableCompletesTheBackfill() async throws {
+        let store = try makeStore()
+        let track = makeTrack(title: "Late")
+        let context = ModelContext(store.container)
+        context.insert(track)
+        try context.save()
+
+        _ = await makeRepair(store.actor, reader: ScriptedTagReader(failingAt: track.url.path)).runIfNeeded()
+        XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        _ = await makeRepair(store.actor, reader: ScriptedTagReader()).runIfNeeded()
+
+        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        XCTAssertNil(defaults.object(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey))
+        let lyrics = try ModelContext(store.container).fetch(FetchDescriptor<Track>()).first?.lyrics
+        XCTAssertNotNil(lyrics)
     }
 
     func testEmbeddedTagBackfillResumesAfterAnInterruptionWithoutRereading() async throws {
@@ -274,15 +322,21 @@ final class ImportedMetadataRepairTests: XCTestCase {
 }
 
 /// Returns lyrics named after each file, or nothing, and records what it read.
-/// Throws `CancellationError` for one path to model an interrupted launch.
+/// Throws `CancellationError` for one path to model an interrupted launch, and
+/// a read error for another to model an unreadable file.
 private actor ScriptedTagReader: EmbeddedTagReading {
     private let cancellingPath: String?
+    private let failingPath: String?
     private let returnsTags: Bool
     private let trackNumber: Int?
     private(set) var readPaths: [String] = []
 
-    init(cancellingAt path: String? = nil, returnsTags: Bool = true, trackNumber: Int? = nil) {
+    init(
+        cancellingAt path: String? = nil, failingAt failingPath: String? = nil,
+        returnsTags: Bool = true, trackNumber: Int? = nil
+    ) {
         cancellingPath = path
+        self.failingPath = failingPath
         self.returnsTags = returnsTags
         self.trackNumber = trackNumber
     }
@@ -290,6 +344,7 @@ private actor ScriptedTagReader: EmbeddedTagReading {
     func extractEmbeddedTags(from url: URL) async throws -> EmbeddedTagValues {
         readPaths.append(url.path)
         if url.path == cancellingPath { throw CancellationError() }
+        if url.path == failingPath { throw CocoaError(.fileReadCorruptFile) }
         guard returnsTags else { return EmbeddedTagValues() }
         return EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)", trackNumber: trackNumber)
     }
