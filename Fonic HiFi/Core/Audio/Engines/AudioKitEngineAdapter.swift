@@ -325,6 +325,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
         let wasPlaying = _isPlaying
         if wasPlaying {
+            // A seek that supersedes a pause or resume fade keeps playing, so
+            // the chain returns to its full level rather than staying where
+            // the superseded fade left it.
+            transportFadeWeight = 1
+            applyChainVolumes()
             // Only an audible seek needs a running engine.
             try restartEngineIfNeeded()
         }
@@ -465,6 +470,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     public func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainStage: GainStagePlan) async throws {
         transportFadeGeneration = nil
+        // A crossfade that supersedes a pause or resume fade starts from the
+        // chain's full level, as the native adapter does, so the superseded
+        // fade's weight does not carry over to the incoming chain.
+        transportFadeWeight = 1
+        applyChainVolumes()
         try Task.checkCancellation()
         try checkInitialization()
         cancelCrossfade(rearmSourceCompletion: true)
