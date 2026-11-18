@@ -22,10 +22,6 @@ public extension DataManager {
         try await recentSearchesActor.clearAllSearches()
     }
 
-    func updateSearchResultCount(query: String, count: Int) async throws {
-        try await recentSearchesActor.updateResultCount(for: query, count: count)
-    }
-
     func getRecentlyAddedTracks(limit: Int = 50) async throws -> [Track] {
         var descriptor = FetchDescriptor<Track>(
             sortBy: [SortDescriptor(\.dateAdded, order: .reverse)],
