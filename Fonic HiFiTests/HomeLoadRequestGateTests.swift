@@ -41,7 +41,7 @@ final class HomeLoadRequestGateTests: XCTestCase {
         var tracker = HomeLibraryRevisionTracker()
 
         XCTAssertFalse(
-            tracker.shouldReload(for: 3, isVisible: true),
+            tracker.shouldReload(for: 3),
             "The first load reads the current library, so nothing reloads before it starts"
         )
     }
@@ -50,7 +50,7 @@ final class HomeLoadRequestGateTests: XCTestCase {
         var tracker = HomeLibraryRevisionTracker()
         tracker.recordLoad(at: 4)
 
-        XCTAssertFalse(tracker.shouldReload(for: 4, isVisible: true))
+        XCTAssertFalse(tracker.shouldReload(for: 4))
     }
 
     func testImportFinishingWhileHomeIsVisibleReloadsOnce() {
@@ -58,23 +58,20 @@ final class HomeLoadRequestGateTests: XCTestCase {
         tracker.recordLoad(at: 0)
 
         XCTAssertTrue(
-            tracker.shouldReload(for: 1, isVisible: true),
+            tracker.shouldReload(for: 1),
             "An import from the empty state must replace the welcome screen without leaving the tab"
         )
-        XCTAssertFalse(tracker.shouldReload(for: 1, isVisible: true))
-        XCTAssertTrue(tracker.shouldReload(for: 2, isVisible: true))
+        XCTAssertFalse(tracker.shouldReload(for: 1))
+        XCTAssertTrue(tracker.shouldReload(for: 2))
     }
 
-    func testRevisionWhileHomeIsHiddenWaitsForTheNextAppearance() {
+    func testAppearanceReloadRecordsWhatItReadSoNoSecondReloadFollows() {
         var tracker = HomeLibraryRevisionTracker()
         tracker.recordLoad(at: 0)
+        XCTAssertTrue(tracker.shouldReload(for: 1), "A revision while Home is hidden still reloads it")
 
-        XCTAssertFalse(tracker.shouldReload(for: 1, isVisible: false))
-        XCTAssertEqual(tracker.loadedRevision, 0)
-
-        // The appearance reload records what it read; no second reload follows.
         tracker.recordLoad(at: 1)
-        XCTAssertFalse(tracker.shouldReload(for: 1, isVisible: true))
+        XCTAssertFalse(tracker.shouldReload(for: 1))
     }
 
     func testUnavailableGreetingFallbackCanFinishIndependently() {

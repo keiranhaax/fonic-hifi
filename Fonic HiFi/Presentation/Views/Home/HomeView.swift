@@ -29,8 +29,10 @@ struct HomeLoadRequestGate {
 }
 
 /// Decides when a library change reloads Home. Each load records the revision
-/// it reads, so the publisher's replay of that revision is skipped, and so are
-/// changes made while Home is hidden, because its next appearance reloads.
+/// it reads, so the publisher's replay of that revision is skipped. Every newer
+/// revision reloads, on screen or not: Home holds live models, and one that
+/// another context deleted stays readable (and stale) in Home's state until a
+/// reload replaces it.
 struct HomeLibraryRevisionTracker: Equatable {
     private(set) var loadedRevision: UInt64?
 
@@ -40,8 +42,8 @@ struct HomeLibraryRevisionTracker: Equatable {
 
     /// Whether a quiet reload should follow `revision`. Nothing reloads before
     /// the first load has started, since that load reads the current library.
-    mutating func shouldReload(for revision: UInt64, isVisible: Bool) -> Bool {
-        guard isVisible, let loadedRevision, revision != loadedRevision else { return false }
+    mutating func shouldReload(for revision: UInt64) -> Bool {
+        guard let loadedRevision, revision != loadedRevision else { return false }
         self.loadedRevision = revision
         return true
     }
@@ -162,7 +164,6 @@ struct HomeView: View {
     @State private var loadRequestGate = HomeLoadRequestGate()
     @State private var refreshTask: Task<Void, Never>?
     @State private var revisionTracker = HomeLibraryRevisionTracker()
-    @State private var isVisible = false
     @State private var selectedArtist: Artist?
     @State private var selectedAlbum: Album?
     @State private var selectedGenre: GenreSelection?
@@ -218,17 +219,18 @@ struct HomeView: View {
                 hasLoadedOnce = true
             }
             .onAppear {
-                isVisible = true
                 guard hasLoadedOnce else { return }
                 refreshTask?.cancel()
                 refreshTask = Task {
                     await loadData(showLoading: false)
                 }
             }
-            // An import or library edit while Home is showing (for example from
-            // the empty state's Import Music) refreshes it in place.
+            // An import or library edit (for example from the empty state's
+            // Import Music, or a removal elsewhere) refreshes Home in place.
+            // Hidden Home reloads too, so it never comes back showing albums,
+            // artists or tracks that were deleted meanwhile.
             .onReceive(libraryRevisionPublisher) { revision in
-                guard revisionTracker.shouldReload(for: revision, isVisible: isVisible) else { return }
+                guard revisionTracker.shouldReload(for: revision) else { return }
                 scheduleLibraryChangeRefresh()
             }
             .sheet(item: $selectedArtist) { artist in
@@ -242,7 +244,6 @@ struct HomeView: View {
             }
         }
         .onDisappear {
-            isVisible = false
             refreshTask?.cancel()
             refreshTask = nil
             greetingTask?.cancel()
