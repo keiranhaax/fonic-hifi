@@ -297,6 +297,62 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("Pause during the advance after a track ends waits for it, then pauses the next track")
+    @MainActor
+    func pauseDuringNaturalAdvancePausesTheNextTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        let gate = TransportLoudnessGate()
+        harness.facade.setLoudnessProfileProvider(gate)
+        // The advance stops inside its cancellable prefix (before the engine
+        // loads the next track), where the engine may already render it.
+        gate.heldTrackID = tracks[1].id
+        harness.engine.finishCurrentTrack()
+        await gate.waitUntilHeld()
+
+        let pause = Task { @MainActor in await harness.facade.pause() }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        gate.release()
+        await pause.value
+
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.isPlayingValue == false)
+        await harness.tearDown()
+    }
+
+    @Test("Seek during the advance after a track ends waits for it, then seeks the next track")
+    @MainActor
+    func seekDuringNaturalAdvanceSeeksTheNextTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        let gate = TransportLoudnessGate()
+        harness.facade.setLoudnessProfileProvider(gate)
+        gate.heldTrackID = tracks[1].id
+        harness.engine.finishCurrentTrack()
+        await gate.waitUntilHeld()
+
+        let seek = Task { @MainActor in try await harness.facade.seek(to: 0.1) }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        gate.release()
+        try await seek.value
+
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.seekPositions.last == 0.1)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")
@@ -700,6 +756,38 @@ private final class TransportHarness {
         buffer.frameLength = 11_025
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
         try file.write(from: buffer)
+    }
+}
+
+/// Answers no analysis; the lookup for `heldTrackID` waits until
+/// `release()`, holding a start inside its cancellable prefix.
+@MainActor
+private final class TransportLoudnessGate: LoudnessProfileProviding {
+    var heldTrackID: UUID?
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func loudnessProfile(forTrack id: UUID) async -> TrackLoudnessProfile? {
+        guard id == heldTrackID else { return nil }
+        heldTrackID = nil
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let waiting = waiters
+            waiters.removeAll()
+            waiting.forEach { $0.resume() }
+        }
+        return nil
+    }
+
+    func waitUntilHeld() async {
+        guard continuation == nil else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        let held = continuation
+        continuation = nil
+        held?.resume()
     }
 }
 

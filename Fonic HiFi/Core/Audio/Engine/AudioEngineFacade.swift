@@ -146,6 +146,9 @@ public final class AudioEngineFacade: ObservableObject {
     private var shutdownTask: Task<Void, Never>?
     private var playbackRequestTask: Task<Void, Error>?
     private var playbackRequestID: UUID?
+    /// Whether the request in flight is a natural-completion advance, which
+    /// pause, seek and remote Stop wait for instead of cancelling.
+    private var playbackRequestIsNaturalAdvance = false
     private var lastObservedQueueState: QueueState?
     private var lastObservedTrackID: UUID?
     /// Latest queue-driven gapless reconciliation. Each refresh waits for the
@@ -265,7 +268,7 @@ public final class AudioEngineFacade: ObservableObject {
             // advances only if no start committed since that track's start.
 
             do {
-                try await self.performLatestPlaybackRequest(supersedingPending: false) {
+                try await self.performLatestPlaybackRequest(naturalAdvance: true) {
                     guard self.playbackController.transportGeneration == completedTransport else {
                         self.logger.info("Dropped a completion: a newer start owns the transport")
                         return
@@ -921,7 +924,7 @@ public final class AudioEngineFacade: ObservableObject {
     public func pause() async {
         assertMainThread()
         guard isReady else { return }
-        await cancelPlaybackRequestAndWait()
+        await settlePlaybackRequestBeforeTransportCommand()
 
         // After a stop or a failed start nothing is loaded; saving the
         // engine's zero position would overwrite the resumable one.
@@ -974,7 +977,7 @@ public final class AudioEngineFacade: ObservableObject {
     /// clearing the surface and starting over.
     public func stopFromRemoteCommand() async {
         assertMainThread()
-        await cancelPlaybackRequestAndWait()
+        await settlePlaybackRequestBeforeTransportCommand()
         guard let track = uiStateStore.currentTrack else {
             await stop()
             return
@@ -1023,7 +1026,7 @@ public final class AudioEngineFacade: ObservableObject {
     public func seek(to time: TimeInterval) async throws {
         assertMainThread()
         try await ensureReadyForPlayback()
-        await cancelPlaybackRequestAndWait()
+        await settlePlaybackRequestBeforeTransportCommand()
         sessionService?.recordSeek()
         try await playbackController.seek(to: time)
     }
@@ -1593,16 +1596,16 @@ public final class AudioEngineFacade: ObservableObject {
         }
     }
 
-    /// Runs `operation` as the newest playback request. By default the
-    /// request in flight is superseded (cancelled) and awaited first; with
-    /// `supersedingPending` false it is only awaited, and cancelling this
-    /// request still cancels it.
+    /// Runs `operation` as the newest playback request. A user command
+    /// supersedes (cancels) the request in flight and awaits it first. A
+    /// natural-completion advance (`naturalAdvance`) only awaits it, and
+    /// cancelling the advance still cancels it.
     func performLatestPlaybackRequest(
-        supersedingPending: Bool = true,
+        naturalAdvance: Bool = false,
         _ operation: @escaping @MainActor () async throws -> Void
     ) async throws {
         let supersededTask = playbackRequestTask
-        if supersedingPending {
+        if !naturalAdvance {
             supersededTask?.cancel()
         }
 
@@ -1621,11 +1624,13 @@ public final class AudioEngineFacade: ObservableObject {
         }
         playbackRequestTask = task
         playbackRequestID = requestID
+        playbackRequestIsNaturalAdvance = naturalAdvance
 
         defer {
             if playbackRequestID == requestID {
                 playbackRequestTask = nil
                 playbackRequestID = nil
+                playbackRequestIsNaturalAdvance = false
             }
         }
 
@@ -1652,7 +1657,27 @@ public final class AudioEngineFacade: ObservableObject {
         if playbackRequestID == requestID {
             playbackRequestTask = nil
             playbackRequestID = nil
+            playbackRequestIsNaturalAdvance = false
         }
+    }
+
+    /// Clears the way for a pause, seek or remote Stop. A user request in
+    /// flight is cancelled. A natural-completion advance is awaited instead:
+    /// by then the engine may already render the successor (an armed gapless
+    /// boundary) or have finished the track, so cancelling the advance would
+    /// leave the display, queue and saved position on the finished track and
+    /// replay it. The command then applies to the track the advance started.
+    private func settlePlaybackRequestBeforeTransportCommand() async {
+        while let task = playbackRequestTask, playbackRequestIsNaturalAdvance {
+            let requestID = playbackRequestID
+            _ = await task.result
+            if playbackRequestID == requestID {
+                playbackRequestTask = nil
+                playbackRequestID = nil
+                playbackRequestIsNaturalAdvance = false
+            }
+        }
+        await cancelPlaybackRequestAndWait()
     }
 
     private func setupServiceIntegrations(lifecycleID initializationLifecycleID: UUID) async throws {
