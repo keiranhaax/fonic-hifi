@@ -7,7 +7,8 @@
 
 import Foundation
 
-/// Compatibility information for external DACs and audio devices
+/// A compatibility record for an external DAC. No records ship with the app;
+/// a record supplied to the device manager refines a USB route's estimate.
 public struct DACCompatibilityInfo: Sendable, Codable, Equatable {
     // MARK: - Device Identification
 
@@ -181,98 +182,6 @@ public struct DACCompatibilityInfo: Sendable, Codable, Equatable {
         self.confidenceLevel = confidenceLevel
         self.userReportCount = userReportCount
     }
-
-    // MARK: - Computed Properties
-
-    /// Display name combining manufacturer and model
-    public var displayName: String {
-        "\(manufacturer) \(modelName)"
-    }
-
-    /// Whether this DAC is considered high-end/audiophile grade
-    public var isAudiophileGrade: Bool {
-        maxBitDepth >= 24 &&
-            maxSampleRate >= 192_000 &&
-            supportsBitPerfect &&
-            (signalToNoiseRatio ?? 0) >= 120
-    }
-
-    /// Quality rating based on specifications
-    public var qualityRating: DACQualityRating {
-        var score = 0
-
-        if maxBitDepth >= 32 { score += 2 }
-        else if maxBitDepth >= 24 { score += 1 }
-
-        if maxSampleRate >= 384_000 { score += 3 }
-        else if maxSampleRate >= 192_000 { score += 2 }
-        else if maxSampleRate >= 96000 { score += 1 }
-
-        if supportsBitPerfect { score += 2 }
-        if supportsExclusiveMode { score += 1 }
-        if supportsDSD { score += 1 }
-        if supportsMQA { score += 1 }
-
-        if let snr = signalToNoiseRatio {
-            if snr >= 130 { score += 2 }
-            else if snr >= 120 { score += 1 }
-        }
-
-        switch score {
-        case 0 ... 3: return .basic
-        case 4 ... 6: return .good
-        case 7 ... 9: return .excellent
-        case 10 ... 12: return .reference
-        default: return .reference
-        }
-    }
-
-    /// Recommended sample rate for best performance
-    public var recommendedSampleRate: Int {
-        // Prefer 96kHz for high-end DACs that support it
-        if supportedSampleRates.contains(96000), maxSampleRate >= 96000 {
-            return 96000
-        }
-        // Fall back to 48kHz for most DACs
-        if supportedSampleRates.contains(48000) {
-            return 48000
-        }
-        // Default to 44.1kHz
-        return 44100
-    }
-
-    /// Recommended bit depth for best performance
-    public var recommendedBitDepth: Int {
-        // Prefer 24-bit for high-quality DACs
-        if supportedBitDepths.contains(24), maxBitDepth >= 24 {
-            return 24
-        }
-        // Fall back to 16-bit
-        return 16
-    }
-
-    // MARK: - Validation Methods
-
-    /// Check if a specific format is supported
-    public func supportsFormat(sampleRate: Int, bitDepth: Int, channels: Int) -> Bool {
-        supportedSampleRates.contains(sampleRate) &&
-            supportedBitDepths.contains(bitDepth) &&
-            channels <= maxChannels
-    }
-
-    /// Check if bit-perfect playback is possible for a format
-    public func supportsBitPerfectPlayback(sampleRate: Int, bitDepth: Int, channels: Int) -> Bool {
-        supportsBitPerfect &&
-            supportsFormat(sampleRate: sampleRate, bitDepth: bitDepth, channels: channels)
-    }
-
-    /// Get optimal buffer size for a given sample rate
-    public func optimalBufferSize(for sampleRate: Int) -> Int {
-        // Higher sample rates benefit from larger buffers
-        let baseSize = bufferSizeRange.lowerBound
-        let multiplier = sampleRate >= 192_000 ? 4 : sampleRate >= 96000 ? 2 : 1
-        return min(baseSize * multiplier, bufferSizeRange.upperBound)
-    }
 }
 
 // MARK: - Supporting Types
@@ -289,18 +198,6 @@ public enum DACConnectionInterface: String, Sendable, Codable {
     case wireless
     case `internal`
     case unknown
-
-    /// Whether this interface typically supports bit-perfect audio
-    public var supportsBitPerfect: Bool {
-        switch self {
-        case .usb, .thunderbolt, .lightning, .optical, .coaxial, .ethernet:
-            true
-        case .headphoneJack, .internal:
-            false
-        case .wireless, .unknown:
-            false
-        }
-    }
 }
 
 /// Channel configuration options
@@ -311,18 +208,6 @@ public enum ChannelConfiguration: String, Sendable, Codable {
     case surround7_1 = "surround_7_1"
     case quadraphonic
     case multichannel
-
-    /// Number of channels for this configuration
-    public var channelCount: Int {
-        switch self {
-        case .mono: 1
-        case .stereo: 2
-        case .quadraphonic: 4
-        case .surround5_1: 6
-        case .surround7_1: 8
-        case .multichannel: 16 // Arbitrary high number
-        }
-    }
 }
 
 /// Known compatibility issues with specific DACs
@@ -363,16 +248,6 @@ public enum IssueSeverity: String, Sendable, Codable {
     case moderate
     case major
     case critical
-
-    /// Sort order for severity (higher = more severe)
-    public var sortOrder: Int {
-        switch self {
-        case .minor: 1
-        case .moderate: 2
-        case .major: 3
-        case .critical: 4
-        }
-    }
 }
 
 /// Recommended settings for optimal DAC performance
@@ -426,108 +301,4 @@ public enum DACDataSource: String, Sendable, Codable {
     case specification
     case review
     case unknown
-
-    /// Reliability score for this data source (0.0 to 1.0)
-    public var reliabilityScore: Double {
-        switch self {
-        case .manufacturer, .specification:
-            0.9
-        case .testing, .review:
-            0.8
-        case .crowdSourced:
-            0.7
-        case .userReport:
-            0.6
-        case .unknown:
-            0.3
-        }
-    }
-}
-
-/// Quality rating for DACs
-public enum DACQualityRating: String, Sendable, Codable {
-    case basic
-    case good
-    case excellent
-    case reference
-
-    /// Display name for the quality rating
-    public var displayName: String {
-        switch self {
-        case .basic: "Basic"
-        case .good: "Good"
-        case .excellent: "Excellent"
-        case .reference: "Reference"
-        }
-    }
-
-    /// Description of what this rating means
-    public var description: String {
-        switch self {
-        case .basic:
-            "Entry-level DAC with basic functionality"
-        case .good:
-            "Good quality DAC suitable for most users"
-        case .excellent:
-            "High-quality DAC with excellent performance"
-        case .reference:
-            "Reference-grade DAC for audiophiles"
-        }
-    }
-}
-
-// MARK: - Factory Methods
-
-public extension DACCompatibilityInfo {
-    /// Create compatibility info for Apple's built-in audio
-    static func appleBuiltIn() -> DACCompatibilityInfo {
-        DACCompatibilityInfo(
-            deviceIdentifier: "apple_builtin",
-            manufacturer: "Apple",
-            modelName: "Built-in Audio",
-            connectionInterface: .internal,
-            maxSampleRate: 48000,
-            minSampleRate: 44100,
-            supportedSampleRates: [44100, 48000],
-            maxBitDepth: 16,
-            supportedBitDepths: [16],
-            maxChannels: 2,
-            supportedChannelConfigurations: [.stereo],
-            supportsBitPerfect: false,
-            supportsExclusiveMode: false,
-            bypassesSystemMixer: false,
-            supportsHardwareVolume: true,
-            supportsDSD: false,
-            supportsMQA: false,
-            bufferSizeRange: 256 ... 2048,
-            dataSource: .specification,
-            confidenceLevel: 1.0,
-        )
-    }
-
-    /// Create compatibility info for common USB DACs
-    static func genericUSBDAC() -> DACCompatibilityInfo {
-        DACCompatibilityInfo(
-            deviceIdentifier: "generic_usb_dac",
-            manufacturer: "Generic",
-            modelName: "USB DAC",
-            connectionInterface: .usb,
-            maxSampleRate: 192_000,
-            minSampleRate: 44100,
-            supportedSampleRates: [44100, 48000, 96000, 192_000],
-            maxBitDepth: 24,
-            supportedBitDepths: [16, 24],
-            maxChannels: 2,
-            supportedChannelConfigurations: [.stereo],
-            supportsBitPerfect: true,
-            supportsExclusiveMode: false,
-            bypassesSystemMixer: false,
-            supportsHardwareVolume: true,
-            supportsDSD: false,
-            supportsMQA: false,
-            bufferSizeRange: 128 ... 4096,
-            dataSource: .specification,
-            confidenceLevel: 0.7,
-        )
-    }
 }

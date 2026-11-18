@@ -119,17 +119,6 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
     /// Application volume level
     public let applicationVolume: Float
 
-    // MARK: - Recommendations
-
-    /// Recommended settings to achieve or improve bit-perfect playback
-    public let recommendedSettings: BitPerfectSettings
-
-    /// Alternative configurations if bit-perfect is not possible
-    public let alternatives: [AlternativeConfiguration]
-
-    /// Performance impact assessment
-    public let performanceImpact: PerformanceImpact
-
     // MARK: - Initialization
 
     public init(
@@ -155,9 +144,6 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         processingStages: [AudioProcessingStage] = [],
         systemVolume: Float = 1.0,
         applicationVolume: Float = 1.0,
-        recommendedSettings: BitPerfectSettings = BitPerfectSettings(),
-        alternatives: [AlternativeConfiguration] = [],
-        performanceImpact: PerformanceImpact = .low,
     ) {
         let sampleRateMatches = expectedSampleRate == actualSampleRate
         let bitDepthMatches = expectedBitDepth <= actualBitDepth
@@ -206,9 +192,6 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         self.processingStages = processingStages
         self.systemVolume = systemVolume
         self.applicationVolume = applicationVolume
-        self.recommendedSettings = recommendedSettings
-        self.alternatives = alternatives
-        self.performanceImpact = performanceImpact
     }
 
     // MARK: - Computed Properties
@@ -624,56 +607,5 @@ public enum DeviceConnectionType: String, Sendable {
         case .unknown:
             false
         }
-    }
-}
-
-/// Recommended settings for optimal bit-perfect playback
-public struct BitPerfectSettings: Sendable, Equatable {
-    /// Recommended sample rate
-    public let sampleRate: Int
-
-    /// Recommended bit depth
-    public let bitDepth: Int
-
-    /// Recommended buffer size
-    public let bufferSize: Int
-
-    /// Whether to enable exclusive mode (if available)
-    public let useExclusiveMode: Bool
-
-    /// Whether to bypass system volume control
-    public let bypassSystemVolume: Bool
-
-    /// Recommended audio session category
-    public let sessionCategory: String
-
-    /// Additional configuration options
-    public let additionalSettings: [String: String]
-
-    public init(
-        sampleRate: Int = 44100,
-        bitDepth: Int = 16,
-        bufferSize: Int = 512,
-        useExclusiveMode: Bool = false,
-        bypassSystemVolume: Bool = false,
-        sessionCategory: String = "playback",
-        additionalSettings: [String: String] = [:],
-    ) {
-        self.sampleRate = sampleRate
-        self.bitDepth = bitDepth
-        self.bufferSize = bufferSize
-        self.useExclusiveMode = useExclusiveMode
-        self.bypassSystemVolume = bypassSystemVolume
-        self.sessionCategory = sessionCategory
-        self.additionalSettings = additionalSettings
-    }
-
-    public static func == (lhs: BitPerfectSettings, rhs: BitPerfectSettings) -> Bool {
-        lhs.sampleRate == rhs.sampleRate &&
-            lhs.bitDepth == rhs.bitDepth &&
-            lhs.bufferSize == rhs.bufferSize &&
-            lhs.useExclusiveMode == rhs.useExclusiveMode &&
-            lhs.bypassSystemVolume == rhs.bypassSystemVolume &&
-            lhs.sessionCategory == rhs.sessionCategory
     }
 }

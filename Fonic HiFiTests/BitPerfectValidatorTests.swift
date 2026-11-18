@@ -36,26 +36,7 @@ final class BitPerfectValidatorTests: XCTestCase {
         let analyzer = MockProcessingAnalyzer(
             detection: BitPerfectProcessingDetection(hasProcessing: true, stages: [processingStage]),
         )
-        let expectedSettings = BitPerfectSettings(
-            sampleRate: 96000,
-            bitDepth: 24,
-            bufferSize: 64,
-            useExclusiveMode: true,
-            bypassSystemVolume: true,
-            sessionCategory: AVAudioSession.Category.playback.rawValue,
-        )
-        let alternative = AlternativeConfiguration(
-            description: "USB DAC native",
-            outputFormat: AudioOutputFormat(sampleRate: 96000, bitDepth: 24, channels: 2),
-            benefits: ["Matches source format"],
-            tradeoffs: [],
-        )
-        let recommendationEngine = MockRecommendationEngine(
-            recommendedSettings: expectedSettings,
-            alternatives: [alternative],
-            performanceImpact: .high,
-            confidence: 0.82,
-        )
+        let recommendationEngine = MockRecommendationEngine(confidence: 0.82)
         let validator = BitPerfectValidator(
             audioSession: AVAudioSession.sharedInstance(),
             deviceManager: deviceManager,
@@ -79,9 +60,6 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertTrue(result.hasAudioProcessing)
         XCTAssertTrue(result.processingStages.contains(processingStage))
         XCTAssertTrue(result.processingStages.contains { $0.type == .sampleRateConversion })
-        XCTAssertEqual(result.recommendedSettings, expectedSettings)
-        XCTAssertEqual(result.alternatives, [alternative])
-        XCTAssertEqual(result.performanceImpact, .high)
         XCTAssertEqual(result.deviceInfo, deviceInfo)
         XCTAssertEqual(result.confidence, 0.82, accuracy: 0.0001)
         XCTAssertTrue(result.actualBitDepthIsEstimated)
@@ -90,9 +68,6 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertTrue(result.detailedReport.contains("Supports Format (estimated)"))
         XCTAssertEqual(deviceManager.currentCapabilitiesCallCount, 1)
         XCTAssertEqual(analyzer.detectCallCount, 1)
-        XCTAssertEqual(recommendationEngine.recommendedCallCount, 1)
-        XCTAssertEqual(recommendationEngine.alternativesCallCount, 1)
-        XCTAssertEqual(recommendationEngine.performanceImpactCallCount, 1)
         XCTAssertEqual(recommendationEngine.validationConfidenceCallCount, 1)
     }
 
@@ -110,19 +85,7 @@ final class BitPerfectValidatorTests: XCTestCase {
         let analyzer = MockProcessingAnalyzer(
             detection: BitPerfectProcessingDetection(hasProcessing: false, stages: []),
         )
-        let recommendationEngine = MockRecommendationEngine(
-            recommendedSettings: BitPerfectSettings(
-                sampleRate: 44100,
-                bitDepth: 16,
-                bufferSize: 128,
-                useExclusiveMode: false,
-                bypassSystemVolume: false,
-                sessionCategory: AVAudioSession.Category.playback.rawValue,
-            ),
-            alternatives: [],
-            performanceImpact: .low,
-            confidence: 0.75,
-        )
+        let recommendationEngine = MockRecommendationEngine(confidence: 0.75)
         let validator = BitPerfectValidator(
             audioSession: AVAudioSession.sharedInstance(),
             deviceManager: deviceManager,
@@ -145,7 +108,7 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertEqual(first, second)
         XCTAssertEqual(deviceManager.currentCapabilitiesCallCount, 1)
         XCTAssertEqual(analyzer.detectCallCount, 1)
-        XCTAssertEqual(recommendationEngine.recommendedCallCount, 1)
+        XCTAssertEqual(recommendationEngine.validationConfidenceCallCount, 1)
 
         let changedDSPContext = BitPerfectEligibilityContext(
             engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
@@ -162,7 +125,7 @@ final class BitPerfectValidatorTests: XCTestCase {
 
         XCTAssertEqual(deviceManager.currentCapabilitiesCallCount, 2)
         XCTAssertEqual(analyzer.detectCallCount, 2)
-        XCTAssertEqual(recommendationEngine.recommendedCallCount, 2)
+        XCTAssertEqual(recommendationEngine.validationConfidenceCallCount, 2)
     }
 
     func testEligibleResultDoesNotClaimMeasuredOutputWithoutCompleteEvidence() {
@@ -539,12 +502,7 @@ final class BitPerfectValidatorTests: XCTestCase {
             processingAnalyzer: MockProcessingAnalyzer(
                 detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.9
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
         )
     }
 
@@ -585,12 +543,7 @@ final class BitPerfectValidatorTests: XCTestCase {
         let analyzer = MockProcessingAnalyzer(
             detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
         )
-        let recommendationEngine = MockRecommendationEngine(
-            recommendedSettings: BitPerfectSettings(),
-            alternatives: [],
-            performanceImpact: .low,
-            confidence: 0.9
-        )
+        let recommendationEngine = MockRecommendationEngine(confidence: 0.9)
         let validator = BitPerfectValidator(
             audioSession: AVAudioSession.sharedInstance(),
             deviceManager: deviceManager,
@@ -665,12 +618,7 @@ final class BitPerfectValidatorTests: XCTestCase {
             processingAnalyzer: MockProcessingAnalyzer(
                 detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.9
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
         )
         let sourceFormat = AudioFileInfo(
             url: URL(fileURLWithPath: "/music/hires.flac"),
@@ -724,12 +672,7 @@ final class BitPerfectValidatorTests: XCTestCase {
             processingAnalyzer: MockProcessingAnalyzer(
                 detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.9
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
         )
         let sourceFormat = AudioFileInfo(
             url: URL(fileURLWithPath: "/music/hires.flac"),
@@ -789,12 +732,7 @@ final class BitPerfectValidatorTests: XCTestCase {
                     systemVolume: 1
                 )
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.9
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
         )
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/music/cd.flac"),
@@ -831,12 +769,7 @@ final class BitPerfectValidatorTests: XCTestCase {
             processingAnalyzer: MockProcessingAnalyzer(
                 detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [], outputRoutes: [.usbAudio])
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.9
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
         )
         return await validator.validateBitPerfectPlayback(
             sourceFormat: AudioFileInfo(
@@ -915,12 +848,7 @@ final class BitPerfectValidatorTests: XCTestCase {
                     hasProcessing: false, stages: [], outputRoutes: [.usbAudio], systemVolume: 0.5
                 )
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.9
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
         )
 
         let result = await validator.validateBitPerfectPlayback(
@@ -1037,12 +965,7 @@ final class BitPerfectValidatorTests: XCTestCase {
             processingAnalyzer: MockProcessingAnalyzer(
                 detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
             ),
-            recommendationEngine: MockRecommendationEngine(
-                recommendedSettings: BitPerfectSettings(),
-                alternatives: [],
-                performanceImpact: .low,
-                confidence: 0.5
-            )
+            recommendationEngine: MockRecommendationEngine(confidence: 0.5)
         )
         let sourceFormat = AudioFileInfo(
             url: URL(fileURLWithPath: "/synthetic/channel-check.wav"),
@@ -1065,120 +988,6 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertTrue(result.validationIssues.contains { $0.type == .formatMismatch })
         XCTAssertTrue(result.processingStages.contains { $0.type == .channelMixing })
     }
-
-    func testAnalyzeAudioPathUsesValidationEngineCollaborators() async {
-        let capabilities = DeviceCapabilities(
-            supportedSampleRates: [44100, 48000],
-            maxBitDepth: 24,
-            maxChannels: 2,
-            supportsHardwareVolume: true,
-            bypassesSystemMixer: false,
-            bufferSizeRange: 128 ... 1024,
-            supportsExclusiveMode: false
-        )
-        let deviceInfo = DeviceValidationInfo(
-            id: "built-in",
-            name: "Built-in",
-            type: .builtin,
-            isDefault: true,
-            capabilities: capabilities,
-            connectionType: .builtin
-        )
-        let deviceManager = MockDeviceManager(
-            capabilities: capabilities,
-            deviceInfo: deviceInfo,
-            bitDepthEstimate: 16
-        )
-        let stage = AudioProcessingStage(
-            type: .systemMixer,
-            description: "Mixer",
-            affectsBitPerfect: true,
-            performanceImpact: 0.2
-        )
-        let analyzer = MockProcessingAnalyzer(
-            detection: BitPerfectProcessingDetection(hasProcessing: true, stages: [stage])
-        )
-        let recommendationEngine = MockRecommendationEngine(
-            recommendedSettings: BitPerfectSettings(
-                sampleRate: 44100,
-                bitDepth: 16,
-                bufferSize: 128,
-                useExclusiveMode: false,
-                bypassSystemVolume: false,
-                sessionCategory: AVAudioSession.Category.playback.rawValue
-            ),
-            alternatives: [],
-            performanceImpact: .low,
-            confidence: 0.6
-        )
-
-        let validator = BitPerfectValidator(
-            audioSession: AVAudioSession.sharedInstance(),
-            deviceManager: deviceManager,
-            processingAnalyzer: analyzer,
-            recommendationEngine: recommendationEngine
-        )
-
-        let analysis = await validator.analyzeAudioPath()
-
-        XCTAssertEqual(deviceManager.currentDeviceInfoCallCount, 1)
-        XCTAssertEqual(analyzer.detectCallCount, 1)
-        XCTAssertTrue(analysis.processingStages.contains(stage))
-    }
-
-    func testGetOptimalConfigurationRequestsRecommendations() async {
-        let capabilities = DeviceCapabilities(
-            supportedSampleRates: [44100, 96000],
-            maxBitDepth: 24,
-            maxChannels: 2,
-            supportsHardwareVolume: true,
-            bypassesSystemMixer: true,
-            bufferSizeRange: 64 ... 256,
-            supportsExclusiveMode: true
-        )
-        let deviceManager = MockDeviceManager(
-            capabilities: capabilities,
-            deviceInfo: nil,
-            bitDepthEstimate: 24
-        )
-        let analyzer = MockProcessingAnalyzer(
-            detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [])
-        )
-        let recommendationEngine = MockRecommendationEngine(
-            recommendedSettings: BitPerfectSettings(
-                sampleRate: 96000,
-                bitDepth: 24,
-                bufferSize: 64,
-                useExclusiveMode: true,
-                bypassSystemVolume: true,
-                sessionCategory: AVAudioSession.Category.playback.rawValue
-            ),
-            alternatives: [],
-            performanceImpact: .medium,
-            confidence: 0.7
-        )
-        let validator = BitPerfectValidator(
-            audioSession: AVAudioSession.sharedInstance(),
-            deviceManager: deviceManager,
-            processingAnalyzer: analyzer,
-            recommendationEngine: recommendationEngine
-        )
-        let sourceFormat = AudioFileInfo(
-            url: URL(fileURLWithPath: "/music/hires.flac"),
-            format: .flac,
-            duration: 120,
-            bitDepth: 24,
-            sampleRate: 96000,
-            channels: 2,
-            fileSize: 40_000_000
-        )
-
-        _ = await validator.getOptimalConfiguration(for: sourceFormat)
-
-        XCTAssertEqual(deviceManager.currentCapabilitiesCallCount, 1)
-        XCTAssertEqual(recommendationEngine.recommendedCallCount, 1)
-        XCTAssertEqual(recommendationEngine.expectedImprovementDescriptionCallCount, 1)
-    }
 }
 
 @MainActor
@@ -1189,7 +998,6 @@ private final class MockDeviceManager: BitPerfectDeviceManaging {
 
     private(set) var currentCapabilitiesCallCount = 0
     private(set) var currentDeviceInfoCallCount = 0
-    private var dacCompatibility: [String: DACCompatibilityInfo] = [:]
 
     init(capabilities: DeviceCapabilities, deviceInfo: DeviceValidationInfo?, bitDepthEstimate: Int) {
         self.capabilities = capabilities
@@ -1204,19 +1012,7 @@ private final class MockDeviceManager: BitPerfectDeviceManaging {
 
     func availableDevices(using _: AVAudioSession) async -> [DeviceWithCapabilities] { [] }
 
-    func supportsBitPerfectPlayback(device _: AudioDevice) async -> Bool { true }
-
-    func updateDACCompatibility(_ dacInfo: DACCompatibilityInfo) async {
-        dacCompatibility[dacInfo.deviceIdentifier] = dacInfo
-    }
-
-    func dacCompatibility(for deviceIdentifier: String) async -> DACCompatibilityInfo? {
-        dacCompatibility[deviceIdentifier]
-    }
-
-    func clearDACCompatibilityCache() async {
-        dacCompatibility.removeAll()
-    }
+    func dacCompatibility(for _: String) async -> DACCompatibilityInfo? { nil }
 
     func currentDeviceInfo(using _: AVAudioSession) async -> DeviceValidationInfo? {
         currentDeviceInfoCallCount += 1
@@ -1245,52 +1041,11 @@ private final class MockProcessingAnalyzer: BitPerfectProcessingAnalyzing {
 
 @MainActor
 private final class MockRecommendationEngine: BitPerfectRecommendationGenerating {
-    let recommendedSettingsResult: BitPerfectSettings
-    let alternativesResult: [AlternativeConfiguration]
-    let performanceImpactResult: PerformanceImpact
     let confidenceResult: Double
-
-    private(set) var recommendedCallCount = 0
-    private(set) var alternativesCallCount = 0
-    private(set) var performanceImpactCallCount = 0
     private(set) var validationConfidenceCallCount = 0
-    private(set) var expectedImprovementDescriptionCallCount = 0
 
-    init(
-        recommendedSettings: BitPerfectSettings,
-        alternatives: [AlternativeConfiguration],
-        performanceImpact: PerformanceImpact,
-        confidence: Double,
-    ) {
-        recommendedSettingsResult = recommendedSettings
-        alternativesResult = alternatives
-        performanceImpactResult = performanceImpact
+    init(confidence: Double) {
         confidenceResult = confidence
-    }
-
-    func recommendedSettings(sourceFormat _: AudioFileInfo, deviceCapabilities _: DeviceCapabilities) -> BitPerfectSettings {
-        recommendedCallCount += 1
-        return recommendedSettingsResult
-    }
-
-    func alternatives(sourceFormat _: AudioFileInfo, deviceCapabilities _: DeviceCapabilities) -> [AlternativeConfiguration] {
-        alternativesCallCount += 1
-        return alternativesResult
-    }
-
-    func conversionAnalysis(sourceFormat _: AudioFileInfo, outputCapabilities _: DeviceCapabilities) -> ConversionAnalysis {
-        ConversionAnalysis(
-            conversionRequired: false,
-            conversionTypes: [],
-            qualityImpact: .none,
-            performanceImpact: 0,
-            alternatives: [],
-        )
-    }
-
-    func performanceImpact(processingStages _: [AudioProcessingStage], sourceFormat _: AudioFileInfo) -> PerformanceImpact {
-        performanceImpactCallCount += 1
-        return performanceImpactResult
     }
 
     func validationConfidence(
@@ -1300,10 +1055,5 @@ private final class MockRecommendationEngine: BitPerfectRecommendationGenerating
     ) -> Double {
         validationConfidenceCallCount += 1
         return confidenceResult
-    }
-
-    func expectedImprovementDescription(for _: [ConfigurationChange]) -> String {
-        expectedImprovementDescriptionCallCount += 1
-        return ""
     }
 }

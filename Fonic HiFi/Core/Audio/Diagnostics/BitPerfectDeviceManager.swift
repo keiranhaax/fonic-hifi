@@ -7,25 +7,22 @@
 
 import AVFoundation
 import Foundation
-import OSLog
 
 @MainActor
 public protocol BitPerfectDeviceManaging: AnyObject {
     func currentCapabilities(using session: AVAudioSession) async -> DeviceCapabilities
     func availableDevices(using session: AVAudioSession) async -> [DeviceWithCapabilities]
-    func supportsBitPerfectPlayback(device: AudioDevice) async -> Bool
-    func updateDACCompatibility(_ dacInfo: DACCompatibilityInfo) async
+    /// A DAC record supplied at construction for the port UID, if any. No
+    /// records ship with the app.
     func dacCompatibility(for deviceIdentifier: String) async -> DACCompatibilityInfo?
-    func clearDACCompatibilityCache() async
     func currentDeviceInfo(using session: AVAudioSession) async -> DeviceValidationInfo?
     func estimateOutputBitDepth(for session: AVAudioSession, capabilities: DeviceCapabilities) -> Int
 }
 
 @MainActor
 public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
-    private var dacCompatibilityCache: [String: DACCompatibilityInfo]
+    private let dacCompatibilityCache: [String: DACCompatibilityInfo]
     private var deviceCapabilitiesCache: [String: DeviceCapabilities]
-    private let logger = Log.logger(.diagnosticsBitPerfectDevice)
 
     public init(
         dacCompatibilityCache: [String: DACCompatibilityInfo] = [:],
@@ -33,7 +30,6 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
     ) {
         self.dacCompatibilityCache = dacCompatibilityCache
         self.deviceCapabilitiesCache = deviceCapabilitiesCache
-        loadBuiltInDACCompatibility()
     }
 
     // MARK: - BitPerfectDeviceManaging
@@ -73,31 +69,8 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
         }
     }
 
-    public func supportsBitPerfectPlayback(device: AudioDevice) async -> Bool {
-        let connectionSupported = device.type.supportsHighQuality
-
-        if let dacInfo = self.dacCompatibilityCache[device.id] {
-            return connectionSupported && dacInfo.supportsBitPerfect
-        }
-
-        let capabilities = self.deviceCapabilitiesCache[device.id] ?? self.defaultDeviceCapabilities()
-        return connectionSupported &&
-            capabilities.maxBitDepth >= 16 &&
-            capabilities.supportedSampleRates.contains(44100)
-    }
-
-    public func updateDACCompatibility(_ dacInfo: DACCompatibilityInfo) async {
-        self.dacCompatibilityCache[dacInfo.deviceIdentifier] = dacInfo
-        self.saveDACCompatibilityDatabase()
-    }
-
     public func dacCompatibility(for deviceIdentifier: String) async -> DACCompatibilityInfo? {
         self.dacCompatibilityCache[deviceIdentifier]
-    }
-
-    public func clearDACCompatibilityCache() async {
-        self.dacCompatibilityCache.removeAll()
-        self.saveDACCompatibilityDatabase()
     }
 
     public func currentDeviceInfo(using session: AVAudioSession) async -> DeviceValidationInfo? {
@@ -302,19 +275,6 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
         default:
             false
         }
-    }
-
-    private func loadBuiltInDACCompatibility() {
-        if self.dacCompatibilityCache["apple_builtin"] == nil {
-            self.dacCompatibilityCache["apple_builtin"] = DACCompatibilityInfo.appleBuiltIn()
-        }
-        if self.dacCompatibilityCache["generic_usb_dac"] == nil {
-            self.dacCompatibilityCache["generic_usb_dac"] = DACCompatibilityInfo.genericUSBDAC()
-        }
-    }
-
-    private func saveDACCompatibilityDatabase() {
-        self.logger.debug("Persisted DAC compatibility database entries: \(self.dacCompatibilityCache.count, privacy: .public)")
     }
 
     private func defaultDeviceCapabilities() -> DeviceCapabilities {
