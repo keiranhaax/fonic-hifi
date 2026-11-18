@@ -170,13 +170,10 @@ struct FonicHiFiApp: App {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 dataManager.metadataEnrichmentService.setActive(phase == .active)
                 dataManager.loudnessAnalysisCoordinator.setActive(phase == .active)
-                if phase == .background {
-                    // Not tied to the scene phase: a quick return to the
-                    // foreground must not cancel the save midway.
-                    Task { @MainActor in
-                        await audioService.persistQueueStateForSuspension()
-                    }
+                SuspensionSave { [audioService] in
+                    await audioService.persistQueueStateForSuspension()
                 }
+                .sceneDidChange(to: phase)
             }
             .onReceive(importService.$importOutcome) { outcome in
                 switch outcome {
@@ -376,6 +373,26 @@ struct FonicHiFiApp: App {
         )
 
         await workflow.run()
+    }
+}
+
+// MARK: - Suspension Save
+
+/// Saves the queue when the scene goes to the background, in a task of its
+/// own: a quick return to the foreground changes the scene phase but must not
+/// cancel the save midway, as a `.task(id: scenePhase)` would.
+@MainActor
+struct SuspensionSave {
+    let persist: @MainActor () async -> Void
+
+    /// Starts the save for `.background` and returns its task; other phases
+    /// start nothing and cancel nothing.
+    @discardableResult
+    func sceneDidChange(to phase: ScenePhase) -> Task<Void, Never>? {
+        guard phase == .background else { return nil }
+        return Task { @MainActor in
+            await persist()
+        }
     }
 }
 
