@@ -362,7 +362,8 @@ final class SignalPathSnapshotTests: XCTestCase {
         let routeOnly = makeValidationResult(
             isValid: false,
             measurementEvidence: [.sourceFormat, .actualEngineOutputFormat],
-            mismatchReason: .outputRouteUnverifiable
+            mismatchReason: .outputRouteUnverifiable,
+            outputRoutes: [.airPlay]
         )
 
         let capped = SignalPathSnapshot(
@@ -457,7 +458,8 @@ final class SignalPathSnapshotTests: XCTestCase {
         measurementEvidence: Set<BitPerfectMeasurementEvidence> = [.sourceFormat],
         actualSampleRate: Int = 96_000,
         hasAudioProcessing: Bool = false,
-        mismatchReason: BitPerfectMismatchReason? = nil
+        mismatchReason: BitPerfectMismatchReason? = nil,
+        outputRoutes: [OutputRouteClass] = [.usbAudio]
     ) -> BitPerfectValidationResult {
         BitPerfectValidationResult(
             isValid: isValid,
@@ -472,6 +474,7 @@ final class SignalPathSnapshotTests: XCTestCase {
             mismatchReason: mismatchReason,
             deviceSupportsFormat: true,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: outputRoutes,
             hasAudioProcessing: hasAudioProcessing,
             systemVolume: 1,
             applicationVolume: 1

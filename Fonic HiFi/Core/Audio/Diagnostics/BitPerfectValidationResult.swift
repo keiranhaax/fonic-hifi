@@ -163,7 +163,8 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         } else if hasAudioProcessing {
             .audioProcessingActive
         } else {
-            nil
+            // Fails closed: a result with no graded route is not eligible.
+            outputRoutes.verification.mismatchReason
         }
         let resolvedMismatchReason = inferredMismatchReason ?? mismatchReason
 
@@ -430,6 +431,19 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             .warning
         case .unknownIssue:
             .error
+        }
+    }
+}
+
+public extension OutputRouteVerification {
+    /// Why a route blocks eligibility, or `nil` for a software-verifiable
+    /// route. Anything else blocks: a lossy codec, or a route Fonic cannot
+    /// see into (including no route at all).
+    var mismatchReason: BitPerfectMismatchReason? {
+        switch self {
+        case .softwareVerifiable: nil
+        case .lossyCodec: .bluetoothCompression
+        case .unverifiable: .outputRouteUnverifiable
         }
     }
 }

@@ -134,7 +134,8 @@ final class BitPerfectValidatorTests: XCTestCase {
             expectedSampleRate: 96_000,
             actualSampleRate: 96_000,
             expectedBitDepth: 24,
-            actualBitDepth: 24
+            actualBitDepth: 24,
+            outputRoutes: [.usbAudio]
         )
 
         XCTAssertEqual(eligible.claimLevel, .eligible)
@@ -149,11 +150,40 @@ final class BitPerfectValidatorTests: XCTestCase {
             expectedSampleRate: 96_000,
             actualSampleRate: 96_000,
             expectedBitDepth: 24,
-            actualBitDepth: 24
+            actualBitDepth: 24,
+            outputRoutes: [.usbAudio]
         )
 
         XCTAssertEqual(measured.claimLevel, .measured)
         XCTAssertEqual(measured.statusSummary, "Bit-perfect output measured")
+    }
+
+    func testAResultWithoutASoftwareVerifiableRouteIsNeverValid() {
+        func result(_ routes: [OutputRouteClass]) -> BitPerfectValidationResult {
+            BitPerfectValidationResult(
+                isValid: true,
+                expectedSampleRate: 44100,
+                actualSampleRate: 44100,
+                expectedBitDepth: 16,
+                actualBitDepth: 16,
+                outputRoutes: routes
+            )
+        }
+        XCTAssertFalse(result([]).isValid, "no graded route fails closed")
+        XCTAssertEqual(result([]).mismatchReason, .outputRouteUnverifiable)
+        XCTAssertEqual(result([.other]).mismatchReason, .outputRouteUnverifiable)
+        XCTAssertFalse(result([.bluetooth]).isValid)
+        XCTAssertEqual(result([.bluetooth]).mismatchReason, .bluetoothCompression)
+        XCTAssertTrue(result([.usbAudio]).isValid)
+        XCTAssertNil(result([.usbAudio]).mismatchReason)
+    }
+
+    func testBluetoothIsIneligibleEvenWithoutTheAnalyzersCodecStage() async {
+        let (result, snapshot) = await validateMatchedCDPath(routes: [.bluetooth])
+
+        XCTAssertFalse(result.isValid)
+        XCTAssertEqual(result.mismatchReason, .bluetoothCompression)
+        XCTAssertEqual(snapshot.eligibility, .ineligible)
     }
 
     func testValidationResultKeepsEligibilityAndFormatDetailsConsistent() {

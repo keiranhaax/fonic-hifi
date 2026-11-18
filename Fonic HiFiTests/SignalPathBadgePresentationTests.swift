@@ -321,6 +321,7 @@ final class SignalPathBadgePresentationTests: XCTestCase {
             mismatchReason: nil,
             deviceSupportsFormat: true,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: [.usbAudio],
             hasAudioProcessing: false,
             systemVolume: 1,
             applicationVolume: 1

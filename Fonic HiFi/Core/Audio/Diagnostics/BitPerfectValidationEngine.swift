@@ -379,12 +379,14 @@ final class BitPerfectValidationEngine {
             )
         }
 
-        // One port classification grades the route. A lossy route already
-        // contributes its codec stage; an unverifiable one cannot be eligible,
-        // whatever the software path shows.
+        // One port classification grades the route, failing closed: only a
+        // software-verifiable route can be eligible. A lossy route normally
+        // also contributes its codec stage, but does not rely on it; an
+        // empty or unrecognized route cannot be verified.
         let outputRoutes = processingDetection.outputRoutes
-        let routeIsUnverifiable = outputRoutes.verification == .unverifiable
-        if routeIsUnverifiable {
+        let routeVerification = outputRoutes.verification
+        let routeReason = routeVerification.mismatchReason
+        if routeVerification == .unverifiable {
             validationIssues.append(
                 ValidationIssue(
                     type: .deviceLimitation,
@@ -408,8 +410,7 @@ final class BitPerfectValidationEngine {
             if processingDetection.hasProcessing || context.hasDSP || engineProcessingActive {
                 return .audioProcessingActive
             }
-            if routeIsUnverifiable { return .outputRouteUnverifiable }
-            return nil
+            return routeReason
         }()
 
         let isValid = sampleRateMatches &&
@@ -421,7 +422,7 @@ final class BitPerfectValidationEngine {
             !processingDetection.hasProcessing &&
             !context.hasDSP &&
             !engineProcessingActive &&
-            !routeIsUnverifiable
+            routeReason == nil
 
         let hasKnownDAC = if let deviceInfo {
             await deviceManager.dacCompatibility(for: deviceInfo.id) != nil
