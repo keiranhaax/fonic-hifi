@@ -41,6 +41,9 @@ final class UserDefaultsQueueStatePersister: QueueStatePersisting {
         }
     }
 
+    /// Writes `state` now. The write completes even when the caller is
+    /// cancelled: an explicit save carries the newest state (a pause or
+    /// suspension position), so skipping it would lose that position.
     func save(_ state: QueueState) async {
         pendingSaveTask?.cancel()
         pendingSaveTask = nil
@@ -90,10 +93,10 @@ private actor QueueStatePersistenceWorker {
         }
     }
 
+    /// Cancellation is the coalescing caller's decision, made before it
+    /// calls; a write that started is completed.
     func save(_ state: QueueState) throws {
-        try Task.checkCancellation()
         let validatedState = state.validateForPersistence()
-        try Task.checkCancellation()
 
         // A transient container-path or file-provider failure must not replace
         // a recoverable queue snapshot with an empty or unselected queue.
