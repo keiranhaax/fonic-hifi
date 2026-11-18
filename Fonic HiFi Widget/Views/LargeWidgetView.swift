@@ -115,7 +115,10 @@ struct LargeWidgetView: View {
 
     private var controlsSection: some View {
         // Equal-width cells give each button a hit area of the whole cell rather
-        // than its glyph; the row is as wide as the narrowest layouts allow.
+        // than its glyph. Beside the cover the column is only about 150 to 200
+        // points wide (widget width minus system margins, padding, cover and
+        // spacing), so the four buttons share it and the non-interactive repeat
+        // indicator keeps its glyph width.
         HStack(spacing: 0) {
             Button(intent: ToggleShuffleIntent()) {
                 WidgetToggleGlyph(
@@ -169,7 +172,8 @@ struct LargeWidgetView: View {
                 size: toggleIconSize,
                 isOn: entry.playbackState.repeatMode != "none",
                 onColor: colors.accent,
-                offColor: colors.secondary
+                offColor: colors.secondary,
+                fillsCell: false
             )
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text("Repeat"))

@@ -38,6 +38,9 @@ struct WidgetToggleGlyph: View {
     let isOn: Bool
     let onColor: Color
     let offColor: Color
+    /// A button fills an equal share of its row; a status indicator that is not
+    /// a button keeps its glyph width and leaves the rest to the buttons.
+    var fillsCell = true
 
     var body: some View {
         Image(systemName: systemName)
@@ -50,7 +53,10 @@ struct WidgetToggleGlyph: View {
                         .fill(onColor.opacity(0.22))
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: WidgetControlMetrics.minimumHitSize)
+            .frame(
+                maxWidth: fillsCell ? .infinity : nil,
+                minHeight: WidgetControlMetrics.minimumHitSize
+            )
             .contentShape(.rect)
     }
 }
