@@ -178,6 +178,9 @@ final class QueueEntryIdentityTests: XCTestCase {
     }
 
     func testEntriesStoredWithoutIdentityDecodeAsDistinctEntries() throws {
+        let suiteName = "QueueEntryIdentityTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
         let repeated = makeTrack(title: "Repeated")
         let other = makeTrack(title: "Other")
         let state = QueueState(
@@ -186,9 +189,9 @@ final class QueueEntryIdentityTests: XCTestCase {
             currentIndex: 2,
             shuffleMode: .random
         )
-        let legacyData = try Self.removingEntryIDs(from: JSONEncoder().encode(state))
+        try LegacyQueuePayload.store(state, in: defaults)
 
-        let decoded = try JSONDecoder().decode(QueueState.self, from: legacyData)
+        let decoded = try XCTUnwrap(QueueState.load(from: defaults))
 
         XCTAssertEqual(decoded.tracks.map(\.id), [repeated.id, other.id, repeated.id])
         XCTAssertEqual(Set(decoded.tracks.map(\.entryID)).count, 3)
@@ -201,22 +204,6 @@ final class QueueEntryIdentityTests: XCTestCase {
     }
 
     // MARK: - Helpers
-
-    /// Removes every `entryID` key, giving the payload shape stored before
-    /// queue entries had their own identity.
-    static func removingEntryIDs(from data: Data) throws -> Data {
-        func strip(_ value: Any) -> Any {
-            if let dictionary = value as? [String: Any] {
-                return dictionary.filter { $0.key != "entryID" }.mapValues(strip)
-            }
-            if let array = value as? [Any] {
-                return array.map(strip)
-            }
-            return value
-        }
-        let object = try JSONSerialization.jsonObject(with: data)
-        return try JSONSerialization.data(withJSONObject: strip(object))
-    }
 
     private func makeTrack(title: String) -> AudioTrack {
         AudioTrack(

@@ -19,7 +19,9 @@ public final class AudioQueueManager: AudioQueue {
     // MARK: - Published Properties
 
     /// All tracks in the queue
-    public private(set) var tracks: [AudioTrack] = []
+    public private(set) var tracks: [AudioTrack] = [] {
+        didSet { unsavedParts.insert(.body) }
+    }
 
     /// Current playing index
     public private(set) var currentIndex: Int?
@@ -31,6 +33,7 @@ public final class AudioQueueManager: AudioQueue {
             defer { endQueueStateMutation() }
 
             if shuffleMode != oldValue {
+                unsavedParts.insert(.body)
                 handleShuffleModeChange(from: oldValue, to: shuffleMode)
                 delegate?.audioQueue(self, didChangeShuffleMode: shuffleMode)
                 markQueueStateEmissionPending()
@@ -45,6 +48,7 @@ public final class AudioQueueManager: AudioQueue {
             defer { endQueueStateMutation() }
 
             if repeatMode != oldValue {
+                unsavedParts.insert(.body)
                 updateNavigationState()
                 delegate?.audioQueue(self, didChangeRepeatMode: repeatMode)
                 markQueueStateEmissionPending()
@@ -53,7 +57,9 @@ public final class AudioQueueManager: AudioQueue {
     }
 
     /// Playback history
-    public private(set) var history: [AudioTrack] = []
+    public private(set) var history: [AudioTrack] = [] {
+        didSet { unsavedParts.insert(.history) }
+    }
 
     /// Most recently persisted playback position for force-quit resume.
     private var lastPlaybackPosition: TimeInterval = 0
@@ -63,7 +69,15 @@ public final class AudioQueueManager: AudioQueue {
     /// Canonical track order. While shuffle is off it mirrors `tracks`; while
     /// shuffle is on, `tracks` is the traversal order and this is the order
     /// restored when shuffle is turned off.
-    private var originalOrder: [AudioTrack] = []
+    private var originalOrder: [AudioTrack] = [] {
+        didSet { unsavedParts.insert(.body) }
+    }
+
+    /// Persisted records changed since the last save request. Selection and
+    /// position (the cursor) go with every save, so only the large records
+    /// are tracked; navigation then never rewrites the queue body.
+    @ObservationIgnored
+    private var unsavedParts: QueuePersistenceParts = []
 
     /// Current shuffle sequence
     private var shuffleSequence: [Int] = []
@@ -702,7 +716,7 @@ public final class AudioQueueManager: AudioQueue {
     func commitRestoredFallbackIfNeeded() {
         guard restoredFallbackNeedsPersistence else { return }
         restoredFallbackNeedsPersistence = false
-        queueStatePersister.requestSave(queueState)
+        queueStatePersister.requestSave(queueState, parts: takeUnsavedParts())
     }
 
     // MARK: - Queue Manipulation
@@ -841,7 +855,14 @@ public final class AudioQueueManager: AudioQueue {
         queueStateSubject.send(finalState)
         guard queueStatePersistenceSuppressionDepth == 0 else { return }
         restoredFallbackNeedsPersistence = false
-        queueStatePersister.requestSave(finalState)
+        queueStatePersister.requestSave(finalState, parts: takeUnsavedParts())
+    }
+
+    /// The records to write now: every unsaved one plus the cursor.
+    private func takeUnsavedParts() -> QueuePersistenceParts {
+        let parts = unsavedParts.union(.cursor)
+        unsavedParts = []
+        return parts
     }
 
     private func markQueueStateEmissionPending() {
@@ -1043,7 +1064,9 @@ public final class AudioQueueManager: AudioQueue {
 
     // MARK: - Persistence
 
-    /// Save current queue state to persistence
+    /// Save current queue state to persistence. Unless the queue itself
+    /// changed since the last save, this writes only the small cursor
+    /// record, so it is cheap enough to call on every pause or checkpoint.
     /// - Parameter playbackPosition: Current playback position in seconds (for resume)
     public func saveState(playbackPosition: TimeInterval = 0) async {
         lastPlaybackPosition = playbackPosition
@@ -1061,7 +1084,7 @@ public final class AudioQueueManager: AudioQueue {
             lastPlaybackPosition: playbackPosition
         )
 
-        await queueStatePersister.save(state)
+        await queueStatePersister.save(state, parts: takeUnsavedParts())
     }
 
     /// Restore queue state from persistence

@@ -140,7 +140,7 @@ final class QueueStateTests: XCTestCase {
         XCTAssertTrue(state.durationText.contains(":"))
     }
 
-    func testValidateForPersistenceFiltersMissingFiles() throws {
+    func testValidatedForRestoreFiltersMissingFiles() throws {
         let tempDir = FileManager.default.temporaryDirectory
         let existingURL = tempDir.appendingPathComponent(UUID().uuidString).appendingPathExtension("flac")
         FileManager.default.createFile(atPath: existingURL.path, contents: Data("audio".utf8), attributes: nil)
@@ -163,7 +163,7 @@ final class QueueStateTests: XCTestCase {
             shuffleSequence: nil
         )
 
-        let validated = state.validateForPersistence()
+        let validated = state.validatedForRestore()
 
         XCTAssertEqual(validated.tracks.map(\.id), [existingTrack.id])
         XCTAssertNil(validated.currentIndex)
@@ -257,7 +257,7 @@ final class QueueStateTests: XCTestCase {
         track.isAvailable = false
         let state = QueueState(tracks: [track], currentIndex: 0)
 
-        let validated = state.validateForPersistence(documentsDirectory: documentsDirectory)
+        let validated = state.validatedForRestore(documentsDirectory: documentsDirectory)
 
         XCTAssertEqual(validated.currentTrack?.url, currentURL.standardizedFileURL)
         XCTAssertEqual(validated.currentTrack?.id, track.id)
