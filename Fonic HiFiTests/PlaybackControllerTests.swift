@@ -2547,67 +2547,12 @@ private final class PlaybackControllerValidatorSpy: BitPerfectValidatorService {
         )
     }
 
-    func validateFormat(
-        _ format: AudioFormat,
-        sampleRate: Int,
-        bitDepth: Int,
-        outputDevice: AudioDevice?
-    ) async -> BitPerfectValidationResult {
-        await wrapped.validateFormat(format, sampleRate: sampleRate, bitDepth: bitDepth, outputDevice: outputDevice)
-    }
-
-    func validateRealTime(
-        audioSession: AVAudioSession,
-        sourceFormat: AudioFileInfo
-    ) async -> BitPerfectValidationResult {
-        await wrapped.validateRealTime(audioSession: audioSession, sourceFormat: sourceFormat)
-    }
-
-    func getCurrentDeviceCapabilities() async -> DeviceCapabilities {
-        await wrapped.getCurrentDeviceCapabilities()
-    }
-
     func getAvailableDevicesWithCapabilities() async -> [DeviceWithCapabilities] {
         await wrapped.getAvailableDevicesWithCapabilities()
     }
 
-    func supportseBitPerfectPlayback(device: AudioDevice) async -> Bool {
-        await wrapped.supportseBitPerfectPlayback(device: device)
-    }
-
-    func updateDACCompatibility(_ dacInfo: DACCompatibilityInfo) async {
-        await wrapped.updateDACCompatibility(dacInfo)
-    }
-
     func getDACCompatibility(for deviceIdentifier: String) async -> DACCompatibilityInfo? {
         await wrapped.getDACCompatibility(for: deviceIdentifier)
-    }
-
-    func clearDACCompatibilityCache() async {
-        await wrapped.clearDACCompatibilityCache()
-    }
-
-    func analyzeAudioPath() async -> AudioPathAnalysis {
-        await wrapped.analyzeAudioPath()
-    }
-
-    func getOptimalConfiguration(for sourceFormat: AudioFileInfo) async -> BitPerfectRecommendations {
-        await wrapped.getOptimalConfiguration(for: sourceFormat)
-    }
-
-    func analyzeAudioSession() async -> AudioSessionAnalysis {
-        await wrapped.analyzeAudioSession()
-    }
-
-    func analyzeRequiredConversion(
-        sourceFormat: AudioFileInfo,
-        outputCapabilities: DeviceCapabilities
-    ) async -> ConversionAnalysis {
-        await wrapped.analyzeRequiredConversion(sourceFormat: sourceFormat, outputCapabilities: outputCapabilities)
-    }
-
-    func getSupportedOutputFormats() async -> [AudioOutputFormat] {
-        await wrapped.getSupportedOutputFormats()
     }
 }
 

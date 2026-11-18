@@ -63,6 +63,47 @@ final class SignalPathTimelineModelTests: XCTestCase {
         )
     }
 
+    func testProblemNodesCarryAVisibleAndSpokenIssueMarker() throws {
+        let issues = [
+            ValidationIssue(type: .processingDetected, description: "Equalizer on", severity: .warning, suggestedResolution: "Disable EQ"),
+            ValidationIssue(type: .volumeScaling, description: "Volume low", severity: .warning, suggestedResolution: "Raise it"),
+            ValidationIssue(type: .deviceLimitation, description: "Route", severity: .warning, suggestedResolution: "Use USB"),
+        ]
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: issues))
+        let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
+        let route = try XCTUnwrap(model.nodes.first { $0.kind == .routeDevice })
+        let source = try XCTUnwrap(model.nodes.first { $0.kind == .source })
+
+        XCTAssertEqual(dsp.problemLabel, "2 issues")
+        XCTAssertEqual(route.problemLabel, "1 issue")
+        XCTAssertNil(source.problemLabel)
+
+        let collapsed = SignalPathTimelineModel.accessibilityValue(for: dsp, isExpanded: false)
+        XCTAssertTrue(collapsed.hasPrefix("2 issues. \(dsp.summary)"), collapsed)
+        XCTAssertTrue(collapsed.hasSuffix("Collapsed"), collapsed)
+        XCTAssertFalse(collapsed.contains("Equalizer on"), "details stay behind the expansion")
+
+        let expanded = SignalPathTimelineModel.accessibilityValue(for: dsp, isExpanded: true)
+        XCTAssertTrue(expanded.hasPrefix("2 issues. "), expanded)
+        XCTAssertTrue(expanded.contains("Equalizer on"), expanded)
+        XCTAssertTrue(expanded.hasSuffix("Expanded"), expanded)
+
+        let healthy = SignalPathTimelineModel.accessibilityValue(for: source, isExpanded: false)
+        XCTAssertEqual(healthy, "\(source.summary). Collapsed")
+    }
+
+    func testOversOnlyEngineOutputIsMarkedWithoutAnIssueCount() throws {
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(
+            issues: [], overs: OutputOverSummary(sampleCount: 4, peakDBFS: 0.5, isCounting: true)
+        ))
+        let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
+        XCTAssertTrue(output.isProblem)
+        XCTAssertEqual(output.problemLabel, "Needs attention")
+        XCTAssertTrue(
+            SignalPathTimelineModel.accessibilityValue(for: output, isExpanded: false).hasPrefix("Needs attention. ")
+        )
+    }
+
     func testTimelineUsesKilohertzFormatterAndKeepsEvidenceLevels() throws {
         let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
         let source = try XCTUnwrap(model.nodes.first { $0.kind == .source })
@@ -89,8 +130,16 @@ final class SignalPathTimelineModelTests: XCTestCase {
         ))
         let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
         XCTAssertTrue(dsp.summary.contains("Lossy"), dsp.summary)
-        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-0" }?.value, "Bluetooth codec · Lossy")
-        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-1" }?.value, "Movie mode · Lossless")
+        // The route codec has its own row rather than a generic stage row.
+        // Rows are worded from the stage type, not the model's free text.
+        XCTAssertEqual(
+            dsp.evidence.first { $0.id == "route-0" }?.value,
+            "Bluetooth audio codec compression (AAC/SBC) · Lossy"
+        )
+        XCTAssertEqual(
+            dsp.evidence.first { $0.id == "stage-0" }?.value,
+            "Movie playback mode - may apply dynamic range processing · Lossless"
+        )
         XCTAssertTrue(dsp.isProblem)
 
         let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
@@ -101,6 +150,40 @@ final class SignalPathTimelineModelTests: XCTestCase {
         let bypassed = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
         let cleanDSP = try XCTUnwrap(bypassed.nodes.first { $0.kind == .dsp })
         XCTAssertTrue(cleanDSP.summary.hasPrefix("Bypassed · Lossless"), cleanDSP.summary)
+    }
+
+    @MainActor
+    func testDSPLabelFollowsFonicStateAndVolumeHasOneRow() throws {
+        let volumeStage = AudioProcessingStage(
+            type: .volumeControl, description: "Digital volume scaling at 50%", affectsBitPerfect: true, performanceImpact: 0.1
+        )
+        let lowered = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], stages: [volumeStage], systemVolume: 0.5))
+        let dsp = try XCTUnwrap(lowered.nodes.first { $0.kind == .dsp })
+        XCTAssertTrue(dsp.summary.hasPrefix("Bypassed · High"), dsp.summary)
+        XCTAssertEqual(dsp.evidence.first { $0.id == "processing" }?.value, "Bypassed")
+        XCTAssertEqual(dsp.evidence.first { $0.id == "processing" }?.level, .measured)
+        XCTAssertEqual(dsp.evidence.first { $0.id == "volume" }?.value, "System volume 50% · App volume 100% · High")
+        XCTAssertEqual(
+            dsp.evidence.filter { $0.value.localizedCaseInsensitiveContains("volume") }.count, 1,
+            "volume is listed once"
+        )
+        XCTAssertTrue(dsp.isProblem)
+
+        let unity = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
+        XCTAssertEqual(
+            unity.nodes.first { $0.kind == .dsp }?.evidence.first { $0.id == "volume" }?.value,
+            "System volume 100% · App volume 100% · Lossless"
+        )
+
+        let unmeasured = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], hasEngineEvidence: false))
+        let unmeasuredDSP = try XCTUnwrap(unmeasured.nodes.first { $0.kind == .dsp })
+        XCTAssertEqual(unmeasuredDSP.evidence.first { $0.id == "processing" }?.value, "Unverified")
+        XCTAssertEqual(unmeasuredDSP.evidence.first { $0.id == "processing" }?.level, .unavailable)
+
+        let equalized = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], equalizerEnabled: true))
+        XCTAssertEqual(
+            equalized.nodes.first { $0.kind == .dsp }?.evidence.first { $0.id == "processing" }?.value, "Active"
+        )
     }
 
     @MainActor
@@ -250,6 +333,77 @@ final class SignalPathTimelineModelTests: XCTestCase {
         }
     }
 
+    func testRouteNodeShowsHowFarTheRouteCanBeVerified() throws {
+        let cases: [([OutputRouteClass], String)] = [
+            ([.usbAudio], "Eligibility can be assessed on this route"),
+            ([.airPlay], "This route can't be verified"),
+            ([.bluetooth], "Lossy codec in this route"),
+        ]
+        for (routes, expected) in cases {
+            let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], outputRoutes: routes))
+            let route = try XCTUnwrap(model.nodes.first { $0.kind == .routeDevice })
+            let row = try XCTUnwrap(route.evidence.first { $0.id == "route-verification" })
+            XCTAssertEqual(row.value, expected)
+            XCTAssertEqual(row.level, .reported)
+        }
+
+        let ungraded = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
+        XCTAssertFalse(
+            ungraded.nodes.contains { $0.evidence.contains { $0.id == "route-verification" } },
+            "No row without a graded route"
+        )
+    }
+
+    func testBannerClaimsACleanPathOnlyWhenTheRouteAloneCapsTheVerdict() {
+        func snapshot(evidence: AudioEngineFormatEvidence?) -> SignalPathSnapshot {
+            let context = BitPerfectEligibilityContext(
+                engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+                applicationVolume: 1,
+                playbackRate: 1,
+                replayGainEnabled: false,
+                equalizerEnabled: false,
+                engineEvidence: evidence
+            )
+            let result = BitPerfectValidationResult(
+                isValid: false,
+                measurementEvidence: [.sourceFormat, .actualEngineOutputFormat],
+                expectedSampleRate: 96_000,
+                actualSampleRate: 96_000,
+                expectedBitDepth: 24,
+                actualBitDepth: 24,
+                outputRoutes: [.airPlay]
+            )
+            let source = AudioFileInfo(
+                url: URL(fileURLWithPath: "/tmp/banner.flac"), format: .flac, duration: 1,
+                bitDepth: 24, sampleRate: 96_000, channels: 2, fileSize: 1, codec: "FLAC"
+            )
+            return SignalPathSnapshot(sourceFormat: source, context: context, validationResult: result, device: nil)
+        }
+        let measured = snapshot(evidence: AudioEngineFormatEvidence(
+            isTrackLoaded: true, loadedSampleRate: 96_000, loadedChannelCount: 2,
+            engineOutputSampleRate: 96_000, engineOutputChannelCount: 2, hasEngineProcessing: false
+        ))
+        XCTAssertEqual(measured.eligibility, .unavailable)
+        XCTAssertTrue(measured.routeCapsEligibility)
+        XCTAssertTrue(SignalPathTimelineModel.assessmentDetail(for: measured).contains("no conversion"))
+
+        let unmeasured = snapshot(evidence: nil)
+        XCTAssertEqual(unmeasured.eligibility, .unavailable)
+        XCTAssertFalse(unmeasured.routeCapsEligibility)
+        let detail = SignalPathTimelineModel.assessmentDetail(for: unmeasured)
+        XCTAssertFalse(detail.contains("no conversion"), detail)
+        XCTAssertTrue(detail.contains("Post-load engine output evidence is required"), detail)
+        XCTAssertTrue(detail.contains("AirPlay"), "the unverifiable route is still named: \(detail)")
+    }
+
+    func testUnverifiableRouteDetailNamesTheRouteThatDecides() {
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.airPlay]).contains("AirPlay"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.usbAudio, .hdmi]).contains("display or receiver"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.builtIn]).contains("built-in speaker"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.carAudio]).contains("car"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([]).contains("can't identify"))
+    }
+
     private func overRow(
         _ overs: OutputOverSummary?
     ) throws -> (node: SignalPathTimelineNode, row: SignalPathTimelineEvidence) {
@@ -270,7 +424,11 @@ final class SignalPathTimelineModelTests: XCTestCase {
         issues: [ValidationIssue],
         negotiation: OutputNegotiationResult? = nil,
         stages: [AudioProcessingStage] = [],
-        overs: OutputOverSummary? = nil
+        overs: OutputOverSummary? = nil,
+        outputRoutes: [OutputRouteClass] = [],
+        systemVolume: Float = 1,
+        hasEngineEvidence: Bool = true,
+        equalizerEnabled: Bool = false
     ) -> SignalPathSnapshot {
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/timeline.flac"),
@@ -296,10 +454,10 @@ final class SignalPathTimelineModelTests: XCTestCase {
             applicationVolume: 1,
             playbackRate: 1,
             replayGainEnabled: false,
-            equalizerEnabled: false,
+            equalizerEnabled: equalizerEnabled,
             crossfadeEnabled: false,
             negotiation: negotiation,
-            engineEvidence: evidence
+            engineEvidence: hasEngineEvidence ? evidence : nil
         )
         let validation = BitPerfectValidationResult(
             isValid: issues.isEmpty,
@@ -315,9 +473,10 @@ final class SignalPathTimelineModelTests: XCTestCase {
             validationIssues: issues,
             deviceSupportsFormat: true,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: outputRoutes,
             hasAudioProcessing: !stages.isEmpty,
             processingStages: stages,
-            systemVolume: 1,
+            systemVolume: systemVolume,
             applicationVolume: 1
         )
         return SignalPathSnapshot(

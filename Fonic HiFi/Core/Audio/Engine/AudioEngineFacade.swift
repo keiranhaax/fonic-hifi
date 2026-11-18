@@ -1436,6 +1436,7 @@ public final class AudioEngineFacade: ObservableObject {
                     context: eligibilityContext,
                     validationResult: validation,
                     device: defaultDevice?.device,
+                    trackID: track.id,
                     updatedAt: updatedAt
                 ),
                 updatedAt: updatedAt,
