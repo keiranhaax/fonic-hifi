@@ -900,14 +900,23 @@ public actor TrackDataActor {
                 changedCount += changed ? 1 : 0
                 continue
             }
-            changedCount += 1
+            // Only the transition to unavailable, or the removal, changes what
+            // library consumers show; another miss of an already quarantined
+            // file only advances its counters.
+            let wasAvailable = track.fileAvailability.isAvailable
             let unavailableSince = track.unavailableSince ?? now
             track.unavailableSince = unavailableSince
             track.unavailableCheckCount += 1
             track.availabilityLastCheckedAt = now
-            if policy.permitsRemoval(consecutiveMisses: track.unavailableCheckCount, unavailableSince: unavailableSince, now: now) {
+            let expired = policy.permitsRemoval(
+                consecutiveMisses: track.unavailableCheckCount,
+                unavailableSince: unavailableSince,
+                now: now
+            )
+            if expired {
                 expiredTracks.append(track)
             }
+            changedCount += wasAvailable || expired ? 1 : 0
         }
         do {
             // Same transaction: playlist entries, analyses and albums or

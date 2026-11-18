@@ -48,6 +48,15 @@ final class DataManagerMaintenanceTests: XCTestCase {
         _ = try await manager.cleanupMissingFiles()
 
         XCTAssertGreaterThan(manager.libraryRevision, initialRevision, "a newly quarantined track changes availability")
+        let quarantinedRevision = manager.libraryRevision
+
+        _ = try await manager.cleanupMissingFiles()
+
+        XCTAssertEqual(
+            manager.libraryRevision,
+            quarantinedRevision,
+            "a track that stays missing must not bump the revision on every launch"
+        )
     }
 
     func testRecoveryLaunchWithAnEmptyStoreDoesNotMarkTheRepairComplete() async throws {

@@ -510,6 +510,31 @@ final class TrackDataActorTests: XCTestCase {
         )
     }
 
+    func testMissingFileCheckCountsOnlyAvailabilityChangesAndRemovals() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let fileURL = try makeTemporaryFile(named: "still-missing.flac", testCase: self)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: fileURL))
+        let unavailable = TrackFileAvailabilityChecker { _ in false }
+        let policy = MissingFileQuarantinePolicy(requiredConsecutiveMisses: 3, minimumUnavailableDuration: 0)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let firstMiss = try await environment.actor.checkMissingFiles(checker: unavailable, policy: policy, now: start)
+        let secondMiss = try await environment.actor.checkMissingFiles(
+            checker: unavailable, policy: policy, now: start.addingTimeInterval(60)
+        )
+        let expiry = try await environment.actor.checkMissingFiles(
+            checker: unavailable, policy: policy, now: start.addingTimeInterval(120)
+        )
+
+        XCTAssertEqual(firstMiss, MissingFileCheckSummary(removedCount: 0, changedCount: 1), "available to unavailable")
+        XCTAssertEqual(
+            secondMiss,
+            MissingFileCheckSummary(removedCount: 0, changedCount: 0),
+            "another miss of a quarantined file must not refresh every list"
+        )
+        XCTAssertEqual(expiry, MissingFileCheckSummary(removedCount: 1, changedCount: 1))
+    }
+
     func testCleanupMissingFilesKeepsAlbumAndArtistThatStillHaveTracks() async throws {
         let environment = try makeEnvironment(testCase: self)
         let missingURL = try makeTemporaryFile(named: "expired.flac", testCase: self)
