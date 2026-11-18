@@ -288,6 +288,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         try $0.start()
     }
 
+    /// Formats the processing chain refuses to connect; set only by tests.
+    private var rejectsChainFormatForTesting: ((AVAudioFormat) -> Bool)?
+
     /// True when pause() suspended a node that still owns its unrendered schedule.
     /// A resume must not schedule the file again because doing so appends a second
     /// copy of the track behind the paused segment.
@@ -487,15 +490,27 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         do {
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
+        } catch is ProcessingGraphUnavailable {
+            updateOutputTap()
+            throw AudioError.engineInitializationFailed(reason: "The processing graph could not be rebuilt")
+        } catch {
+            // The graph rejected this file's processing format and still
+            // carries the previous one: the track's fault, so queue
+            // navigation steps over it.
+            updateOutputTap()
+            let format = file.processingFormat
+            throw AudioError.unsupportedFormat("\(Int(format.sampleRate)) Hz, \(format.channelCount) channels")
+        }
 
+        do {
             // Connect player node if needed
             if !engine.isRunning {
                 try startEngine()
             }
         } catch {
-            // The file opened; the graph or the engine failed. That is not
-            // the track's fault, so it must not mark a healthy track
-            // unplayable.
+            // The graph carries the file's format; the engine did not start.
+            // That is not the track's fault, so it must not mark a healthy
+            // track unplayable.
             updateOutputTap()
             throw AudioError.engineInitializationFailed(reason: error.localizedDescription)
         }
@@ -1257,10 +1272,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             // A graph rebuild must not leave playback disconnected. Restore
             // the previous topology before surfacing the original failure.
             disconnectProcessingChain()
+            var restoredPreviousFormat = false
             if let previousFormat {
                 do {
                     try connectProcessingChain(format: previousFormat)
                     activeChainFormat = previousFormat
+                    restoredPreviousFormat = true
                 } catch {
                     logger.fault(
                         "Failed to roll back AVAudioEngine processing graph: \(error.localizedDescription, privacy: .private)"
@@ -1270,6 +1287,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             if wasRunning {
                 try? startEngine()
             }
+            // A graph that still carries the previous format rejected this
+            // one; a graph that carries none is the engine's failure.
+            guard restoredPreviousFormat else { throw ProcessingGraphUnavailable() }
             throw error
         }
 
@@ -1280,15 +1300,22 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             channels=\(fileFormat.channelCount, privacy: .public)
             """
         )
-
-        if wasRunning {
-            try startEngine()
-        }
+        // Callers start the engine afterwards, so a start failure is never
+        // mistaken for a format the graph rejected.
     }
+
+    /// The processing graph could not be connected at any format.
+    private struct ProcessingGraphUnavailable: Error {}
+
+    /// Thrown by the test-only format rejection.
+    private struct ChainFormatRejectedForTesting: Error {}
 
     /// Connect every processing stage using one explicit chain format. The
     /// main mixer performs the only sample-rate conversion to hardware.
     private func connectProcessingChain(format: AVAudioFormat) throws {
+        if let rejectsChainFormatForTesting, rejectsChainFormatForTesting(format) {
+            throw ChainFormatRejectedForTesting()
+        }
         try engine.connectNode(primaryPlayerNode, to: primaryTimePitchNode, format: format)
         try engine.connectNode(primaryTimePitchNode, to: primaryGainNode, format: format)
         try engine.connectNode(primaryGainNode, to: submixNode, format: format)
@@ -1470,6 +1497,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     func setEngineStarterForTesting(_ starter: @escaping @MainActor (AVAudioEngine) throws -> Void) {
         engineStarter = starter
+    }
+
+    func setChainFormatRejectionForTesting(_ rejects: @escaping (AVAudioFormat) -> Bool) {
+        rejectsChainFormatForTesting = rejects
     }
 
     /// AVAudioEngine allows one tap per bus, so this one tap feeds both

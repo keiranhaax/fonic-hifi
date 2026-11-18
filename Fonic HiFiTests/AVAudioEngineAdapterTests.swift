@@ -76,6 +76,47 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         }
     }
 
+    func testLoadReportsAFormatTheGraphRejectsAsTheTracksFault() async throws {
+        let acceptedURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
+        let rejectedURL = try makePCMTestAudioFile(sampleRate: 48_000, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: acceptedURL)
+        adapter.setChainFormatRejectionForTesting { $0.sampleRate == 48_000 }
+
+        do {
+            try await adapter.load(url: rejectedURL)
+            XCTFail("Expected the rejected format to surface")
+        } catch let error as AudioError {
+            guard case .unsupportedFormat = error else {
+                return XCTFail("Expected unsupportedFormat, got \(error)")
+            }
+            XCTAssertTrue(
+                QueueCoordinator.isTrackSpecificStartFailure(error),
+                "a format the graph cannot carry is the track's fault"
+            )
+        }
+        let chainRate = try XCTUnwrap(adapter.activeChainFormatForTesting?.sampleRate)
+        XCTAssertEqual(chainRate, 44_100, accuracy: 0.1, "the graph keeps carrying the previous format")
+    }
+
+    func testLoadReportsAGraphThatCannotBeRebuiltAsAnEngineFailure() async throws {
+        let acceptedURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
+        let nextURL = try makePCMTestAudioFile(sampleRate: 48_000, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: acceptedURL)
+        adapter.setChainFormatRejectionForTesting { _ in true }
+
+        do {
+            try await adapter.load(url: nextURL)
+            XCTFail("Expected the graph failure to surface")
+        } catch let error as AudioError {
+            guard case .engineInitializationFailed = error else {
+                return XCTFail("Expected engineInitializationFailed, got \(error)")
+            }
+            XCTAssertFalse(QueueCoordinator.isTrackSpecificStartFailure(error))
+        }
+    }
+
     func testLoadReportsAnUnreadableFileAsDecodingFailed() async throws {
         let adapter = try AVAudioEngineAdapter()
         let missingURL = FileManager.default.temporaryDirectory
