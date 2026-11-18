@@ -170,6 +170,13 @@ struct FonicHiFiApp: App {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 dataManager.metadataEnrichmentService.setActive(phase == .active)
                 dataManager.loudnessAnalysisCoordinator.setActive(phase == .active)
+                if phase == .background {
+                    // Not tied to the scene phase: a quick return to the
+                    // foreground must not cancel the save midway.
+                    Task { @MainActor in
+                        await audioService.persistQueueStateForSuspension()
+                    }
+                }
             }
             .onReceive(importService.$importOutcome) { outcome in
                 switch outcome {
@@ -190,10 +197,6 @@ struct FonicHiFiApp: App {
                 await audioService.refreshLibraryArtwork()
                 guard !Task.isCancelled else { return }
                 await widgetCoordinator?.syncCurrentState()
-            }
-            .task(id: scenePhase) {
-                guard scenePhase == .background else { return }
-                await audioService.persistQueueStateForSuspension()
             }
             .overlay(alignment: .top) {
                 VStack(spacing: 0) {
