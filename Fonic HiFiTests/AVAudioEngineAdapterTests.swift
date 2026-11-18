@@ -54,6 +54,45 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testLoadReportsAnEngineStartFailureAsAnEngineFailure() async throws {
+        struct StartFailure: Error {}
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        adapter.setEngineStarterForTesting { _ in
+            throw StartFailure()
+        }
+
+        do {
+            try await adapter.load(url: url)
+            XCTFail("Expected the engine start failure to surface")
+        } catch let error as AudioError {
+            guard case .engineInitializationFailed = error else {
+                return XCTFail("Expected engineInitializationFailed, got \(error)")
+            }
+            XCTAssertFalse(
+                QueueCoordinator.isTrackSpecificStartFailure(error),
+                "An engine failure must not mark a healthy track unplayable"
+            )
+        }
+    }
+
+    func testLoadReportsAnUnreadableFileAsDecodingFailed() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("wav")
+
+        do {
+            try await adapter.load(url: missingURL)
+            XCTFail("Expected an unreadable file to fail")
+        } catch let error as AudioError {
+            guard case .decodingFailed = error else {
+                return XCTFail("Expected decodingFailed, got \(error)")
+            }
+            XCTAssertTrue(QueueCoordinator.isTrackSpecificStartFailure(error))
+        }
+    }
+
     func testLoadHandlesMixedSampleRateFilesSequentially() async throws {
         let highRateURL = try makePCMTestAudioFile(sampleRate: 96_000, testCase: self)
         let standardRateURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)

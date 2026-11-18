@@ -289,6 +289,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         try await Task.sleep(for: $0)
     }
 
+    /// Starts the engine; a test replaces it to make the start fail.
+    private var engineStarter: @MainActor (AVAudioEngine) throws -> Void = {
+        try $0.start()
+    }
+
     /// True when pause() suspended a node that still owns its unrendered schedule.
     /// A resume must not schedule the file again because doing so appends a second
     /// copy of the track behind the paused segment.
@@ -472,31 +477,38 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         pendingConfigurationRecoveryFrame = nil
         pendingConfigurationRecoveryWasPlaying = nil
 
+        // Only a file that cannot be opened is the track's fault; queue
+        // navigation steps over a track that fails this way.
+        let file: AVAudioFile
         do {
-            // Create audio file
-            audioFile = try AVAudioFile(forReading: url)
-            guard let file = audioFile else {
-                throw AudioError.fileNotFound(url)
-            }
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            updateOutputTap()
+            throw AudioError.decodingFailed(reason: error.localizedDescription)
+        }
+        audioFile = file
 
-            // Store total frames for duration calculation
-            totalFrames = file.length
-            scheduledStartFrame = 0
+        // Store total frames for duration calculation
+        totalFrames = file.length
+        scheduledStartFrame = 0
 
+        do {
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
 
             // Connect player node if needed
             if !engine.isRunning {
                 try startEngine()
             }
-            beginOutputTrack()
-
-            playbackState = .idle
-
         } catch {
+            // The file opened; the graph or the engine failed. That is not
+            // the track's fault, so it must not mark a healthy track
+            // unplayable.
             updateOutputTap()
-            throw AudioError.decodingFailed(reason: error.localizedDescription)
+            throw AudioError.engineInitializationFailed(reason: error.localizedDescription)
         }
+        beginOutputTrack()
+
+        playbackState = .idle
     }
 
     public func play() async throws {
@@ -1029,7 +1041,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private func startEngine() throws {
         if !engine.isRunning {
-            try engine.start()
+            try engineStarter(engine)
             renderDiscontinuities.resetTimeline()
         }
     }
@@ -1454,6 +1466,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// AVAudioEngine posts its configuration-change notification.
     func stopEngineForTesting() {
         engine.stop()
+    }
+
+    func setEngineStarterForTesting(_ starter: @escaping @MainActor (AVAudioEngine) throws -> Void) {
+        engineStarter = starter
     }
 
     /// AVAudioEngine allows one tap per bus, so this one tap feeds both
