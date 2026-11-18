@@ -85,6 +85,34 @@ final class GenreTrackListModelTests: XCTestCase {
         XCTAssertEqual(model.tracks.count, 5)
     }
 
+    func testLibraryChangeRefreshKeepsEveryLoadedPage() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+        await model.loadMoreIfNeeded(currentIndex: 1)
+        XCTAssertEqual(model.tracks.count, 4)
+
+        // An import or a favorite change bumps the revision; the list must not
+        // shrink back to the first page.
+        await model.reload()
+
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"])
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D", "E"], "Paging continues after the refresh")
+    }
+
+    func testScheduledRefreshesCollapseAndKeepTheList() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+        await model.loadMoreIfNeeded(currentIndex: 1)
+
+        model.scheduleRefresh()
+        model.scheduleRefresh()
+        try await Task.sleep(for: .milliseconds(700))
+
+        XCTAssertEqual(model.tracks.count, 4)
+        XCTAssertEqual(model.phase, .loaded)
+    }
+
     func testSortNamesAreLocalizedResources() {
         XCTAssertEqual(GenreTrackListModel.sortTitle(.titleAscending).key, "Title")
         XCTAssertEqual(GenreTrackListModel.sortTitle(.recentlyPlayed).key, "Recently Played")
