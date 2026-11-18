@@ -31,9 +31,13 @@ struct QueueFeedbackMessage: Identifiable, Equatable {
 @MainActor
 final class QueueFeedbackCenter: ObservableObject {
     @Published private(set) var message: QueueFeedbackMessage?
+    /// Counts posts. The haptic and the announcement follow this, not the
+    /// message, which also changes when it dismisses itself.
+    @Published private(set) var postCount = 0
 
     func post(_ kind: QueueFeedbackMessage.Kind, subject: String) {
         message = QueueFeedbackMessage(kind: kind, subject: subject)
+        postCount &+= 1
     }
 
     func dismiss(_ id: UUID) {
@@ -93,9 +97,9 @@ struct QueueFeedbackPresenter: ViewModifier {
                 }
             }
             .animation(reduceMotion ? nil : .snappy, value: center.message?.id)
-            .hapticFeedback(.success, trigger: center.message?.id)
-            .onChange(of: center.message?.id) { _, id in
-                guard id != nil, let message = center.message else { return }
+            .hapticFeedback(.success, trigger: center.postCount)
+            .onChange(of: center.postCount) {
+                guard let message = center.message else { return }
                 AccessibilityNotification.Announcement(message.announcement).post()
             }
     }
