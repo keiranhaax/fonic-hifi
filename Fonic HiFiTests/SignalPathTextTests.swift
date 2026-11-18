@@ -76,6 +76,64 @@ final class SignalPathTextTests: XCTestCase {
         XCTAssertEqual(route.evidence.first { $0.id == "bit-depths" }?.value.components(separatedBy: "16-bit").count, 2)
     }
 
+    func testResolutionsNameTheActionsThatClearEachIssue() {
+        let application = ValidationIssue(
+            type: .processingDetected, description: "Application audio processing is active", severity: .warning,
+            suggestedResolution: "Disable EQ, set the playback rate to 1.00x",
+            cause: .applicationProcessing(actions: [.disableEqualizer, .resetPlaybackRate])
+        )
+        XCTAssertEqual(
+            SignalPathText.resolutions(for: application),
+            ["Turn off the equalizer.", "Set the playback rate to 1.00x."]
+        )
+
+        let session = ValidationIssue(
+            type: .processingDetected, description: "Audio processing detected in signal path", severity: .warning,
+            suggestedResolution: "Disable audio processing features",
+            cause: .sessionProcessing(stages: [.spatialAudio, .movieMode, .bluetoothCodec, .spatialAudio])
+        )
+        XCTAssertEqual(SignalPathText.resolutions(for: session), [
+            "Turn off Spatial Audio for this output in Control Center.",
+            "Use a wired or USB output; Bluetooth always uses a lossy codec.",
+        ], "one action per clearable stage, each once; a mode that changes nothing has none")
+
+        let route = ValidationIssue(
+            type: .deviceLimitation, description: "", severity: .warning, suggestedResolution: "",
+            cause: .outputRouteUnverifiable
+        )
+        XCTAssertEqual(
+            SignalPathText.resolutions(for: route),
+            ["Use wired headphones, a USB DAC, or a line output to assess eligibility."]
+        )
+
+        let freeText = ValidationIssue(type: .clockDrift, description: "Drift", severity: .warning, suggestedResolution: "Restart")
+        XCTAssertEqual(SignalPathText.resolutions(for: freeText), ["Restart"])
+        let none = ValidationIssue(type: .clockDrift, description: "Drift", severity: .warning, suggestedResolution: "")
+        XCTAssertTrue(SignalPathText.resolutions(for: none).isEmpty)
+    }
+
+    func testEveryApplicationActionHasWording() {
+        for action in ApplicationProcessingAction.allCases {
+            XCTAssertTrue(SignalPathText.applicationAction(action).hasSuffix("."), "\(action)")
+        }
+    }
+
+    func testExpandedNodeSpeaksEachIssueWithItsResolution() throws {
+        let issue = ValidationIssue(
+            type: .volumeScaling, description: "System volume is not at 100%", severity: .warning,
+            suggestedResolution: "Set system volume to 100%", cause: .systemVolume(0.5)
+        )
+        let node = SignalPathTimelineNode(
+            kind: .dsp, title: "DSP", summary: "Bypassed", systemImage: "slider.vertical.3",
+            evidence: [], issues: [issue], isProblem: true
+        )
+        let value = SignalPathTimelineModel.accessibilityValue(for: node, isExpanded: true)
+        XCTAssertTrue(
+            value.contains("System volume is at 50%, not 100%. Set the system volume to 100%."),
+            value
+        )
+    }
+
     func testEveryMismatchReasonHasAPresentedTitle() {
         for reason in BitPerfectMismatchReason.allCases {
             XCTAssertFalse(SignalPathText.mismatchReason(reason).isEmpty, reason.rawValue)

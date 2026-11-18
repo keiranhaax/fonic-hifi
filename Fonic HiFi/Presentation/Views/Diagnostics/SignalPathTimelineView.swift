@@ -378,11 +378,12 @@ struct SignalPathTimelineModel: Equatable {
         var parts = [node.problemLabel, node.summary].compactMap(\.self)
         if isExpanded {
             parts += node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
-            parts += node.issues.map { SignalPathText.issue($0) }
+            parts += node.issues.flatMap { [SignalPathText.issue($0)] + SignalPathText.resolutions(for: $0) }
             parts += [node.footnote].compactMap(\.self)
         }
         parts.append(isExpanded ? String(localized: "Expanded") : String(localized: "Collapsed"))
-        return parts.joined(separator: ". ")
+        // Sentences that end in a period would otherwise join as "..".
+        return parts.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }.joined(separator: ". ")
     }
 
     /// Reported evidence is file metadata on the source node; on every other
@@ -719,9 +720,18 @@ struct SignalPathTimelineView: View {
             }
 
             ForEach(Array(node.issues.enumerated()), id: \.offset) { _, issue in
-                Label(SignalPathText.issue(issue), systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+                    Label(SignalPathText.issue(issue), systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    // What would clear the issue, from the validator's causes.
+                    ForEach(SignalPathText.resolutions(for: issue), id: \.self) { resolution in
+                        Label(resolution, systemImage: "arrow.turn.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
 
             if let footnote = node.footnote {

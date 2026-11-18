@@ -89,6 +89,68 @@ enum SignalPathText {
         }
     }
 
+    /// The actions that would clear an issue, one sentence each, or none
+    /// when no action is known.
+    static func resolutions(for issue: ValidationIssue, locale: Locale = .current) -> [String] {
+        guard let cause = issue.cause else {
+            return issue.suggestedResolution.isEmpty ? [] : [issue.suggestedResolution]
+        }
+        switch cause {
+        case let .sessionProcessing(stages):
+            return orderedUnique(stages.compactMap(sessionAction))
+        case .otherAudioPlaying:
+            return [String(localized: "Pause other audio apps before judging the output.")]
+        case let .applicationProcessing(actions):
+            return actions.map { applicationAction($0, locale: locale) }
+        case .engineProcessing:
+            return [String(localized: "Turn off playback-rate, EQ, and gain stages.")]
+        case .sampleRateMismatch:
+            return [String(localized: "Set the output to follow the source sample rate, or use an output that supports it.")]
+        case let .bitDepthLimit(sourceBits, _):
+            return [String(localized: "Use a DAC that supports \(sourceBits)-bit audio.")]
+        case .channelMismatch:
+            return [String(localized: "Use an output with the same channel count as the source.")]
+        case .systemVolume:
+            return [String(localized: "Set the system volume to 100%.")]
+        case .applicationVolume:
+            return [String(localized: "Set the app volume to 100%.")]
+        case .deviceFormatUnsupported:
+            return [String(localized: "Use a DAC that supports the source format natively.")]
+        case .outputRouteUnverifiable:
+            return [String(localized: "Use wired headphones, a USB DAC, or a line output to assess eligibility.")]
+        }
+    }
+
+    private static func sessionAction(_ type: ProcessingType) -> String? {
+        switch type {
+        case .systemMixer:
+            String(localized: "Pause other audio apps.")
+        case .spatialAudio:
+            String(localized: "Turn off Spatial Audio for this output in Control Center.")
+        case .voiceProcessing:
+            String(localized: "End the call or chat that is using audio.")
+        case .bluetoothCodec:
+            String(localized: "Use a wired or USB output; Bluetooth always uses a lossy codec.")
+        default:
+            nil
+        }
+    }
+
+    static func applicationAction(_ action: ApplicationProcessingAction, locale: Locale = .current) -> String {
+        switch action {
+        case .disableEqualizer:
+            String(localized: "Turn off the equalizer.")
+        case .turnOffReplayGain:
+            String(localized: "Set Replay Gain to Off.")
+        case .turnOffRaiseQuietTracks:
+            String(localized: "Turn off Raise Quiet Tracks.")
+        case .resetPlaybackRate:
+            String(localized: "Set the playback rate to \(playbackRate(1, locale: locale)).")
+        case .letCrossfadeFinish:
+            String(localized: "Let the crossfade finish.")
+        }
+    }
+
     // MARK: - Verdict
 
     static func mismatchReason(_ reason: BitPerfectMismatchReason) -> String {
@@ -179,5 +241,10 @@ enum SignalPathText {
     private static func playbackRate(_ rate: Double, locale: Locale) -> String {
         let number = rate.formatted(.number.precision(.fractionLength(2)).locale(locale))
         return String(localized: "\(number)x")
+    }
+
+    private static func orderedUnique(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }
     }
 }
