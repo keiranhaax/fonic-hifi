@@ -252,6 +252,8 @@ struct FonicHiFiApp: App {
                     logger: logger
                 )
             }
+            // The launch track is restored; replace the previous session's widget payload.
+            widgetCoordinator?.activate()
 
             // Track app launch time
             let launchDuration = Date().timeIntervalSince(appLaunchStartTime)
@@ -263,6 +265,7 @@ struct FonicHiFiApp: App {
 
         } catch {
             logger.error("Failed to initialize app: \(error.localizedDescription, privacy: .private)")
+            widgetCoordinator?.activate()
             let startupError = LaunchError(message: error.localizedDescription)
             launchError = startupError
             showInitializationError = true
