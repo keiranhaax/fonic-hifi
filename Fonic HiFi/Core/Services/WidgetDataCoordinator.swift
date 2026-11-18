@@ -57,6 +57,7 @@ public final class WidgetDataCoordinator: ObservableObject {
     /// payload until then instead of an empty or 0:00 interim snapshot.
     private var isPublishing: Bool
     private static let playbackCheckpointInterval: TimeInterval = 60
+    private static let orphanLookupBatchSize = 200
 
     // MARK: - Published State
 
@@ -285,7 +286,9 @@ public final class WidgetDataCoordinator: ObservableObject {
 
     /// Perform a full, awaited sync of current state to App Group.
     /// App Intents use this after mutating playback or queue state.
-    public func syncCurrentState() async {
+    /// - Parameter refreshingArtwork: Re-read the current track's artwork even
+    ///   when a thumbnail exists, after the library's artwork changed.
+    public func syncCurrentState(refreshingArtwork: Bool = false) async {
         // Intents run this only after the engine is ready, which can precede the
         // launch task's own activation when an intent launched the app.
         isPublishing = true
@@ -311,7 +314,8 @@ public final class WidgetDataCoordinator: ObservableObject {
 
         let task = makeArtworkEnrichmentTask(
             for: currentQueueState,
-            generation: generation
+            generation: generation,
+            refreshingArtwork: refreshingArtwork
         )
         queuePayloadTask = task
         await withTaskCancellationHandler {
@@ -348,7 +352,8 @@ public final class WidgetDataCoordinator: ObservableObject {
 
     private func makeArtworkEnrichmentTask(
         for queueState: QueueState,
-        generation: UInt
+        generation: UInt,
+        refreshingArtwork: Bool = false
     ) -> Task<Void, Never> {
         let artworkCache = artworkCache
         let artworkDataProvider = artworkDataProvider
@@ -370,13 +375,26 @@ public final class WidgetDataCoordinator: ObservableObject {
             }
 
             guard let currentTrack = queueState.currentTrack,
-                  !cachedKeys.contains(currentTrack.id.uuidString),
                   let artworkDataProvider
             else {
                 return
             }
+            let currentKey = currentTrack.id.uuidString
+            let hasCachedArtwork = cachedKeys.contains(currentKey)
+            // An artwork revision can replace or remove the cover behind an
+            // existing thumbnail, so a refresh re-reads it.
+            guard refreshingArtwork || !hasCachedArtwork else { return }
 
             guard let artworkData = await artworkDataProvider(currentTrack.id) else {
+                // The track no longer has artwork; drop the stale thumbnail.
+                guard refreshingArtwork, hasCachedArtwork, !Task.isCancelled else { return }
+                await artworkCache.removeArtwork(forTrackIds: [currentTrack.id])
+                guard !Task.isCancelled, let self, self.queueGeneration == generation else { return }
+                var remainingKeys = cachedKeys
+                remainingKeys.remove(currentKey)
+                self.recordChange(
+                    self.applyQueuePayload(queueState, artworkKeys: remainingKeys)
+                )
                 return
             }
             guard !Task.isCancelled else { return }
@@ -393,9 +411,10 @@ public final class WidgetDataCoordinator: ObservableObject {
                 guard let self, self.queueGeneration == generation else { return }
                 var resolvedKeys = cachedKeys
                 resolvedKeys.insert(artworkKey)
-                self.recordChange(
-                    self.applyQueuePayload(queueState, artworkKeys: resolvedKeys)
-                )
+                let payloadChanged = self.applyQueuePayload(queueState, artworkKeys: resolvedKeys)
+                // A replaced thumbnail keeps its key, so the payload can be
+                // unchanged while the image is new; the widget must still redraw.
+                self.recordChange(payloadChanged || hasCachedArtwork)
             } catch is CancellationError {
                 // A newer queue event owns the payload now.
             } catch {
@@ -404,6 +423,43 @@ public final class WidgetDataCoordinator: ObservableObject {
                 )
             }
         }
+    }
+
+    // MARK: - Artwork Cleanup
+
+    /// Deletes thumbnails of tracks that left the library.
+    /// - Parameter existingTrackIds: Returns which of the given IDs are still in
+    ///   the library. It runs on the main actor in bounded batches; when it
+    ///   throws, nothing is deleted.
+    public func removeOrphanedArtwork(
+        existingTrackIds: @MainActor ([UUID]) throws -> Set<UUID>
+    ) async {
+        let cachedTrackIds = await artworkCache.cachedTrackIds()
+        var orphanedTrackIds = Set<UUID>()
+        for start in stride(from: 0, to: cachedTrackIds.count, by: Self.orphanLookupBatchSize) {
+            guard !Task.isCancelled else { return }
+            let batch = Array(
+                cachedTrackIds[start ..< min(start + Self.orphanLookupBatchSize, cachedTrackIds.count)]
+            )
+            do {
+                orphanedTrackIds.formUnion(Set(batch).subtracting(try existingTrackIds(batch)))
+            } catch {
+                logger.error(
+                    "Skipped widget artwork cleanup: \(error.localizedDescription, privacy: .private)"
+                )
+                return
+            }
+            await Task.yield()
+        }
+
+        // Never remove a thumbnail the widget is showing.
+        orphanedTrackIds.subtract(
+            ([latestQueueState.currentTrack].compactMap { $0 }
+                + Array(latestQueueState.remainingTracks.prefix(5))).map(\.id)
+        )
+        guard !orphanedTrackIds.isEmpty, !Task.isCancelled else { return }
+        await artworkCache.removeArtwork(forTrackIds: orphanedTrackIds)
+        logger.info("Removed \(orphanedTrackIds.count, privacy: .public) orphaned widget thumbnails")
     }
 
     private func persistedArtworkKeys(for queueState: QueueState) -> Set<String> {

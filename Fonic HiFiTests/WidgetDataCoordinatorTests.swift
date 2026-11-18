@@ -420,6 +420,119 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertFalse(manager.playbackState.isPlaying)
     }
 
+    func testArtworkRefreshReplacesAnExistingThumbnailAndRedraws() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let provider = StubArtworkProvider(artworkData: Data([0x0A]))
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: cache,
+            artworkDataProvider: { trackId in provider.artwork(for: trackId) }
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Revised Cover")
+        await cache.seed([track.id])
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+
+        // An ordinary sync reuses the thumbnail that exists.
+        await coordinator.syncCurrentState()
+        await coordinator.waitForPendingReload()
+        XCTAssertEqual(manager.trackInfo?.artworkKey, track.id.uuidString)
+        XCTAssertTrue(provider.requestedTrackIds.isEmpty)
+        let reloadCount = manager.reloadCount
+
+        // After an artwork revision the cover behind it may have changed.
+        await coordinator.syncCurrentState(refreshingArtwork: true)
+        await coordinator.waitForPendingReload()
+
+        let storedTrackIds = await cache.storedTrackIds
+        XCTAssertEqual(provider.requestedTrackIds, [track.id])
+        XCTAssertEqual(storedTrackIds, [track.id])
+        XCTAssertEqual(manager.trackInfo?.artworkKey, track.id.uuidString)
+        XCTAssertEqual(
+            manager.reloadCount,
+            reloadCount + 1,
+            "The key is unchanged, so the widget needs an explicit redraw for the new image"
+        )
+    }
+
+    func testArtworkRefreshRemovesAThumbnailWhoseArtworkIsGone() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let provider = StubArtworkProvider(artworkData: nil)
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: cache,
+            artworkDataProvider: { trackId in provider.artwork(for: trackId) }
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Downloads Removed")
+        await cache.seed([track.id])
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+        await coordinator.syncCurrentState()
+        XCTAssertEqual(manager.trackInfo?.artworkKey, track.id.uuidString)
+
+        await coordinator.syncCurrentState(refreshingArtwork: true)
+
+        let removedTrackIds = await cache.removedTrackIds
+        XCTAssertEqual(removedTrackIds, [track.id])
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertNil(manager.trackInfo?.artworkKey)
+    }
+
+    func testOrphanSweepRemovesOnlyThumbnailsOfTracksThatLeftTheLibrary() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let coordinator = makeCoordinator(source: source, manager: manager, cache: cache)
+        await coordinator.waitForPendingQueueUpdate()
+
+        let inLibrary = (0 ..< 300).map { _ in UUID() }
+        let deleted = (0 ..< 150).map { _ in UUID() }
+        let shown = makeTrack(title: "Still Queued")
+        await cache.seed(inLibrary + deleted + [shown.id])
+        source.sendQueue(QueueState(tracks: [shown], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+
+        var batchSizes: [Int] = []
+        await coordinator.removeOrphanedArtwork { trackIds in
+            batchSizes.append(trackIds.count)
+            return Set(trackIds).intersection(inLibrary)
+        }
+
+        let removedTrackIds = await cache.removedTrackIds
+        XCTAssertEqual(removedTrackIds, Set(deleted), "A thumbnail the widget shows is kept")
+        XCTAssertEqual(batchSizes.reduce(0, +), 451)
+        XCTAssertLessThanOrEqual(batchSizes.max() ?? 0, 200)
+    }
+
+    func testOrphanSweepDeletesNothingWhenTheLibraryLookupFails() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let coordinator = makeCoordinator(source: source, manager: manager, cache: cache)
+        await coordinator.waitForPendingQueueUpdate()
+        await cache.seed((0 ..< 450).map { _ in UUID() })
+
+        var lookupCount = 0
+        await coordinator.removeOrphanedArtwork { _ in
+            lookupCount += 1
+            // The first batch reports nothing left; the second lookup fails.
+            if lookupCount > 1 { throw ArtworkLookupFailure() }
+            return []
+        }
+
+        let removedTrackIds = await cache.removedTrackIds
+        XCTAssertEqual(lookupCount, 2)
+        XCTAssertTrue(removedTrackIds.isEmpty)
+    }
+
     private func makeCoordinator(
         source: WidgetCoordinatorSource,
         manager: RecordingWidgetSharedStateManager,
@@ -566,6 +679,11 @@ private final class RecordingWidgetSharedStateManager: WidgetSharedStateManaging
 private actor RecordingWidgetArtworkCache: WidgetArtworkCaching {
     private var keys = Set<String>()
     private(set) var storedTrackIds: [UUID] = []
+    private(set) var removedTrackIds = Set<UUID>()
+
+    func seed(_ trackIds: [UUID]) {
+        keys.formUnion(trackIds.map(\.uuidString))
+    }
 
     func existingArtworkKeys(for trackIds: [UUID]) async -> Set<String> {
         keys.intersection(trackIds.map(\.uuidString))
@@ -577,7 +695,33 @@ private actor RecordingWidgetArtworkCache: WidgetArtworkCaching {
         keys.insert(trackId.uuidString)
         return trackId.uuidString
     }
+
+    func cachedTrackIds() async -> [UUID] {
+        keys.compactMap(UUID.init(uuidString:))
+    }
+
+    func removeArtwork(forTrackIds trackIds: Set<UUID>) async {
+        removedTrackIds.formUnion(trackIds)
+        keys.subtract(trackIds.map(\.uuidString))
+    }
 }
+
+@MainActor
+private final class StubArtworkProvider {
+    var artworkData: Data?
+    private(set) var requestedTrackIds: [UUID] = []
+
+    init(artworkData: Data?) {
+        self.artworkData = artworkData
+    }
+
+    func artwork(for trackId: UUID) -> Data? {
+        requestedTrackIds.append(trackId)
+        return artworkData
+    }
+}
+
+private struct ArtworkLookupFailure: Error {}
 
 private actor ArtworkDataGate {
     private struct DataWaiter {

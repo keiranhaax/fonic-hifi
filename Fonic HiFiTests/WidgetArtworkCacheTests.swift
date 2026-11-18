@@ -63,7 +63,7 @@ final class WidgetArtworkCacheTests: XCTestCase {
         _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
 
         let existedBeforeRemoval = await cache.hasArtwork(forKey: trackId.uuidString)
-        await cache.removeArtwork(forKey: trackId.uuidString)
+        await cache.removeArtwork(forTrackIds: [trackId])
         let existsAfterRemoval = await cache.hasArtwork(forKey: trackId.uuidString)
         let loadedAfterRemoval = try await cache.loadArtworkData(forKey: trackId.uuidString)
 
@@ -72,7 +72,7 @@ final class WidgetArtworkCacheTests: XCTestCase {
         XCTAssertNil(loadedAfterRemoval)
     }
 
-    func testRemoveOrphanedArtworkKeepsOnlyValidTrackIds() async throws {
+    func testCachedTrackIdsListThumbnailsAndRemovalIsSelective() async throws {
         let cache = makeCache()
         let keepId = UUID()
         let removeId = UUID()
@@ -83,12 +83,41 @@ final class WidgetArtworkCacheTests: XCTestCase {
 
         _ = try await cache.storeArtworkData(sourceData, forTrackId: keepId)
         _ = try await cache.storeArtworkData(sourceData, forTrackId: removeId)
-        await cache.removeOrphanedArtwork(validTrackIds: [keepId])
+        let listed = await cache.cachedTrackIds()
+        await cache.removeArtwork(forTrackIds: [removeId])
 
-        let kept = await cache.hasArtwork(forKey: keepId.uuidString)
-        let removed = await cache.hasArtwork(forKey: removeId.uuidString)
-        XCTAssertTrue(kept)
-        XCTAssertFalse(removed)
+        let remaining = await cache.cachedTrackIds()
+        XCTAssertEqual(Set(listed), [keepId, removeId])
+        XCTAssertEqual(remaining, [keepId])
+    }
+
+    func testEvictionRemovesTheLeastRecentlyShownThumbnail() async throws {
+        let sourceData = try makePatternImageData()
+        let probeDirectory = makeCacheDirectory()
+        let probeId = UUID()
+        _ = try await WidgetArtworkCache(cacheDirectory: probeDirectory)
+            .storeArtworkData(sourceData, forTrackId: probeId)
+        let thumbnailSize = try XCTUnwrap(
+            probeDirectory.appendingPathComponent("\(probeId.uuidString).jpg")
+                .resourceValues(forKeys: [.fileSizeKey]).fileSize
+        )
+
+        // Room for two thumbnails: the third write evicts down to three quarters,
+        // which removes exactly one.
+        let cache = WidgetArtworkCache(
+            cacheDirectory: makeCacheDirectory(),
+            maxCacheSize: Int64(thumbnailSize) * 28 / 10
+        )
+        let shownAgain = UUID()
+        let notShownSince = UUID()
+        let newest = UUID()
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: shownAgain)
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: notShownSince)
+        _ = await cache.existingArtworkKeys(for: [shownAgain])
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: newest)
+
+        let remaining = await cache.cachedTrackIds()
+        XCTAssertEqual(Set(remaining), [shownAgain, newest])
     }
 
     func testClearCacheRemovesAllFiles() async throws {
@@ -187,6 +216,24 @@ final class WidgetArtworkCacheTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
         return directory
+    }
+
+    /// A blocky multi-color image whose thumbnail is several kilobytes, so the
+    /// cache's small metadata file does not change eviction arithmetic.
+    private func makePatternImageData() throws -> Data {
+        let size = CGSize(width: 800, height: 800)
+        let cells = 40
+        let cell = size.width / CGFloat(cells)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            for row in 0 ..< cells {
+                for column in 0 ..< cells {
+                    let seed = CGFloat((row * 7 + column * 13) % 17) / 17
+                    UIColor(hue: seed, saturation: 0.8, brightness: 0.5 + seed / 2, alpha: 1).setFill()
+                    context.fill(CGRect(x: CGFloat(column) * cell, y: CGFloat(row) * cell, width: cell, height: cell))
+                }
+            }
+        }
+        return try XCTUnwrap(image.pngData())
     }
 
     private func makeImageData(color: UIColor, size: CGSize) throws -> Data {
