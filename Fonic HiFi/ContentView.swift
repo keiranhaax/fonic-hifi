@@ -475,6 +475,9 @@ private struct SearchTab: View {
     var body: some View {
         SearchView(searchText: $searchText, viewModel: viewModel)
             .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
+            // Search result rows add to playlists through this host, which
+            // outlives the rows a new query replaces.
+            .addToPlaylistSheetHost()
     }
 }
 

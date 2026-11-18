@@ -40,7 +40,7 @@ struct TrackRowView: View {
     @Environment(\.themePalette) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var playlistRequest: AddToPlaylistRequest?
+    @Environment(\.addToPlaylist) private var addToPlaylist
 
     private let logger = Log.logger(.library)
 
@@ -134,9 +134,9 @@ struct TrackRowView: View {
                 queue(playNext: false)
             }
             Button("Add to Playlist…", systemImage: "music.note.list") {
-                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+                addToPlaylist?([track.id])
             }
-            .disabled(dataManager?.mutationPolicy != .normal)
+            .disabled(addToPlaylist == nil || dataManager?.mutationPolicy != .normal)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(availabilityPresentation.accessibilityLabel(
@@ -150,9 +150,6 @@ struct TrackRowView: View {
         // Only an unavailable file dims; a row whose engine is still starting
         // stays fully legible because tapping it already works.
         .opacity(availabilityPresentation.isPlaybackEnabled ? 1.0 : 0.6)
-        .sheet(item: $playlistRequest) { request in
-            AddToPlaylistSheet(trackIDs: request.trackIDs)
-        }
     }
 
     private func durationText(_ duration: TimeInterval) -> some View {

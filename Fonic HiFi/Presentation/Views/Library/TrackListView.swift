@@ -104,6 +104,7 @@ struct TrackListView: View {
         .sheet(item: $selectedTrack) { track in
             TrackDetailView(track: track)
         }
+        .addToPlaylistSheetHost()
     }
 
     private var sortBar: some View {

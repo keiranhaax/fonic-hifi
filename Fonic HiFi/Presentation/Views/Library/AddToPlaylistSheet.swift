@@ -30,6 +30,43 @@ extension EnvironmentValues {
     }
 }
 
+private struct AddToPlaylistActionKey: EnvironmentKey {
+    static let defaultValue: (@MainActor ([UUID]) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    /// Presents Add to Playlist from the nearest `addToPlaylistSheetHost()`.
+    /// Rows call it instead of hosting their own sheet, which a list reload
+    /// that replaces the row would dismiss.
+    var addToPlaylist: (@MainActor ([UUID]) -> Void)? {
+        get { self[AddToPlaylistActionKey.self] }
+        set { self[AddToPlaylistActionKey.self] = newValue }
+    }
+}
+
+private struct AddToPlaylistSheetHost: ViewModifier {
+    @State private var request: AddToPlaylistRequest?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.addToPlaylist) { trackIDs in
+                request = AddToPlaylistRequest(trackIDs: trackIDs)
+            }
+            .sheet(item: $request) { request in
+                AddToPlaylistSheet(trackIDs: request.trackIDs)
+            }
+    }
+}
+
+extension View {
+    /// Hosts the Add to Playlist sheet for rows below this view. Place it on
+    /// a container that outlives its rows, inside the presentation (sheet or
+    /// tab) the rows belong to.
+    func addToPlaylistSheetHost() -> some View {
+        modifier(AddToPlaylistSheetHost())
+    }
+}
+
 /// In-flight and completed additions for one sheet.
 @MainActor
 final class AddToPlaylistModel: ObservableObject {
