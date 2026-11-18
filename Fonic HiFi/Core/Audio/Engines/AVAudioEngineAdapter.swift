@@ -257,6 +257,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private var playbackGeneration: UUID?
     private var preparedTransition: PreparedGaplessTransition?
     private var unconsumedPreparedURL: URL?
+    /// Generation of an armed incoming chain that finished before the source
+    /// boundary committed it.
+    private var earlyCompletedIncomingGeneration: UUID?
 
     /// The plan the active chain renders: what `applyGainStage` received,
     /// less any boost this graph cannot render.
@@ -815,7 +818,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 sampleRate: sourceFile.processingFormat.sampleRate,
                 playbackRate: currentPlaybackRate
             )
-            let overlapSeconds = min(max(0, overlap), max(0, delay))
+            let overlapSeconds = Self.armedOverlap(
+                requested: overlap,
+                sourceRemaining: delay,
+                incomingDuration: Self.gaplessBoundaryDelay(
+                    remainingFrames: file.length,
+                    sampleRate: file.processingFormat.sampleRate,
+                    playbackRate: currentPlaybackRate
+                )
+            )
             let startDelay = delay - overlapSeconds
             let boundaryHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: delay)
             let startHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: startDelay)
@@ -1477,6 +1488,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         return Double(remainingFrames) / sampleRate / playbackRate
     }
 
+    /// The overlap an armed transition renders: what was asked for, within the
+    /// source's remaining time, and at most half the incoming track. The
+    /// incoming chain then keeps at least as much again after the boundary,
+    /// so its own completion arrives after the commit has handed it over.
+    static func armedOverlap(
+        requested: TimeInterval,
+        sourceRemaining: TimeInterval,
+        incomingDuration: TimeInterval
+    ) -> TimeInterval {
+        min(max(0, requested), max(0, sourceRemaining), max(0, incomingDuration) / 2)
+    }
+
     static func absolutePlaybackFrame(
         scheduledStartFrame: AVAudioFramePosition,
         nodeSampleTime: AVAudioFramePosition,
@@ -1843,6 +1866,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         preparedTransition?.overlap
     }
 
+    /// Delivers the armed incoming chain's completion as if its file had
+    /// rendered shorter than its reported length.
+    func completeArmedIncomingChainForTesting() {
+        guard let generation = preparedTransition?.nextGeneration else { return }
+        handlePlaybackCompletion(generation: generation)
+    }
+
     func setOverlapSleeperForTesting(
         _ sleeper: @escaping @MainActor (Swift.Duration) async throws -> Void
     ) {
@@ -1927,15 +1957,30 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 return
             }
         }
+        // The armed incoming chain finished before the source boundary
+        // committed it, which only a file shorter than its reported length
+        // allows once the overlap is capped. Remember it for the boundary.
+        if let transition = preparedTransition, generation == transition.nextGeneration {
+            earlyCompletedIncomingGeneration = generation
+            return
+        }
         guard playbackGeneration == generation else { return }
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
 
         if let transition = preparedTransition,
            transition.sourceGeneration == generation {
-            commitPreparedTransition(transition)
-            completionHandler?()
-            return
+            guard earlyCompletedIncomingGeneration == transition.nextGeneration else {
+                commitPreparedTransition(transition)
+                completionHandler?()
+                return
+            }
+            // Adopting a chain with nothing left to render would leave
+            // transport playing with no completion to come, and a second
+            // completion now would land while this one is still being
+            // adopted. Disarm it and finish the source as a plain
+            // completion, so the next track starts through a normal load.
+            invalidateArmedInactivePlayer()
         }
 
         playbackState = .stopped

@@ -783,6 +783,86 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testArmedOverlapIsCappedToHalfTheIncomingTrack() async throws {
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: 6, sourceRemaining: 30, incomingDuration: 200), 6)
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: 6, sourceRemaining: 4, incomingDuration: 200), 4)
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: 6, sourceRemaining: 30, incomingDuration: 5), 2.5)
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: -1, sourceRemaining: 30, incomingDuration: 5), 0)
+
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.2, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.1, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testNextTrackShorterThanTheRequestedOverlapStillCompletes() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.3, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let boundary = expectation(description: "The source boundary commits the armed track")
+        let incomingFinish = expectation(description: "The adopted track completes")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            if completionCount == 1 {
+                boundary.fulfill()
+            } else {
+                incomingFinish.fulfill()
+            }
+        }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.6, gainStage: .defaultSettings(requestedDB: 0))
+
+        await fulfillment(of: [boundary], timeout: 2)
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL)
+        let adoption = await adapter.consumePreparedTransition(to: targetURL)
+        XCTAssertEqual(adoption, .renderBoundary)
+        await fulfillment(of: [incomingFinish], timeout: 2)
+        XCTAssertEqual(completionCount, 2)
+        await adapter.stop()
+    }
+
+    func testArmedIncomingChainThatFinishesBeforeTheBoundaryIsNotAdopted() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let completion = expectation(description: "The source finishes as a plain completion")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            completion.fulfill()
+        }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainStage: .defaultSettings(requestedDB: 0))
+        XCTAssertTrue(adapter.hasNextPrepared)
+
+        adapter.completeArmedIncomingChainForTesting()
+        XCTAssertEqual(completionCount, 0, "An incoming chain's finish is held for the boundary")
+
+        await fulfillment(of: [completion], timeout: 2)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL, "A finished chain is not handed over")
+        XCTAssertFalse(adapter.hasNextPrepared)
+        let adoption = await adapter.consumePreparedTransition(to: targetURL)
+        XCTAssertEqual(adoption, .none, "The next track starts through a normal load")
+        let players = try playerNodes(from: adapter)
+        XCTAssertFalse(players.secondary.isPlaying, "The disarmed chain stops")
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.001)
+        await adapter.stop()
+    }
+
     func testOverlapWeightsSumToUnityPower() {
         let start = AVAudioEngineAdapter.overlapWeights(progress: 0)
         XCTAssertEqual(start.source, 1, accuracy: 0.0001)
