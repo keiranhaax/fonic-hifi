@@ -62,7 +62,7 @@ struct LargeWidgetView: View {
                             // Quality badge (hidden in vibrant mode)
                             if let badge = entry.trackInfo.qualityBadge, renderingMode == .fullColor {
                                 Text(badge)
-                                    .font(.system(size: isStandByMode ? 10 : 8, weight: .bold))
+                                    .font(fonts.badge)
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 2)
                                     .background(colors.accent.opacity(0.2))
@@ -84,8 +84,10 @@ struct LargeWidgetView: View {
                     // Progress bar
                     progressSection
 
-                    // Controls
+                    // Controls. The 44-point cells already space the glyphs from
+                    // the progress labels, so cancel the stack spacing.
                     controlsSection
+                        .padding(.top, -(isStandByMode ? 8 : 6))
                 } else {
                     emptyStateView
                 }
@@ -103,7 +105,7 @@ struct LargeWidgetView: View {
 
             WidgetPlaybackTimeLabels(
                 progress: entry.playbackProgress,
-                font: fonts.monospacedTime(size: 10),
+                font: fonts.time,
                 color: colors.secondary
             )
         }
@@ -112,46 +114,71 @@ struct LargeWidgetView: View {
     // MARK: - Controls
 
     private var controlsSection: some View {
-        HStack(spacing: isStandByMode ? 32 : 24) {
-            // Shuffle
+        // Equal-width cells give each button a hit area of the whole cell rather
+        // than its glyph; the row is as wide as the narrowest layouts allow.
+        HStack(spacing: 0) {
             Button(intent: ToggleShuffleIntent()) {
-                Image(systemName: "shuffle")
-                    .font(.system(size: isStandByMode ? 16 : 12))
-                    .foregroundStyle(entry.playbackState.shuffleEnabled ? colors.accent : colors.secondary)
+                WidgetToggleGlyph(
+                    systemName: "shuffle",
+                    size: toggleIconSize,
+                    isOn: entry.playbackState.shuffleEnabled,
+                    onColor: colors.accent,
+                    offColor: colors.secondary
+                )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("Shuffle"))
+            .accessibilityValue(
+                entry.playbackState.shuffleEnabled
+                    ? Text("On", comment: "Shuffle state read by VoiceOver")
+                    : Text("Off", comment: "Shuffle state read by VoiceOver")
+            )
 
             // Previous: restarts the track when there is no previous item, as the
             // app and Lock Screen controls do, so it stays enabled.
             Button(intent: SkipPreviousIntent()) {
-                Image(systemName: "backward.fill")
-                    .font(.system(size: sizes.controlIcon + 2))
-                    .foregroundStyle(colors.primary)
+                WidgetControlGlyph(systemName: "backward.fill", size: sizes.controlIcon + 2, color: colors.primary)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("Previous track"))
 
-            // Play/Pause
             Button(intent: PlayPauseIntent()) {
-                Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: sizes.playPauseIcon + 4))
-                    .foregroundStyle(colors.primary)
+                WidgetControlGlyph(
+                    systemName: entry.isPlaying ? "pause.fill" : "play.fill",
+                    size: sizes.playPauseIcon + 4,
+                    color: colors.primary
+                )
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(entry.isPlaying ? Text("Pause") : Text("Play"))
 
-            // Next
             Button(intent: SkipNextIntent()) {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: sizes.controlIcon + 2))
-                    .foregroundStyle(entry.playbackState.hasNext ? colors.primary : colors.tertiary)
+                WidgetControlGlyph(
+                    systemName: "forward.fill",
+                    size: sizes.controlIcon + 2,
+                    color: entry.playbackState.hasNext ? colors.primary : colors.tertiary
+                )
             }
             .buttonStyle(.plain)
             .disabled(!entry.playbackState.hasNext)
+            .accessibilityLabel(Text("Next track"))
 
-            // Repeat mode indicator
-            Image(systemName: repeatIcon)
-                .font(.system(size: isStandByMode ? 16 : 12))
-                .foregroundStyle(entry.playbackState.repeatMode != "none" ? colors.accent : colors.secondary)
+            // Repeat mode indicator; the widget has no repeat intent.
+            WidgetToggleGlyph(
+                systemName: repeatIcon,
+                size: toggleIconSize,
+                isOn: entry.playbackState.repeatMode != "none",
+                onColor: colors.accent,
+                offColor: colors.secondary
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text("Repeat"))
+            .accessibilityValue(repeatValue)
         }
+    }
+
+    private var toggleIconSize: CGFloat {
+        isStandByMode ? 16 : 12
     }
 
     private var repeatIcon: String {
@@ -160,6 +187,17 @@ struct LargeWidgetView: View {
             return "repeat.1"
         default:
             return "repeat"
+        }
+    }
+
+    private var repeatValue: Text {
+        switch entry.playbackState.repeatMode {
+        case "one":
+            Text("One", comment: "Repeat mode read by VoiceOver: repeat the current track")
+        case "all":
+            Text("All", comment: "Repeat mode read by VoiceOver: repeat the queue")
+        default:
+            Text("Off", comment: "Repeat mode read by VoiceOver")
         }
     }
 
@@ -176,7 +214,7 @@ struct LargeWidgetView: View {
             if entry.upNextTracks.isEmpty {
                 Text("Queue is empty")
                     .font(fonts.caption)
-                    .foregroundStyle(colors.tertiary)
+                    .foregroundStyle(colors.secondary)
                     .padding(.vertical, 4)
             } else {
                 // Show fewer tracks in StandBy mode for better readability
@@ -212,7 +250,7 @@ struct LargeWidgetView: View {
             // Duration
             Text(track.formattedDuration)
                 .font(fonts.caption2)
-                .foregroundStyle(colors.tertiary)
+                .foregroundStyle(colors.secondary)
                 .monospacedDigit()
         }
     }

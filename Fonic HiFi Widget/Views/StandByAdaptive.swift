@@ -34,10 +34,14 @@ struct StandByFont {
         showsBackground ? .caption2 : .caption
     }
 
-    /// Monospaced digits font for time display
-    func monospacedTime(size: CGFloat) -> Font {
-        let adjustedSize = showsBackground ? size : size * 1.3
-        return .system(size: adjustedSize, design: .monospaced)
+    /// Elapsed and remaining time; a text style, so it follows Dynamic Type
+    var time: Font {
+        caption2.monospacedDigit()
+    }
+
+    /// Quality badge (for example "FLAC"); a text style, so it follows Dynamic Type
+    var badge: Font {
+        caption2.weight(.bold)
     }
 }
 
@@ -57,7 +61,8 @@ struct StandByColors {
         renderingMode == .vibrant ? .primary.opacity(0.7) : .secondary
     }
 
-    /// Tertiary foreground color
+    /// Tertiary foreground color for disabled glyphs only; its contrast is too low
+    /// for text, which uses `secondary`.
     /// Note: Color.tertiary returns ShapeStyle, so we use gray with opacity for consistency
     var tertiary: Color {
         renderingMode == .vibrant ? .primary.opacity(0.5) : Color.gray.opacity(0.5)
