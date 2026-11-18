@@ -26,11 +26,13 @@ final class WAVHeaderValidationTests: XCTestCase {
         wav.replaceSubrange(4 ..< 8, with: [0, 0, 0, 0])
         let url = try write(wav)
 
+        // CoreAudio itself rejects a RIFF size of 0, so detection still fails,
+        // but in the decoder: the header check no longer calls it incomplete.
         do {
             _ = try await AudioFormatDetectionManager().detectFormat(at: url)
+            XCTFail("CoreAudio rejects a RIFF size of 0")
         } catch let DetectionError.invalidFile(reason) {
-            // The decoder may still reject the file, but not for a length the header never stated.
-            XCTAssertNotEqual(reason, "Incomplete WAV payload")
+            XCTAssertEqual(reason, "Audio file could not be decoded")
         }
     }
 

@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import os
 import SwiftData
+import Synchronization
 import XCTest
 
 @MainActor
@@ -242,6 +243,48 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertEqual(service.filesProcessed, 3)
     }
 
+    func testCancelDuringACopyStopsThatCopyAndCleansUp() async throws {
+        let root = try makeTemporaryTestDirectory(named: "cancel-during-copy", testCase: self)
+        let managedDirectory = root.appendingPathComponent("Music", isDirectory: true)
+        let source = root.appendingPathComponent("Long Song.wav")
+        try makeValidPCMTestWAVData(frameCount: 44_100).write(to: source)
+        let container = try ModelContainer(for: Schema([Track.self]), configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let trackActor = TrackDataActor(modelContainer: container)
+        let progress = CopyProgress()
+        let processor = FileImportProcessor(
+            trackDataActor: trackActor,
+            metadataExtractor: TestMetadataExtractor(),
+            musicContainerURL: managedDirectory,
+            coordinatedCopy: { source, destination in
+                try FileImportProcessor.copyFileContents(
+                    from: source, to: destination, chunkSize: 4_096, allowsClone: false
+                ) { _ in
+                    progress.recordChunk()
+                    // Hold the copy mid-file until the import is cancelled.
+                    let deadline = Date().addingTimeInterval(5)
+                    while !Task.isCancelled, Date() < deadline { usleep(2_000) }
+                }
+            }
+        )
+        let service = LibraryImportService(fileProcessor: processor, fileProcessingConcurrency: 1)
+
+        service.importFiles(from: [source])
+        try await waitUntil({ progress.chunks > 0 }, timeout: 3)
+        guard case let .running(sessionID) = service.importOutcome else {
+            XCTFail("Expected a running import")
+            return
+        }
+        service.cancelImport()
+        try await waitForCancellation(service, timeout: 3)
+
+        XCTAssertEqual(service.importOutcome, .cancelled(sessionID: sessionID))
+        XCTAssertEqual(progress.chunks, 1, "The copy stops at the next chunk instead of finishing the file")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        let trackCount = try await trackActor.getTracksCount()
+        XCTAssertEqual(trackCount, 0)
+    }
+
     func testImportPipelineStreamsDiscoveryCounts() async throws {
         let environment = try makeImportTestEnvironment(metadataExtractor: SlowMetadataExtractor(delay: 0.01))
         let service = environment.service
@@ -439,6 +482,12 @@ private struct SyntheticMetadataError: LocalizedError {
     var errorDescription: String? {
         String(repeating: "x", count: 80)
     }
+}
+
+private final class CopyProgress: Sendable {
+    private let storage = Mutex(0)
+    var chunks: Int { storage.withLock { $0 } }
+    func recordChunk() { storage.withLock { $0 += 1 } }
 }
 
 /// Lets the first `passCount` files through, then holds the rest until released.
