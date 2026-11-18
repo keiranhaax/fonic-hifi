@@ -447,6 +447,42 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(detections, 3, "Validation's result is reused by metadata extraction")
     }
 
+    func testCopiesKeepTheSourceDatesWhetherClonedOrCopied() throws {
+        let directory = try makeTemporaryTestDirectory(named: "CopyDates", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        try Data((0 ..< 10_000).map { UInt8($0 % 251) }).write(to: source)
+        let modified = Date(timeIntervalSince1970: 1_000_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: source.path)
+
+        for allowsClone in [true, false] {
+            let destination = directory.appendingPathComponent("copy-\(allowsClone).bin")
+            try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 4_096, allowsClone: allowsClone)
+
+            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            let copiedDate = try XCTUnwrap(attributes[.modificationDate] as? Date)
+            XCTAssertEqual(copiedDate.timeIntervalSince1970, modified.timeIntervalSince1970, accuracy: 1, "clone: \(allowsClone)")
+            XCTAssertEqual(try Data(contentsOf: destination), try Data(contentsOf: source))
+        }
+    }
+
+    @MainActor
+    func testImportedTrackKeepsTheSourceFileModificationDate() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let source = try XCTUnwrap(makeTemporaryFiles(count: 1, testCase: self).first)
+        let modified = Date(timeIntervalSince1970: 1_000_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: source.path)
+        let environment = try makeTestEnvironment(musicContainerURL: managedDirectory)
+
+        let results = await environment.processor.processFiles(
+            [FileImportProcessor.DiscoveredAudioFile(originalURL: source, securityScopedBookmark: nil)],
+            maxConcurrentTasks: 1
+        )
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.dateModified.timeIntervalSince1970, modified.timeIntervalSince1970, accuracy: 1)
+    }
+
     func testChunkedCopyCopiesEveryByte() throws {
         let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
         let source = directory.appendingPathComponent("source.bin")
@@ -455,7 +491,9 @@ final class FileImportProcessorTests: XCTestCase {
         let destination = directory.appendingPathComponent("copy.bin")
         var chunkSizes: [Int] = []
 
-        try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 4_096) { chunkSizes.append($0) }
+        try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 4_096, allowsClone: false) {
+            chunkSizes.append($0)
+        }
 
         XCTAssertEqual(try Data(contentsOf: destination), payload)
         XCTAssertEqual(chunkSizes, [4_096, 4_096, 1_808])
@@ -470,7 +508,9 @@ final class FileImportProcessorTests: XCTestCase {
         let copy = Task { () -> (chunks: Int, cancelled: Bool) in
             var chunks = 0
             do {
-                try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 1_024) { _ in
+                try FileImportProcessor.copyFileContents(
+                    from: source, to: destination, chunkSize: 1_024, allowsClone: false
+                ) { _ in
                     chunks += 1
                     // Cancel as if the person tapped Cancel during the first chunk.
                     withUnsafeCurrentTask { $0?.cancel() }

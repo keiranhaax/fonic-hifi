@@ -1146,16 +1146,28 @@ actor FileImportProcessor {
 
     static let copyChunkSize = 1_048_576
 
-    /// Copies in bounded chunks and checks for cancellation between them, so
-    /// Cancel stops a large file promptly instead of after the whole copy. A
-    /// failed or cancelled copy removes its partial destination.
+    /// Copies a source into the managed container the way `copyItem` did:
+    /// an APFS clone when the volume allows it (instant, and it shares blocks),
+    /// otherwise bounded chunks with a cancellation check between them. Either
+    /// way the copy keeps the source's modification and creation dates, which
+    /// the library reads as the track's "Date Modified". A failed or cancelled
+    /// copy removes its partial destination.
     nonisolated static func copyFileContents(
         from sourceURL: URL,
         to destinationURL: URL,
         chunkSize: Int = copyChunkSize,
+        allowsClone: Bool = true,
         didCopyChunk: (Int) -> Void = { _ in },
     ) throws {
+        try Task.checkCancellation()
         let fileManager = FileManager.default
+        let sourceAttributes = try? fileManager.attributesOfItem(atPath: sourceURL.path)
+
+        if allowsClone, clone(sourceURL, to: destinationURL) {
+            restoreDates(from: sourceAttributes, to: destinationURL)
+            return
+        }
+
         guard fileManager.createFile(atPath: destinationURL.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -1177,6 +1189,28 @@ actor FileImportProcessor {
             try? fileManager.removeItem(at: destinationURL)
             throw error
         }
+        restoreDates(from: sourceAttributes, to: destinationURL)
+    }
+
+    /// `clonefile` fails without creating anything when the volumes differ or
+    /// the file system cannot clone; the caller then copies the bytes.
+    private nonisolated static func clone(_ sourceURL: URL, to destinationURL: URL) -> Bool {
+        sourceURL.withUnsafeFileSystemRepresentation { source in
+            destinationURL.withUnsafeFileSystemRepresentation { destination in
+                guard let source, let destination else { return false }
+                return clonefile(source, destination, 0) == 0
+            }
+        }
+    }
+
+    /// Dates are kept on a best-effort basis: a copy whose dates could not be
+    /// set is still a complete, valid import.
+    private nonisolated static func restoreDates(from attributes: [FileAttributeKey: Any]?, to url: URL) {
+        var dates: [FileAttributeKey: Any] = [:]
+        dates[.modificationDate] = attributes?[.modificationDate]
+        dates[.creationDate] = attributes?[.creationDate]
+        guard !dates.isEmpty else { return }
+        try? FileManager.default.setAttributes(dates, ofItemAtPath: url.path)
     }
 
     private nonisolated static func moveItem(_ sourceURL: URL, _ destinationURL: URL) throws {
