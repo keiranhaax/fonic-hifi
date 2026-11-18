@@ -434,6 +434,7 @@ final class FileImportProcessorTests: XCTestCase {
             FileImportProcessor.importFailureReason(for: FileImportProcessor.UbiquitousDownloadError.stalled),
             FileImportProcessor.UbiquitousDownloadError.stalled.errorDescription
         )
+        XCTAssertEqual(FileImportProcessor.importFailureReason(for: POSIXError(.ENOSPC)), ImportFailureText.outOfSpace)
         XCTAssertEqual(FileImportProcessor.importFailureReason(for: URLError(.badURL)), ImportFailureText.generic)
     }
 
@@ -510,7 +511,7 @@ final class FileImportProcessorTests: XCTestCase {
         }
 
         XCTAssertEqual(try Data(contentsOf: destination), payload)
-        XCTAssertEqual(chunkSizes, [4_096, 4_096, 1_808])
+        XCTAssertEqual(chunkSizes, [4_096, 8_192, 10_000], "Progress arrives per block as bytes copied so far")
     }
 
     func testCancelledCopyStopsAtTheNextChunkAndRemovesThePartialFile() async throws {

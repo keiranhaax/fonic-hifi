@@ -51,6 +51,15 @@ enum ImportStagingName {
     }
 }
 
+/// Carries a copy's progress reporter into copyfile's C callback.
+private final class CopyProgressContext {
+    let report: (Int) -> Void
+
+    init(report: @escaping (Int) -> Void) {
+        self.report = report
+    }
+}
+
 /// Actor responsible for file I/O operations during import
 /// Runs off main thread to prevent UI blocking
 actor FileImportProcessor {
@@ -606,6 +615,14 @@ actor FileImportProcessor {
         if error is TrackDataError {
             return ImportFailureText.notSaved
         }
+        if let error = error as? POSIXError {
+            switch error.code {
+            case .ENOSPC, .EDQUOT: return ImportFailureText.outOfSpace
+            case .EACCES, .EPERM: return ImportFailureText.noPermission
+            case .ENOENT: return ImportFailureText.notFound
+            default: return ImportFailureText.notCopied
+            }
+        }
         if let error = error as? CocoaError {
             switch error.code {
             case .fileWriteOutOfSpace: return ImportFailureText.outOfSpace
@@ -1155,12 +1172,14 @@ actor FileImportProcessor {
 
     static let copyChunkSize = 1_048_576
 
-    /// Copies a source into the managed container the way `copyItem` did:
-    /// an APFS clone when the volume allows it (instant, and it shares blocks),
-    /// otherwise bounded chunks with a cancellation check between them. Either
-    /// way the copy keeps the source's modification and creation dates, which
-    /// the library reads as the track's "Date Modified". A failed or cancelled
-    /// copy removes its partial destination.
+    /// Copies a source into the managed container with copyfile(3), as
+    /// `copyItem` did: an APFS clone when the volume allows it (instant, and it
+    /// shares blocks), otherwise a byte copy in `chunkSize` blocks whose
+    /// progress callback stops the copy once the task is cancelled. The stat
+    /// metadata copyfile carries over keeps the source's modification date,
+    /// which the library shows as "Date Modified", without the app reading the
+    /// picked file's timestamps itself. A failed or cancelled copy leaves no
+    /// destination. `didCopyChunk` receives the bytes copied so far.
     nonisolated static func copyFileContents(
         from sourceURL: URL,
         to destinationURL: URL,
@@ -1169,57 +1188,39 @@ actor FileImportProcessor {
         didCopyChunk: (Int) -> Void = { _ in },
     ) throws {
         try Task.checkCancellation()
-        let fileManager = FileManager.default
-        let sourceAttributes = try? fileManager.attributesOfItem(atPath: sourceURL.path)
+        guard let state = copyfile_state_alloc() else { throw CocoaError(.fileWriteUnknown) }
+        defer { copyfile_state_free(state) }
 
-        if allowsClone, clone(sourceURL, to: destinationURL) {
-            restoreDates(from: sourceAttributes, to: destinationURL)
-            return
-        }
-
-        guard fileManager.createFile(atPath: destinationURL.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-
-        do {
-            let source = try FileHandle(forReadingFrom: sourceURL)
-            defer { try? source.close() }
-            let destination = try FileHandle(forWritingTo: destinationURL)
-            defer { try? destination.close() }
-
-            while true {
-                try Task.checkCancellation()
-                guard let chunk = try source.read(upToCount: max(1, chunkSize)), !chunk.isEmpty else { break }
-                try destination.write(contentsOf: chunk)
-                didCopyChunk(chunk.count)
+        var blockSize = max(1, chunkSize)
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_BSIZE), &blockSize)
+        let progressCallback: copyfile_callback_t = { what, stage, state, _, _, context in
+            guard what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS else { return COPYFILE_CONTINUE }
+            if let state, let context {
+                var copied: off_t = 0
+                copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
+                Unmanaged<CopyProgressContext>.fromOpaque(context).takeUnretainedValue().report(Int(copied))
             }
-            try Task.checkCancellation()
-        } catch {
-            try? fileManager.removeItem(at: destinationURL)
-            throw error
+            return Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
         }
-        restoreDates(from: sourceAttributes, to: destinationURL)
-    }
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(progressCallback, to: UnsafeRawPointer.self))
 
-    /// `clonefile` fails without creating anything when the volumes differ or
-    /// the file system cannot clone; the caller then copies the bytes.
-    private nonisolated static func clone(_ sourceURL: URL, to destinationURL: URL) -> Bool {
-        sourceURL.withUnsafeFileSystemRepresentation { source in
-            destinationURL.withUnsafeFileSystemRepresentation { destination in
-                guard let source, let destination else { return false }
-                return clonefile(source, destination, 0) == 0
+        // COPYFILE_CLONE clones when it can and otherwise copies data, stat
+        // metadata, ACLs and extended attributes, failing if the destination exists.
+        let flags = allowsClone ? copyfile_flags_t(COPYFILE_CLONE) : copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL)
+        let (result, failure) = withoutActuallyEscaping(didCopyChunk) { report in
+            let context = CopyProgressContext(report: report)
+            return withExtendedLifetime(context) {
+                copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(context).toOpaque())
+                let result = copyfile(sourceURL.path, destinationURL.path, state, flags)
+                return (result, errno)
             }
         }
-    }
 
-    /// Dates are kept on a best-effort basis: a copy whose dates could not be
-    /// set is still a complete, valid import.
-    private nonisolated static func restoreDates(from attributes: [FileAttributeKey: Any]?, to url: URL) {
-        var dates: [FileAttributeKey: Any] = [:]
-        dates[.modificationDate] = attributes?[.modificationDate]
-        dates[.creationDate] = attributes?[.creationDate]
-        guard !dates.isEmpty else { return }
-        try? FileManager.default.setAttributes(dates, ofItemAtPath: url.path)
+        guard result == 0, !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: destinationURL)
+            if result == 0 || failure == ECANCELED || Task.isCancelled { throw CancellationError() }
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+        }
     }
 
     private nonisolated static func moveItem(_ sourceURL: URL, _ destinationURL: URL) throws {
