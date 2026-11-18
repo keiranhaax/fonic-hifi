@@ -347,7 +347,7 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertFalse(events.contains { $0.counter == .importsFailed })
     }
 
-    func testImportMetricsEmitsFailureWithTruncatedReason() async throws {
+    func testImportMetricsEmitsFailureWithUserFacingReason() async throws {
         let files = try makeTemporaryAudioFiles(count: 2, testCase: self)
         guard let failingFile = files.last else {
             XCTFail("Expected at least one file")
@@ -384,7 +384,9 @@ final class LibraryImportServiceTests: XCTestCase {
 
         XCTAssertEqual(failure.metadata["file"], failingFile.lastPathComponent)
         if let reason = failure.metadata["reason"] {
-            XCTAssertTrue(reason.hasSuffix("…"))
+            // The reason is the short user-facing text, not the internal error,
+            // and stays within the metrics truncation limit.
+            XCTAssertEqual(reason, ImportFailureText.generic)
             XCTAssertLessThanOrEqual(reason.count, 61)
         } else {
             XCTFail("Expected failure reason metadata")
