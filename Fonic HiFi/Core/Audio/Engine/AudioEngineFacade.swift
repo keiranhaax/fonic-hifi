@@ -953,6 +953,40 @@ public final class AudioEngineFacade: ObservableObject {
         }
     }
 
+    /// Remote Stop (an accessory or head unit): ends playback and releases
+    /// audio focus like `stop()`, but keeps the track on screen and its
+    /// position, so the next Play resumes where it stopped instead of
+    /// clearing the surface and starting over.
+    public func stopFromRemoteCommand() async {
+        assertMainThread()
+        await cancelPlaybackRequestAndWait()
+        guard let track = uiStateStore.currentTrack else {
+            await stop()
+            return
+        }
+
+        // A launch-restored surface was never loaded; its position is the
+        // pending restored one.
+        let restoredPosition = pendingRestoredPosition.flatMap { $0.trackID == track.id ? $0.position : nil }
+        let elapsed = await currentElapsedTime()
+        let position = stateManager.currentState.isActive ? elapsed : (restoredPosition ?? elapsed)
+
+        await sessionService?.endSession(wasSkipped: false, wasCompleted: false)
+        await playbackController.stopKeepingSurface(at: position)
+        if position > 0, position.isFinite {
+            pendingRestoredPosition = PendingRestoredPosition(trackID: track.id, position: position)
+        }
+        await queueManager.saveState(playbackPosition: position)
+        await playbackController.releaseOutputNegotiation()
+        do {
+            try await sessionManager.deactivateAudioSession()
+        } catch {
+            logger.error(
+                "Failed to deactivate audio session after remote stop: \(error.localizedDescription, privacy: .private)"
+            )
+        }
+    }
+
     /// Completes queue persistence before the app is suspended without changing playback state.
     public func persistQueueStateForSuspension() async {
         assertMainThread()

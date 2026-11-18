@@ -601,6 +601,13 @@ final class PlaybackController {
     /// as stopped at position zero, and resuming reloads it from the start.
     /// Audio-session release remains the caller's terminal decision.
     func finishQueuePlayback() async {
+        await stopKeepingSurface(at: 0)
+    }
+
+    /// Stops transport without tearing down the playback surface: the track
+    /// stays displayed, and in Now Playing as stopped at `position`.
+    /// Resuming reloads it; where it resumes is the caller's to record.
+    func stopKeepingSurface(at position: TimeInterval) async {
         guard let track = uiState.currentTrack else {
             await stop()
             return
@@ -624,7 +631,7 @@ final class PlaybackController {
         await updateNowPlayingInfo(
             track: track,
             duration: duration,
-            currentTime: 0,
+            currentTime: max(0, position),
             playbackRate: 0
         )
     }

@@ -220,6 +220,33 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A remote Stop keeps the track and its position, releases focus, and Play resumes there")
+    @MainActor
+    func remoteStopKeepsTrackAndPosition() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.currentTimeValue = 0.15
+        let deactivationsBefore = harness.sessionManager.deactivationTransitionCount
+
+        await harness.facade.audioSessionDidReceiveCommand(.stop)
+
+        #expect(harness.stateManager.currentState == .stopped)
+        #expect(harness.engine.isPlayingValue == false)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        #expect(harness.facade.showMiniPlayer)
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+        #expect(harness.queueManager.queueState.lastPlaybackPosition == 0.15)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBefore + 1)
+
+        try await harness.facade.resume()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.last == tracks[0].url)
+        #expect(harness.engine.seekPositions.last == 0.15)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")

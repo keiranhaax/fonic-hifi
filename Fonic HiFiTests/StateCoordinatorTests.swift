@@ -322,7 +322,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
         stateManager.forceUpdateState(.paused(currentTime: 5, duration: 120))
     }
 
-    func stop() async {}
+    func stopFromRemoteCommand() async {}
     func playNext() async throws {}
     func playPrevious() async throws {}
     func seek(to _: TimeInterval) async throws {}

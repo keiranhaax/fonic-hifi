@@ -17,7 +17,8 @@ protocol AudioStateCoordinatorOwner: AnyObject {
 
     func resume() async throws
     func pause() async
-    func stop() async
+    /// Remote Stop: ends playback but keeps the track and its position.
+    func stopFromRemoteCommand() async
     func playNext() async throws
     func playPrevious() async throws
     func seek(to time: TimeInterval) async throws
@@ -290,7 +291,7 @@ public final class StateCoordinator {
                 }
             }
         case .stop:
-            await facade.stop()
+            await facade.stopFromRemoteCommand()
         case .nextTrack:
             do {
                 try await facade.playNext()
