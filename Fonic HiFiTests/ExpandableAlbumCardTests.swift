@@ -38,10 +38,7 @@ struct ExpandableAlbumCardTests {
     func albumSheetViewIsView() {
         let album = Album(title: "Test", albumArtist: "Artist")
 
-        let sheet = AlbumSheetView(
-            album: album,
-            onTrackTap: { _ in }
-        )
+        let sheet = AlbumSheetView(album: album)
 
         #expect(isView(sheet))
         #expect(sheet.album.id == album.id)

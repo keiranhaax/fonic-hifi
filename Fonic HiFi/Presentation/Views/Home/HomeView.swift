@@ -232,14 +232,7 @@ struct HomeView: View {
                 ArtistDetailView(artist: artist, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
             .sheet(item: $selectedAlbum) { album in
-                AlbumSheetView(
-                    album: album,
-                    onTrackTap: { track in
-                        playTrack(track)
-                    },
-                    onPlay: playAlbum,
-                    onShuffle: shuffleAlbum
-                )
+                AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
             .sheet(item: $selectedGenre) { selection in
                 GenreTracksView(genre: selection.name, onPlay: playAlbum, onShuffle: shuffleAlbum)

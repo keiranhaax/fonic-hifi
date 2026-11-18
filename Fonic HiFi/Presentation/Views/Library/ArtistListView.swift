@@ -76,7 +76,7 @@ struct ArtistDetailView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .sheet(item: $selectedAlbum) { album in
-                AlbumSheetView(album: album, onTrackTap: playTrack, onPlay: onPlay, onShuffle: onShuffle)
+                AlbumSheetView(album: album, onPlay: onPlay, onShuffle: onShuffle)
             }
             .sheet(item: $playlistRequest) { request in
                 AddToPlaylistSheet(trackIDs: request.trackIDs)

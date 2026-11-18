@@ -66,6 +66,7 @@ struct SearchView: View {
     @Binding var searchText: String
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
+    @Environment(\.artworkService) private var artworkService
     @Environment(\.performanceMonitor) private var performanceMonitor
     @StateObject private var viewModel: LibraryViewModel
     @State private var searchTask: Task<Void, Never>?
@@ -124,6 +125,7 @@ struct SearchView: View {
                 // Show search results
                 SearchResultsListView(
                     viewModel: viewModel,
+                    onTrackSelected: playTrackResults,
                     onAlbumSelected: { album in
                         openCollection(fetch: { try dataManager?.album(id: album.id) }, selection: $selectedAlbum)
                     },
@@ -154,7 +156,7 @@ struct SearchView: View {
             if !searchText.isEmpty { scheduleSearch(searchText) }
         }
         .sheet(item: $selectedAlbum) { album in
-            AlbumSheetView(album: album, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
+            AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
         }
         .sheet(item: $selectedArtist) { artist in
             ArtistDetailView(artist: artist, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
@@ -306,6 +308,33 @@ struct SearchView: View {
         }
     }
 
+    /// A track result plays the loaded results from that row, keeping the
+    /// listener's shuffle choice, so the rest of the list follows it.
+    private func playTrackResults(from index: Int) {
+        let results = viewModel.tracks
+        guard results.indices.contains(index) else { return }
+        let shuffled = audioService.queueManager.shuffleMode.isActive
+        Task {
+            let artwork = await artworkService?.artwork(for: results[index].id)
+            guard let collection = TrackEntityCollectionPlayback.playableCollection(
+                results,
+                startIndex: index,
+                startArtwork: artwork
+            ) else {
+                logger.info("Unavailable track selection ignored")
+                return
+            }
+            do {
+                try await audioService.playCollection(collection, startIndex: index, shuffled: shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Search track playback failed: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
+        }
+    }
+
     private func playTrack(_ track: Track) {
         Task {
             do {
@@ -342,6 +371,7 @@ private struct StandardSearchFailureView: View {
 
 private struct SearchResultsListView: View {
     @ObservedObject var viewModel: LibraryViewModel
+    let onTrackSelected: (Int) -> Void
     let onAlbumSelected: (AlbumEntity) -> Void
     let onArtistSelected: (ArtistEntity) -> Void
     let onPlaylistSelected: (PlaylistEntity) -> Void
@@ -354,8 +384,8 @@ private struct SearchResultsListView: View {
             // Tracks section
             if !viewModel.tracks.isEmpty {
                 Section("Tracks") {
-                    ForEach(viewModel.tracks) { track in
-                        TrackRowView(track: track)
+                    ForEach(Array(viewModel.tracks.enumerated()), id: \.element.id) { index, track in
+                        TrackRowView(track: track) { onTrackSelected(index) }
                     }
                     loadMore(.tracks, title: "Load more tracks")
                 }

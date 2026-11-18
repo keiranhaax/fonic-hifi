@@ -110,6 +110,34 @@ final class CollectionDetailUITests: XCTestCase {
         XCTAssertFalse(app.buttons["DismissNowPlayingButton"].exists)
     }
 
+    func testAlbumRowPlaysTheAlbumFromThatTrack() {
+        let app = launch()
+        openAlbum(app)
+        let mirrors = app.buttons["Play Mirrors"]
+        for _ in 0 ..< 4 where !mirrors.isHittable { app.scrollViews["AlbumDetailScroll"].swipeUp() }
+        mirrors.tap()
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Playing"), object: mirrors)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 5), .completed)
+
+        // Close the album and artist sheets, then skip ahead in Now Playing:
+        // the next track is the album's next track, not the earlier queue.
+        while app.buttons["Done"].firstMatch.exists {
+            app.buttons["Done"].firstMatch.tap()
+        }
+        let miniPlayer = app.otherElements["MiniPlayer"]
+        XCTAssertTrue(miniPlayer.waitForExistence(timeout: 5))
+        miniPlayer.tap()
+        let title = app.staticTexts["NowPlayingTrackTitle"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertEqual(title.label, "Mirrors")
+        app.buttons["Next track"].tap()
+        let advanced = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "Lost in Between"),
+            object: title
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 5), .completed)
+    }
+
     func testLibraryArtistAlbumsAndTracksUseTheSameDesign() {
         let app = launch()
         app.tabBars.buttons["Library"].tap()
