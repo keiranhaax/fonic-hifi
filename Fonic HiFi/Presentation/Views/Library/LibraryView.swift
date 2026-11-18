@@ -116,14 +116,16 @@ struct LibraryView: View {
         )
     }
 
-    /// The blocking loading card shows only while a section has nothing to
-    /// show; a refresh of items already on screen replaces them in place.
+    /// The blocking loading card shows only for a section's first load. A
+    /// refresh replaces what is on screen in place, including an empty
+    /// section's empty state, so returning to the tab does not flash it.
     static func loadingOverlayMessage(
         selectedTab: LibraryTab,
         phase: LibraryViewModel.LoadPhase,
-        isSectionEmpty: Bool = true
+        isSectionEmpty: Bool,
+        hasLoaded: Bool
     ) -> String? {
-        guard phase == .initial, isSectionEmpty else { return nil }
+        guard phase == .initial, isSectionEmpty, !hasLoaded else { return nil }
         return selectedTab.loadingDescription
     }
 
@@ -136,18 +138,18 @@ struct LibraryView: View {
     ///   - libraryTrackCount: The library's track count, when statistics
     ///     have loaded.
     ///   - hasLoaded: Whether a first page has committed. A section whose
-    ///     first request was cancelled has proved nothing about being empty.
+    ///     first request was cancelled has proved nothing about being empty;
+    ///     a loaded empty section keeps its empty state while it refreshes.
     static func contentState(
         for tab: LibraryTab,
-        phase: LibraryViewModel.LoadPhase,
         isSectionEmpty: Bool,
         failure: LibraryViewModelError?,
         searchQuery: String?,
         libraryTrackCount: Int?,
-        hasLoaded: Bool = true
+        hasLoaded: Bool
     ) -> ContentState {
         guard isSectionEmpty else { return .content }
-        guard phase == .idle, hasLoaded || failure != nil else { return .loading }
+        guard hasLoaded || failure != nil else { return .loading }
         if let failure {
             return .failed(message: failure.errorDescription ?? String(localized: "An unknown error occurred"))
         }
@@ -209,15 +211,19 @@ struct LibraryView: View {
         .environment(\.libraryPlaylistsDidChange, { [viewModel] in
             Task { await viewModel.reload(section: .playlists) }
         })
+        // The selection clears now, before the refetch: a detail or Track
+        // Info opened while the fetch runs must not be dismissed when it lands.
         .onChange(of: selectedTab) { oldValue, newValue in
             searchTask?.cancel()
             viewModel.cancelRequest(for: oldValue.section)
+            clearSelection()
             Task { @MainActor in
-                await refreshIfNeeded(for: newValue)
+                await refreshInBackground(for: newValue)
             }
         }
         .onChange(of: searchText) { _, newValue in
             viewModel.cancelRequest(for: selectedTab.section)
+            clearSelection()
             scheduleSearchRefresh(for: newValue)
         }
         // The publisher fires before the new value is stored, so the refresh
@@ -225,7 +231,7 @@ struct LibraryView: View {
         .onReceive(libraryRevisionPublisher) { revision in
             searchTask?.cancel()
             Task { @MainActor in
-                await refreshIfNeeded(for: selectedTab, libraryRevision: revision, clearsSelection: false)
+                await refreshInBackground(for: selectedTab, libraryRevision: revision)
                 await viewModel.reloadStatistics()
             }
         }
@@ -767,7 +773,6 @@ struct LibraryView: View {
     private var contentState: ContentState {
         Self.contentState(
             for: selectedTab,
-            phase: selectedLoadPhase,
             isSectionEmpty: isSectionEmpty(selectedTab.section),
             failure: viewModel.error(for: selectedTab.section),
             searchQuery: viewModel.query(for: selectedTab.section),
@@ -797,7 +802,8 @@ struct LibraryView: View {
         Self.loadingOverlayMessage(
             selectedTab: selectedTab,
             phase: selectedLoadPhase,
-            isSectionEmpty: isSectionEmpty(selectedTab.section)
+            isSectionEmpty: isSectionEmpty(selectedTab.section),
+            hasLoaded: viewModel.hasLoaded(selectedTab.section)
         )
     }
 
@@ -817,27 +823,25 @@ struct LibraryView: View {
     /// Runs each time the tab appears. The shown items stay while the section
     /// is fetched again in the background.
     private func ensureInitialLoad() async {
-        await refreshIfNeeded(for: selectedTab, clearsSelection: false)
+        await refreshInBackground(for: selectedTab)
         await viewModel.ensureStatisticsLoaded()
     }
 
-    private func refreshIfNeeded(
-        for tab: LibraryTab,
-        libraryRevision: UInt64? = nil,
-        clearsSelection: Bool = true
-    ) async {
-        let query = normalized(searchText)
+    /// Never touches the selection: anything the listener opens while the
+    /// fetch runs stays open when it lands.
+    private func refreshInBackground(for tab: LibraryTab, libraryRevision: UInt64? = nil) async {
         await viewModel.refreshInBackground(
             section: tab.section,
-            query: query,
+            query: normalized(searchText),
             libraryRevision: libraryRevision ?? dataManager?.libraryRevision ?? 0
         )
-        if clearsSelection {
-            selectedTrack = nil
-            selectedAlbum = nil
-            selectedArtist = nil
-            selectedPlaylist = nil
-        }
+    }
+
+    private func clearSelection() {
+        selectedTrack = nil
+        selectedAlbum = nil
+        selectedArtist = nil
+        selectedPlaylist = nil
     }
 
     private func retrySelectedSection() {
@@ -914,7 +918,7 @@ struct LibraryView: View {
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            await refreshIfNeeded(for: tab)
+            await refreshInBackground(for: tab)
         }
     }
 
