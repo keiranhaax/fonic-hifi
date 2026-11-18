@@ -3,6 +3,16 @@ import MusicKit
 import OSLog
 import SwiftUI
 
+/// Review lists matches waiting for a decision first, then items with
+/// downloaded details, then everything else.
+enum MetadataReviewGroup: Int, Comparable {
+    case needsReview
+    case downloaded
+    case unmatched
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
 /// Owns the one cancellable library enrichment run, independent of Settings visibility.
 @MainActor
 final class MetadataEnrichmentService: ObservableObject {
@@ -14,6 +24,20 @@ final class MetadataEnrichmentService: ObservableObject {
         let target: MetadataEnrichmentTarget
         let candidate: MetadataEnrichmentResult?
         var id: String { target.cacheKey }
+
+        var group: MetadataReviewGroup {
+            if candidate != nil { return .needsReview }
+            return target.downloadedSources.isEmpty ? .unmatched : .downloaded
+        }
+    }
+
+    /// Stable within each group, so artists still precede albums.
+    static func orderedForReview(_ items: [ReviewItem]) -> [ReviewItem] {
+        items.enumerated()
+            .sorted { lhs, rhs in
+                lhs.element.group != rhs.element.group ? lhs.element.group < rhs.element.group : lhs.offset < rhs.offset
+            }
+            .map(\.element)
     }
 
     @Published private(set) var isRunning = false
@@ -37,8 +61,9 @@ final class MetadataEnrichmentService: ObservableObject {
     private var forcedTargets: Set<String> = []
     private var candidates: [String: MetadataEnrichmentResult] = [:]
     private var task: Task<Void, Never>?
-    /// Finished lookups not yet written as checkpoints, with their retry delay.
-    private var pendingCheckpoints: [String: TimeInterval] = [:]
+    /// Finished lookups not yet written as checkpoints, with their retry delay
+    /// and any match that waits for review.
+    private var pendingCheckpoints: [String: (retryIn: TimeInterval, candidate: ReviewCandidate?)] = [:]
     private var lastCheckpointFlush = ContinuousClock.now
     private static let checkpointFlushCount = 20
     private static let checkpointFlushInterval: Duration = .seconds(30)
@@ -144,7 +169,12 @@ final class MetadataEnrichmentService: ObservableObject {
     func refreshReviewItems() async {
         do {
             let targets = try await dataActor.metadataEnrichmentTargets()
-            reviewItems = targets.map { ReviewItem(target: $0, candidate: candidates[$0.cacheKey]) }
+            // Matches found before a relaunch are stored with their checkpoint.
+            await client.setCheckpointScope(checkpointScope)
+            let stored = await client.reviewCandidates(for: targets)
+            reviewItems = Self.orderedForReview(targets.map { target in
+                ReviewItem(target: target, candidate: candidates[target.cacheKey] ?? stored[target.cacheKey]?.result)
+            })
         } catch {
             status = String(localized: "Unable to load downloaded details. Try again.")
         }
@@ -162,6 +192,7 @@ final class MetadataEnrichmentService: ObservableObject {
         do {
             try await dataActor.confirmMetadataIdentity(item.target, providerIDs: candidate.providerIDs)
             candidates[item.id] = nil
+            await client.clearReviewCandidate(item.id)
             forcedTargets.insert(item.id)
             needsAnotherPass = true
         } catch {
@@ -179,6 +210,7 @@ final class MetadataEnrichmentService: ObservableObject {
         do {
             try await dataActor.rejectMetadataEnrichment(item.target, provider: provider, id: id, removeDownloads: removeDownloads)
             candidates[item.id] = nil
+            await client.clearReviewCandidate(item.id)
             didChangeLibrary()
             revision &+= 1
             await refreshReviewItems()
@@ -226,7 +258,7 @@ final class MetadataEnrichmentService: ObservableObject {
         pendingCheckpoints = [:]
         lastCheckpointFlush = .now
         do {
-            await client.setCheckpointScope("audiodb-v2|mb=\(musicBrainzEnabled)|apple=\(musicKitEnabled)")
+            await client.setCheckpointScope(checkpointScope)
             for kind in [MetadataEnrichmentTarget.Kind.album, .artist] {
                 // Album identities can establish artist identity before the artist pass.
                 let targets = try await dataActor.metadataEnrichmentTargets()
@@ -312,8 +344,13 @@ final class MetadataEnrichmentService: ObservableObject {
         await refreshReviewItems()
     }
 
+    private var checkpointScope: String {
+        "audiodb-v2|mb=\(musicBrainzEnabled)|apple=\(musicKitEnabled)"
+    }
+
     private func noteFinishedLookup(_ target: MetadataEnrichmentTarget, retryIn: TimeInterval) {
-        pendingCheckpoints[target.cacheKey] = min(pendingCheckpoints[target.cacheKey] ?? retryIn, retryIn)
+        let retryIn = min(pendingCheckpoints[target.cacheKey]?.retryIn ?? retryIn, retryIn)
+        pendingCheckpoints[target.cacheKey] = (retryIn, candidates[target.cacheKey].map(ReviewCandidate.init))
     }
 
     /// Records a finished lookup and writes checkpoints in batches, so an
@@ -352,7 +389,9 @@ final class MetadataEnrichmentService: ObservableObject {
         pendingCheckpoints = [:]
         lastCheckpointFlush = .now
         let attempts = refreshed.compactMap { target in
-            pending[target.cacheKey].map { LookupCheckpoint(target: target, retryIn: $0) }
+            pending[target.cacheKey].map {
+                LookupCheckpoint(target: target, retryIn: $0.retryIn, reviewCandidate: $0.candidate)
+            }
         }
         await client.recordAttempts(attempts)
     }

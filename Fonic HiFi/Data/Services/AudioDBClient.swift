@@ -48,6 +48,33 @@ struct AudioDBRecord: Decodable, Sendable {
 struct LookupCheckpoint: Sendable {
     let target: MetadataEnrichmentTarget
     let retryIn: TimeInterval
+    /// A match that waits for review, stored so it survives a relaunch.
+    var reviewCandidate: ReviewCandidate?
+}
+
+/// The parts of an unconfirmed match that review shows and acceptance needs.
+/// Artwork, track lists and long descriptions are not stored.
+struct ReviewCandidate: Codable, Sendable, Equatable {
+    static let detailKeys = ["strArtist", "strAlbum", "intYearReleased", "strCountry", "strLabel"]
+
+    let source: String
+    let sourceURL: URL?
+    let providerIDs: [String: String]
+    let details: [String: String]
+
+    init(_ result: MetadataEnrichmentResult) {
+        source = result.source
+        sourceURL = result.sourceURL
+        providerIDs = result.providerIDs
+        details = Dictionary(uniqueKeysWithValues: Self.detailKeys.compactMap { key in result.record[key].map { (key, $0) } })
+    }
+
+    var result: MetadataEnrichmentResult {
+        MetadataEnrichmentResult(
+            record: AudioDBRecord(values: details), tracks: [], artwork: nil, artworkURL: nil, artworkFailed: false,
+            requiresConfirmation: true, source: source, sourceURL: sourceURL, providerIDs: providerIDs
+        )
+    }
 }
 
 struct MetadataEnrichmentResult: Sendable {
@@ -107,6 +134,7 @@ actor AudioDBClient {
     private struct Checkpoint: Codable {
         let signature: String
         let retryAfter: Date
+        var reviewCandidate: ReviewCandidate?
     }
     private let checkpointURL: URL?
     private var checkpoints: [String: Checkpoint]?
@@ -167,9 +195,38 @@ actor AudioDBClient {
         for attempt in attempts {
             checkpoints?[attempt.target.cacheKey] = Checkpoint(
                 signature: checkpointScope + attempt.target.signature,
-                retryAfter: now.addingTimeInterval(attempt.retryIn)
+                retryAfter: now.addingTimeInterval(attempt.retryIn),
+                reviewCandidate: attempt.reviewCandidate
             )
         }
+        saveCheckpoints()
+    }
+
+    /// Stored matches awaiting review whose target has not changed since.
+    func reviewCandidates(for targets: [MetadataEnrichmentTarget]) -> [String: ReviewCandidate] {
+        if checkpoints == nil { checkpoints = loadCheckpoints() }
+        var candidates: [String: ReviewCandidate] = [:]
+        for target in targets {
+            guard let checkpoint = checkpoints?[target.cacheKey],
+                  checkpoint.signature == checkpointScope + target.signature,
+                  let candidate = checkpoint.reviewCandidate
+            else {
+                continue
+            }
+            candidates[target.cacheKey] = candidate
+        }
+        return candidates
+    }
+
+    /// Forgets a stored match once it has been accepted or rejected.
+    func clearReviewCandidate(_ cacheKey: String) {
+        if checkpoints == nil { checkpoints = loadCheckpoints() }
+        guard checkpoints?[cacheKey]?.reviewCandidate != nil else { return }
+        checkpoints?[cacheKey]?.reviewCandidate = nil
+        saveCheckpoints()
+    }
+
+    private func saveCheckpoints() {
         guard let checkpointURL, let checkpoints else { return }
         do {
             try FileManager.default.createDirectory(at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true)

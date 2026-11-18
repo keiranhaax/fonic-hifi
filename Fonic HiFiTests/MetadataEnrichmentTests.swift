@@ -475,6 +475,60 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertNotNil(service.reviewItems.first { $0.target.kind == .album }?.candidate)
     }
 
+    func testReviewSuggestionsSurviveRelaunchAndCanBeAccepted() async throws {
+        let fixture = try makeFixture()
+        let context = ModelContext(fixture.container)
+        for state in try context.fetch(FetchDescriptor<MetadataEnrichmentState>()) { state.providerIDs = [:] }
+        try context.save()
+        let transport = FixtureTransport(image: makeImage())
+        let first = makeService(fixture, transport: transport)
+        first.setEnabled(true)
+        first.setActive(true)
+        try await waitUntil({ !first.isRunning }, timeout: 5)
+        XCTAssertEqual(first.reviewItems.filter { $0.candidate != nil }.count, 2)
+        first.setEnabled(false)
+        let requestsBeforeRelaunch = await transport.requestCount
+
+        let relaunched = makeService(fixture, transport: transport)
+        await relaunched.refreshReviewItems()
+        XCTAssertEqual(relaunched.reviewItems.filter { $0.candidate != nil }.count, 2, "Suggestions survive a relaunch")
+        let requestsAfterRelaunch = await transport.requestCount
+        XCTAssertEqual(requestsAfterRelaunch, requestsBeforeRelaunch, "Stored suggestions need no new lookup")
+
+        relaunched.setEnabled(true)
+        relaunched.setActive(true)
+        try await waitUntil({ !relaunched.isRunning }, timeout: 5)
+        let artist = try XCTUnwrap(relaunched.reviewItems.first { $0.target.kind == .artist })
+        XCTAssertNotNil(artist.candidate)
+        await relaunched.confirm(artist)
+        try await waitUntil({ !relaunched.isRunning }, timeout: 5)
+        XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Artist>()).first?.biography, "Fixture biography")
+        XCTAssertNil(relaunched.reviewItems.first { $0.target.kind == .artist }?.candidate)
+    }
+
+    func testReviewListsMatchesThatNeedReviewFirst() {
+        func item(
+            _ name: String, kind: MetadataEnrichmentTarget.Kind, candidate: Bool = false, downloaded: Bool = false
+        ) -> MetadataEnrichmentService.ReviewItem {
+            var target = MetadataEnrichmentTarget(
+                id: UUID(), kind: kind, artist: name, title: name, year: nil, needsArtwork: false, songs: []
+            )
+            if downloaded { target.downloadedSources = ["label": "TheAudioDB"] }
+            let result = candidate ? MetadataEnrichmentResult(
+                record: AudioDBRecord(values: [:]), tracks: [], artwork: nil, artworkURL: nil, artworkFailed: false
+            ) : nil
+            return MetadataEnrichmentService.ReviewItem(target: target, candidate: result)
+        }
+        let items = [
+            item("A", kind: .artist), item("B", kind: .artist, downloaded: true), item("C", kind: .artist, candidate: true),
+            item("D", kind: .album, candidate: true), item("E", kind: .album),
+        ]
+
+        let ordered = MetadataEnrichmentService.orderedForReview(items).map(\.target.artist)
+
+        XCTAssertEqual(ordered, ["C", "D", "B", "A", "E"])
+    }
+
     func testCheckpointChangesWhenMatchingEvidenceOrArtworkNeedChanges() async throws {
         let fixture = try makeFixture()
         let client = client(fixture, transport: FixtureTransport(image: makeImage()))

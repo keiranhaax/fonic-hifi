@@ -12,39 +12,37 @@ struct MetadataEnrichmentReviewView: View {
                 Removing downloads keeps any values you edited afterward.
                 """)
                     .font(.callout)
+            } footer: {
+                if let reason = unavailableActionsReason {
+                    Text(reason)
+                }
             }
             if service.isRunning {
                 ProgressView("Checking artwork and details…")
             }
             if !service.status.isEmpty { Text(service.status).font(.caption).foregroundStyle(.secondary) }
-            ForEach(service.reviewItems) { item in
-                Section {
-                    Text(item.target.kind == .artist ? item.target.artist : item.target.title).font(.headline)
-                    if item.target.kind == .album { Text(item.target.artist).foregroundStyle(.secondary) }
-                    if let candidate = item.candidate {
-                        Text("Suggested match").font(.caption).foregroundStyle(.secondary)
-                        Text(candidate.record[item.target.kind == .artist ? "strArtist" : "strAlbum"] ?? "")
-                        if item.target.kind == .album, let artist = candidate.record["strArtist"] { Text(artist).font(.subheadline) }
-                        if let year = candidate.record.integer("intYearReleased") { Text(String(year)).font(.caption) }
-                        if let country = candidate.record["strCountry"] { Text(country).font(.caption) }
-                        if let label = candidate.record["strLabel"] { Text(label).font(.caption) }
-                        if let url = candidate.sourceURL { Link("View source on \(candidate.source)", destination: url) }
-                        Button("Use This Match") { Task { await service.confirm(item) } }
-                            .disabled(!enabled || service.isRunning)
-                        Button("Reject This Match", role: .destructive) { Task { await service.reject(item) } }
-                            .disabled(service.isRunning)
-                    } else if item.target.downloadedSources.isEmpty {
-                        Text("No accepted download. A reliable match may need more identifying information.")
-                            .font(.caption).foregroundStyle(.secondary)
+            if service.reviewItems.isEmpty {
+                ContentUnavailableView(
+                    "Nothing to Review",
+                    systemImage: "photo.on.rectangle",
+                    description: Text("Artists and albums appear here once your library has artist and album names to look up.")
+                )
+            } else {
+                if !service.reviewItems.contains(where: { $0.group == .needsReview }) {
+                    Section(groupTitle(.needsReview)) {
+                        Text("No matches are waiting for review.")
+                            .foregroundStyle(.secondary)
                     }
-                    if !item.target.downloadedSources.isEmpty {
-                        Text("Sources: \(Set(item.target.downloadedSources.values).sorted().joined(separator: ", "))")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("Remove Downloaded Details", role: .destructive) { Task { await service.reject(item, removeDownloads: true) } }
-                            .disabled(service.isRunning)
+                }
+                let groupStarts = groupStartIDs
+                ForEach(service.reviewItems) { item in
+                    Section {
+                        rows(for: item)
+                    } header: {
+                        if let group = groupStarts[item.id] {
+                            Text(groupTitle(group))
+                        }
                     }
-                    Button("Check Again") { service.retry(item.target) }
-                        .disabled(!enabled || service.isRunning)
                 }
             }
             Section("Sources") {
@@ -60,4 +58,62 @@ struct MetadataEnrichmentReviewView: View {
         .task { await service.refreshReviewItems() }
     }
 
+    @ViewBuilder
+    private func rows(for item: MetadataEnrichmentService.ReviewItem) -> some View {
+        Text(item.target.kind == .artist ? item.target.artist : item.target.title).font(.headline)
+        if item.target.kind == .album { Text(item.target.artist).foregroundStyle(.secondary) }
+        if let candidate = item.candidate {
+            Text("Suggested match").font(.caption).foregroundStyle(.secondary)
+            Text(candidate.record[item.target.kind == .artist ? "strArtist" : "strAlbum"] ?? "")
+            if item.target.kind == .album, let artist = candidate.record["strArtist"] { Text(artist).font(.subheadline) }
+            if let year = candidate.record.integer("intYearReleased") { Text(String(year)).font(.caption) }
+            if let country = candidate.record["strCountry"] { Text(country).font(.caption) }
+            if let label = candidate.record["strLabel"] { Text(label).font(.caption) }
+            if let url = candidate.sourceURL { Link("View source on \(candidate.source)", destination: url) }
+            Button("Use This Match") { Task { await service.confirm(item) } }
+                .disabled(!enabled || service.isRunning)
+            Button("Reject This Match", role: .destructive) { Task { await service.reject(item) } }
+                .disabled(service.isRunning)
+        } else if item.target.downloadedSources.isEmpty {
+            Text("No accepted download. A reliable match may need more identifying information.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if !item.target.downloadedSources.isEmpty {
+            Text("Sources: \(Set(item.target.downloadedSources.values).sorted().joined(separator: ", "))")
+                .font(.caption).foregroundStyle(.secondary)
+            Button("Remove Downloaded Details", role: .destructive) { Task { await service.reject(item, removeDownloads: true) } }
+                .disabled(service.isRunning)
+        }
+        Button("Check Again") { service.retry(item.target) }
+            .disabled(!enabled || service.isRunning)
+    }
+
+    /// Why accepting and checking again are greyed out, when they are.
+    private var unavailableActionsReason: LocalizedStringKey? {
+        if !enabled {
+            return "Turn on “Automatically find artwork & details” in Settings to accept matches or check again."
+        }
+        if service.isRunning {
+            return "You can accept matches and check again when the current check finishes."
+        }
+        return nil
+    }
+
+    /// The first item of each group carries the group's heading.
+    private var groupStartIDs: [String: MetadataReviewGroup] {
+        var seen: Set<MetadataReviewGroup> = []
+        var starts: [String: MetadataReviewGroup] = [:]
+        for item in service.reviewItems where seen.insert(item.group).inserted {
+            starts[item.id] = item.group
+        }
+        return starts
+    }
+
+    private func groupTitle(_ group: MetadataReviewGroup) -> LocalizedStringKey {
+        switch group {
+        case .needsReview: "Needs Review"
+        case .downloaded: "Downloaded Details"
+        case .unmatched: "No Match Yet"
+        }
+    }
 }
