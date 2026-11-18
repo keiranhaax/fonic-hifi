@@ -184,6 +184,10 @@ final class PlaybackController {
     /// engine committed to, a stop, or a recovery. A natural completion
     /// belongs to the value it saw; a later one means it is obsolete.
     private(set) var transportGeneration: UInt64 = 0
+    /// Source of unique transport generations; a crossfade takes its
+    /// target's value before the fade, so the target's completion handler
+    /// can carry it.
+    private var transportGenerationCounter: UInt64 = 0
     private var isApplicationActive = true
     private var isLoopMonitoringActive = false
 
@@ -368,13 +372,13 @@ final class PlaybackController {
                 }
                 // The engine already renders the adopted track.
                 transportCommitted = true
-                transportGeneration &+= 1
+                transportGeneration = nextTransportGeneration()
             } else {
                 engine = try await engineManager.ensureEngine(for: info)
                 if !Self.isSameEngine(engine, preparedEngine) {
                     // A replacement engine: the prior one no longer renders.
                     transportCommitted = true
-                    transportGeneration &+= 1
+                    transportGeneration = nextTransportGeneration()
                 }
             }
             activeEngine = engine
@@ -424,7 +428,7 @@ final class PlaybackController {
             // Loading replaces what the engine renders: the start commits here.
             if !transportCommitted {
                 transportCommitted = true
-                transportGeneration &+= 1
+                transportGeneration = nextTransportGeneration()
             }
             stateManager.forceUpdateState(.loading())
 
@@ -602,7 +606,7 @@ final class PlaybackController {
         pendingCrossfadeCompletion = false
         dropPreparedSuccessor()
         activeGainStage = nil
-        transportGeneration &+= 1
+        transportGeneration = nextTransportGeneration()
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -637,7 +641,7 @@ final class PlaybackController {
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
         dropPreparedSuccessor()
-        transportGeneration &+= 1
+        transportGeneration = nextTransportGeneration()
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -666,7 +670,7 @@ final class PlaybackController {
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
         dropPreparedSuccessor()
-        transportGeneration &+= 1
+        transportGeneration = nextTransportGeneration()
         progressTimer.stop()
         let enginePosition = await engine.currentTime
         let position = enginePosition.isFinite && enginePosition > 0
@@ -830,6 +834,7 @@ final class PlaybackController {
         dropPreparedSuccessor()
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
+        let targetTransport = nextTransportGeneration()
         do {
             let profile = await loudnessProfile(for: audioTrack.id)
             guard crossfadeGeneration == generation else { throw CancellationError() }
@@ -842,6 +847,10 @@ final class PlaybackController {
                 await engine.invalidatePreparedTransition()
                 guard crossfadeGeneration == generation else { throw CancellationError() }
             }
+            // During the fade the engine reports only the target's completion
+            // (it can end inside the fade), so the handler carries the
+            // transport the target takes at commit.
+            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: targetTransport))
             try await engine.crossfade(
                 to: audioTrack.url,
                 duration: engineManager.configuration.crossfadeDuration,
@@ -849,9 +858,7 @@ final class PlaybackController {
                 gainStage: gainStage.plan,
             )
             guard crossfadeGeneration == generation else { throw CancellationError() }
-            transportGeneration &+= 1
-            // The target's completion belongs to this transport.
-            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
+            transportGeneration = targetTransport
             activeChannelCount = channelCount
             activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
             // The adapter has committed. Queue identity must commit before any
@@ -892,6 +899,10 @@ final class PlaybackController {
                 await prepareUpcomingTrack(engine: engine, after: audioTrack.id)
             }
         } catch {
+            if transportGeneration != targetTransport {
+                // Not committed: the source keeps transport, and its completion.
+                engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
+            }
             guard crossfadeGeneration == generation else { throw error }
             crossfadeGeneration = nil
             pendingCrossfadeCompletion = false
@@ -923,7 +934,7 @@ final class PlaybackController {
     ) async throws {
         progressTimer.stop()
         dropPreparedSuccessor()
-        transportGeneration &+= 1
+        transportGeneration = nextTransportGeneration()
 
         let request = outputRequest(for: info)
         await negotiator.prepare(request)
@@ -1183,6 +1194,11 @@ final class PlaybackController {
             && stateManager.currentState.isPlaying
             && Self.isSameEngine(engine, engineManager.currentEngine)
             && queueManager.peekNextAfterCompletion(after: ownerID)?.id == nextID
+    }
+
+    private func nextTransportGeneration() -> UInt64 {
+        transportGenerationCounter &+= 1
+        return transportGenerationCounter
     }
 
     /// Forgets the armed successor and makes any arming in flight stale.
