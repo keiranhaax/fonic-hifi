@@ -510,6 +510,9 @@ public final class AudioEngineFacade: ObservableObject {
         equalizerApplicationResult = result
         // EQ feeds the headroom predicate of the gain plans.
         await playbackController.reapplyGainStageAfterEqualizerChange()
+        // Enabling EQ on an engine without it defers a switch; the armed
+        // successor must not carry the old engine past the boundary.
+        await playbackController.refreshPreparedTransition()
         scheduleDiagnosticsRefresh()
 
         logger.debug(
@@ -1615,8 +1618,11 @@ public final class AudioEngineFacade: ObservableObject {
             // Idle: safe to invalidate immediately
             engineManager.invalidateCurrentEngine()
         } else {
-            // PLAYING/PAUSED: defer to next track load via manager flag
+            // PLAYING/PAUSED: defer to next track load via manager flag, and
+            // drop the old engine's armed successor so the switch applies at
+            // the next boundary.
             engineManager.setPendingEngineSwitch()
+            await playbackController.refreshPreparedTransition()
         }
     }
 

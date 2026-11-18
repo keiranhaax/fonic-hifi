@@ -154,6 +154,76 @@ struct PlaybackControllerTests {
         #expect(harness.engine.invalidateCallCount == 0)
     }
 
+    @Test("a deferred engine switch drops the armed successor and applies at the next start instead of adoption")
+    @MainActor
+    func deferredEngineSwitchIsNotBypassedByAdoption() async throws {
+        let first = makeAudioTrack(name: "switch-first", duration: 180)
+        let second = makeAudioTrack(name: "switch-second", duration: 200)
+        let third = makeAudioTrack(name: "switch-third", duration: 220)
+        let replacement = PlaybackControllerEngineStub()
+        let info = AudioFileInfo(
+            url: first.url, format: .flac, duration: first.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            replacementEngine: replacement
+        )
+        harness.queueManager.enqueue(tracks: [first, second, third])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(harness.engine.scheduledTransitions.map(\.url) == [second.url])
+
+        harness.engineManager.setPendingEngineSwitch()
+        await harness.controller.refreshPreparedTransition()
+        #expect(harness.engine.invalidateCallCount == 1)
+        await harness.controller.prepareUpcomingTrackForCurrentPlayback()
+        #expect(harness.engine.scheduledTransitions.count == 1, "nothing is armed while the switch waits")
+
+        // At the boundary the old engine offers its preparation; the switch wins.
+        harness.engine.preparedTransitionToConsume = .renderBoundary
+        _ = harness.queueManager.setCurrentTrack(second)
+        try await harness.controller.play(track: makeDisplayTrack(from: second), queueEntry: second)
+
+        #expect(harness.engine.preparedTransitionToConsume == .renderBoundary, "the old preparation was not adopted")
+        #expect((harness.engineManager.currentEngine as AnyObject?) === replacement)
+        #expect(replacement.loadedURLs == [second.url])
+        #expect(harness.engineManager.hasPendingEngineSwitch == false)
+    }
+
+    @Test("a crossfade with an engine switch pending starts the target on the new engine")
+    @MainActor
+    func crossfadeWithPendingSwitchStartsThroughPlay() async throws {
+        let first = makeAudioTrack(name: "switch-xf-first", duration: 180)
+        let second = makeAudioTrack(name: "switch-xf-second", duration: 200)
+        let replacement = PlaybackControllerEngineStub()
+        let info = AudioFileInfo(
+            url: first.url, format: .flac, duration: first.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(crossfadeDuration: 3),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            replacementEngine: replacement
+        )
+        harness.queueManager.enqueue(tracks: [first, second])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        harness.engineManager.setPendingEngineSwitch()
+
+        var committed = false
+        try await harness.controller.crossfade(to: second, displayTrack: makeDisplayTrack(from: second)) {
+            committed = true
+        }
+
+        #expect(committed)
+        #expect(harness.engine.crossfadeCalls.isEmpty)
+        #expect(replacement.loadedURLs == [second.url])
+        #expect(harness.uiState.currentTrack?.id == second.id)
+    }
+
     @Test("seek routes to engine and updates playing state on success")
     @MainActor
     func seekRoutesToEngineOnSuccess() async throws {

@@ -325,7 +325,9 @@ final class PlaybackController {
             armedSuccessor = preparedSuccessor
             preparedSuccessor = nil
             let preparedEngine = engineManager.currentEngine
-            let preparedTransition = if let preparedEngine {
+            // A deferred engine switch is applied by `ensureEngine`, so the
+            // old engine's preparation is not adopted.
+            let preparedTransition = if let preparedEngine, !engineManager.hasPendingEngineSwitch {
                 await preparedEngine.consumePreparedTransition(to: audioTrack.url)
             } else {
                 PreparedTrackTransition.none
@@ -735,7 +737,9 @@ final class PlaybackController {
         commit: @MainActor () throws -> Void = {}
     ) async throws {
         let audioTrack = queueEntry ?? snapshot.audioTrack
-        guard let engine = engineManager.currentEngine else {
+        // Without an engine, or with a switch deferred to the next load, the
+        // target starts through `play`, which creates the engine it needs.
+        guard let engine = engineManager.currentEngine, !engineManager.hasPendingEngineSwitch else {
             try await play(snapshot: snapshot, queueEntry: audioTrack)
             try commit()
             return
@@ -1007,7 +1011,9 @@ final class PlaybackController {
     /// is a stop/start fallback, completion starts the crossfade instead.
     private var isGaplessPreparationEligible: Bool {
         let configuration = engineManager.configuration
-        guard configuration.enableGapless else { return false }
+        // A deferred engine switch applies at the next load; an armed
+        // successor would carry the old engine across the boundary.
+        guard configuration.enableGapless, !engineManager.hasPendingEngineSwitch else { return false }
         guard configuration.transitionMode == .crossfade, configuration.crossfadeDuration > 0 else { return true }
         return engineManager.currentEngineRendersOverlap
     }
@@ -1459,6 +1465,11 @@ final class PlaybackController {
     /// new request or limit that renders the same keeps the armed chain, and
     /// adoption re-plans it anyway.
     private func rearmPreparedSuccessorIfReplanned() async {
+        if engineManager.hasPendingEngineSwitch, preparedSuccessor != nil {
+            // A switch deferred by this change: drop the old engine's successor.
+            await refreshPreparedTransition()
+            return
+        }
         guard let prepared = preparedSuccessor,
               crossfadeGeneration == nil,
               let engine = engineManager.currentEngine,
