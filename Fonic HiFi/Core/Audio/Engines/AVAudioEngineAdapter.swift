@@ -553,6 +553,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if isSuspendedWithPendingSchedule,
            playbackGeneration != nil,
            scheduledStartFrame <= totalFrames {
+            // Paused at the end (a seek there): nothing remains to render, so
+            // resuming finishes the track as a natural completion does.
+            guard scheduledStartFrame < totalFrames else {
+                settleAtTrackEnd(wasPlaying: true)
+                return
+            }
             // Resume fades the chain back in from the silence the pause left.
             let fadeGeneration = UUID()
             transportFadeGeneration = fadeGeneration
@@ -677,13 +683,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let fileDuration = Double(file.length) / sampleRate
         guard sampleRate > 0,
               time.isFinite,
-              time >= 0,
-              time < fileDuration
+              time >= 0
         else {
             throw AudioError.invalidSeekPosition(time)
         }
-        let framePosition = AVAudioFramePosition(time * sampleRate)
-        guard framePosition >= 0, framePosition < file.length else {
+        // A seek to or past the end (a scrubber dragged fully right) finishes
+        // the track rather than being rejected, as the AudioKit adapter does.
+        let framePosition = time < fileDuration ? AVAudioFramePosition(time * sampleRate) : file.length
+        guard framePosition >= 0 else {
             throw AudioError.invalidSeekPosition(time)
         }
 
@@ -701,6 +708,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // The seek target supersedes a position captured for a pending
         // configuration recovery.
         pendingConfigurationRecoveryFrame = nil
+
+        guard framePosition < file.length else {
+            activeGainNode.outputVolume = linearGain(for: activeGainStage)
+            inactiveGainNode.outputVolume = 0
+            settleAtTrackEnd(wasPlaying: wasPlaying)
+            return
+        }
 
         // Create new segment
         let framesToPlay = file.length - framePosition
@@ -1122,17 +1136,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             updateOutputTap()
 
             guard remainingFrames > 0 else {
-                playbackGeneration = nil
-                scheduledStartFrame = totalFrames
-                isSuspendedWithPendingSchedule = false
-                suspendedPlaybackFrame = nil
-                playbackState = .stopped
                 logger.info("AVAudioEngine configuration recovery reached track end")
-                // Nothing remains to render. Deliver the finish that the engine
-                // stop may have discarded so the queue can advance.
-                if wasPlaying {
-                    completionHandler?()
-                }
+                // Nothing remains to render. Playing transport delivers the
+                // finish that the engine stop may have discarded, so the queue
+                // can advance; paused transport stays paused at the end.
+                settleAtTrackEnd(wasPlaying: wasPlaying)
                 return
             }
 
@@ -1181,6 +1189,26 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 "Failed to recover AVAudioEngine after configuration change: \(error.localizedDescription, privacy: .private)"
             )
             throw error
+        }
+    }
+
+    /// Leave the transport at the end of the track with nothing scheduled.
+    /// Playing transport finishes as a natural completion does. Paused
+    /// transport keeps an empty schedule under its own generation, so it stays
+    /// paused at the end and the next play() finishes the track instead of
+    /// replaying it.
+    private func settleAtTrackEnd(wasPlaying: Bool) {
+        scheduledStartFrame = totalFrames
+        if wasPlaying {
+            isSuspendedWithPendingSchedule = false
+            suspendedPlaybackFrame = nil
+            playbackGeneration = nil
+            playbackState = .stopped
+            completionHandler?()
+        } else {
+            playbackGeneration = UUID()
+            isSuspendedWithPendingSchedule = true
+            suspendedPlaybackFrame = totalFrames
         }
     }
 

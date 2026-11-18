@@ -1196,20 +1196,122 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         try await adapter.load(url: url)
 
-        do {
-            try await adapter.seek(to: -1.0)
-            XCTFail("Expected negative seek to throw")
-        } catch {
-            // Expected
+        for position in [-1.0, -TimeInterval.infinity, TimeInterval.infinity, TimeInterval.nan] {
+            do {
+                try await adapter.seek(to: position)
+                XCTFail("Expected a seek to \(position) to throw")
+            } catch {
+                // Expected
+            }
         }
+    }
 
-        let duration = await adapter.duration
-        do {
-            try await adapter.seek(to: duration + 5.0)
-            XCTFail("Expected seek beyond duration to throw")
-        } catch {
-            // Expected
+    func testSeekToTheEndWhilePlayingCompletesTheTrackOnce() async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let completion = expectation(description: "A seek to the end completes the track")
+        let duplicateCompletion = expectation(description: "The track completes only once")
+        duplicateCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            if completionCount == 1 {
+                completion.fulfill()
+            } else {
+                duplicateCompletion.fulfill()
+            }
         }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: duration)
+
+        await fulfillment(of: [completion], timeout: 0.5)
+        await fulfillment(of: [duplicateCompletion], timeout: 0.3)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testSeekPastTheEndIsTreatedAsTheEnd() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.5, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: duration + 5)
+
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testSeekToTheEndWhilePausedStaysAtTheEndAndResumeCompletes() async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let prematureCompletion = expectation(description: "A paused seek does not finish the track")
+        prematureCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            prematureCompletion.fulfill()
+        }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+        await adapter.pause()
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: duration)
+
+        await fulfillment(of: [prematureCompletion], timeout: 0.3)
+        XCTAssertEqual(completionCount, 0)
+        let pausedTime = await adapter.currentTime
+        XCTAssertEqual(pausedTime, duration, accuracy: 1.0 / 44_100)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+
+        let completion = expectation(description: "Resuming at the end finishes the track")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            completion.fulfill()
+        }
+        try await adapter.play()
+
+        await fulfillment(of: [completion], timeout: 0.5)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0, "Resuming at the end does not replay the track")
+        await adapter.stop()
+    }
+
+    func testPlayAfterEngineStopWhilePausedAtTheEndCompletesTheTrack() async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: url)
+        let duration = await adapter.duration
+        try await adapter.seek(to: duration)
+        XCTAssertEqual(completionCount, 0)
+
+        adapter.stopEngineForTesting()
+        try await adapter.play()
+
+        XCTAssertEqual(completionCount, 1, "The rebuild has nothing to render and finishes the track")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        await adapter.stop()
     }
 
     func testRepeatedPausedSeeksReportAbsolutePositions() async throws {
