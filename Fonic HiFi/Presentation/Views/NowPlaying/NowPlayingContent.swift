@@ -1049,21 +1049,36 @@ struct NowPlayingContent: View {
 
 // MARK: - Supporting Types
 
-/// What the progress bar shows and accepts. Only a track the engine has
-/// loaded (playing or paused) can be scrubbed; the launch-restored, stopped and
-/// failed surfaces show their position but do not take a drag.
+/// What the progress bar shows and accepts. The launch-restored, stopped and
+/// failed surfaces have nothing loaded: they show their position but take no
+/// drag. A track that is loading or seeking keeps the bar enabled, so it does
+/// not dim on every track change.
 struct PlaybackProgressPresentation: Equatable {
     /// Seeks stop this far short of the end, which the native engine rejects
     /// as a position; the last moment then plays and the track finishes.
     static let endMargin: TimeInterval = 0.1
 
+    /// Something is loaded or loading, so the bar takes a drag.
     let canScrub: Bool
+    /// A released drag can seek now: the track is playing, paused or already
+    /// seeking. While a track loads, a release returns to the real position
+    /// instead of interrupting the load.
+    let canCommitSeek: Bool
     let elapsed: TimeInterval
     let total: TimeInterval
 
     init(state: PlaybackState, trackDuration: TimeInterval, resumePosition: TimeInterval?) {
-        canScrub = state.canSeek && (state.duration ?? 0) > 0
         total = state.duration ?? max(0, trackDuration)
+        let hasTrack: Bool = switch state {
+        case .idle, .stopped, .error: false
+        default: true
+        }
+        let isSeekable: Bool = switch state {
+        case .playing, .paused, .seeking: true
+        default: false
+        }
+        canScrub = hasTrack && total > 0
+        canCommitSeek = isSeekable && total > 0
         if state.isIdle, let resumePosition {
             elapsed = resumePosition
         } else {
@@ -1079,7 +1094,7 @@ struct PlaybackProgressPresentation: Equatable {
     /// Where a scrub released at `progress` seeks, or `nil` when nothing
     /// loaded can seek.
     func seekTarget(forProgress progress: Double) -> TimeInterval? {
-        guard canScrub, total > 0, progress.isFinite else { return nil }
+        guard canCommitSeek, progress.isFinite else { return nil }
         let target = min(1, max(0, progress)) * total
         return min(target, max(0, total - Self.endMargin))
     }
@@ -1150,7 +1165,8 @@ private struct PlaybackProgressSection: View {
                     sliderProgress = playbackProgress
                 }
             )
-            .disabled(!presentation.canScrub)
+            // A drag already in progress keeps the bar until it ends.
+            .disabled(!presentation.canScrub && !isUserDragging)
             .onAppear {
                 sliderProgress = playbackProgress
             }

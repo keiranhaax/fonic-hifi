@@ -46,11 +46,29 @@ final class PlaybackProgressPresentationTests: XCTestCase {
         XCTAssertNil(presentation.seekTarget(forProgress: 0.9), "A drag with nothing loaded commits nothing")
     }
 
-    func testStoppedFailedAndLoadingSurfacesDoNotScrub() {
+    func testLoadingTrackKeepsTheBarButDoesNotSeekUntilLoaded() {
+        let loading = PlaybackProgressPresentation(state: .loading(progress: 0.3), trackDuration: 180, resumePosition: nil)
+
+        XCTAssertTrue(loading.canScrub, "The bar must not dim on every track load")
+        XCTAssertNil(loading.seekTarget(forProgress: 0.5), "A release while loading must not interrupt the load")
+    }
+
+    func testSeekingTrackScrubsAndSeeks() {
+        let seeking = PlaybackProgressPresentation(
+            state: .seeking(targetTime: 60, currentTime: 30),
+            trackDuration: 180,
+            resumePosition: nil
+        )
+
+        XCTAssertTrue(seeking.canScrub)
+        XCTAssertEqual(seeking.seekTarget(forProgress: 0.5), 90)
+    }
+
+    func testStoppedAndFailedSurfacesDoNotScrub() {
         let states: [PlaybackState] = [
+            .idle,
             .stopped,
             .error(.playbackFailed(reason: "test"), lastKnownTime: 42),
-            .loading(progress: 0.3),
         ]
         for state in states {
             let presentation = PlaybackProgressPresentation(state: state, trackDuration: 180, resumePosition: nil)
