@@ -149,7 +149,7 @@ struct WidgetPlaybackProgress: Equatable {
     /// writes while playing, which bounds drift on very long tracks.
     static let maximumLiveTimelineSpan: TimeInterval = 15 * 60
     /// Shortest fallback reload delay; keeps a misbehaving snapshot from polling.
-    static let minimumReloadDelay: TimeInterval = 60
+    static let minimumReloadDelay = WidgetConstants.Timeline.minimumRefreshInterval
     private static let normalRateTolerance = 0.001
     private static let minimumLiveRemaining: TimeInterval = 1
 

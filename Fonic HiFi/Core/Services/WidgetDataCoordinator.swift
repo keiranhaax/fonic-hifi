@@ -92,7 +92,7 @@ public final class WidgetDataCoordinator: ObservableObject {
             appGroupManager: AppGroupManager.shared,
             artworkCache: WidgetArtworkCache.shared,
             reloadDelay: {
-                try await Task.sleep(for: .milliseconds(500))
+                try await Task.sleep(for: .seconds(WidgetConstants.Timeline.debounceInterval))
             },
             terminationPublisher: NotificationCenter.default
                 .publisher(for: UIApplication.willTerminateNotification)

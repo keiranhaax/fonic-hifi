@@ -43,10 +43,12 @@ public enum WidgetConstants {
 
     /// Timeline refresh configuration
     public enum Timeline {
-        /// Minimum interval between timeline reloads (seconds)
+        /// Shortest delay before a fallback timeline reload the widget schedules
+        /// itself (seconds)
         public static let minimumRefreshInterval: TimeInterval = 60
 
-        /// Debounce interval for state changes before triggering reload
+        /// Debounce the app applies to state changes before requesting a reload
+        /// (seconds)
         public static let debounceInterval: TimeInterval = 0.5
     }
 }
