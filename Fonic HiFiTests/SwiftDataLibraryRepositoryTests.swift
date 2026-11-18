@@ -45,6 +45,33 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertTrue(representation.isFavorite)
     }
 
+    func testSearchMatchesEveryWordAcrossFields() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let halo = Track(url: URL(fileURLWithPath: "/tmp/search-halo.flac"), title: "Halo", artist: "Beyoncé", album: "I Am", audioFormat: "FLAC")
+        let ladies = Track(
+            url: URL(fileURLWithPath: "/tmp/search-ladies.flac"), title: "Single Ladies", artist: "Beyoncé", album: "I Am", audioFormat: "FLAC"
+        )
+        let otherHalo = Track(url: URL(fileURLWithPath: "/tmp/search-other.flac"), title: "Halo", artist: "Someone Else", album: "Covers", audioFormat: "FLAC")
+        [halo, ladies, otherHalo].forEach(context.insert)
+        let album = Album(title: "I Am", albumArtist: "Beyoncé")
+        context.insert(album)
+        try context.save()
+        let repository = SwiftDataLibraryRepository(container: container)
+
+        let artistAndTitle = try await repository.tracks(page: 0, pageSize: 10, searchQuery: "beyonce halo")
+        let oneWord = try await repository.tracks(page: 0, pageSize: 10, searchQuery: "Halo")
+        let phrase = try await repository.tracks(page: 0, pageSize: 10, searchQuery: "  Single Ladies ")
+        let noMatch = try await repository.tracks(page: 0, pageSize: 10, searchQuery: "beyonce covers")
+        let albums = try await repository.albums(page: 0, pageSize: 10, searchQuery: "beyonce am")
+
+        XCTAssertEqual(artistAndTitle.items.map(\.id), [halo.id])
+        XCTAssertEqual(Set(oneWord.items.map(\.id)), [halo.id, otherHalo.id])
+        XCTAssertEqual(phrase.items.map(\.id), [ladies.id])
+        XCTAssertTrue(noMatch.items.isEmpty, "each word must match the same track")
+        XCTAssertEqual(albums.items.map(\.id), [album.id])
+    }
+
     func testAlbumTracksWithoutNumbersFollowTheirFileNames() async throws {
         let container = try makeInMemoryContainer()
         let context = container.mainContext

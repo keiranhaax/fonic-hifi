@@ -39,13 +39,7 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         var descriptor = FetchDescriptor<Track>(sortBy: trackSortDescriptors(for: sort))
 
         if let query = normalized(searchQuery) {
-            descriptor.predicate = #Predicate<Track> { track in
-                track.title.localizedStandardContains(query) ||
-                    track.artist.localizedStandardContains(query) ||
-                    track.album.localizedStandardContains(query) ||
-                    (track.albumArtist?.localizedStandardContains(query) ?? false) ||
-                    (track.genre?.localizedStandardContains(query) ?? false)
-            }
+            descriptor.predicate = Self.trackSearchPredicate(for: query)
         }
 
         let fetch = PaginatedModelFetch(
@@ -68,10 +62,7 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         var descriptor = FetchDescriptor<Album>(sortBy: albumSortDescriptors(for: sort))
 
         if let query = normalized(searchQuery) {
-            descriptor.predicate = #Predicate<Album> { album in
-                album.title.localizedStandardContains(query) ||
-                    album.albumArtist.localizedStandardContains(query)
-            }
+            descriptor.predicate = Self.albumSearchPredicate(for: query)
         }
 
         let fetch = PaginatedModelFetch(
@@ -409,6 +400,50 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         case .artistAscending, .recentlyPlayed, .mostPlayed:
             [SortDescriptor(\.name)]
         }
+    }
+
+    // MARK: - Search
+
+    /// At most this many words of a query are matched; extra words only
+    /// widen the results.
+    static let maximumSearchTerms = 8
+
+    /// Every whitespace-separated word of `query` must appear, ignoring case
+    /// and diacritics, in some searched field, so "artist title" finds a track
+    /// whose artist holds one word and whose title holds the other. A
+    /// one-word query, or a phrase inside one field, matches as before.
+    static func trackSearchPredicate(for query: String) -> Predicate<Track> {
+        let predicates = searchTerms(in: query).map { term in
+            #Predicate<Track> { track in
+                track.title.localizedStandardContains(term) ||
+                    track.artist.localizedStandardContains(term) ||
+                    track.album.localizedStandardContains(term) ||
+                    (track.albumArtist?.localizedStandardContains(term) ?? false) ||
+                    (track.genre?.localizedStandardContains(term) ?? false)
+            }
+        }
+        return predicates.count == 1 ? predicates[0] : Predicate(all: predicates)
+    }
+
+    /// The album counterpart of `trackSearchPredicate(for:)`.
+    static func albumSearchPredicate(for query: String) -> Predicate<Album> {
+        let predicates = searchTerms(in: query).map { term in
+            #Predicate<Album> { album in
+                album.title.localizedStandardContains(term) ||
+                    album.albumArtist.localizedStandardContains(term)
+            }
+        }
+        return predicates.count == 1 ? predicates[0] : Predicate(all: predicates)
+    }
+
+    /// The distinct words of a trimmed, non-empty query, in order.
+    static func searchTerms(in query: String) -> [String] {
+        var seen = Set<String>()
+        let terms = query
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+            .filter { seen.insert($0.lowercased()).inserted }
+        return Array(terms.prefix(maximumSearchTerms))
     }
 
     private func makeContext() throws -> ModelContext {
