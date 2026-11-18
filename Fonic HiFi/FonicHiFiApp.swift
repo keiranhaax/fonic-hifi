@@ -189,7 +189,7 @@ struct FonicHiFiApp: App {
                 guard artworkRevision > 0 else { return }
                 await audioService.refreshLibraryArtwork()
                 guard !Task.isCancelled else { return }
-                await widgetCoordinator?.syncCurrentState()
+                await widgetCoordinator?.syncCurrentState(refreshingArtwork: true)
             }
             .task(id: scenePhase) {
                 guard scenePhase == .background else { return }
@@ -312,6 +312,7 @@ struct FonicHiFiApp: App {
     private func performStartupTasks() async {
         guard let dataManager else { return }
         let logger = logger
+        let widgetCoordinator = widgetCoordinator
         let workflow = DeferredStartupWorkflow(
             clock: ContinuousClock(),
             operations: [
@@ -336,6 +337,14 @@ struct FonicHiFiApp: App {
                 },
                 DeferredStartupOperation(delay: .seconds(10)) {
                     await dataManager.repairLosslessSourceBitDepthsIfNeeded()
+                },
+                DeferredStartupOperation(delay: .seconds(12)) {
+                    // A fallback store is an empty stand-in, where every widget
+                    // thumbnail would look orphaned.
+                    guard !dataManager.isFallback else { return }
+                    await widgetCoordinator?.removeOrphanedArtwork { trackIds in
+                        Set(try dataManager.fetchTracks(by: trackIds).map(\.id))
+                    }
                 },
             ]
         )
