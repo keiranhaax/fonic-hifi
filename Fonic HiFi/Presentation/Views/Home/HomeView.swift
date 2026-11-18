@@ -235,7 +235,7 @@ struct HomeView: View {
                 AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
             .sheet(item: $selectedGenre) { selection in
-                GenreTracksView(genre: selection.name, onPlay: playAlbum, onShuffle: shuffleAlbum)
+                GenreTracksView(genre: selection.name)
             }
         }
         .onDisappear {
