@@ -156,7 +156,6 @@ public enum DataManagerError: LocalizedError {
     case initializationFailed(Error)
     case modelValidationFailed(String, Error)
     case fetchFailed(Error)
-    case searchFailed(Error)
     case cleanupFailed(Error)
     case emergencyFallbackFailed(Error)
 
@@ -168,8 +167,6 @@ public enum DataManagerError: LocalizedError {
             "Model '\(modelName)' validation failed: \(error.localizedDescription)"
         case let .fetchFailed(error):
             "Failed to fetch data: \(error.localizedDescription)"
-        case let .searchFailed(error):
-            "Search operation failed: \(error.localizedDescription)"
         case let .cleanupFailed(error):
             "Cleanup operation failed: \(error.localizedDescription)"
         case let .emergencyFallbackFailed(error):

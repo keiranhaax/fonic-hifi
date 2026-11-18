@@ -1531,7 +1531,6 @@ public enum TrackDataError: Error, LocalizedError {
     case trackNotFound(PersistentIdentifier)
     case trackUUIDNotFound(UUID)
     case saveFailed(Error)
-    case batchSaveFailed(Error)
     case fetchFailed(Error)
     case updateFailed(Error)
     case cleanupFailed(Error)
@@ -1546,8 +1545,6 @@ public enum TrackDataError: Error, LocalizedError {
             "Track not found with UUID: \(id)"
         case let .saveFailed(error):
             "Failed to save track: \(error.localizedDescription)"
-        case let .batchSaveFailed(error):
-            "Failed to save multiple tracks: \(error.localizedDescription)"
         case let .fetchFailed(error):
             "Failed to fetch tracks: \(error.localizedDescription)"
         case let .updateFailed(error):
