@@ -1004,14 +1004,21 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     /// Completes queue persistence before the app is suspended without changing playback state.
+    /// The caller is the scene-phase task, which a quick return to the
+    /// foreground cancels; the save runs in its own task so that cancellation
+    /// cannot drop the last resume position.
     public func persistQueueStateForSuspension() async {
         assertMainThread()
-        if let engine = engineManager.currentEngine {
-            let position = await engine.currentTime
-            await queueManager.saveState(playbackPosition: position)
-        } else {
-            await queueManager.flushPendingPersistence()
+        let save = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let engine = self.engineManager.currentEngine {
+                let position = await engine.currentTime
+                await self.queueManager.saveState(playbackPosition: position)
+            } else {
+                await self.queueManager.flushPendingPersistence()
+            }
         }
+        await save.value
     }
 
     public func seek(to time: TimeInterval) async throws {

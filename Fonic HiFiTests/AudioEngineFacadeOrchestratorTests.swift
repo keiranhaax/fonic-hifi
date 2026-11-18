@@ -298,6 +298,35 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(facade.diagnosticsStatus == uiState.diagnosticsStatus)
     }
 
+    @Test("The suspension save completes even when the scene task that asked for it is cancelled")
+    @MainActor
+    func suspensionSaveSurvivesCallerCancellation() async throws {
+        let suiteName = "SuspensionSave.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let queueManager = AudioQueueManager(queueStateSuiteName: suiteName)
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: queueManager,
+            monitor: FacadeMonitorStub()
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SuspensionSave-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let track = try makeToneTrack(in: directory)
+        queueManager.replaceQueue(with: [track.toAudioTrack()], startIndex: 0)
+        facade.setCurrentEngine(FacadeEngineStub(currentTimeValue: 42), type: .avAudioEngine, format: .wav)
+
+        // The scene returns to the foreground before the save task runs.
+        let suspension = Task { @MainActor in await facade.persistQueueStateForSuspension() }
+        suspension.cancel()
+        await suspension.value
+
+        let restored = AudioQueueManager(queueStateSuiteName: suiteName)
+        #expect(await restored.restoreState())
+        #expect(restored.queueState.lastPlaybackPosition == 42)
+    }
+
     @Test("A-B loop points are taken at the engine's position, not the debounced published time")
     @MainActor
     func loopPointsUseTheEnginePosition() async {
