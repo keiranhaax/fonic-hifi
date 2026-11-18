@@ -1736,6 +1736,13 @@ extension AudioEngineFacade: AudioSessionDelegate {
     public func audioSessionMediaServicesWereReset() async {
         monitor.recordPlaybackHealthEvent(.mediaServicesResetDetected)
 
+        // Stop polling the invalidated engine, and let no playback request
+        // in flight publish over the recovery: cancel it and wait. A start
+        // that had already committed finishes first and is then recovered.
+        progressTimer.stop()
+        await cancelPlaybackRequestAndWait()
+        progressTimer.stop()
+
         let preservedPosition = stateManager.currentState.currentTime
             ?? queueManager.queueState.lastPlaybackPosition
 

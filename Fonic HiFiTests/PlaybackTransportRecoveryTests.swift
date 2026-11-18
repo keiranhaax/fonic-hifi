@@ -274,6 +274,29 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A media-services reset cancels a start in flight before recovering, so the start cannot publish over it")
+    @MainActor
+    func mediaServicesResetCancelsTheRequestInFlight() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.suspendLoad(of: tracks[1].url)
+        let selection = Task { @MainActor in try await harness.facade.play(track: tracks[1]) }
+        await harness.engine.waitUntilLoadSuspended()
+
+        await harness.facade.audioSessionMediaServicesWereReset()
+        // Had the start survived the reset, letting its load finish would
+        // publish it as playing on the discarded engine.
+        harness.engine.releaseHeldLoad()
+        _ = await selection.result
+
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(harness.stateManager.currentState.isPaused, "no late start replaced the recovered state")
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")
