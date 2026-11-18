@@ -273,8 +273,9 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
     }
 
     func testPerformanceModeUpdateAppliesTheCurrentConfigurationAndPersists() async {
-        let defaults = makeAudioEngineFacadeDefaults("performance-mode")
-        let store = AudioPlaybackSettingsStore(defaults: defaults)
+        let suiteName = "AudioEngineFacadeSettingsTests.performance-mode.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = AudioPlaybackSettingsStore(suiteName: suiteName)
         let facade = AudioEngineFacade(
             stateManager: PlaybackStateManager(),
             queueManager: AudioQueueManager(),
@@ -287,7 +288,7 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
 
         XCTAssertEqual(facade.performanceMode, .quality)
         XCTAssertEqual(facade.crossfadeDuration, 4, "neither update overwrote the other")
-        let restored = await AudioPlaybackSettingsStore(defaults: defaults).configuration(merging: .default)
+        let restored = await AudioPlaybackSettingsStore(suiteName: suiteName).configuration(merging: .default)
         XCTAssertEqual(restored.performanceMode, .quality)
         XCTAssertEqual(restored.crossfadeDuration, 4)
     }
