@@ -45,9 +45,17 @@ struct QuickActionAvailability: Equatable {
 
 /// Environment payload exposing the Quick Actions menu to tab content.
 /// ContentView owns the actions; tab views only render the menu.
-struct QuickActionsContext: Sendable {
+///
+/// Equality compares availability only. `select` is ContentView's single
+/// action handler, rebuilt on every root pass; comparing it would make each
+/// pass look like a change to every view that reads the environment value.
+struct QuickActionsContext: Sendable, Equatable {
     let availability: QuickActionAvailability
     let select: @MainActor (QuickAction) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.availability == rhs.availability
+    }
 }
 
 private struct QuickActionsContextKey: EnvironmentKey {
