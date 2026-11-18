@@ -56,6 +56,8 @@ public final class WidgetDataCoordinator: ObservableObject {
     /// have restored its queue yet. The App Group keeps the previous session's
     /// payload until then instead of an empty or 0:00 interim snapshot.
     private var isPublishing: Bool
+    /// A change is written but its debounced reload has not run yet.
+    private var hasPendingReload = false
     private static let playbackCheckpointInterval: TimeInterval = 60
     private static let orphanLookupBatchSize = 200
 
@@ -229,10 +231,12 @@ public final class WidgetDataCoordinator: ObservableObject {
     /// Nothing reports the end of playback once the process exits, and a playing
     /// snapshot would keep the widget's pause control and moving progress until
     /// the widget's own track-end entry. Publish the position as paused and request
-    /// the reload now: the debounced reload task would never run.
+    /// the reload now: the debounced reload task would never run, so a change
+    /// written within the debounce interval is flushed here as well.
     private func handleTermination() {
         // Before activation this session has published nothing to correct.
         guard isPublishing else { return }
+        let reloadWasPending = hasPendingReload
         queuePayloadTask?.cancel()
         reloadDebounceTask?.cancel()
 
@@ -246,11 +250,15 @@ public final class WidgetDataCoordinator: ObservableObject {
             from: pausedState,
             queueState: latestQueueState
         )
-        guard appGroupManager.updatePlaybackState(playbackState) else { return }
+        let playbackChanged = appGroupManager.updatePlaybackState(playbackState)
+        guard playbackChanged || reloadWasPending else { return }
 
-        lastSyncDate = Date()
+        hasPendingReload = false
+        if playbackChanged {
+            lastSyncDate = Date()
+        }
         appGroupManager.reloadWidgetTimelines()
-        logger.info("Published paused widget state before termination")
+        logger.info("Reloaded the widget before termination")
     }
 
     private func handleQueueStateChange(_ state: QueueState) {
@@ -541,6 +549,7 @@ public final class WidgetDataCoordinator: ObservableObject {
 
     private func scheduleWidgetReload() {
         reloadGeneration &+= 1
+        hasPendingReload = true
         let generation = reloadGeneration
         let reloadDelay = reloadDelay
         let appGroupManager = appGroupManager
@@ -555,6 +564,7 @@ public final class WidgetDataCoordinator: ObservableObject {
             }
 
             guard let self, self.reloadGeneration == generation else { return }
+            self.hasPendingReload = false
             appGroupManager.reloadWidgetTimelines()
         }
     }

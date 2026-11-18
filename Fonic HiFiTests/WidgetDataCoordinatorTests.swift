@@ -294,7 +294,46 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertTrue(gateFailures.isEmpty, gateFailures.joined(separator: "; "))
     }
 
-    func testTerminationWhilePausedLeavesThePublishedStateAlone() async {
+    func testTerminationFlushesAChangeStillWaitingOnTheReloadDebounce() async throws {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let reloadGate = ReloadGate()
+        let termination = PassthroughSubject<Void, Never>()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            reloadDelay: { try await reloadGate.wait() },
+            terminationPublisher: termination.eraseToAnyPublisher()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        // A track change while paused is written, but its reload is still
+        // inside the debounce when the app terminates.
+        let track = makeTrack(title: "Changed Just Before Quit")
+        source.playbackState = .paused(currentTime: 30, duration: 180)
+        source.sendQueue(QueueState(tracks: [track], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+        try await reloadGate.waitForTotalWaitCount(1)
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        termination.send(())
+
+        // The playback payload is unchanged (already paused), yet the pending
+        // change must still reach the widget before the process exits.
+        XCTAssertEqual(manager.reloadCount, 1)
+
+        await reloadGate.releaseAll()
+        await coordinator.waitForPendingReload()
+        let gateFailures = await reloadGate.failureMessages
+        XCTAssertEqual(manager.reloadCount, 1)
+        XCTAssertTrue(gateFailures.isEmpty, gateFailures.joined(separator: "; "))
+    }
+
+    /// Once every write has reached the widget, a paused termination has nothing
+    /// to publish or reload.
+    func testTerminationWithNothingPendingLeavesThePublishedStateAlone() async {
         let source = WidgetCoordinatorSource()
         let manager = RecordingWidgetSharedStateManager()
         let termination = PassthroughSubject<Void, Never>()
