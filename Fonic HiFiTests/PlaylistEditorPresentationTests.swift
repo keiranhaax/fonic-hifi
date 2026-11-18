@@ -134,6 +134,23 @@ final class PlaylistEditorPresentationTests: XCTestCase {
         XCTAssertEqual(viewModel.availableTracks.map(\.id), [alpha.id, gamma.id], "Members are not offered again")
     }
 
+    func testFailedPickerListShowsItsFailureAndRetryRecovers() async {
+        let (playlistID, store) = makeStore(tracks: [alpha])
+        let viewModel = PlaylistEditorViewModel(playlistID: playlistID, store: store)
+        await viewModel.load()
+        await store.setFailsCandidates(true)
+
+        await viewModel.loadCandidates()
+        XCTAssertNil(viewModel.candidates)
+        XCTAssertNotNil(viewModel.candidateLoadFailure, "The picker leaves its spinner for a failure it can retry")
+        XCTAssertNil(viewModel.alert)
+
+        await store.setFailsCandidates(false)
+        await viewModel.loadCandidates()
+        XCTAssertNil(viewModel.candidateLoadFailure)
+        XCTAssertEqual(viewModel.availableTracks.map(\.id), [beta.id, gamma.id])
+    }
+
     func testMoveAnchorIsTheFirstUnmovedRowAtOrAfterTheDrop() {
         let ids = [alpha.id, beta.id, gamma.id]
         XCTAssertNil(PlaylistEditorViewModel.moveAnchor(movingOffsets: [0], toOffset: 3, in: ids))
@@ -175,6 +192,11 @@ private actor PlaylistStoreStub: PlaylistMutationStore {
     private(set) var lastAddedTrackIDs: [UUID] = []
     private(set) var lastMove: (trackIDs: [UUID], anchor: UUID?)?
     private(set) var candidateLoads = 0
+    private var failsCandidates = false
+
+    func setFailsCandidates(_ fails: Bool) {
+        failsCandidates = fails
+    }
     /// Calls to the editor-state variants that reload the whole library.
     private(set) var libraryReloadingCalls = 0
 
@@ -215,6 +237,9 @@ private actor PlaylistStoreStub: PlaylistMutationStore {
 
     func playlistCandidateTracks() async throws -> [PlaylistTrackSnapshot] {
         candidateLoads += 1
+        if failsCandidates {
+            throw PlaylistMutationError.invalidMove
+        }
         return state.libraryTracks
     }
 
