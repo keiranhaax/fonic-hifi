@@ -106,8 +106,9 @@ final class LoudnessAnalysisCoordinator: ObservableObject {
                         dateModified: candidate.dateModified
                     )
                     try Task.checkCancellation()
-                    try await store.save(profile)
-                    analyzedCount += 1
+                    if try await store.save(profile) {
+                        analyzedCount += 1
+                    }
                 } catch is CancellationError {
                     return
                 } catch {

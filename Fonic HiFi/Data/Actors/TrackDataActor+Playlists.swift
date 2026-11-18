@@ -54,6 +54,12 @@ protocol PlaylistMutationStore: Sendable {
 
     func playlistEditorState(playlistID: UUID) async throws -> PlaylistEditorState
 
+    /// Renames a static or smart playlist. The name is trimmed and must not be empty.
+    func renamePlaylist(playlistID: UUID, to name: String) async throws -> PlaylistMutationSnapshot
+
+    /// Deletes the playlist itself. Its tracks stay in the library.
+    func deletePlaylist(playlistID: UUID) async throws
+
     func addTracks(
         trackIDs: [UUID],
         toPlaylist playlistID: UUID
@@ -99,6 +105,31 @@ extension TrackDataActor: PlaylistMutationStore {
     func playlistEditorState(playlistID: UUID) async throws -> PlaylistEditorState {
         let playlist = try resolvePlaylist(with: playlistID)
         return try makePlaylistEditorState(playlist)
+    }
+
+    func renamePlaylist(playlistID: UUID, to name: String) async throws -> PlaylistMutationSnapshot {
+        try requireMutationAllowed()
+        let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedName.isEmpty else {
+            throw PlaylistMutationError.emptyName
+        }
+        let playlist = try resolvePlaylist(with: playlistID)
+        guard playlist.name != normalizedName else {
+            return makePlaylistSnapshot(playlist)
+        }
+
+        playlist.name = normalizedName
+        playlist.dateModified = Date()
+        try savePlaylistMutation(operation: "rename playlist")
+        return makePlaylistSnapshot(playlist)
+    }
+
+    func deletePlaylist(playlistID: UUID) async throws {
+        try requireMutationAllowed()
+        let playlist = try resolvePlaylist(with: playlistID)
+        // Membership is a nullify relationship, so the tracks stay in the library.
+        modelContext.delete(playlist)
+        try savePlaylistMutation(operation: "delete playlist")
     }
 
     func smartPlaylistTrackIDs(playlistID: UUID) throws -> [UUID] {

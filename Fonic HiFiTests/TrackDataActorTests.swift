@@ -934,7 +934,9 @@ private struct TrackActorEnvironment {
 }
 
 private func makeEnvironment(testCase: XCTestCase) throws -> TrackActorEnvironment {
-    let schema = Schema([Track.self, Artist.self, Album.self, Playlist.self, ListeningSession.self])
+    // The full production schema: removal and pruning also clear loudness
+    // analyses and enrichment state.
+    let schema = Schema(versionedSchema: SchemaV5.self)
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let actor = TrackDataActor(modelContainer: container)

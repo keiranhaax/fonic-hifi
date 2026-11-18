@@ -322,6 +322,12 @@ private actor PlaylistMutationStoreSpy: PlaylistMutationStore {
         return initialState
     }
 
+    func renamePlaylist(playlistID _: UUID, to _: String) async throws -> PlaylistMutationSnapshot {
+        mutationState.playlist
+    }
+
+    func deletePlaylist(playlistID _: UUID) async throws {}
+
     func addTracks(
         trackIDs _: [UUID],
         toPlaylist _: UUID

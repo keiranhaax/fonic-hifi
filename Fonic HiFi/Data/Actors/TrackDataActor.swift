@@ -879,22 +879,14 @@ public actor TrackDataActor {
         }
     }
 
-    /// Delete a specific track by identifier
+    /// Remove a specific track by persistent identifier, with the same
+    /// clean-up as `removeTracksFromLibrary(trackIDs:documentsDirectory:)`.
     /// - Parameter id: PersistentIdentifier of the track to delete
     /// - Throws: TrackDataError if deletion fails
     public func deleteTrack(_ id: PersistentIdentifier) throws {
         try requireMutationAllowed()
         let track = try resolveTrack(with: id)
-
-        modelContext.delete(track)
-
-        do {
-            try modelContext.saveOrRollback()
-            logger.info("Successfully deleted track: \(track.id, privacy: .private(mask: .hash))")
-        } catch {
-            logger.error("Failed to delete track: \(error.localizedDescription, privacy: .private)")
-            throw TrackDataError.deleteFailed(error)
-        }
+        _ = try removeTracksFromLibrary(trackIDs: [track.id])
     }
 
     /// Quarantine temporarily unavailable tracks and remove only records that exceed the policy.

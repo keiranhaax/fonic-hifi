@@ -17,8 +17,10 @@ public struct LoudnessAnalysisCandidate: Sendable, Equatable {
     }
 }
 
-/// Owns every write to `TrackLoudnessAnalysis` and serves Sendable profiles.
-/// Analysis runs elsewhere; only identifiers and value types cross into here.
+/// Owns every write to `TrackLoudnessAnalysis` and serves Sendable profiles,
+/// except that `TrackDataActor.removeTracksFromLibrary` deletes a removed
+/// track's row in the same transaction as the track. Analysis runs elsewhere;
+/// only identifiers and value types cross into here.
 @ModelActor
 public actor LoudnessAnalysisStore: LoudnessProfileProviding {
     private var mutationPolicy: DataMutationPolicy = .normal
@@ -38,14 +40,22 @@ public actor LoudnessAnalysisStore: LoudnessProfileProviding {
 
     // MARK: - Writes
 
-    public func save(_ profile: TrackLoudnessProfile) throws {
+    /// Stores the analysis, unless its track was removed from the library
+    /// while it was being analyzed. Returns whether a row was written.
+    @discardableResult
+    public func save(_ profile: TrackLoudnessProfile) throws -> Bool {
         try requireMutationAllowed()
+        let trackID = profile.trackID
+        guard try modelContext.fetchCount(FetchDescriptor<Track>(predicate: #Predicate { $0.id == trackID })) > 0 else {
+            return false
+        }
         if let row = try fetchRow(trackID: profile.trackID) {
             row.apply(profile)
         } else {
             modelContext.insert(TrackLoudnessAnalysis(profile: profile))
         }
         try modelContext.saveOrRollback()
+        return true
     }
 
     public func deleteProfile(forTrack id: UUID) throws {
