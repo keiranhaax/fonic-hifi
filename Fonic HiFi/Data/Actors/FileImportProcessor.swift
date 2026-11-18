@@ -24,6 +24,33 @@ struct DefaultSecurityScopedAccessor: SecurityScopedAccessing {
     }
 }
 
+/// Names of the uniquely prefixed copies the import pipeline stages in the
+/// managed container before validation and the move to the final name.
+enum ImportStagingName {
+    static let prefix = ".staging-"
+
+    static func stagedFileName(for sourceFileName: String, id: UUID = UUID()) -> String {
+        "\(prefix)\(id.uuidString)-\(sourceFileName)"
+    }
+
+    /// The source name inside a staged name, or `nil` when `name` does not
+    /// have the exact `.staging-<UUID>-<name>` form.
+    static func sourceName(fromStagedName name: String) -> String? {
+        guard name.hasPrefix(prefix) else { return nil }
+        let remainder = name.dropFirst(prefix.count)
+        let identifierLength = 36
+        guard remainder.count > identifierLength + 1 else { return nil }
+        let identifierEnd = remainder.index(remainder.startIndex, offsetBy: identifierLength)
+        guard UUID(uuidString: String(remainder[..<identifierEnd])) != nil,
+              remainder[identifierEnd] == "-"
+        else {
+            return nil
+        }
+        let sourceName = remainder[remainder.index(after: identifierEnd)...]
+        return sourceName.isEmpty ? nil : String(sourceName)
+    }
+}
+
 /// Actor responsible for file I/O operations during import
 /// Runs off main thread to prevent UI blocking
 actor FileImportProcessor {
@@ -33,7 +60,6 @@ actor FileImportProcessor {
     typealias FileMover = @Sendable (URL, URL) throws -> Void
     typealias FileRemover = @Sendable (URL) throws -> Void
 
-    private static let stagingPrefix = ".staging-"
     private static let maxCollisionRetries = 8
 
     struct DiscoveredAudioFile: Sendable {
@@ -809,7 +835,7 @@ actor FileImportProcessor {
             includingPropertiesForKeys: nil,
             options: [],
         )
-        for entry in entries where entry.lastPathComponent.hasPrefix(Self.stagingPrefix) {
+        for entry in entries where entry.lastPathComponent.hasPrefix(ImportStagingName.prefix) {
             do {
                 try fileManager.removeItem(at: entry)
             } catch {
@@ -895,7 +921,7 @@ actor FileImportProcessor {
 
         do {
             stagingURL = baseDirectory.appendingPathComponent(
-                "\(Self.stagingPrefix)\(UUID().uuidString)-\(resolvedURL.lastPathComponent)",
+                ImportStagingName.stagedFileName(for: resolvedURL.lastPathComponent),
             )
             guard let currentStagingURL = stagingURL else { throw ImportValidationError.stagingFailed }
             try coordinatedCopy(resolvedURL, currentStagingURL)
@@ -913,7 +939,11 @@ actor FileImportProcessor {
             }
 
             try Task.checkCancellation()
-            let trackMetadata = try await metadataExtractor.extractTrackMetadata(from: currentStagingURL)
+            // The staged copy has a generated name; untagged titles come from the source.
+            let trackMetadata = try await metadataExtractor.extractTrackMetadata(
+                from: currentStagingURL,
+                source: ImportedFileSource(url: resolvedURL),
+            )
             guard Self.isFinite(trackMetadata) else {
                 throw ImportValidationError.invalidMetadata
             }

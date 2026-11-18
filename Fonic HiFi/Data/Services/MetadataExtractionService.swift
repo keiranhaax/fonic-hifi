@@ -12,7 +12,25 @@ import OSLog
 /// Service for extracting metadata from audio files into Sendable data structures
 public protocol MetadataExtracting: Sendable {
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata
+    /// Reads tags from `url`, usually a staged copy, and takes any value that
+    /// falls back to the file system (such as an untagged title) from `source`.
+    func extractTrackMetadata(from url: URL, source: ImportedFileSource) async throws -> TrackMetadata
     func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata]
+}
+
+/// The file a person chose to import. The pipeline reads a staged copy with a
+/// generated name, so file-name fallbacks must come from this source instead.
+public struct ImportedFileSource: Sendable, Equatable {
+    public let url: URL
+
+    public init(url: URL) {
+        self.url = url
+    }
+
+    /// The title an untagged file gets: its own name without the extension.
+    var fallbackTitle: String {
+        url.deletingPathExtension().lastPathComponent
+    }
 }
 
 /// Sendable metadata values captured in one pass from an AVAsset.
@@ -115,6 +133,11 @@ private struct AVAssetMetadataLoader: MetadataAssetLoading {
 }
 
 extension MetadataExtracting {
+    /// Extractors without file-name fallbacks read the file they are given.
+    func extractTrackMetadata(from url: URL, source _: ImportedFileSource) async throws -> TrackMetadata {
+        try await extractTrackMetadata(from: url)
+    }
+
     /// Extract metadata with default concurrency based on CPU cores
     func extractMetadata(from urls: [URL]) async throws -> [TrackMetadata] {
         try await extractMetadata(from: urls, maxConcurrentTasks: max(4, ProcessInfo.processInfo.activeProcessorCount))
@@ -155,6 +178,11 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
     /// - Returns: TrackMetadata with extracted information
     /// - Throws: MetadataExtractionError if extraction fails
     public func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
+        try await extractTrackMetadata(from: url, source: ImportedFileSource(url: url))
+    }
+
+    /// Extract metadata from `url`, taking file-name fallbacks from `source`.
+    public func extractTrackMetadata(from url: URL, source: ImportedFileSource) async throws -> TrackMetadata {
         // Start security-scoped access if needed (returns false for app container files)
         let startedAccessing = url.startAccessingSecurityScopedResource()
         defer {
@@ -198,7 +226,7 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
         // Create TrackMetadata with extracted information
         let trackMetadata = TrackMetadata(
             url: url,
-            title: metadataValues.title ?? url.deletingPathExtension().lastPathComponent,
+            title: metadataValues.title ?? source.fallbackTitle,
             artist: metadataValues.artist ?? "Unknown Artist",
             album: metadataValues.album ?? "Unknown Album",
             albumArtist: metadataValues.albumArtist,

@@ -272,6 +272,26 @@ final class FileImportProcessorTests: XCTestCase {
     }
 
     @MainActor
+    func testUntaggedFileTitleComesFromSourceNameRatherThanStagedCopy() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceDirectory = try makeTemporaryTestDirectory(named: "UntaggedTitle", testCase: self)
+        let sourceURL = sourceDirectory.appendingPathComponent("Morning Light.wav")
+        try makeValidPCMTestWAVData().write(to: sourceURL)
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let file = FileImportProcessor.DiscoveredAudioFile(originalURL: sourceURL, securityScopedBookmark: nil)
+
+        let results = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.title, "Morning Light")
+        XCTAssertEqual(track.url.lastPathComponent, "Morning Light.wav")
+    }
+
+    @MainActor
     func testStalledSourceDownloadFailsOnlyThatFileBeforeCopying() async throws {
         let managedDirectory = try makeManagedImportDirectory(testCase: self)
         let sourceFiles = try makeTemporaryFiles(count: 2, testCase: self)
