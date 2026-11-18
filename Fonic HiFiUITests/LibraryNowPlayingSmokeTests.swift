@@ -620,6 +620,19 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         return band
     }
 
+    /// Leaves the persisted equalizer flat and off for the tests that follow.
+    /// Reset to Flat keeps the switch as it is, so the switch goes off first.
+    private func restoreFlatDisabledEqualizer(_ enableSwitch: XCUIElement, in app: XCUIApplication) {
+        for _ in 0 ..< 3 where enableSwitch.exists && !enableSwitch.isHittable {
+            app.swipeDown()
+        }
+        if enableSwitch.exists, enableSwitch.isHittable {
+            setSwitch(enableSwitch, enabled: false)
+        }
+        let reset = app.buttons["Reset to Flat"]
+        if reset.exists { reset.tap() }
+    }
+
     /// The band's gain in decibels, read from its VoiceOver value.
     private func equalizerGain(of band: XCUIElement) -> Double? {
         guard let value = band.value as? String,
@@ -646,13 +659,13 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let app = launchPreviewApp()
         let band = openEqualizerBand(in: app)
         // The equalizer persists between launches, so start from whatever
-        // gain the band has. Reset to Flat afterwards restores the default,
-        // which is flat and off, for the tests that follow.
-        addTeardownBlock {
-            let reset = app.buttons["Reset to Flat"]
-            if reset.exists { reset.tap() }
-        }
+        // gain the band has. Afterwards, switching it off and Reset to Flat
+        // (which keeps the switch as it is) restore the default, flat and off,
+        // for the tests that follow.
         let enableSwitch = app.switches["Enable Equalizer"]
+        addTeardownBlock {
+            self.restoreFlatDisabledEqualizer(enableSwitch, in: app)
+        }
         XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5), "Equalizer enable switch not found")
         setSwitch(enableSwitch, enabled: true)
 
@@ -692,6 +705,35 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
             )
         XCTAssertEqual(equalizerGain(of: band), movedGain, "A swipe off the thumb changed the gain")
         XCTAssertGreaterThan(band.frame.minY, startMinY + 20, "A swipe on the bands did not scroll the list")
+    }
+
+    func testReopeningTheEqualizerKeepsADisabledPresetOff() throws {
+        let app = launchPreviewApp()
+        _ = openEqualizerBand(in: app)
+        let enableSwitch = app.switches["Enable Equalizer"]
+        XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5), "Equalizer enable switch not found")
+        addTeardownBlock {
+            self.restoreFlatDisabledEqualizer(enableSwitch, in: app)
+        }
+        setSwitch(enableSwitch, enabled: true)
+
+        let preset = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Preset")).firstMatch
+        XCTAssertTrue(preset.waitForExistence(timeout: 5), "Preset picker not found")
+        preset.tap()
+        let rock = app.buttons["Rock"]
+        XCTAssertTrue(rock.waitForExistence(timeout: 3), "Rock preset not offered")
+        rock.tap()
+        setSwitch(enableSwitch, enabled: false)
+        XCTAssertEqual(enableSwitch.value as? String, "0")
+
+        // Leave and reopen: showing the saved Rock preset must not switch the DSP back on.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let equalizerLink = app.staticTexts["Equalizer"]
+        XCTAssertTrue(equalizerLink.waitForExistence(timeout: 5))
+        equalizerLink.tap()
+        XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5))
+        XCTAssertEqual(enableSwitch.value as? String, "0", "Opening the Equalizer turned a disabled preset back on")
+        XCTAssertFalse(app.staticTexts["DSP Active"].exists)
     }
 
     func testAudioSettingsExposeOnlyAppliedPlaybackControls() throws {
