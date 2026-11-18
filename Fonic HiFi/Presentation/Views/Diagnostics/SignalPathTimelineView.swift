@@ -28,6 +28,18 @@ struct SignalPathTimelineNode: Identifiable {
 
     var id: SignalPathTimelineNodeKind { kind }
 
+    /// The marker a problem node shows inside its card and speaks in its
+    /// value, so the problem never depends on the icon or its color.
+    var problemLabel: String? {
+        guard isProblem else { return nil }
+        guard !issues.isEmpty else { return String(localized: "Needs attention") }
+        return Self.issueCountLabel(issues.count)
+    }
+
+    static func issueCountLabel(_ count: Int) -> String {
+        String(AttributedString(localized: "^[\(count) issue](inflect: true)").characters)
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.kind == rhs.kind &&
             lhs.title == rhs.title &&
@@ -332,6 +344,36 @@ struct SignalPathTimelineModel: Equatable {
         )
     }
 
+    /// The card is one element whose label and value replace its children's,
+    /// so the value carries what a sighted user sees: the problem marker, the
+    /// summary and, when expanded, each evidence row with its level, the
+    /// issues and the footnote. The expanded state closes the value.
+    static func accessibilityValue(for node: SignalPathTimelineNode, isExpanded: Bool) -> String {
+        var parts = [node.problemLabel, node.summary].compactMap(\.self)
+        if isExpanded {
+            parts += node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
+            parts += node.issues.map(\.description)
+            parts += [node.footnote].compactMap(\.self)
+        }
+        parts.append(isExpanded ? String(localized: "Expanded") : String(localized: "Collapsed"))
+        return parts.joined(separator: ". ")
+    }
+
+    /// Reported evidence is file metadata on the source node; on every other
+    /// node it is state another layer reported (the session, a stage).
+    static func evidenceDescription(_ level: SignalPathEvidenceLevel, in kind: SignalPathTimelineNodeKind) -> String {
+        switch level {
+        case .measured:
+            String(localized: "Measured")
+        case .reported:
+            kind == .source ? String(localized: "File metadata") : String(localized: "Reported")
+        case .estimated:
+            String(localized: "Estimated")
+        case .unavailable:
+            String(localized: "Not available")
+        }
+    }
+
     private static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
         if processing.isBypassed {
             String(localized: "Bypassed")
@@ -582,6 +624,13 @@ struct SignalPathTimelineView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
 
+                if let problemLabel = node.problemLabel {
+                    // Glyph and text inside the card, in both layouts.
+                    Label(problemLabel, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+
                 if expandedNodes.contains(node.kind) {
                     evidenceDetails(for: node)
                 }
@@ -600,18 +649,14 @@ struct SignalPathTimelineView: View {
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title)
-        .accessibilityValue(accessibilityValue(for: node))
-        .accessibilityHint("Double tap for evidence details")
-    }
-
-    /// The card is one element whose label and value replace its children's,
-    /// so expanded details are spoken through the value: the summary, then
-    /// each evidence row with its level, the issues, and the footnote.
-    private func accessibilityValue(for node: SignalPathTimelineNode) -> String {
-        guard expandedNodes.contains(node.kind) else { return node.summary }
-        let evidence = node.evidence.map { "\($0.value), \(evidenceDescription($0.level, in: node.kind))" }
-        let details = [node.summary] + evidence + node.issues.map(\.description) + [node.footnote].compactMap(\.self)
-        return details.joined(separator: ". ")
+        .accessibilityValue(
+            SignalPathTimelineModel.accessibilityValue(for: node, isExpanded: expandedNodes.contains(node.kind))
+        )
+        .accessibilityHint(
+            expandedNodes.contains(node.kind)
+                ? String(localized: "Double tap to hide evidence details")
+                : String(localized: "Double tap to show evidence details")
+        )
     }
 
     private func nodeIcon(_ node: SignalPathTimelineNode) -> some View {
@@ -640,7 +685,7 @@ struct SignalPathTimelineView: View {
                         }
                     Text(item.value)
                         .font(.caption)
-                    Text(evidenceDescription(item.level, in: node.kind))
+                    Text(SignalPathTimelineModel.evidenceDescription(item.level, in: node.kind))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -695,21 +740,6 @@ struct SignalPathTimelineView: View {
             .orange
         case .unavailable:
             .secondary
-        }
-    }
-
-    /// Reported evidence is file metadata on the source node; on every other
-    /// node it is state another layer reported (the session, a stage).
-    private func evidenceDescription(_ level: SignalPathEvidenceLevel, in kind: SignalPathTimelineNodeKind) -> String {
-        switch level {
-        case .measured:
-            String(localized: "Measured")
-        case .reported:
-            kind == .source ? String(localized: "File metadata") : String(localized: "Reported")
-        case .estimated:
-            String(localized: "Estimated")
-        case .unavailable:
-            String(localized: "Not available")
         }
     }
 

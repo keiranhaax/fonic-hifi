@@ -63,6 +63,47 @@ final class SignalPathTimelineModelTests: XCTestCase {
         )
     }
 
+    func testProblemNodesCarryAVisibleAndSpokenIssueMarker() throws {
+        let issues = [
+            ValidationIssue(type: .processingDetected, description: "Equalizer on", severity: .warning, suggestedResolution: "Disable EQ"),
+            ValidationIssue(type: .volumeScaling, description: "Volume low", severity: .warning, suggestedResolution: "Raise it"),
+            ValidationIssue(type: .deviceLimitation, description: "Route", severity: .warning, suggestedResolution: "Use USB"),
+        ]
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: issues))
+        let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
+        let route = try XCTUnwrap(model.nodes.first { $0.kind == .routeDevice })
+        let source = try XCTUnwrap(model.nodes.first { $0.kind == .source })
+
+        XCTAssertEqual(dsp.problemLabel, "2 issues")
+        XCTAssertEqual(route.problemLabel, "1 issue")
+        XCTAssertNil(source.problemLabel)
+
+        let collapsed = SignalPathTimelineModel.accessibilityValue(for: dsp, isExpanded: false)
+        XCTAssertTrue(collapsed.hasPrefix("2 issues. \(dsp.summary)"), collapsed)
+        XCTAssertTrue(collapsed.hasSuffix("Collapsed"), collapsed)
+        XCTAssertFalse(collapsed.contains("Equalizer on"), "details stay behind the expansion")
+
+        let expanded = SignalPathTimelineModel.accessibilityValue(for: dsp, isExpanded: true)
+        XCTAssertTrue(expanded.hasPrefix("2 issues. "), expanded)
+        XCTAssertTrue(expanded.contains("Equalizer on"), expanded)
+        XCTAssertTrue(expanded.hasSuffix("Expanded"), expanded)
+
+        let healthy = SignalPathTimelineModel.accessibilityValue(for: source, isExpanded: false)
+        XCTAssertEqual(healthy, "\(source.summary). Collapsed")
+    }
+
+    func testOversOnlyEngineOutputIsMarkedWithoutAnIssueCount() throws {
+        let model = SignalPathTimelineModel(snapshot: makeSnapshot(
+            issues: [], overs: OutputOverSummary(sampleCount: 4, peakDBFS: 0.5, isCounting: true)
+        ))
+        let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
+        XCTAssertTrue(output.isProblem)
+        XCTAssertEqual(output.problemLabel, "Needs attention")
+        XCTAssertTrue(
+            SignalPathTimelineModel.accessibilityValue(for: output, isExpanded: false).hasPrefix("Needs attention. ")
+        )
+    }
+
     func testTimelineUsesKilohertzFormatterAndKeepsEvidenceLevels() throws {
         let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
         let source = try XCTUnwrap(model.nodes.first { $0.kind == .source })
