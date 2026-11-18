@@ -15,4 +15,17 @@ extension ModelContext {
             throw error
         }
     }
+
+    /// Runs `body`, discarding every pending change if it throws, so work that
+    /// mutated the context before failing (an insert whose linking then threw,
+    /// or relinks before a cancellation) is never committed by a later,
+    /// unrelated save.
+    func rollingBackOnError<Result>(_ body: () throws -> Result) rethrows -> Result {
+        do {
+            return try body()
+        } catch {
+            rollback()
+            throw error
+        }
+    }
 }

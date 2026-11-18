@@ -51,17 +51,21 @@ extension TrackDataActor {
         try requireMutationAllowed()
         var updatedTracks = 0
 
-        for update in updates {
-            try Task.checkCancellation()
-            guard (1 ... 32).contains(update.bitDepth),
-                  let track = try getTrack(by: update.trackID),
-                  isLosslessBitDepthRepairCandidate(track),
-                  track.bitDepth != update.bitDepth else {
-                continue
-            }
+        // A cancellation or fetch failure after some updates must not leave
+        // them pending for a later, unrelated save to commit.
+        try modelContext.rollingBackOnError {
+            for update in updates {
+                try Task.checkCancellation()
+                guard (1 ... 32).contains(update.bitDepth),
+                      let track = try getTrack(by: update.trackID),
+                      isLosslessBitDepthRepairCandidate(track),
+                      track.bitDepth != update.bitDepth else {
+                    continue
+                }
 
-            track.bitDepth = update.bitDepth
-            updatedTracks += 1
+                track.bitDepth = update.bitDepth
+                updatedTracks += 1
+            }
         }
 
         if modelContext.hasChanges {

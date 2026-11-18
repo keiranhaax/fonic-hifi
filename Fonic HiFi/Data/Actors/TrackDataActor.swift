@@ -440,11 +440,13 @@ public actor TrackDataActor {
 
         var artistCache: [String: Artist] = [:]
         var albumCache: [String: Album] = [:]
-        let track = try insertTrackWithoutSaving(
-            from: metadata,
-            artistCache: &artistCache,
-            albumCache: &albumCache
-        )
+        let track = try modelContext.rollingBackOnError {
+            try insertTrackWithoutSaving(
+                from: metadata,
+                artistCache: &artistCache,
+                albumCache: &albumCache
+            )
+        }
 
         do {
             try modelContext.saveOrRollback()
@@ -468,11 +470,13 @@ public actor TrackDataActor {
 
         var artistCache: [String: Artist] = [:]
         var albumCache: [String: Album] = [:]
-        let track = try insertTrackWithoutSaving(
-            from: metadata,
-            artistCache: &artistCache,
-            albumCache: &albumCache
-        )
+        let track = try modelContext.rollingBackOnError {
+            try insertTrackWithoutSaving(
+                from: metadata,
+                artistCache: &artistCache,
+                albumCache: &albumCache
+            )
+        }
 
         do {
             try modelContext.saveOrRollback()
@@ -556,68 +560,72 @@ public actor TrackDataActor {
         var pendingChanges = 0
         var vacated = EmptyCollectionCandidates()
 
-        for update in updates {
-            try Task.checkCancellation()
-            guard let track = try getTrack(by: update.trackID),
-                  let albumArtist = normalizedMetadataValue(update.albumArtist)
-            else {
-                continue
-            }
-            vacated.insert(track)
+        // A cancellation or failure after some relinks must not leave them
+        // pending for a later, unrelated save to commit without the prune.
+        try modelContext.rollingBackOnError {
+            for update in updates {
+                try Task.checkCancellation()
+                guard let track = try getTrack(by: update.trackID),
+                      let albumArtist = normalizedMetadataValue(update.albumArtist)
+                else {
+                    continue
+                }
+                vacated.insert(track)
 
-            let resolvedAlbum = resolvedAlbumTitle(update.album)
-            let resolvedArtist = resolvedArtistName(update.artist.isEmpty ? track.artist : update.artist)
-            let oldAlbumIdentity = track.albumRelation.map {
-                normalizedAlbumKey(title: $0.title, albumArtist: $0.albumArtist)
-            }
-            let newAlbumIdentity = normalizedAlbumKey(title: resolvedAlbum, albumArtist: albumArtist)
+                let resolvedAlbum = resolvedAlbumTitle(update.album)
+                let resolvedArtist = resolvedArtistName(update.artist.isEmpty ? track.artist : update.artist)
+                let oldAlbumIdentity = track.albumRelation.map {
+                    normalizedAlbumKey(title: $0.title, albumArtist: $0.albumArtist)
+                }
+                let newAlbumIdentity = normalizedAlbumKey(title: resolvedAlbum, albumArtist: albumArtist)
 
-            if normalizedMetadataValue(track.albumArtist) != albumArtist {
-                track.albumArtist = albumArtist
-                updatedTracks += 1
-            }
+                if normalizedMetadataValue(track.albumArtist) != albumArtist {
+                    track.albumArtist = albumArtist
+                    updatedTracks += 1
+                }
 
-            let linkResult = try linkAlbumArtistRelationships(
-                track: track,
-                albumTitle: resolvedAlbum,
-                artistName: resolvedArtist,
-                albumArtistName: albumArtist,
-                genre: update.genre ?? track.genre,
-                year: update.year ?? track.year,
-                artwork: update.artwork ?? track.artwork,
-                overwriteTrackRelations: false,
-                artistCache: &artistCache,
-                albumCache: &albumCache
-            )
-
-            if oldAlbumIdentity != newAlbumIdentity || track.albumRelation == nil {
-                let album = try findOrCreateAlbum(
-                    title: resolvedAlbum,
-                    albumArtist: albumArtist,
-                    year: update.year ?? track.year,
+                let linkResult = try linkAlbumArtistRelationships(
+                    track: track,
+                    albumTitle: resolvedAlbum,
+                    artistName: resolvedArtist,
+                    albumArtistName: albumArtist,
                     genre: update.genre ?? track.genre,
+                    year: update.year ?? track.year,
                     artwork: update.artwork ?? track.artwork,
-                    cache: &albumCache
-                ).album
-                track.albumRelation = album
-                album.isCompilation = normalizedLookupValue(albumArtist) != normalizedLookupValue(resolvedArtist)
+                    overwriteTrackRelations: false,
+                    artistCache: &artistCache,
+                    albumCache: &albumCache
+                )
+
+                if oldAlbumIdentity != newAlbumIdentity || track.albumRelation == nil {
+                    let album = try findOrCreateAlbum(
+                        title: resolvedAlbum,
+                        albumArtist: albumArtist,
+                        year: update.year ?? track.year,
+                        genre: update.genre ?? track.genre,
+                        artwork: update.artwork ?? track.artwork,
+                        cache: &albumCache
+                    ).album
+                    track.albumRelation = album
+                    album.isCompilation = normalizedLookupValue(albumArtist) != normalizedLookupValue(resolvedArtist)
+                }
+
+                createdArtists += linkResult.createdArtists
+                createdAlbums += linkResult.createdAlbum ? 1 : 0
+                if linkResult.trackUpdated {
+                    updatedTracks += 1
+                }
+                pendingChanges += 1
+
+                if pendingChanges >= effectiveBatchSize {
+                    try saveRepairBatch(pruning: &vacated)
+                    pendingChanges = 0
+                }
             }
 
-            createdArtists += linkResult.createdArtists
-            createdAlbums += linkResult.createdAlbum ? 1 : 0
-            if linkResult.trackUpdated {
-                updatedTracks += 1
-            }
-            pendingChanges += 1
-
-            if pendingChanges >= effectiveBatchSize {
+            if modelContext.hasChanges {
                 try saveRepairBatch(pruning: &vacated)
-                pendingChanges = 0
             }
-        }
-
-        if modelContext.hasChanges {
-            try saveRepairBatch(pruning: &vacated)
         }
 
         return AlbumArtistBackfillResult(
