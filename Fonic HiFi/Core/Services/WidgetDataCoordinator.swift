@@ -52,6 +52,10 @@ public final class WidgetDataCoordinator: ObservableObject {
     private var reloadGeneration: UInt = 0
     private var latestQueueState: QueueState
     private var lastPlaybackCheckpointDate: Date?
+    /// False until `activate()` or `syncCurrentState()`, while the app may not
+    /// have restored its queue yet. The App Group keeps the previous session's
+    /// payload until then instead of an empty or 0:00 interim snapshot.
+    private var isPublishing: Bool
     private static let playbackCheckpointInterval: TimeInterval = 60
 
     // MARK: - Published State
@@ -61,6 +65,8 @@ public final class WidgetDataCoordinator: ObservableObject {
 
     // MARK: - Initialization
 
+    /// The production coordinator publishes nothing until `activate()` is called
+    /// once the audio engine has initialized and restored the persisted queue.
     public convenience init(
         audioService: AudioEngineFacade,
         artworkService: ArtworkService? = nil
@@ -90,7 +96,8 @@ public final class WidgetDataCoordinator: ObservableObject {
             terminationPublisher: NotificationCenter.default
                 .publisher(for: UIApplication.willTerminateNotification)
                 .map { _ in }
-                .eraseToAnyPublisher()
+                .eraseToAnyPublisher(),
+            waitsForActivation: true
         )
     }
 
@@ -105,7 +112,8 @@ public final class WidgetDataCoordinator: ObservableObject {
         appGroupManager: any WidgetSharedStateManaging,
         artworkCache: any WidgetArtworkCaching,
         reloadDelay: @escaping @Sendable () async throws -> Void,
-        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher()
+        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
+        waitsForActivation: Bool = false
     ) {
         self.playbackStateProvider = playbackStateProvider
         self.playbackRateProvider = playbackRateProvider
@@ -114,6 +122,7 @@ public final class WidgetDataCoordinator: ObservableObject {
         self.appGroupManager = appGroupManager
         self.artworkCache = artworkCache
         self.reloadDelay = reloadDelay
+        isPublishing = !waitsForActivation
 
         let initialQueueState = queueStateProvider()
         latestQueueState = initialQueueState
@@ -178,6 +187,7 @@ public final class WidgetDataCoordinator: ObservableObject {
     // MARK: - State Change Handlers
 
     private func handlePlaybackStateChange(_ change: PlaybackStateChange) {
+        guard isPublishing else { return }
         let playbackState = createWidgetPlaybackState(
             from: change.nextState,
             queueState: latestQueueState
@@ -204,6 +214,7 @@ public final class WidgetDataCoordinator: ObservableObject {
     }
 
     private func handlePlaybackRateChange() {
+        guard isPublishing else { return }
         let playbackState = createWidgetPlaybackState(
             from: playbackStateProvider(),
             queueState: latestQueueState
@@ -219,6 +230,8 @@ public final class WidgetDataCoordinator: ObservableObject {
     /// the widget's own track-end entry. Publish the position as paused and request
     /// the reload now: the debounced reload task would never run.
     private func handleTermination() {
+        // Before activation this session has published nothing to correct.
+        guard isPublishing else { return }
         queuePayloadTask?.cancel()
         reloadDebounceTask?.cancel()
 
@@ -241,6 +254,7 @@ public final class WidgetDataCoordinator: ObservableObject {
 
     private func handleQueueStateChange(_ state: QueueState) {
         latestQueueState = state
+        guard isPublishing else { return }
         queueGeneration &+= 1
         let generation = queueGeneration
 
@@ -259,9 +273,22 @@ public final class WidgetDataCoordinator: ObservableObject {
 
     // MARK: - Sync Methods
 
+    /// Starts publishing once the audio engine has initialized and restored the
+    /// persisted queue (or failed to), and publishes the current state. Later
+    /// calls do nothing.
+    public func activate() {
+        guard !isPublishing else { return }
+        isPublishing = true
+        logger.info("Widget publishing activated")
+        handleQueueStateChange(queueStateProvider())
+    }
+
     /// Perform a full, awaited sync of current state to App Group.
     /// App Intents use this after mutating playback or queue state.
     public func syncCurrentState() async {
+        // Intents run this only after the engine is ready, which can precede the
+        // launch task's own activation when an intent launched the app.
+        isPublishing = true
         isSyncing = true
         defer {
             isSyncing = false
@@ -427,7 +454,7 @@ public final class WidgetDataCoordinator: ObservableObject {
 
         return WidgetPlaybackState(
             isPlaying: state.isPlaying,
-            currentTime: state.currentTime ?? 0,
+            currentTime: widgetPosition(for: state, queueState: queueState),
             duration: state.duration ?? 0,
             shuffleEnabled: queueState.shuffleMode.isActive,
             repeatMode: repeatModeString,
@@ -436,6 +463,16 @@ public final class WidgetDataCoordinator: ObservableObject {
             timestamp: Date(),
             playbackRate: state.isPlaying ? Float(playbackRateProvider()) : 0.0
         )
+    }
+
+    /// A track restored at launch stays idle until its first play, which resumes
+    /// at the persisted position, so the widget shows that position, not 0:00.
+    private func widgetPosition(for state: PlaybackState, queueState: QueueState) -> TimeInterval {
+        if let currentTime = state.currentTime {
+            return currentTime
+        }
+        guard case .idle = state, queueState.currentTrack != nil else { return 0 }
+        return max(queueState.lastPlaybackPosition, 0)
     }
 
     // MARK: - Reload Debounce

@@ -319,13 +319,115 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertEqual(manager.reloadCount, reloadCount)
     }
 
+    func testLaunchKeepsThePreviousPayloadUntilActivatedThenShowsTheSavedPosition() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let previousTrack = WidgetTrackInfo(
+            id: UUID(),
+            title: "Previous Session",
+            artist: "Artist",
+            album: "Album",
+            duration: 200,
+            artworkKey: nil,
+            audioFormat: "FLAC",
+            isLossless: true
+        )
+        manager.updateTrackInfo(previousTrack)
+        manager.resetPlaybackRecording()
+
+        // App.init builds the coordinator before the engine restores the queue.
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            waitsForActivation: true
+        )
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+
+        let restored = makeTrack(title: "Restored")
+        source.sendQueue(
+            QueueState(tracks: [restored], currentIndex: 0, lastPlaybackPosition: 130)
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        XCTAssertEqual(manager.trackInfo?.id, previousTrack.id, "No empty interim snapshot before activation")
+        XCTAssertTrue(manager.persistedPlaybackStates.isEmpty)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        coordinator.activate()
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+
+        // The restored track stays idle until its first play resumes at 130 s.
+        XCTAssertEqual(manager.trackInfo?.id, restored.id)
+        XCTAssertFalse(manager.playbackState.isPlaying)
+        XCTAssertEqual(manager.playbackState.currentTime, 130)
+        XCTAssertEqual(manager.playbackState.playbackRate, 0)
+        XCTAssertEqual(manager.reloadCount, 1)
+
+        coordinator.activate()
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+        XCTAssertEqual(manager.reloadCount, 1)
+    }
+
+    func testOnlyAnIdleRestoredTrackUsesTheSavedQueuePosition() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        source.sendQueue(
+            QueueState(tracks: [makeTrack(title: "Last")], currentIndex: 0, lastPlaybackPosition: 75)
+        )
+        await coordinator.waitForPendingQueueUpdate()
+        XCTAssertEqual(manager.playbackState.currentTime, 75)
+
+        // Stopped at the end of the queue: the saved position no longer applies.
+        source.sendPlayback(.stopped)
+        XCTAssertEqual(manager.playbackState.currentTime, 0)
+
+        source.sendPlayback(.paused(currentTime: 12, duration: 180))
+        XCTAssertEqual(manager.playbackState.currentTime, 12)
+    }
+
+    func testIntentSyncPublishesBeforeTheLaunchTaskActivates() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            waitsForActivation: true
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Intent Launch")
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+        source.playbackState = .playing(currentTime: 3, duration: 180)
+
+        await coordinator.syncCurrentState()
+
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertTrue(manager.playbackState.isPlaying)
+
+        source.sendPlayback(.paused(currentTime: 4, duration: 180))
+        XCTAssertFalse(manager.playbackState.isPlaying)
+    }
+
     private func makeCoordinator(
         source: WidgetCoordinatorSource,
         manager: RecordingWidgetSharedStateManager,
         cache: RecordingWidgetArtworkCache,
         artworkDataProvider: (@MainActor @Sendable (UUID) async -> Data?)? = nil,
         reloadDelay: @escaping @Sendable () async throws -> Void = {},
-        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher()
+        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
+        waitsForActivation: Bool = false
     ) -> WidgetDataCoordinator {
         WidgetDataCoordinator(
             playbackStateProvider: { source.playbackState },
@@ -338,7 +440,8 @@ final class WidgetDataCoordinatorTests: XCTestCase {
             appGroupManager: manager,
             artworkCache: cache,
             reloadDelay: reloadDelay,
-            terminationPublisher: terminationPublisher
+            terminationPublisher: terminationPublisher,
+            waitsForActivation: waitsForActivation
         )
     }
 
