@@ -27,6 +27,7 @@ struct ContinueListeningSection: View {
 private struct ContinueListeningRow: View {
     let track: Track
     let onTap: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Button(action: onTap) {
@@ -37,12 +38,12 @@ private struct ContinueListeningRow: View {
                     Text(track.title)
                         .font(.body)
                         .fontWeight(.medium)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                     Text(track.artist)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 }
 
                 Spacer()

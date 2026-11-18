@@ -11,25 +11,28 @@ import SwiftUI
 struct ExpandableAlbumCard: View {
     let album: Album
     let onTap: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The card grows with the text size so names stay readable.
+    @ScaledMetric(relativeTo: .callout) private var cardWidth: CGFloat = 140
 
     var body: some View {
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 8) {
-                LazyArtworkView(album: album, size: 140, cornerRadius: 8)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.small) {
+                LazyArtworkView(album: album, size: cardWidth, cornerRadius: DesignTokens.CornerRadius.small)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(album.title)
                         .font(.callout.bold())
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
 
                     Text(album.albumArtist)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                 }
                 .frame(minHeight: 34, alignment: .topLeading)
             }
-            .frame(width: 140, alignment: .leading)
+            .frame(width: cardWidth, alignment: .leading)
             .padding(8)
             .contentShape(Rectangle())
             .homeCardSurface()

@@ -132,7 +132,12 @@ struct CustomProgressSlider: View {
         .gesture(HorizontalScrubGesture(onPhase: handleScrub))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Playback progress")
-        .accessibilityValue(Self.accessibilityValue(progress: progress, duration: duration, locale: locale))
+        .accessibilityValue(Self.accessibilityValue(
+            progress: progress,
+            duration: duration,
+            loop: abLoopState,
+            locale: locale
+        ))
         .accessibilityAdjustableAction { direction in
             guard isEnabled else { return }
             let steps: Int
@@ -222,6 +227,7 @@ struct CustomProgressSlider: View {
     static func accessibilityValue(
         progress: Double,
         duration: TimeInterval?,
+        loop: ABLoopState? = nil,
         locale: Locale = .current,
         bundle: Bundle = .main
     ) -> String {
@@ -244,11 +250,42 @@ struct CustomProgressSlider: View {
         // a 10-second step from reading as 9 after floating-point rounding.
         let elapsed = Duration.seconds(Int((position * duration + 0.001).rounded(.down))).formatted(style)
         let total = Duration.seconds(Int(duration)).formatted(style)
-        return String(
+        let value = String(
             localized: "\(elapsed) of \(total)",
             bundle: bundle,
             locale: locale,
             comment: "VoiceOver value for playback progress: elapsed time of total time"
+        )
+        guard let loopDescription = loopAccessibilityDescription(loop, style: style, locale: locale, bundle: bundle) else {
+            return value
+        }
+        return "\(value), \(loopDescription)"
+    }
+
+    /// The A-B loop the bar marks, such as "loop from 1 minute, 5 seconds to
+    /// 2 minutes, 10 seconds", or only its start while B is not set yet.
+    private static func loopAccessibilityDescription(
+        _ loop: ABLoopState?,
+        style: Duration.UnitsFormatStyle,
+        locale: Locale,
+        bundle: Bundle
+    ) -> String? {
+        guard let loop, let pointA = loop.pointA, pointA.isFinite else { return nil }
+        let start = Duration.seconds(Int(max(0, pointA))).formatted(style)
+        guard let pointB = loop.pointB, pointB.isFinite else {
+            return String(
+                localized: "loop starts at \(start)",
+                bundle: bundle,
+                locale: locale,
+                comment: "VoiceOver addition to playback progress while only loop point A is set"
+            )
+        }
+        let end = Duration.seconds(Int(max(0, pointB))).formatted(style)
+        return String(
+            localized: "loop from \(start) to \(end)",
+            bundle: bundle,
+            locale: locale,
+            comment: "VoiceOver addition to playback progress for an A-B loop"
         )
     }
 

@@ -550,7 +550,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         settingsTab.tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings screen did not appear")
 
-        let audioEngineRow = app.staticTexts["Audio Engine"]
+        let audioEngineRow = app.staticTexts["Audio Settings"]
         if audioEngineRow.waitForExistence(timeout: 5) {
             audioEngineRow.tap()
             let backButton = app.navigationBars.buttons["Settings"].firstMatch
@@ -741,7 +741,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         app.buttons["Settings"].tap()
         XCTAssertFalse(app.switches["Bit-Perfect Mode"].exists)
-        let audioSettingsLink = app.staticTexts["Audio Engine"]
+        let audioSettingsLink = app.staticTexts["Audio Settings"]
         XCTAssertTrue(audioSettingsLink.waitForExistence(timeout: 5))
         audioSettingsLink.tap()
         let engineExplanation = app.staticTexts.matching(
@@ -882,13 +882,13 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         setSwitch(showExtensions, enabled: false)
         XCTAssertEqual(showExtensions.value as? String, "0", "Test precondition did not disable file extensions")
 
-        let resetButton = app.buttons["Reset All Settings"]
+        let resetButton = app.buttons["Reset App Preferences"]
         reveal(resetButton, in: app)
         XCTAssertTrue(resetButton.isHittable, "Reset button was not reachable")
         resetButton.tap()
 
         XCTAssertTrue(
-            app.staticTexts["Reset all settings?"].waitForExistence(timeout: 3),
+            app.staticTexts["Reset app preferences?"].waitForExistence(timeout: 3),
             "Reset confirmation title was not presented"
         )
         let preservedDataMessage = app.staticTexts.matching(
@@ -904,7 +904,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         reveal(resetButton, in: app)
         resetButton.tap()
-        app.buttons["Reset Settings"].tap()
+        app.buttons["Reset Preferences"].tap()
         XCTAssertEqual(showExtensions.value as? String, "1", "Confirmation did not restore the default")
     }
 

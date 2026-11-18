@@ -35,11 +35,14 @@ struct ArtistsSection: View {
 
 private struct ArtistAvatarView: View {
     let artist: Artist
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The avatar and its name column grow with the text size.
+    @ScaledMetric(relativeTo: .caption) private var avatarSize: CGFloat = 80
 
     var body: some View {
-        VStack(spacing: 8) {
-            LazyArtworkView(artistId: artist.id, size: 80, cornerRadius: 40)
-                .frame(width: 80, height: 80)
+        VStack(spacing: DesignTokens.Spacing.small) {
+            LazyArtworkView(artistId: artist.id, size: avatarSize, cornerRadius: avatarSize / 2)
+                .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay {
                     Circle()
@@ -48,11 +51,11 @@ private struct ArtistAvatarView: View {
 
             Text(artist.name)
                 .font(.caption)
-                .lineLimit(1)
-                .frame(width: 80)
+                .multilineTextAlignment(.center)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                .frame(width: avatarSize)
         }
     }
-
 }
 
 #Preview {
