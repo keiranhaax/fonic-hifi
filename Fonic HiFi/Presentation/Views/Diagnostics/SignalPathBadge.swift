@@ -9,6 +9,10 @@ struct TechnicalReadout: Equatable {
     let sampleRate: Double?
     let bitDepth: Int?
     let isLossless: Bool
+    /// The signal path grades eligible with its output measured at this
+    /// readout's source rate. Only then may the pill call the playback
+    /// lossless; otherwise it names the source.
+    let pathIsLosslessAtSourceRate: Bool
 
     var codec: String? { format }
 
@@ -41,18 +45,34 @@ struct TechnicalReadout: Equatable {
         let trackDepth = currentTrack?.bitDepth ?? 0
         bitDepth = trackDepth > 0 ? trackDepth : ((source?.bitDepth ?? 0) > 0 ? source?.bitDepth : nil)
         isLossless = currentTrack?.isLossless == true
+        pathIsLosslessAtSourceRate = Self.pathIsLossless(signalPath, atSourceRate: sampleRate)
     }
 
     init(
         format: String?,
         sampleRate: Double?,
         bitDepth: Int?,
-        isLossless: Bool = false
+        isLossless: Bool = false,
+        pathIsLosslessAtSourceRate: Bool = false
     ) {
         self.format = Self.specificFormat(format)
         self.sampleRate = Self.validRate(sampleRate)
         self.bitDepth = bitDepth.flatMap { $0 > 0 ? $0 : nil }
         self.isLossless = isLossless
+        self.pathIsLosslessAtSourceRate = pathIsLosslessAtSourceRate
+    }
+
+    /// Eligible is the only grade with no detected conversion, DSP stage or
+    /// unverifiable route. The measured output rate must also be the rate
+    /// this readout shows, so a snapshot of another track cannot vouch.
+    static func pathIsLossless(_ signalPath: SignalPathSnapshot?, atSourceRate sourceRate: Double?) -> Bool {
+        guard let signalPath,
+              signalPath.eligibility == .eligible,
+              signalPath.outputFormat.sampleRateEvidence == .measured,
+              let outputRate = signalPath.outputFormat.sampleRate,
+              let sourceRate
+        else { return false }
+        return outputRate == sourceRate
     }
 
     static func make(
@@ -104,13 +124,18 @@ struct TechnicalReadout: Equatable {
 
     /// Lossless tier for the visible quality badge, or `nil` for lossy or
     /// unknown sources. Hi-Res matches the library's quality labels: lossless
-    /// above 48 kHz or deeper than 16 bits.
+    /// above 48 kHz or deeper than 16 bits. The tier describes the playback
+    /// only on a path that grades lossless at the source rate; on any other
+    /// path it is a label for the source file.
     var losslessTier: LosslessTier? {
         guard isLossless else { return nil }
-        if (sampleRate ?? 0) > 48_000 || (bitDepth ?? 0) > 16 {
-            return .hiResLossless
+        let isHiRes = (sampleRate ?? 0) > 48_000 || (bitDepth ?? 0) > 16
+        return switch (isHiRes, pathIsLosslessAtSourceRate) {
+        case (true, true): .hiResLossless
+        case (false, true): .lossless
+        case (true, false): .hiResLosslessSource
+        case (false, false): .losslessSource
         }
-        return .lossless
     }
 
     private static func specificFormat(_ value: String?) -> String? {
@@ -128,15 +153,28 @@ struct TechnicalReadout: Equatable {
     }
 }
 
-/// Quality tier shown as a badge next to the technical readout.
+/// Quality tier shown as a badge next to the technical readout. The source
+/// cases label the file when the path does not grade lossless.
 enum LosslessTier: Equatable {
     case lossless
     case hiResLossless
+    case losslessSource
+    case hiResLosslessSource
 
     var title: String {
         switch self {
         case .lossless: String(localized: "Lossless")
         case .hiResLossless: String(localized: "Hi-Res Lossless")
+        case .losslessSource: String(localized: "Lossless Source")
+        case .hiResLosslessSource: String(localized: "Hi-Res Lossless Source")
+        }
+    }
+
+    /// The playback, not only the file, grades lossless.
+    var describesPlayback: Bool {
+        switch self {
+        case .lossless, .hiResLossless: true
+        case .losslessSource, .hiResLosslessSource: false
         }
     }
 }
@@ -239,9 +277,10 @@ struct SignalPathBadge: View {
             if let losslessTier {
                 // Content-layer label, not glass: it annotates the track.
                 // It keeps its full width; the readout wraps instead.
+                // A source label is quieter; its text, not color, says so.
                 Text(losslessTier.title)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(losslessTier.describesPlayback ? .primary : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
@@ -272,7 +311,7 @@ struct SignalPathBadge: View {
         SignalPathBadge(
             eligibility: .ineligible,
             technicalReadout: "ALAC · 44.1 kHz / 16-bit",
-            losslessTier: .lossless,
+            losslessTier: .losslessSource,
             action: {}
         )
         SignalPathBadge(eligibility: .unavailable, technicalReadout: "MP3 · 44.1 kHz", action: {})
