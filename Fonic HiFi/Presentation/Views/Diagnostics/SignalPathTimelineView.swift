@@ -486,6 +486,27 @@ struct SignalPathTimelineModel: Equatable {
         return [SignalPathTimelineEvidence(id: "route-verification", value: value, level: .reported)]
     }
 
+    /// The banner's explanation. "No conversion in Fonic's path" is said only
+    /// when the route alone caps the verdict; an unverified path that lacks
+    /// engine evidence says so, and names an unverifiable route as well.
+    static func assessmentDetail(for snapshot: SignalPathSnapshot) -> String {
+        switch snapshot.eligibility {
+        case .eligible:
+            return String(
+                localized: "The measured engine output matches the source, tracked DSP is bypassed, and software volumes are at unity."
+            )
+        case .ineligible:
+            return String(localized: "At least one measured or reported condition prevents eligibility.")
+        case .unavailable where snapshot.routeCapsEligibility:
+            return String(localized: "Fonic detects no conversion or processing in its own path.")
+                + " " + unverifiableRouteDetail(snapshot.outputRoutes)
+        case .unavailable:
+            let evidence = String(localized: "Post-load engine output evidence is required before Fonic can assess eligibility.")
+            guard snapshot.outputRoutes.verification == .unverifiable else { return evidence }
+            return evidence + " " + unverifiableRouteDetail(snapshot.outputRoutes)
+        }
+    }
+
     /// Why an unverifiable route keeps the verdict unverified, for the route
     /// that decides it.
     static func unverifiableRouteDetail(_ routes: [OutputRouteClass]) -> String {
@@ -761,17 +782,7 @@ struct SignalPathTimelineView: View {
     }
 
     private var assessmentDetail: String {
-        switch snapshot.eligibility {
-        case .eligible:
-            String(localized: "The measured engine output matches the source, tracked DSP is bypassed, and software volumes are at unity.")
-        case .ineligible:
-            String(localized: "At least one measured or reported condition prevents eligibility.")
-        case .unavailable where snapshot.mismatchReason == .outputRouteUnverifiable:
-            String(localized: "Fonic detects no conversion or processing in its own path.")
-                + " " + SignalPathTimelineModel.unverifiableRouteDetail(snapshot.outputRoutes)
-        case .unavailable:
-            String(localized: "Post-load engine output evidence is required before Fonic can assess eligibility.")
-        }
+        SignalPathTimelineModel.assessmentDetail(for: snapshot)
     }
 
     private var assessmentTint: Color {

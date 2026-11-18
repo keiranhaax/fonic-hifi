@@ -119,6 +119,10 @@ public struct SignalPathSnapshot: Sendable, Equatable {
     /// One class per output of the graded route.
     public let outputRoutes: [OutputRouteClass]
     public let eligibility: SignalPathEligibility
+    /// The verdict is unavailable because of the route alone: the measured
+    /// post-load path and everything Fonic sees are clean. False whenever
+    /// the verdict is unavailable for lack of engine evidence.
+    public let routeCapsEligibility: Bool
     public let mismatchReason: BitPerfectMismatchReason?
     public let validationIssues: [ValidationIssue]
     public let updatedAt: Date
@@ -203,16 +207,20 @@ public struct SignalPathSnapshot: Sendable, Equatable {
 
         if !hasVerifiablePostLoadPath {
             eligibility = .unavailable
+            routeCapsEligibility = false
         } else if validationResult.isValid, processing.isBypassed {
             eligibility = .eligible
+            routeCapsEligibility = false
         } else if validationResult.mismatchReason == .outputRouteUnverifiable,
                   validationResult.softwarePathIsClean,
                   processing.isBypassed {
             // Nothing Fonic can see changes the samples, but the route can.
             // The route ranks first, so the rest of the path is checked here.
             eligibility = .unavailable
+            routeCapsEligibility = true
         } else {
             eligibility = .ineligible
+            routeCapsEligibility = false
         }
     }
 }

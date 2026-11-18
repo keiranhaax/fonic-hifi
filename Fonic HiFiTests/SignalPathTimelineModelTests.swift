@@ -354,6 +354,48 @@ final class SignalPathTimelineModelTests: XCTestCase {
         )
     }
 
+    func testBannerClaimsACleanPathOnlyWhenTheRouteAloneCapsTheVerdict() {
+        func snapshot(evidence: AudioEngineFormatEvidence?) -> SignalPathSnapshot {
+            let context = BitPerfectEligibilityContext(
+                engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+                applicationVolume: 1,
+                playbackRate: 1,
+                replayGainEnabled: false,
+                equalizerEnabled: false,
+                engineEvidence: evidence
+            )
+            let result = BitPerfectValidationResult(
+                isValid: false,
+                measurementEvidence: [.sourceFormat, .actualEngineOutputFormat],
+                expectedSampleRate: 96_000,
+                actualSampleRate: 96_000,
+                expectedBitDepth: 24,
+                actualBitDepth: 24,
+                outputRoutes: [.airPlay]
+            )
+            let source = AudioFileInfo(
+                url: URL(fileURLWithPath: "/tmp/banner.flac"), format: .flac, duration: 1,
+                bitDepth: 24, sampleRate: 96_000, channels: 2, fileSize: 1, codec: "FLAC"
+            )
+            return SignalPathSnapshot(sourceFormat: source, context: context, validationResult: result, device: nil)
+        }
+        let measured = snapshot(evidence: AudioEngineFormatEvidence(
+            isTrackLoaded: true, loadedSampleRate: 96_000, loadedChannelCount: 2,
+            engineOutputSampleRate: 96_000, engineOutputChannelCount: 2, hasEngineProcessing: false
+        ))
+        XCTAssertEqual(measured.eligibility, .unavailable)
+        XCTAssertTrue(measured.routeCapsEligibility)
+        XCTAssertTrue(SignalPathTimelineModel.assessmentDetail(for: measured).contains("no conversion"))
+
+        let unmeasured = snapshot(evidence: nil)
+        XCTAssertEqual(unmeasured.eligibility, .unavailable)
+        XCTAssertFalse(unmeasured.routeCapsEligibility)
+        let detail = SignalPathTimelineModel.assessmentDetail(for: unmeasured)
+        XCTAssertFalse(detail.contains("no conversion"), detail)
+        XCTAssertTrue(detail.contains("Post-load engine output evidence is required"), detail)
+        XCTAssertTrue(detail.contains("AirPlay"), "the unverifiable route is still named: \(detail)")
+    }
+
     func testUnverifiableRouteDetailNamesTheRouteThatDecides() {
         XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.airPlay]).contains("AirPlay"))
         XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.usbAudio, .hdmi]).contains("display or receiver"))
