@@ -1049,7 +1049,8 @@ struct NowPlayingContent: View {
                 let persistedValue = try await NowPlayingFavoriteUpdate.set(
                     requested,
                     save: { try await trackDataActor.setFavorite(trackUUID: trackID, isFavorite: $0) },
-                    updateQueuedEntries: { audioService.updateQueuedFavorite($0, forTrackID: trackID) }
+                    updateQueuedEntries: { audioService.updateQueuedFavorite($0, forTrackID: trackID) },
+                    libraryDidChange: { dataManager?.invalidateLibrary() }
                 )
                 track.isFavorite = persistedValue
                 if trackDetails?.trackID == trackID {
