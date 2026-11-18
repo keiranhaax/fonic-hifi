@@ -210,7 +210,8 @@ final class TrackDataActorTests: XCTestCase {
         [nilTrack, whitespaceTrack, emptyTrack, populatedTrack].forEach(context.insert)
         try context.save()
 
-        let candidates = try await environment.actor.albumArtistRepairCandidates(limit: 10)
+        let candidateIDs = try await environment.actor.albumArtistRepairCandidateIDs()
+        let candidates = try await environment.actor.albumArtistRepairCandidates(for: candidateIDs)
 
         XCTAssertEqual(Set(candidates.map(\.trackID)), Set([nilTrack.id, whitespaceTrack.id, emptyTrack.id]))
         XCTAssertFalse(candidates.contains { $0.trackID == populatedTrack.id })

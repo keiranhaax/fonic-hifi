@@ -17,47 +17,34 @@ struct LosslessBitDepthRepairUpdate: Sendable {
 }
 
 extension TrackDataActor {
-    func losslessBitDepthRepairCandidates(
-        limit: Int = 100,
-        excluding excludedTrackIDs: Set<UUID> = []
-    ) throws -> [LosslessBitDepthRepairCandidate] {
-        let effectiveLimit = max(1, limit)
-        let pageSize = max(100, effectiveLimit)
-        var sourceOffset = 0
-        var candidates: [LosslessBitDepthRepairCandidate] = []
-
-        while candidates.count < effectiveLimit {
-            var descriptor = FetchDescriptor<Track>(
-                sortBy: [SortDescriptor(\Track.dateAdded, order: .forward)]
-            )
-            descriptor.fetchLimit = pageSize
-            descriptor.fetchOffset = sourceOffset
-
-            let page: [Track]
-            do {
-                page = try modelContext.fetch(descriptor)
-            } catch {
-                throw TrackDataError.fetchFailed(error)
+    /// IDs of the FLAC and ALAC tracks, oldest first. The repair pages
+    /// through this snapshot instead of rescanning the table for every batch;
+    /// only the scanned columns load, on a throwaway context.
+    func losslessBitDepthRepairCandidateIDs() throws -> [UUID] {
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(sortBy: [SortDescriptor(\Track.dateAdded, order: .forward)])
+        descriptor.propertiesToFetch = [\Track.id, \Track.audioFormat, \Track.url, \Track.dateAdded]
+        var ids: [UUID] = []
+        do {
+            try context.enumerate(descriptor, batchSize: 500) { track in
+                try Task.checkCancellation()
+                if isLosslessBitDepthRepairCandidate(track) {
+                    ids.append(track.id)
+                }
             }
-
-            guard !page.isEmpty else { break }
-
-            for track in page where isLosslessBitDepthRepairCandidate(track) {
-                guard !excludedTrackIDs.contains(track.id) else { continue }
-                candidates.append(
-                    LosslessBitDepthRepairCandidate(
-                        trackID: track.id,
-                        url: ManagedMediaURLResolver.resolveAvailableURL(track.url) ?? track.url
-                    )
-                )
-                if candidates.count == effectiveLimit { break }
-            }
-
-            sourceOffset += page.count
-            if page.count < pageSize { break }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw TrackDataError.fetchFailed(error)
         }
+        return ids
+    }
 
-        return candidates
+    /// Repair candidates for one page of IDs, in the given order, with each
+    /// URL resolved against the current container.
+    func losslessBitDepthRepairCandidates(for trackIDs: [UUID]) throws -> [LosslessBitDepthRepairCandidate] {
+        try repairCandidateLocations(for: trackIDs).map { LosslessBitDepthRepairCandidate(trackID: $0.id, url: $0.url) }
     }
 
     func repairLosslessBitDepths(_ updates: [LosslessBitDepthRepairUpdate]) throws -> Int {

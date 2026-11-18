@@ -627,63 +627,60 @@ public actor TrackDataActor {
         )
     }
 
-    /// Return managed tracks whose album artist has not yet been populated.
-    /// The URL is resolved against the current container before crossing the
-    /// actor boundary so callers never need to mutate the track record merely
-    /// to repair a relocated file.
-    public func albumArtistRepairCandidates(
-        limit: Int = 100,
-        offset: Int = 0,
-        excluding excludedTrackIDs: Set<UUID> = []
-    ) throws -> [AlbumArtistRepairCandidate] {
-        let effectiveLimit = max(1, limit)
-        let effectiveOffset = max(0, offset)
-        let pageSize = max(100, effectiveLimit)
-        var sourceOffset = 0
-        var matchingOffset = 0
-        var candidates: [AlbumArtistRepairCandidate] = []
-
-        // SwiftData predicates cannot express trimmed/whitespace-only values
-        // portably. Page through the sorted records and apply the same
-        // normalization used by repairAlbumArtists in Swift, keeping each
-        // fetch bounded while preserving candidate-offset semantics.
-        while candidates.count < effectiveLimit {
-            var descriptor = FetchDescriptor<Track>(
-                sortBy: [SortDescriptor(\Track.dateAdded, order: .forward)]
-            )
-            descriptor.fetchLimit = pageSize
-            descriptor.fetchOffset = sourceOffset
-
-            let page: [Track]
-            do {
-                page = try modelContext.fetch(descriptor)
-            } catch {
-                throw TrackDataError.fetchFailed(error)
-            }
-
-            guard !page.isEmpty else { break }
-
-            for track in page where normalizedMetadataValue(track.albumArtist) == nil {
-                guard !excludedTrackIDs.contains(track.id) else { continue }
-                guard matchingOffset >= effectiveOffset else {
-                    matchingOffset += 1
-                    continue
+    /// IDs of the tracks whose album artist has not been populated, oldest
+    /// first. The repair pages through this snapshot instead of rescanning the
+    /// table for every batch; only the scanned columns load, on a throwaway
+    /// context.
+    public func albumArtistRepairCandidateIDs() throws -> [UUID] {
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(sortBy: [SortDescriptor(\Track.dateAdded, order: .forward)])
+        descriptor.propertiesToFetch = [\Track.id, \Track.albumArtist, \Track.dateAdded]
+        var ids: [UUID] = []
+        do {
+            // SwiftData predicates cannot express trimmed or whitespace-only
+            // values portably, so the same normalization repairAlbumArtists
+            // uses runs here.
+            try context.enumerate(descriptor, batchSize: 500) { track in
+                try Task.checkCancellation()
+                if normalizedMetadataValue(track.albumArtist) == nil {
+                    ids.append(track.id)
                 }
-
-                candidates.append(
-                    AlbumArtistRepairCandidate(
-                        trackID: track.id,
-                        url: ManagedMediaURLResolver.resolveAvailableURL(track.url) ?? track.url
-                    )
-                )
-                if candidates.count == effectiveLimit { break }
             }
-
-            sourceOffset += page.count
-            if page.count < pageSize { break }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw TrackDataError.fetchFailed(error)
         }
+        return ids
+    }
 
-        return candidates
+    /// Repair candidates for one page of IDs, in the given order. Each URL is
+    /// resolved against the current container before crossing the actor
+    /// boundary, so callers never mutate the record merely to find a
+    /// relocated file. Tracks removed since the snapshot are skipped.
+    public func albumArtistRepairCandidates(for trackIDs: [UUID]) throws -> [AlbumArtistRepairCandidate] {
+        try repairCandidateLocations(for: trackIDs).map { AlbumArtistRepairCandidate(trackID: $0.id, url: $0.url) }
+    }
+
+    func repairCandidateLocations(for trackIDs: [UUID]) throws -> [(id: UUID, url: URL)] {
+        guard !trackIDs.isEmpty else { return [] }
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(predicate: #Predicate { trackIDs.contains($0.id) })
+        descriptor.propertiesToFetch = [\Track.id, \Track.url]
+        let urls: [UUID: URL]
+        do {
+            urls = Dictionary(
+                try context.fetch(descriptor).map { ($0.id, $0.url) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        } catch {
+            throw TrackDataError.fetchFailed(error)
+        }
+        return trackIDs.compactMap { id in
+            urls[id].map { (id, ManagedMediaURLResolver.resolveAvailableURL($0) ?? $0) }
+        }
     }
 
     /// Apply only album-artist metadata and the derived album relationships.

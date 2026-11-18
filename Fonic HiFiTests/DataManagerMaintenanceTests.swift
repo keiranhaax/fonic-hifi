@@ -9,14 +9,80 @@ final class DataManagerMaintenanceTests: XCTestCase {
 
     override func setUp() async throws {
         try await super.setUp()
-        UserDefaults.standard.removeObject(forKey: completionKey)
-        UserDefaults.standard.removeObject(forKey: DataManager.emptyCollectionSweepDefaultsKey)
+        clearRepairDefaults()
     }
 
     override func tearDown() async throws {
-        UserDefaults.standard.removeObject(forKey: completionKey)
-        UserDefaults.standard.removeObject(forKey: DataManager.emptyCollectionSweepDefaultsKey)
+        clearRepairDefaults()
         try await super.tearDown()
+    }
+
+    private func clearRepairDefaults() {
+        for key in [
+            completionKey,
+            DataManager.albumArtistBackfillAttemptsKey,
+            DataManager.emptyCollectionSweepDefaultsKey,
+            DataManager.emptyCollectionSweepAttemptsKey,
+        ] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    func testRecoveryLaunchWithAnEmptyStoreDoesNotMarkTheRepairComplete() async throws {
+        let manager = try makeManager(mutationPolicy: .readOnly)
+        let extractor = RepairMetadataExtractor(outcomes: [:])
+
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertFalse(
+            UserDefaults.standard.bool(forKey: completionKey),
+            "the real library opened on a later launch still needs the repair"
+        )
+    }
+
+    func testUnreadableFileStopsTheRepairAfterThreeIncompleteScans() async throws {
+        let manager = try makeManager()
+        let trackURL = try makeTemporaryFile(testCase: self)
+        manager.mainContext.insert(
+            Track(url: trackURL, title: "Unreadable", artist: "Artist", album: "Album", audioFormat: "FLAC")
+        )
+        try manager.mainContext.save()
+        let extractor = RepairMetadataExtractor(outcomes: [trackURL: .failure])
+
+        for attempt in 1 ..< OneTimeRepairLedger.maximumIncompleteAttempts {
+            await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+            XCTAssertFalse(UserDefaults.standard.bool(forKey: completionKey), "attempt \(attempt) stays pending")
+        }
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertTrue(
+            UserDefaults.standard.bool(forKey: completionKey),
+            "the last allowed attempt ends the repair instead of rescanning on every launch"
+        )
+    }
+
+    func testRepairPagesThroughEveryCandidateOnce() async throws {
+        let manager = try makeManager()
+        var outcomes: [URL: RepairMetadataExtractor.Outcome] = [:]
+        for index in 0 ..< 205 {
+            let url = URL(filePath: "/tmp/repair-page-\(index).flac")
+            let track = Track(url: url, title: "Track \(index)", artist: "Artist", album: "Album", audioFormat: "FLAC")
+            track.dateAdded = Date(timeIntervalSince1970: 1_700_000_000 + Double(index))
+            manager.mainContext.insert(track)
+            // Every other track has no album-artist tag and stays a candidate.
+            outcomes[url] = .success(makeMetadata(url: url, albumArtist: index.isMultiple(of: 2) ? "Various Artists" : ""))
+        }
+        try manager.mainContext.save()
+        let extractor = RepairMetadataExtractor(outcomes: outcomes)
+
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: completionKey))
+        let extractions = await extractor.extractionCount
+        XCTAssertEqual(extractions, 205, "each candidate is read exactly once")
+        let repaired = try ModelContext(manager.container).fetch(FetchDescriptor<Track>())
+            .filter { $0.albumArtist == "Various Artists" }
+        XCTAssertEqual(repaired.count, 103)
     }
 
     func testEmptyCollectionSweepRunsOnceAndNeverInReadOnlyMode() async throws {
@@ -186,12 +252,14 @@ private actor RepairMetadataExtractor: MetadataExtracting {
     }
 
     private let outcomes: [URL: Outcome]
+    private(set) var extractionCount = 0
 
     init(outcomes: [URL: Outcome]) {
         self.outcomes = outcomes
     }
 
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
+        extractionCount += 1
         guard let outcome = outcomes[url] else { throw RepairExtractorError.missing }
         switch outcome {
         case let .success(metadata):
