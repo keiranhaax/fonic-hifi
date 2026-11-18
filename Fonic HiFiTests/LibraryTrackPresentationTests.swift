@@ -100,6 +100,13 @@ final class LibraryTrackPresentationTests: XCTestCase {
         XCTAssertEqual(target.details(), TrackDetailPresentation(track: entity))
     }
 
+    func testRemovalConfirmationNamesWhatIsDeletedAndWhatIsKept() {
+        let message = String(localized: TrackRemovalCopy.message)
+        XCTAssertTrue(message.contains("playlists"))
+        XCTAssertTrue(message.contains("copy is deleted"))
+        XCTAssertTrue(message.contains("stay where they are"))
+    }
+
     private func makeEntity(channels: Int, bitrate: Int?) -> TrackEntity {
         TrackEntity(
             id: UUID(),

@@ -12,6 +12,7 @@ struct AlbumDetailView: View {
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.dataManager) private var dataManager
+    @Environment(\.dismiss) private var dismiss
     @State private var refreshedAlbum: AlbumEntity?
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var audioEngine: AudioEngineFacade
@@ -163,6 +164,12 @@ struct AlbumDetailView: View {
             if isReload || artworkRevision > 0 {
                 let updated = try await viewModel.albumDetails(id: album.id)
                 try Task.checkCancellation()
+                // The library prunes an album whose last track was removed;
+                // its page closes rather than showing a stale album.
+                if updated == nil, isReload {
+                    dismiss()
+                    return
+                }
                 refreshedAlbum = updated
             }
             let tracks = try await viewModel.albumTracks(albumId: album.id)

@@ -22,7 +22,7 @@ final class TrackRowMenuUITests: XCTestCase {
 
     /// The shared menu's items, in every list that uses it.
     private func assertSharedItems(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
-        for item in ["Play Next", "Add to Queue", "Add to Playlist…", "Track Info"] {
+        for item in ["Play Next", "Add to Queue", "Add to Playlist…", "Track Info", "Remove from Library…"] {
             XCTAssertTrue(app.buttons[item].waitForExistence(timeout: 3), "Missing \(item)", file: file, line: line)
         }
     }

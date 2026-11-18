@@ -1,3 +1,4 @@
+import OSLog
 import SwiftUI
 
 /// The one track a `TrackActionsMenu` acts on. Build it from a library
@@ -35,6 +36,7 @@ extension TrackActionTarget {
 struct TrackActionsPresenter {
     let addToPlaylist: @MainActor ([UUID]) -> Void
     let showInfo: @MainActor (TrackDetailPresentation) -> Void
+    let confirmRemoval: @MainActor (_ trackID: UUID, _ title: String) -> Void
 }
 
 private struct TrackActionsPresenterKey: EnvironmentKey {
@@ -55,15 +57,25 @@ private struct TrackDetailItem: Identifiable {
     let details: TrackDetailPresentation
 }
 
+private struct TrackRemovalItem: Identifiable, Equatable {
+    let id: UUID
+    let title: String
+}
+
 private struct TrackActionsHost: ViewModifier {
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.dataManager) private var dataManager
     @State private var playlistRequest: AddToPlaylistRequest?
     @State private var detailItem: TrackDetailItem?
+    @State private var removal: TrackRemovalItem?
+    @State private var failure: PlaylistEditorAlert?
 
     func body(content: Content) -> some View {
         content
             .environment(\.trackActionsPresenter, TrackActionsPresenter(
                 addToPlaylist: { trackIDs in playlistRequest = AddToPlaylistRequest(trackIDs: trackIDs) },
-                showInfo: { details in detailItem = TrackDetailItem(details: details) }
+                showInfo: { details in detailItem = TrackDetailItem(details: details) },
+                confirmRemoval: { id, title in removal = TrackRemovalItem(id: id, title: title) }
             ))
             .sheet(item: $playlistRequest) { request in
                 AddToPlaylistSheet(trackIDs: request.trackIDs)
@@ -71,7 +83,55 @@ private struct TrackActionsHost: ViewModifier {
             .sheet(item: $detailItem) { item in
                 TrackDetailView(details: item.details)
             }
+            .confirmationDialog(
+                removal.map { Text("Remove “\($0.title)” from your library?") } ?? Text("Remove from Library?"),
+                isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+                titleVisibility: .visible,
+                presenting: removal
+            ) { item in
+                Button("Remove from Library", role: .destructive) { remove(item) }
+            } message: { _ in
+                Text(TrackRemovalCopy.message)
+            }
+            .alert(
+                "Unable to Remove Track",
+                isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } }),
+                presenting: failure
+            ) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { failure in
+                Text(failure.message)
+            }
     }
+
+    /// The data layer deletes the records, playlist entries, emptied albums
+    /// and artists, and the app's own copy of the file; the facade then
+    /// takes the track out of the queue and off the playback surface.
+    private func remove(_ item: TrackRemovalItem) {
+        guard let dataManager else {
+            failure = PlaylistEditorAlert(message: String(localized: "Your music library is unavailable."))
+            return
+        }
+        Task { @MainActor in
+            do {
+                let result = try await dataManager.removeTracksFromLibrary(trackIDs: [item.id])
+                await audioEngine.removeLibraryTracks(Set(result.removedTrackIDs + result.missingTrackIDs))
+            } catch {
+                Log.logger(.library).error("Removing a track failed: \(error.localizedDescription, privacy: .private)")
+                failure = PlaylistEditorAlert(
+                    message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                )
+            }
+        }
+    }
+}
+
+/// What the removal confirmation tells the listener before anything is deleted.
+enum TrackRemovalCopy {
+    static let message: LocalizedStringResource = """
+    It is also removed from your playlists. If Fonic HiFi keeps its own copy \
+    of the file, that copy is deleted; files stored elsewhere stay where they are.
+    """
 }
 
 extension View {
@@ -85,8 +145,9 @@ extension View {
 }
 
 /// The same actions for a track everywhere it is listed: Play Next, Add to
-/// Queue, Add to Playlist, Track Info. Use it as a context menu (or inside a
-/// row's More menu) and put `trackActionsHost()` above the rows.
+/// Queue, Add to Playlist, Track Info, Remove from Library. Use it as a
+/// context menu (or inside a row's More menu) and put `trackActionsHost()`
+/// above the rows.
 ///
 /// - Parameter track: The track, from `TrackActionTarget(_:)`.
 ///
@@ -126,5 +187,12 @@ struct TrackActionsMenu: View {
             presenter?.showInfo(track.details())
         }
         .disabled(presenter == nil)
+
+        Divider()
+
+        Button("Remove from Library…", systemImage: "trash", role: .destructive) {
+            presenter?.confirmRemoval(track.id, track.title)
+        }
+        .disabled(presenter == nil || !canEditLibrary)
     }
 }

@@ -12,6 +12,7 @@ struct ArtistEntityDetailView: View {
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.dataManager) private var dataManager
+    @Environment(\.dismiss) private var dismiss
     @State private var refreshedArtist: ArtistEntity?
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @State private var albums: [AlbumEntity] = []
@@ -87,6 +88,11 @@ struct ArtistEntityDetailView: View {
             if isReload || artworkRevision > 0 {
                 let updated = try await viewModel.artistDetails(id: artist.id)
                 try Task.checkCancellation()
+                // The library prunes an artist with nothing left; close the page.
+                if updated == nil, isReload {
+                    dismiss()
+                    return
+                }
                 refreshedArtist = updated
             }
             async let fetchedAlbums = viewModel.albums(by: artist.name)
