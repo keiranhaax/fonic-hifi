@@ -1441,10 +1441,10 @@ final class PlaybackController {
         }
         let data = await artworkDataProvider?(track.id) ?? track.artwork
         guard let data else { return nil }
-        let image = await Task.detached(priority: .utility) {
-            UIImage(data: data)
-        }.value
-        guard let image, !Task.isCancelled else { return nil }
+        // `UIImage(data:)` decodes lazily; the render happens later in the
+        // artwork's request handler, so there is no decode to move off the
+        // main actor here.
+        guard let image = UIImage(data: data), !Task.isCancelled else { return nil }
 
         let artwork = Self.makeNowPlayingArtwork(image: image)
         storeNowPlayingArtwork(artwork, for: track.id)
