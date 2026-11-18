@@ -130,8 +130,9 @@ final class SignalPathTimelineModelTests: XCTestCase {
         ))
         let dsp = try XCTUnwrap(model.nodes.first { $0.kind == .dsp })
         XCTAssertTrue(dsp.summary.contains("Lossy"), dsp.summary)
-        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-0" }?.value, "Bluetooth codec · Lossy")
-        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-1" }?.value, "Movie mode · Lossless")
+        // The route codec has its own row rather than a generic stage row.
+        XCTAssertEqual(dsp.evidence.first { $0.id == "route-0" }?.value, "Bluetooth codec · Lossy")
+        XCTAssertEqual(dsp.evidence.first { $0.id == "stage-0" }?.value, "Movie mode · Lossless")
         XCTAssertTrue(dsp.isProblem)
 
         let output = try XCTUnwrap(model.nodes.first { $0.kind == .engineOutput })
@@ -142,6 +143,40 @@ final class SignalPathTimelineModelTests: XCTestCase {
         let bypassed = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
         let cleanDSP = try XCTUnwrap(bypassed.nodes.first { $0.kind == .dsp })
         XCTAssertTrue(cleanDSP.summary.hasPrefix("Bypassed · Lossless"), cleanDSP.summary)
+    }
+
+    @MainActor
+    func testDSPLabelFollowsFonicStateAndVolumeHasOneRow() throws {
+        let volumeStage = AudioProcessingStage(
+            type: .volumeControl, description: "Digital volume scaling at 50%", affectsBitPerfect: true, performanceImpact: 0.1
+        )
+        let lowered = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], stages: [volumeStage], systemVolume: 0.5))
+        let dsp = try XCTUnwrap(lowered.nodes.first { $0.kind == .dsp })
+        XCTAssertTrue(dsp.summary.hasPrefix("Bypassed · High"), dsp.summary)
+        XCTAssertEqual(dsp.evidence.first { $0.id == "processing" }?.value, "Bypassed")
+        XCTAssertEqual(dsp.evidence.first { $0.id == "processing" }?.level, .measured)
+        XCTAssertEqual(dsp.evidence.first { $0.id == "volume" }?.value, "System volume 50% · App volume 100% · High")
+        XCTAssertEqual(
+            dsp.evidence.filter { $0.value.localizedCaseInsensitiveContains("volume") }.count, 1,
+            "volume is listed once"
+        )
+        XCTAssertTrue(dsp.isProblem)
+
+        let unity = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
+        XCTAssertEqual(
+            unity.nodes.first { $0.kind == .dsp }?.evidence.first { $0.id == "volume" }?.value,
+            "System volume 100% · App volume 100% · Lossless"
+        )
+
+        let unmeasured = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], hasEngineEvidence: false))
+        let unmeasuredDSP = try XCTUnwrap(unmeasured.nodes.first { $0.kind == .dsp })
+        XCTAssertEqual(unmeasuredDSP.evidence.first { $0.id == "processing" }?.value, "Unverified")
+        XCTAssertEqual(unmeasuredDSP.evidence.first { $0.id == "processing" }?.level, .unavailable)
+
+        let equalized = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], equalizerEnabled: true))
+        XCTAssertEqual(
+            equalized.nodes.first { $0.kind == .dsp }?.evidence.first { $0.id == "processing" }?.value, "Active"
+        )
     }
 
     @MainActor
@@ -341,7 +376,10 @@ final class SignalPathTimelineModelTests: XCTestCase {
         negotiation: OutputNegotiationResult? = nil,
         stages: [AudioProcessingStage] = [],
         overs: OutputOverSummary? = nil,
-        outputRoutes: [OutputRouteClass] = []
+        outputRoutes: [OutputRouteClass] = [],
+        systemVolume: Float = 1,
+        hasEngineEvidence: Bool = true,
+        equalizerEnabled: Bool = false
     ) -> SignalPathSnapshot {
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/timeline.flac"),
@@ -367,10 +405,10 @@ final class SignalPathTimelineModelTests: XCTestCase {
             applicationVolume: 1,
             playbackRate: 1,
             replayGainEnabled: false,
-            equalizerEnabled: false,
+            equalizerEnabled: equalizerEnabled,
             crossfadeEnabled: false,
             negotiation: negotiation,
-            engineEvidence: evidence
+            engineEvidence: hasEngineEvidence ? evidence : nil
         )
         let validation = BitPerfectValidationResult(
             isValid: issues.isEmpty,
@@ -389,7 +427,7 @@ final class SignalPathTimelineModelTests: XCTestCase {
             outputRoutes: outputRoutes,
             hasAudioProcessing: !stages.isEmpty,
             processingStages: stages,
-            systemVolume: 1,
+            systemVolume: systemVolume,
             applicationVolume: 1
         )
         return SignalPathSnapshot(

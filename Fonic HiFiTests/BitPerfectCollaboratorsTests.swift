@@ -17,12 +17,15 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         let detection = analyzer.detectProcessing(context: context)
         let detectedTypes = Set(detection.stages.map(\.type))
 
+        // The validator grades system volume once; the analyzer used to
+        // append a second volume stage, so it now only reports the level.
         XCTAssertTrue(detection.hasProcessing)
         XCTAssertTrue(detectedTypes.contains(.systemMixer))
-        XCTAssertTrue(detectedTypes.contains(.volumeControl))
+        XCTAssertFalse(detectedTypes.contains(.volumeControl))
         XCTAssertTrue(detectedTypes.contains(.voiceProcessing))
         XCTAssertTrue(detectedTypes.contains(.spatialAudio))
-        XCTAssertEqual(detection.stages.count, 4)
+        XCTAssertEqual(detection.stages.count, 3)
+        XCTAssertEqual(detection.systemVolume, 0.5)
         XCTAssertEqual(Set(detection.stages.map(\.quality)), [.high], "processing stages are high, never lossy")
     }
 

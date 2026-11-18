@@ -73,14 +73,8 @@ public final class BitPerfectProcessingAnalyzer: BitPerfectProcessingAnalyzing {
             ))
         }
 
-        if context.outputVolume < 1.0 {
-            stages.append(AudioProcessingStage(
-                type: .volumeControl,
-                description: "Digital volume scaling at \(Int(context.outputVolume * 100))%",
-                affectsBitPerfect: true,
-                performanceImpact: 0.1,
-            ))
-        }
+        // System volume is graded once, by the validator, which owns both its
+        // issue and its stage; the analyzer only reports the level it read.
 
         switch context.mode {
         case .moviePlayback:

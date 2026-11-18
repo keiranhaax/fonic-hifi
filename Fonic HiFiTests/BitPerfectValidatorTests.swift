@@ -902,6 +902,40 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertEqual(result.mismatchReason, .bitDepthMismatch)
     }
 
+    func testSystemVolumeBelowUnityIsGradedOnce() async {
+        let validator = BitPerfectValidator(
+            audioSession: AVAudioSession.sharedInstance(),
+            deviceManager: MockDeviceManager(
+                capabilities: DeviceCapabilities(supportedSampleRates: [96000], maxBitDepth: 24, maxChannels: 2),
+                deviceInfo: nil,
+                bitDepthEstimate: 24
+            ),
+            processingAnalyzer: MockProcessingAnalyzer(
+                detection: BitPerfectProcessingDetection(
+                    hasProcessing: false, stages: [], outputRoutes: [.usbAudio], systemVolume: 0.5
+                )
+            ),
+            recommendationEngine: MockRecommendationEngine(
+                recommendedSettings: BitPerfectSettings(),
+                alternatives: [],
+                performanceImpact: .low,
+                confidence: 0.9
+            )
+        )
+
+        let result = await validator.validateBitPerfectPlayback(
+            sourceFormat: makeHiResSourceFormat(),
+            outputDevice: nil,
+            context: makeEvidenceContext(evidence: makeLoadedEvidence())
+        )
+
+        XCTAssertEqual(result.systemVolume, 0.5)
+        XCTAssertEqual(result.mismatchReason, .systemVolumeNotUnity)
+        XCTAssertEqual(result.processingStages.filter { $0.type == .volumeControl }.count, 1)
+        XCTAssertEqual(result.validationIssues.filter { $0.type == .volumeScaling }.count, 1)
+        XCTAssertFalse(result.validationIssues.contains { $0.type == .processingDetected })
+    }
+
     func testUnverifiableRoutesCannotGradeEligibleOnAMatchingPath() async {
         let cases: [[OutputRouteClass]] = [[.airPlay], [.carAudio], [.hdmi], [.builtIn], [.other], [], [.usbAudio, .hdmi]]
         for routes in cases {

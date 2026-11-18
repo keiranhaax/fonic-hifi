@@ -98,19 +98,7 @@ struct SignalPathTimelineModel: Equatable {
                 title: String(localized: "DSP"),
                 summary: Self.processingSummary(processing),
                 systemImage: "slider.vertical.3",
-                evidence: [
-                    SignalPathTimelineEvidence(
-                        id: "processing",
-                        value: Self.processingDescription(processing),
-                        level: processing.engineProcessingActive == nil ? .unavailable : .measured
-                    ),
-                ] + processing.stages.enumerated().map { index, stage in
-                    SignalPathTimelineEvidence(
-                        id: "stage-\(index)",
-                        value: "\(stage.description) · \(Self.qualityLabel(stage.quality))",
-                        level: stage.affectsBitPerfect ? .measured : .reported
-                    )
-                },
+                evidence: Self.processingEvidence(processing),
                 issues: ownership[.dsp] ?? [],
                 isProblem: processing.stages.contains(where: \.affectsBitPerfect) ||
                     !(ownership[.dsp] ?? []).isEmpty
@@ -279,6 +267,43 @@ struct SignalPathTimelineModel: Equatable {
         return channels > 0
     }
 
+    /// The DSP rows: Fonic's own state, then volume and the route codec each
+    /// in a row of their own, then every other stage. The volume stage is
+    /// carried by the volume row, so it is not listed again.
+    static func processingEvidence(_ processing: SignalPathProcessingSnapshot) -> [SignalPathTimelineEvidence] {
+        let stages = processing.stages.filter { $0.type != .volumeControl }
+        let routeStages = stages.filter { $0.type == .bluetoothCodec }
+        let otherStages = stages.filter { $0.type != .bluetoothCodec }
+        return [
+            SignalPathTimelineEvidence(
+                id: "processing",
+                value: processingDescription(processing),
+                level: processing.engineProcessingActive == nil ? .unavailable : .measured
+            ),
+            SignalPathTimelineEvidence(id: "volume", value: volumeDescription(processing), level: .reported),
+        ] + routeStages.enumerated().map { index, stage in
+            SignalPathTimelineEvidence(
+                id: "route-\(index)",
+                value: "\(stage.description) · \(qualityLabel(stage.quality))",
+                level: .reported
+            )
+        } + otherStages.enumerated().map { index, stage in
+            SignalPathTimelineEvidence(
+                id: "stage-\(index)",
+                value: "\(stage.description) · \(qualityLabel(stage.quality))",
+                level: stage.affectsBitPerfect ? .measured : .reported
+            )
+        }
+    }
+
+    /// Software volume below unity scales every sample, which grades high.
+    static func volumeDescription(_ processing: SignalPathProcessingSnapshot) -> String {
+        let system = String(localized: "System volume \(Int((processing.systemVolume * 100).rounded()))%")
+        let app = String(localized: "App volume \(Int((processing.applicationVolume * 100).rounded()))%")
+        let atUnity = processing.systemVolume == 1 && processing.applicationVolume == 1
+        return "\(system) · \(app) · \(qualityLabel(atUnity ? .lossless : .high))"
+    }
+
     private static func processingSummary(_ processing: SignalPathProcessingSnapshot) -> String {
         let state = processingDescription(processing)
         let grade = qualityLabel(processing.worstQuality)
@@ -374,11 +399,14 @@ struct SignalPathTimelineModel: Equatable {
         }
     }
 
-    private static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
-        if processing.isBypassed {
-            String(localized: "Bypassed")
-        } else if processing.applicationDSPActive || processing.engineProcessingActive == true {
+    /// Fonic's own processing, from application and engine state only:
+    /// volume, the route and session modes have rows of their own and never
+    /// turn a measured bypass into "Unverified".
+    static func processingDescription(_ processing: SignalPathProcessingSnapshot) -> String {
+        if processing.applicationDSPActive || processing.engineProcessingActive == true {
             String(localized: "Active")
+        } else if processing.engineProcessingActive == false {
+            String(localized: "Bypassed")
         } else {
             String(localized: "Unverified")
         }
