@@ -325,15 +325,6 @@ private struct NonFiniteMetadataExtractor: MetadataExtracting {
             sourceURL: url,
         )
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 private actor CancellationBlockingMetadataExtractor: MetadataExtracting {
@@ -363,15 +354,6 @@ private actor CancellationBlockingMetadataExtractor: MetadataExtracting {
         return started
     }
 
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
-
     private func cancelWaiter() {
         guard let waiter else { return }
         self.waiter = nil
@@ -399,15 +381,6 @@ private actor PipelineGateMetadataExtractor: MetadataExtracting {
 
         try Task.checkCancellation()
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
     }
 
     func waitForStartedCount(atLeast expected: Int, timeout: Duration = .seconds(2)) async -> Bool {

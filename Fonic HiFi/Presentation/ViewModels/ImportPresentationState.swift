@@ -150,7 +150,7 @@ struct ImportProgressPresentationState: Equatable {
         isImporting: Bool,
         isImportComplete: Bool,
         errors: [ImportError],
-        outcome: ImportSessionOutcome? = nil,
+        outcome: ImportSessionOutcome,
         isDiscovering: Bool = false
     ) {
         self.progress = progress
@@ -161,13 +161,7 @@ struct ImportProgressPresentationState: Equatable {
         self.isImportComplete = isImportComplete
         self.errors = errors
         self.isDiscovering = isDiscovering
-        self.outcome = outcome ?? Self.legacyOutcome(
-            statusMessage: statusMessage,
-            totalFiles: totalFiles,
-            isImporting: isImporting,
-            isImportComplete: isImportComplete,
-            errors: errors
-        )
+        self.outcome = outcome
     }
 
     init(
@@ -231,33 +225,5 @@ struct ImportProgressPresentationState: Equatable {
     var shouldAutoDismiss: Bool {
         guard case let .completed(_, _, _, failed) = outcome else { return false }
         return failed == 0
-    }
-
-    private static func legacyOutcome(
-        statusMessage: String,
-        totalFiles: Int,
-        isImporting: Bool,
-        isImportComplete: Bool,
-        errors: [ImportError]
-    ) -> ImportSessionOutcome {
-        let sessionID = UUID()
-        if isImporting {
-            return .running(sessionID: sessionID)
-        }
-        if isImportComplete {
-            return .completed(
-                sessionID: sessionID,
-                imported: max(0, totalFiles - errors.count),
-                skipped: 0,
-                failed: errors.count
-            )
-        }
-        if statusMessage.localizedCaseInsensitiveContains("cancel") {
-            return .cancelled(sessionID: sessionID)
-        }
-        if statusMessage.localizedCaseInsensitiveContains("no audio") {
-            return .noFilesFound(sessionID: sessionID)
-        }
-        return .idle
     }
 }

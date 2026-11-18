@@ -227,15 +227,6 @@ struct TestMetadataExtractor: MetadataExtracting {
             isLossless: true
         )
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 struct SlowMetadataExtractor: MetadataExtracting {
@@ -244,14 +235,5 @@ struct SlowMetadataExtractor: MetadataExtracting {
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
     }
 }

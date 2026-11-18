@@ -80,17 +80,19 @@ final class LibraryImportServiceTests: XCTestCase {
             return
         }
 
-        let firstImport = await service.importSingleFile(fileURL)
-        let duplicateImport = await service.importSingleFile(fileURL)
-
+        await service.executeImportPipeline(urls: [fileURL])
         XCTAssertEqual(service.importedTrackCount, 1)
-        XCTAssertEqual(service.importErrors.count, 1)
-        XCTAssertNotNil(firstImport)
-        XCTAssertNil(duplicateImport)
-        if let duplicateError = service.importErrors.first?.error as? FileImportProcessor.ProcessedFileError {
-            XCTAssertTrue(duplicateError.message.contains("Duplicate"))
-        } else {
-            XCTFail("Unexpected error type: \(String(describing: service.importErrors.first?.error))")
+        guard case .completed(_, 1, 0, 0) = service.importOutcome else {
+            XCTFail("Expected the first import to add the file, got \(service.importOutcome)")
+            return
+        }
+
+        await service.executeImportPipeline(urls: [fileURL])
+        XCTAssertEqual(service.importedTrackCount, 0)
+        XCTAssertTrue(service.importErrors.isEmpty, "A duplicate is skipped, not a failure")
+        guard case .completed(_, 0, 1, 0) = service.importOutcome else {
+            XCTFail("Expected the second import to skip the duplicate, got \(service.importOutcome)")
+            return
         }
 
         service.importFiles(from: [fileURL])
@@ -102,7 +104,7 @@ final class LibraryImportServiceTests: XCTestCase {
         )
     }
 
-    func testReadOnlyPolicyRejectsBulkAndSingleImportBeforeCopying() async throws {
+    func testReadOnlyPolicyRejectsEveryImportEntryBeforeCopying() async throws {
         let root = try makeTemporaryTestDirectory(named: "read-only-import", testCase: self)
         let musicDirectory = root.appendingPathComponent("Music", isDirectory: true)
         try FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
@@ -132,8 +134,7 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertTrue(service.statusMessage.localizedCaseInsensitiveContains("read-only"))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: musicDirectory.path), [])
 
-        let singleImport = await service.importSingleFile(sourceURL)
-        XCTAssertNil(singleImport)
+        await service.executeImportPipeline(urls: [sourceURL])
         XCTAssertEqual(service.importErrors.last?.error as? ImportServiceError, .readOnly)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: musicDirectory.path), [])
     }
@@ -411,15 +412,6 @@ private struct PartiallyFailingMetadataExtractor: MetadataExtracting {
         }
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 private struct SyntheticMetadataError: LocalizedError {
@@ -451,15 +443,6 @@ private actor ControlledMetadataExtractor: MetadataExtracting {
 
         try Task.checkCancellation()
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var metadata: [TrackMetadata] = []
-        metadata.reserveCapacity(urls.count)
-        for url in urls {
-            metadata.append(try await extractTrackMetadata(from: url))
-        }
-        return metadata
     }
 
     func releaseAll() {

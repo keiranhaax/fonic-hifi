@@ -21,7 +21,6 @@ public protocol MetadataExtracting: Sendable {
         source: ImportedFileSource,
         detectedFormat: AudioFileInfo?
     ) async throws -> TrackMetadata
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata]
 }
 
 /// The file a person chose to import. The pipeline reads a staged copy with a
@@ -230,10 +229,6 @@ extension MetadataExtracting {
         try await extractTrackMetadata(from: url, source: source, detectedFormat: nil)
     }
 
-    /// Extract metadata with default concurrency based on CPU cores
-    func extractMetadata(from urls: [URL]) async throws -> [TrackMetadata] {
-        try await extractMetadata(from: urls, maxConcurrentTasks: max(4, ProcessInfo.processInfo.activeProcessorCount))
-    }
 }
 
 /// Service for extracting metadata from audio files into Sendable data structures
@@ -350,70 +345,6 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
         )
 
         return trackMetadata
-    }
-
-    /// Extract metadata from multiple files with bounded concurrency
-    /// - Parameters:
-    ///   - urls: Array of file URLs
-    ///   - maxConcurrentTasks: Maximum concurrent extractions (scales with CPU cores)
-    /// - Returns: Array of TrackMetadata
-    public func extractMetadata(
-        from urls: [URL],
-        maxConcurrentTasks: Int = max(4, ProcessInfo.processInfo.activeProcessorCount)
-    ) async throws -> [TrackMetadata] {
-        try await withThrowingTaskGroup(of: TrackMetadata?.self) { group in
-            var trackMetadata: [TrackMetadata] = []
-            var iterator = urls.makeIterator()
-            let concurrency = max(1, maxConcurrentTasks)
-
-            // Launch initial batch
-            for _ in 0..<concurrency {
-                guard let url = iterator.next() else { break }
-                group.addTask { [self] in
-                    do {
-                        return try await self.extractTrackMetadata(from: url)
-                    } catch {
-                        let filename = url.lastPathComponent
-                        let details = error.localizedDescription
-                        self.logger.error(
-                            """
-                            Failed to extract metadata from \(filename, privacy: .private(mask: .hash)):
-                            \(details, privacy: .private)
-                            """
-                        )
-                        return nil
-                    }
-                }
-            }
-
-            // Process results and launch more as slots free up
-            for try await metadata in group {
-                if let metadata {
-                    trackMetadata.append(metadata)
-                }
-
-                // Launch next task if available
-                if let url = iterator.next() {
-                    group.addTask { [self] in
-                        do {
-                            return try await self.extractTrackMetadata(from: url)
-                        } catch {
-                            let filename = url.lastPathComponent
-                            let details = error.localizedDescription
-                            self.logger.error(
-                                """
-                                Failed to extract metadata from \(filename, privacy: .private(mask: .hash)):
-                                \(details, privacy: .private)
-                                """
-                            )
-                            return nil
-                        }
-                    }
-                }
-            }
-
-            return trackMetadata
-        }
     }
 
     // MARK: - Private Methods
@@ -674,14 +605,6 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
         )
     }
 
-    private func loadValue(from item: AVMetadataItem) async -> Any? {
-        do {
-            return try await item.load(.value)
-        } catch {
-            return nil
-        }
-    }
-
     private func bigEndianUInt16(in data: Data, at offset: Int) -> Int? {
         guard offset >= 0, data.count >= offset + MemoryLayout<UInt16>.size else {
             return nil
@@ -704,28 +627,6 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
             .trimmingCharacters(in: .whitespaces)
 
         return Float(cleaned)
-    }
-
-    /// Extract replay gain tags from all metadata (ID3v2 TXXX, Vorbis comments, etc.)
-    func extractReplayGain(from metadata: [AVMetadataItem]) async throws -> (track: Float?, album: Float?) {
-        var trackGain: Float?
-        var albumGain: Float?
-
-        for item in metadata {
-            let key = (item.key as? String) ?? (item.key as? NSString).map(String.init)
-            let identifier = item.identifier?.rawValue
-            let candidates = [key, identifier].compactMap { $0?.lowercased() }
-            guard candidates.contains(where: { $0.contains("replaygain") }) else { continue }
-            guard let value = await loadValue(from: item) as? String else { continue }
-
-            if candidates.contains(where: { $0.contains("replaygain_track_gain") }) {
-                trackGain = parseReplayGainValue(value)
-            } else if candidates.contains(where: { $0.contains("replaygain_album_gain") }) {
-                albumGain = parseReplayGainValue(value)
-            }
-        }
-
-        return (trackGain, albumGain)
     }
 
     private func extractReplayGain(from metadata: [MetadataItemSnapshot]) -> (track: Float?, album: Float?) {

@@ -202,49 +202,6 @@ public final class LibraryImportService: ObservableObject {
         self.logger.info("Import operation cancelled")
     }
 
-    /// Check if a file is already in the library
-    public func isFileInLibrary(_ url: URL) async -> Bool {
-        await self.fileProcessor.fileExists(url)
-    }
-
-    /// Import a single file (for testing or manual import)
-    public func importSingleFile(_ url: URL) async -> PersistentIdentifier? {
-        let sessionID = UUID()
-        guard mutationPolicy == .normal else {
-            rejectReadOnlyImport(url: url, sessionID: sessionID)
-            return nil
-        }
-
-        do {
-            let hasSecurityScope = url.startAccessingSecurityScopedResource()
-            defer {
-                if hasSecurityScope {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-
-            let bookmark = hasSecurityScope ? try? url.bookmarkData(
-                options: [],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ) : nil
-
-            let file = FileImportProcessor.DiscoveredAudioFile(originalURL: url, securityScopedBookmark: bookmark)
-            let identifier = try await self.fileProcessor.processAudioFile(file)
-            self.importedTrackCount += 1
-            statisticsInvalidator()
-            return identifier
-        } catch {
-            self.logger.error("Failed to import single file: \(error.localizedDescription, privacy: .private)")
-            self.importErrors.append(ImportError(
-                url: url,
-                error: error,
-                message: "Failed to import file",
-            ))
-            return nil
-        }
-    }
-
     // MARK: - Private Methods
 
     func executeImportPipeline(urls: [URL]) async {
@@ -509,17 +466,6 @@ public final class LibraryImportService: ObservableObject {
     // MARK: - File Management (Delegated to FileImportProcessor)
 
     // All file I/O operations moved to FileImportProcessor actor
-
-    /// Verify that a track file is accessible for playback
-    public func verifyTrackAccess(_ track: Track) -> Bool {
-        let fileExists = FileManager.default.fileExists(atPath: track.url.path)
-
-        if !fileExists {
-            self.logger.warning("Track file not found: \(LogPrivacy.filename(track.url), privacy: .private(mask: .hash))")
-        }
-
-        return fileExists
-    }
 
     /// Update import progress
     private func updateProgress() {

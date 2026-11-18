@@ -236,26 +236,6 @@ actor FileImportProcessor {
     /// `isFinished` when discovery ends, including after cancellation.
     typealias DiscoveryProgress = @Sendable (_ discoveredCount: Int, _ isFinished: Bool) -> Void
 
-    /// Discover all audio files from URLs (handles directories recursively)
-    func discoverAudioFiles(from urls: [URL]) async -> [DiscoveredAudioFile] {
-        var audioFiles: [DiscoveredAudioFile] = []
-        let discovery = startDiscovery(from: urls)
-        for await file in discovery.stream {
-            audioFiles.append(file)
-        }
-        await withTaskCancellationHandler {
-            await discovery.producer.value
-        } onCancel: {
-            discovery.producer.cancel()
-        }
-        return audioFiles
-    }
-
-    /// Discover audio files lazily via streaming sequence
-    func discoverAudioFilesStream(from urls: [URL]) -> AsyncStream<DiscoveredAudioFile> {
-        startDiscovery(from: urls).stream
-    }
-
     /// The consumer owns both termination and the producer's completed cleanup.
     /// Discovery is not held back by the consumer, so `progress` counts files as
     /// they are found rather than as they are taken for import.
@@ -268,31 +248,6 @@ actor FileImportProcessor {
             producer.cancel()
         }
         return (stream, producer)
-    }
-
-    /// Process multiple audio files with bounded concurrency as a streaming sequence.
-    /// - Parameters:
-    ///   - files: Files to import
-    ///   - maxConcurrentTasks: Maximum concurrent processing tasks
-    /// - Returns: Stream of results in order of completion
-    func processFilesStream(
-        _ files: [DiscoveredAudioFile],
-        maxConcurrentTasks: Int = 3
-    ) -> AsyncStream<ProcessedFileResult> {
-        let stream = AsyncStream<DiscoveredAudioFile> { continuation in
-            for file in files {
-                continuation.yield(file)
-            }
-            continuation.finish()
-        }
-        return processFilesStream(stream, maxConcurrentTasks: maxConcurrentTasks)
-    }
-
-    func processFilesStream(
-        _ files: AsyncStream<DiscoveredAudioFile>,
-        maxConcurrentTasks: Int = 3
-    ) -> AsyncStream<ProcessedFileResult> {
-        startProcessing(files, maxConcurrentTasks: maxConcurrentTasks).stream
     }
 
     func startProcessing(
@@ -339,70 +294,6 @@ actor FileImportProcessor {
             producer.cancel()
         }
         return (stream, producer)
-    }
-
-    /// Process multiple audio files with bounded concurrency
-    /// - Parameters:
-    ///   - files: Files to import
-    ///   - maxConcurrentTasks: Maximum concurrent processing tasks
-    /// - Returns: Results for each processed file in order of completion
-    func processFiles(
-        _ files: [DiscoveredAudioFile],
-        maxConcurrentTasks: Int = 3,
-    ) async -> [ProcessedFileResult] {
-        var results: [ProcessedFileResult] = []
-        let input = AsyncStream<DiscoveredAudioFile> { continuation in
-            files.forEach { continuation.yield($0) }
-            continuation.finish()
-        }
-        let processing = startProcessing(input, maxConcurrentTasks: maxConcurrentTasks)
-        for await result in processing.stream {
-            results.append(result)
-        }
-        await withTaskCancellationHandler {
-            await processing.producer.value
-        } onCancel: {
-            processing.producer.cancel()
-        }
-        return results
-    }
-
-    /// Process a single audio file (extract metadata, copy to container, create Track)
-    func processAudioFile(_ file: DiscoveredAudioFile) async throws -> PersistentIdentifier {
-        // Ensure music container exists
-        try ensureMusicContainerExists()
-
-        let result = try await Self.importFile(
-            file,
-            baseDirectory: musicContainerURL,
-            metadataExtractor: metadataExtractor,
-            trackDataActor: trackDataActor,
-            securityAccessor: securityAccessor,
-            logger: logger,
-            formatValidator: formatValidator,
-            materializer: materializer,
-            coordinatedCopy: coordinatedCopy,
-            fileMover: fileMover,
-            fileRemover: fileRemover,
-        )
-
-        switch result {
-        case let .created(identifier):
-            return identifier
-        case .duplicate:
-            throw ProcessedFileError(message: "Duplicate file already exists")
-        }
-    }
-
-    /// Check if a file already exists in the library
-    func fileExists(_ url: URL) async -> Bool {
-        do {
-            let existingTrackId = try await trackDataActor.trackExists(for: url)
-            return existingTrackId != nil
-        } catch {
-            logger.error("Error checking if file exists: \(error.localizedDescription, privacy: .private)")
-            return false
-        }
     }
 
     // MARK: - Private Methods

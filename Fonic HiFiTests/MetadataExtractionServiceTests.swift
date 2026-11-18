@@ -92,21 +92,6 @@ final class MetadataExtractionServiceTests: XCTestCase {
         }
     }
 
-    func testExtractMetadataSkipsFailuresButReturnsSuccesses() async throws {
-        let successfulURL = try makePCMTestAudioFile(testCase: self)
-        let failingURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("caf")
-
-        let detected = AudioFileInfo.create(url: successfulURL, format: .aac)
-        let stub = StubFormatDetectionService(results: [successfulURL: detected])
-        let service = MetadataExtractionService(formatDetectionService: stub)
-
-        let results = try await service.extractMetadata(from: [successfulURL, failingURL])
-
-        XCTAssertEqual(results.count, 1)
-        XCTAssertEqual(results.first?.url, successfulURL)
-        XCTAssertEqual(results.first?.audioFormat, detected.format.rawValue)
-    }
-
     func testExtractTrackMetadataFallsBackWhenDetectionFails() async throws {
         let url = try makePCMTestAudioFile(testCase: self)
         let service = MetadataExtractionService(formatDetectionService: StubFormatDetectionService(results: [:]))
@@ -716,21 +701,6 @@ final class MetadataExtractionServiceTests: XCTestCase {
         let result = service.parseReplayGainValue("")
 
         XCTAssertNil(result)
-    }
-
-    func testExtractReplayGainReadsTrackAndAlbumTagFixtures() async throws {
-        let service = MetadataExtractionService(formatDetectionService: StubFormatDetectionService())
-        let trackGain = AVMutableMetadataItem()
-        trackGain.key = "REPLAYGAIN_TRACK_GAIN" as NSString
-        trackGain.value = "-6.5 dB" as NSString
-        let albumGain = AVMutableMetadataItem()
-        albumGain.key = "REPLAYGAIN_ALBUM_GAIN" as NSString
-        albumGain.value = "-4.25 dB" as NSString
-
-        let result = try await service.extractReplayGain(from: [trackGain, albumGain])
-
-        XCTAssertEqual(try XCTUnwrap(result.track), -6.5, accuracy: 0.001)
-        XCTAssertEqual(try XCTUnwrap(result.album), -4.25, accuracy: 0.001)
     }
 
     // MARK: - iTunes Number Tuple Tests

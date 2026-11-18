@@ -349,20 +349,6 @@ private final class MockMetadataExtractor: MetadataExtracting {
             Task { await self.tracker.end() }
         })
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        try await withThrowingTaskGroup(of: TrackMetadata.self) { group in
-            for url in urls {
-                group.addTask { try await self.extractTrackMetadata(from: url) }
-            }
-
-            var results: [TrackMetadata] = []
-            for try await metadata in group {
-                results.append(metadata)
-            }
-            return results
-        }
-    }
 }
 
 private final class MockSecurityScopedAccessor: SecurityScopedAccessing, @unchecked Sendable {
@@ -393,10 +379,6 @@ private actor StubMetadataExtractor: MetadataExtracting {
 
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
         try behavior(url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        try urls.map { try behavior($0) }
     }
 }
 

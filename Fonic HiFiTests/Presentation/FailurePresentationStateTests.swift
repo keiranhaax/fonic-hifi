@@ -11,10 +11,7 @@ struct FailurePresentationStateTests {
     }
 
     struct ImportAutoDismissScenario: Sendable {
-        let statusMessage: String
-        let totalFiles: Int
-        let hasErrors: Bool
-        let isImportComplete: Bool
+        let outcome: ImportSessionOutcome
         let expected: Bool
     }
 
@@ -121,7 +118,8 @@ struct FailurePresentationStateTests {
             statusMessage: "Processed 1 of 4 files",
             isImporting: true,
             isImportComplete: false,
-            errors: []
+            errors: [],
+            outcome: .running(sessionID: UUID())
         )
         let importError = ImportError(
             url: URL(fileURLWithPath: "/tmp/broken.flac"),
@@ -135,7 +133,8 @@ struct FailurePresentationStateTests {
             statusMessage: "Import completed: 3 imported, 0 skipped, 1 failed",
             isImporting: false,
             isImportComplete: true,
-            errors: [importError]
+            errors: [importError],
+            outcome: .completed(sessionID: UUID(), imported: 3, skipped: 0, failed: 1)
         )
 
         #expect(running.isImporting)
@@ -182,74 +181,18 @@ struct FailurePresentationStateTests {
     @Test(
         "Only clean import completion dismisses automatically",
         arguments: [
-            ImportAutoDismissScenario(
-                statusMessage: "Import completed: 2 imported, 0 skipped, 0 failed",
-                totalFiles: 2,
-                hasErrors: false,
-                isImportComplete: true,
-                expected: true
-            ),
-            ImportAutoDismissScenario(
-                statusMessage: "Import completed: 0 imported, 2 skipped, 0 failed",
-                totalFiles: 2,
-                hasErrors: false,
-                isImportComplete: true,
-                expected: true
-            ),
-            ImportAutoDismissScenario(
-                statusMessage: "Import cancelled",
-                totalFiles: 2,
-                hasErrors: false,
-                isImportComplete: false,
-                expected: false
-            ),
-            ImportAutoDismissScenario(
-                statusMessage: "No audio files found",
-                totalFiles: 0,
-                hasErrors: false,
-                isImportComplete: false,
-                expected: false
-            ),
-            ImportAutoDismissScenario(
-                statusMessage: "Import completed: 1 imported, 0 skipped, 1 failed",
-                totalFiles: 2,
-                hasErrors: true,
-                isImportComplete: true,
-                expected: false
-            ),
-            ImportAutoDismissScenario(
-                statusMessage: "Importation terminée",
-                totalFiles: 2,
-                hasErrors: false,
-                isImportComplete: true,
-                expected: true
-            ),
-            ImportAutoDismissScenario(
-                statusMessage: "Import completed: 2 imported, 0 skipped, 0 failed",
-                totalFiles: 2,
-                hasErrors: false,
-                isImportComplete: false,
-                expected: false
-            ),
+            ImportAutoDismissScenario(outcome: .completed(sessionID: UUID(), imported: 2, skipped: 0, failed: 0), expected: true),
+            ImportAutoDismissScenario(outcome: .completed(sessionID: UUID(), imported: 0, skipped: 2, failed: 0), expected: true),
+            ImportAutoDismissScenario(outcome: .cancelled(sessionID: UUID()), expected: false),
+            ImportAutoDismissScenario(outcome: .noFilesFound(sessionID: UUID()), expected: false),
+            ImportAutoDismissScenario(outcome: .completed(sessionID: UUID(), imported: 1, skipped: 0, failed: 1), expected: false),
+            ImportAutoDismissScenario(outcome: .running(sessionID: UUID()), expected: false),
+            ImportAutoDismissScenario(outcome: .idle, expected: false),
         ]
     )
     func importAutoDismissPolicy(_ scenario: ImportAutoDismissScenario) {
-        let errors = scenario.hasErrors ? [
-            ImportError(
-                url: URL(fileURLWithPath: "/tmp/broken.flac"),
-                error: FailurePresentationTestError.injected,
-                message: "Failed to import file"
-            ),
-        ] : []
-        let state = ImportProgressPresentationState(
-            progress: 1,
-            filesProcessed: scenario.totalFiles,
-            totalFiles: scenario.totalFiles,
-            statusMessage: scenario.statusMessage,
-            isImporting: false,
-            isImportComplete: scenario.isImportComplete,
-            errors: errors
-        )
+        // The policy reads the session outcome, never the localized status text.
+        let state = ImportProgressPresentationState(outcome: scenario.outcome, statusMessage: "Importation terminée")
 
         #expect(state.shouldAutoDismiss == scenario.expected)
     }

@@ -20,8 +20,9 @@ final class FileImportProcessorTests: XCTestCase {
         do {
             _ = try await environment.processor.processAudioFile(file)
             XCTFail("Expected metadata extraction to fail")
-        } catch is InjectedMetadataError {
-            // Expected.
+        } catch let error as FileImportProcessor.ProcessedFileError {
+            // The pipeline reports an unrecognized extraction error with the generic reason.
+            XCTAssertEqual(error.message, ImportFailureText.generic)
         } catch {
             XCTFail("Unexpected import error: \(error)")
         }
@@ -596,15 +597,6 @@ private struct StubMetadataExtractor: MetadataExtracting {
             sourceURL: url
         )
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 /// Real detection that counts how often it runs.
@@ -657,15 +649,6 @@ private struct ConditionalMetadataExtractor: MetadataExtracting, Sendable {
         }
         return try await StubMetadataExtractor().extractTrackMetadata(from: url)
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 private enum InjectedMetadataError: Error {
@@ -674,10 +657,6 @@ private enum InjectedMetadataError: Error {
 
 private struct AlwaysFailingMetadataExtractor: MetadataExtracting {
     func extractTrackMetadata(from _: URL) async throws -> TrackMetadata {
-        throw InjectedMetadataError.failure
-    }
-
-    func extractMetadata(from _: [URL], maxConcurrentTasks _: Int) async throws -> [TrackMetadata] {
         throw InjectedMetadataError.failure
     }
 }
@@ -721,15 +700,6 @@ private actor BlockingMetadataExtractor: MetadataExtracting {
             }
             throw error
         }
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks _: Int) async throws -> [TrackMetadata] {
-        var metadata: [TrackMetadata] = []
-        metadata.reserveCapacity(urls.count)
-        for url in urls {
-            metadata.append(try await extractTrackMetadata(from: url))
-        }
-        return metadata
     }
 
     func snapshot() -> Snapshot {
