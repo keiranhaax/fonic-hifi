@@ -98,6 +98,29 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertEqual(albums.items.map(\.id), [album.id])
     }
 
+    func testArtistAndPlaylistSearchMatchEveryWord() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let floyd = Artist(name: "Pink Floyd")
+        let pink = Artist(name: "Pink")
+        let trip = Playlist(name: "Road Trip", playlistDescription: "Summer driving")
+        let roadWork = Playlist(name: "Road Work")
+        [floyd, pink].forEach(context.insert)
+        [trip, roadWork].forEach(context.insert)
+        try context.save()
+        let repository = SwiftDataLibraryRepository(container: container)
+
+        let reordered = try await repository.artists(page: 0, pageSize: 10, searchQuery: "floyd pink")
+        let oneWord = try await repository.artists(page: 0, pageSize: 10, searchQuery: "Pink")
+        let acrossFields = try await repository.playlists(page: 0, pageSize: 10, searchQuery: "road summer")
+        let phrase = try await repository.playlists(page: 0, pageSize: 10, searchQuery: "Road Trip")
+
+        XCTAssertEqual(reordered.items.map(\.id), [floyd.id])
+        XCTAssertEqual(Set(oneWord.items.map(\.id)), [floyd.id, pink.id])
+        XCTAssertEqual(acrossFields.items.map(\.id), [trip.id], "name and description words both match")
+        XCTAssertEqual(phrase.items.map(\.id), [trip.id])
+    }
+
     func testAlbumTracksWithoutNumbersFollowTheirFileNames() async throws {
         let container = try makeInMemoryContainer()
         let context = container.mainContext

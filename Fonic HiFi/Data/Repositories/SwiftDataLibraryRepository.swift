@@ -86,10 +86,7 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         descriptor.relationshipKeyPathsForPrefetching = [\Artist.albums]
 
         if let query = normalized(searchQuery) {
-            descriptor.predicate = #Predicate<Artist> { artist in
-                artist.name.localizedStandardContains(query) ||
-                    artist.sortName.localizedStandardContains(query)
-            }
+            descriptor.predicate = Self.artistSearchPredicate(for: query)
         }
 
         let fetch = PaginatedModelFetch(
@@ -112,10 +109,7 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         var descriptor = FetchDescriptor<Playlist>(sortBy: playlistSortDescriptors(for: sort))
 
         if let query = normalized(searchQuery) {
-            descriptor.predicate = #Predicate<Playlist> { playlist in
-                playlist.name.localizedStandardContains(query) ||
-                    (playlist.playlistDescription?.localizedStandardContains(query) ?? false)
-            }
+            descriptor.predicate = Self.playlistSearchPredicate(for: query)
         }
 
         let fetch = PaginatedModelFetch(
@@ -442,6 +436,28 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
             #Predicate<Album> { album in
                 album.title.localizedStandardContains(term) ||
                     album.albumArtist.localizedStandardContains(term)
+            }
+        }
+        return predicates.count == 1 ? predicates[0] : Predicate(all: predicates)
+    }
+
+    /// The artist counterpart of `trackSearchPredicate(for:)`.
+    static func artistSearchPredicate(for query: String) -> Predicate<Artist> {
+        let predicates = searchTerms(in: query).map { term in
+            #Predicate<Artist> { artist in
+                artist.name.localizedStandardContains(term) ||
+                    artist.sortName.localizedStandardContains(term)
+            }
+        }
+        return predicates.count == 1 ? predicates[0] : Predicate(all: predicates)
+    }
+
+    /// The playlist counterpart of `trackSearchPredicate(for:)`.
+    static func playlistSearchPredicate(for query: String) -> Predicate<Playlist> {
+        let predicates = searchTerms(in: query).map { term in
+            #Predicate<Playlist> { playlist in
+                playlist.name.localizedStandardContains(term) ||
+                    (playlist.playlistDescription?.localizedStandardContains(term) ?? false)
             }
         }
         return predicates.count == 1 ? predicates[0] : Predicate(all: predicates)
