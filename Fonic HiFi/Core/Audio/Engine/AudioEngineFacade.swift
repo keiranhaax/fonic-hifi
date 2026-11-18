@@ -980,10 +980,13 @@ public final class AudioEngineFacade: ObservableObject {
             }
             if !didStartTrack {
                 // End of queue: the skipped track stopped without a successor.
+                // This is the end of playback, so release audio focus as
+                // natural completion does.
                 await self.sessionService?.endSession(
                     wasSkipped: true,
                     wasCompleted: false
                 )
+                await self.releaseAudioSessionAfterPlaybackEnded()
             }
         }
     }
