@@ -478,6 +478,7 @@ final class TrackDataActorTests: XCTestCase {
         playlist.trackIds = [track.id]
         playlist.tracks = [track]
         setupContext.insert(playlist)
+        setupContext.insert(MetadataEnrichmentState(key: "track:" + track.id.uuidString))
         try setupContext.save()
 
         let removed = try await environment.actor.cleanupMissingFiles(
@@ -503,6 +504,10 @@ final class TrackDataActorTests: XCTestCase {
         // transaction instead of lingering as "0 tracks" rows.
         XCTAssertTrue(try verificationContext.fetch(FetchDescriptor<Album>()).isEmpty)
         XCTAssertTrue(try verificationContext.fetch(FetchDescriptor<Artist>()).isEmpty)
+        XCTAssertTrue(
+            try verificationContext.fetch(FetchDescriptor<MetadataEnrichmentState>()).isEmpty,
+            "the expired track's enrichment state goes with it"
+        )
     }
 
     func testCleanupMissingFilesKeepsAlbumAndArtistThatStillHaveTracks() async throws {

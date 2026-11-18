@@ -55,8 +55,8 @@ extension TrackDataActor {
     /// request: it deletes the managed media files.
     ///
     /// One transaction removes the track records, their IDs from every
-    /// playlist, their loudness analyses, and any album or artist left without
-    /// tracks together with that album's or artist's enrichment state. Only
+    /// playlist, their loudness analyses and enrichment state, and any album
+    /// or artist left without tracks together with its enrichment state. Only
     /// after that save succeeds are the managed copies under Documents/Music
     /// deleted, so a failed save never leaves a record without its file. Files
     /// outside the managed folder, or still referenced by another record, are
@@ -224,8 +224,9 @@ struct TrackRecordRemoval {
 
 extension ModelContext {
     /// Deletes track records with everything that refers to them: their IDs
-    /// in playlists, their loudness analyses, and albums and artists left
-    /// empty. Never touches media files. The caller saves.
+    /// in playlists, their loudness analyses, their enrichment state, and
+    /// albums and artists left empty. Never touches media files. The caller
+    /// saves.
     func deleteTrackRecords(_ tracks: [Track], now: Date) throws -> TrackRecordRemoval {
         guard !tracks.isEmpty else { return TrackRecordRemoval() }
         let trackIDs = tracks.map(\.id)
@@ -237,6 +238,13 @@ extension ModelContext {
             FetchDescriptor<TrackLoudnessAnalysis>(predicate: #Predicate { trackIDs.contains($0.trackID) })
         ) {
             delete(analysis)
+        }
+        // Enrichment provenance is kept per track under "track:<id>".
+        let enrichmentKeys = trackIDs.map { "track:" + $0.uuidString }
+        for state in try fetch(
+            FetchDescriptor<MetadataEnrichmentState>(predicate: #Predicate { enrichmentKeys.contains($0.key) })
+        ) {
+            delete(state)
         }
         for track in tracks {
             delete(track)

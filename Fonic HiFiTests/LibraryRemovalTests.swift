@@ -17,6 +17,10 @@ final class LibraryRemovalTests: XCTestCase {
         let store = LoudnessAnalysisStore(modelContainer: environment.container, mutationPolicy: .normal)
         try await store.save(makeProfile(trackID: removed.id))
         try await store.save(makeProfile(trackID: kept.id))
+        let seed = ModelContext(environment.container)
+        seed.insert(MetadataEnrichmentState(key: "track:" + removed.id.uuidString))
+        seed.insert(MetadataEnrichmentState(key: "track:" + kept.id.uuidString))
+        try seed.save()
 
         let result = try await environment.actor.removeTracksFromLibrary(
             trackIDs: [removed.id],
@@ -43,6 +47,11 @@ final class LibraryRemovalTests: XCTestCase {
         let keptProfile = await store.loudnessProfile(forTrack: kept.id)
         XCTAssertNil(removedProfile)
         XCTAssertNotNil(keptProfile)
+        XCTAssertEqual(
+            try context.fetch(FetchDescriptor<MetadataEnrichmentState>()).map(\.key),
+            ["track:" + kept.id.uuidString],
+            "the removed track's enrichment state goes with it"
+        )
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: removed.url.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: kept.url.path))
