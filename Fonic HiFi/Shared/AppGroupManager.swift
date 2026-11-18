@@ -26,7 +26,6 @@ public final class AppGroupManager: ObservableObject {
 
     private let defaults: UserDefaults?
     private let reloadTimeline: @MainActor () -> Void
-    private let reloadAllTimelinesAction: @MainActor () -> Void
     private let logger = Log.logger(.widgetData)
     private var lastPlaybackState: WidgetPlaybackState?
     private var lastTrackInfo: WidgetTrackInfo?
@@ -39,26 +38,23 @@ public final class AppGroupManager: ObservableObject {
             defaults: UserDefaults.appGroup,
             reloadTimeline: {
                 WidgetCenter.shared.reloadTimelines(ofKind: WidgetConstants.WidgetKind.nowPlaying)
-            },
-            reloadAllTimelines: {
-                WidgetCenter.shared.reloadAllTimelines()
             }
         )
     }
 
     init(
         defaults: UserDefaults?,
-        reloadTimeline: @escaping @MainActor () -> Void = {},
-        reloadAllTimelines: @escaping @MainActor () -> Void = {}
+        reloadTimeline: @escaping @MainActor () -> Void = {}
     ) {
         self.defaults = defaults
         self.reloadTimeline = reloadTimeline
-        reloadAllTimelinesAction = reloadAllTimelines
         isAvailable = defaults != nil
 
-        lastPlaybackState = loadPlaybackStateFromDefaults()
-        lastTrackInfo = loadTrackInfoFromDefaults()
-        lastUpNextTracks = loadUpNextTracksFromDefaults()
+        // Encoding and decoding live in the mirrored contract types, which the
+        // widget-contract verifier checks against frozen payloads.
+        lastPlaybackState = defaults.flatMap(WidgetPlaybackState.load(from:))
+        lastTrackInfo = defaults.flatMap(WidgetTrackInfo.load(from:))
+        lastUpNextTracks = defaults.map([WidgetTrackInfo].loadUpNext(from:)) ?? []
         lastSyncDate = defaults?.object(forKey: WidgetConstants.Keys.lastUpdated) as? Date
 
         if !isAvailable {
@@ -82,11 +78,7 @@ public final class AppGroupManager: ObservableObject {
             return false
         }
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(state) else { return false }
-
-        defaults.set(data, forKey: WidgetConstants.Keys.playbackState)
+        guard state.save(to: defaults) else { return false }
         lastPlaybackState = state
         recordSyncDate(in: defaults)
 
@@ -104,8 +96,7 @@ public final class AppGroupManager: ObservableObject {
             // Compare the full payload so metadata and late artwork availability
             // can update while the same track remains current.
             guard track != lastTrackInfo else { return false }
-            guard let data = try? JSONEncoder().encode(track) else { return false }
-            defaults.set(data, forKey: WidgetConstants.Keys.trackInfo)
+            guard track.save(to: defaults) else { return false }
             lastTrackInfo = track
             logger.debug("Current track info synced")
         } else {
@@ -136,8 +127,7 @@ public final class AppGroupManager: ObservableObject {
         // Compare complete entries so artwork and metadata updates are not discarded.
         guard limited != lastUpNextTracks else { return false }
 
-        guard let data = try? JSONEncoder().encode(limited) else { return false }
-        defaults.set(data, forKey: WidgetConstants.Keys.upNextTracks)
+        guard limited.saveAsUpNext(to: defaults) else { return false }
         lastUpNextTracks = limited
         recordSyncDate(in: defaults)
 
@@ -152,27 +142,16 @@ public final class AppGroupManager: ObservableObject {
         logger.debug("Widget timeline reload triggered")
     }
 
-    /// Reload all widget timelines
-    public func reloadAllTimelines() {
-        reloadAllTimelinesAction()
-        logger.debug("All widget timelines reload triggered")
-    }
-
     // MARK: - State Reading
-
-    /// Load current playback state from App Group
-    public func loadPlaybackState() -> WidgetPlaybackState {
-        loadPlaybackStateFromDefaults() ?? .idle
-    }
 
     /// Load current track info from App Group
     public func loadTrackInfo() -> WidgetTrackInfo? {
-        loadTrackInfoFromDefaults()
+        defaults.flatMap(WidgetTrackInfo.load(from:))
     }
 
     /// Load up-next tracks from App Group
     public func loadUpNextTracks() -> [WidgetTrackInfo] {
-        loadUpNextTracksFromDefaults()
+        defaults.map([WidgetTrackInfo].loadUpNext(from:)) ?? []
     }
 
     /// Get last updated date from App Group
@@ -180,50 +159,7 @@ public final class AppGroupManager: ObservableObject {
         defaults?.object(forKey: WidgetConstants.Keys.lastUpdated) as? Date
     }
 
-    // MARK: - Cleanup
-
-    /// Clear all widget data from App Group
-    public func clearAllData() {
-        guard let defaults else { return }
-
-        defaults.removeObject(forKey: WidgetConstants.Keys.playbackState)
-        defaults.removeObject(forKey: WidgetConstants.Keys.trackInfo)
-        defaults.removeObject(forKey: WidgetConstants.Keys.upNextTracks)
-        defaults.removeObject(forKey: WidgetConstants.Keys.lastUpdated)
-
-        lastPlaybackState = nil
-        lastTrackInfo = nil
-        lastUpNextTracks = []
-        lastSyncDate = nil
-
-        logger.info("All widget data cleared")
-    }
-
     // MARK: - Persistence Helpers
-
-    private func loadPlaybackStateFromDefaults() -> WidgetPlaybackState? {
-        guard let data = defaults?.data(forKey: WidgetConstants.Keys.playbackState) else {
-            return nil
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(WidgetPlaybackState.self, from: data)
-    }
-
-    private func loadTrackInfoFromDefaults() -> WidgetTrackInfo? {
-        guard let data = defaults?.data(forKey: WidgetConstants.Keys.trackInfo) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(WidgetTrackInfo.self, from: data)
-    }
-
-    private func loadUpNextTracksFromDefaults() -> [WidgetTrackInfo] {
-        guard let data = defaults?.data(forKey: WidgetConstants.Keys.upNextTracks) else {
-            return []
-        }
-        return (try? JSONDecoder().decode([WidgetTrackInfo].self, from: data)) ?? []
-    }
 
     private func recordSyncDate(in defaults: UserDefaults) {
         let syncDate = Date()

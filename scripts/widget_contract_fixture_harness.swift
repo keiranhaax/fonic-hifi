@@ -194,9 +194,9 @@ private enum WidgetContractFixtureHarness {
         let defaults = try isolatedDefaults()
         defer { clear(defaults) }
 
-        FixtureValues.currentPlaybackState.save()
-        FixtureValues.currentTrackInfo.save()
-        FixtureValues.currentUpNextTracks.saveAsUpNext()
+        try require(FixtureValues.currentPlaybackState.save(to: defaults), "Playback state failed to encode")
+        try require(FixtureValues.currentTrackInfo.save(to: defaults), "Track info failed to encode")
+        try require(FixtureValues.currentUpNextTracks.saveAsUpNext(to: defaults), "Up-next tracks failed to encode")
         defaults.synchronize()
 
         try require(defaults.object(forKey: WidgetConstants.Keys.lastUpdated) is Date, "Playback save omitted lastUpdated")

@@ -121,21 +121,17 @@ public struct WidgetPlaybackState: Codable, Sendable, Hashable {
 // MARK: - Persistence
 
 public extension WidgetPlaybackState {
-    /// Save to App Group UserDefaults
-    func save() {
-        guard let defaults = UserDefaults.appGroup else { return }
-        save(to: defaults)
-    }
-
-    /// Save to an explicitly provided store.
-    func save(to defaults: UserDefaults) {
+    /// Save to the given store; the app writes the App Group through this.
+    /// - Returns: `false` when the state could not be encoded.
+    @discardableResult
+    func save(to defaults: UserDefaults) -> Bool {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
 
-        if let data = try? encoder.encode(self) {
-            defaults.set(data, forKey: WidgetConstants.Keys.playbackState)
-            defaults.set(Date(), forKey: WidgetConstants.Keys.lastUpdated)
-        }
+        guard let data = try? encoder.encode(self) else { return false }
+        defaults.set(data, forKey: WidgetConstants.Keys.playbackState)
+        defaults.set(Date(), forKey: WidgetConstants.Keys.lastUpdated)
+        return true
     }
 
     /// Load from App Group UserDefaults
