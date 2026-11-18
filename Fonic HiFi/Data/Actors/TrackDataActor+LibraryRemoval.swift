@@ -118,36 +118,49 @@ extension TrackDataActor {
     }
 
     /// Deletes every album without tracks and every artist without tracks or
-    /// albums, with their enrichment state, in bounded batches. Used once to
-    /// clear rows left behind before removals pruned them.
-    func sweepEmptyAlbumsAndArtists(batchSize: Int = 200) throws -> EmptyCollectionPruneResult {
+    /// albums, with their enrichment state. Used once to clear rows left
+    /// behind before removals pruned them.
+    ///
+    /// Works through albums, then artists, in batches of `batchSize`. Each
+    /// batch is checked against the store with one query per check, deleted
+    /// and saved without suspending, and the sweep yields between batches so
+    /// other calls on this actor are not held up on a large library. Because a
+    /// batch is checked just before it is deleted, a track linked by a call
+    /// that ran in between is respected.
+    func sweepEmptyAlbumsAndArtists(batchSize: Int = 200) async throws -> EmptyCollectionPruneResult {
         try requireMutationAllowed()
         let effectiveBatchSize = max(1, batchSize)
         let context = ModelContext(modelContainer)
         context.autosaveEnabled = false
+        var result = EmptyCollectionPruneResult()
+
         var albumDescriptor = FetchDescriptor<Album>(sortBy: [SortDescriptor(\.id)])
         albumDescriptor.propertiesToFetch = [\Album.id]
+        let albumIDs = try context.fetch(albumDescriptor).map(\.id)
+        for start in stride(from: 0, to: albumIDs.count, by: effectiveBatchSize) {
+            await Task.yield()
+            try Task.checkCancellation()
+            let batch = Array(albumIDs[start ..< min(start + effectiveBatchSize, albumIDs.count)])
+            result.albumIDs += try context.rollingBackOnError {
+                let removed = try context.deleteAlbumsWithoutTracks(batch)
+                if context.hasChanges { try context.saveOrRollback() }
+                return removed
+            }
+        }
+
+        // Artists come second, so an artist whose only albums were just
+        // deleted qualifies.
         var artistDescriptor = FetchDescriptor<Artist>(sortBy: [SortDescriptor(\.id)])
         artistDescriptor.propertiesToFetch = [\Artist.id]
-        let albumIDs = try context.fetch(albumDescriptor).map(\.id)
         let artistIDs = try context.fetch(artistDescriptor).map(\.id)
-
-        var result = EmptyCollectionPruneResult()
-        let batches = stride(from: 0, to: albumIDs.count, by: effectiveBatchSize).map {
-            (albums: Set(albumIDs[$0 ..< min($0 + effectiveBatchSize, albumIDs.count)]), artists: Set<UUID>())
-        } + stride(from: 0, to: artistIDs.count, by: effectiveBatchSize).map {
-            (albums: Set<UUID>(), artists: Set(artistIDs[$0 ..< min($0 + effectiveBatchSize, artistIDs.count)]))
-        }
-        for batch in batches {
+        for start in stride(from: 0, to: artistIDs.count, by: effectiveBatchSize) {
+            await Task.yield()
             try Task.checkCancellation()
-            do {
-                let pruned = try context.pruneEmptyAlbumsAndArtists(albumIDs: batch.albums, artistIDs: batch.artists)
+            let batch = Array(artistIDs[start ..< min(start + effectiveBatchSize, artistIDs.count)])
+            result.artistIDs += try context.rollingBackOnError {
+                let removed = try context.deleteArtistsWithoutTracksOrAlbums(batch)
                 if context.hasChanges { try context.saveOrRollback() }
-                result.albumIDs += pruned.albumIDs
-                result.artistIDs += pruned.artistIDs
-            } catch {
-                context.rollback()
-                throw error
+                return removed
             }
         }
         return result
@@ -339,6 +352,73 @@ extension ModelContext {
             result.artistIDs.append(artistID)
         }
         return result
+    }
+
+    /// Deletes the albums in `albumIDs` that no track links to or names by
+    /// title, with their enrichment state. One query per check covers the
+    /// whole batch. Used by the one-time sweep on a context without pending
+    /// changes.
+    func deleteAlbumsWithoutTracks(_ albumIDs: [UUID]) throws -> [UUID] {
+        guard !albumIDs.isEmpty else { return [] }
+        let albums = try fetch(FetchDescriptor<Album>(predicate: #Predicate { albumIDs.contains($0.id) }))
+        var linkedDescriptor = FetchDescriptor<Track>(predicate: #Predicate { track in
+            if let album = track.albumRelation { albumIDs.contains(album.id) } else { false }
+        })
+        linkedDescriptor.propertiesToFetch = [\Track.id, \Track.albumRelation]
+        let linkedAlbumIDs = Set(try fetch(linkedDescriptor).compactMap { $0.albumRelation?.id })
+        let titles = albums.map(\.title)
+        var namingDescriptor = FetchDescriptor<Track>(predicate: #Predicate { track in
+            track.albumRelation == nil && titles.contains(track.album)
+        })
+        namingDescriptor.propertiesToFetch = [\Track.id, \Track.album]
+        let namedTitles = Set(try fetch(namingDescriptor).map(\.album))
+
+        var removed: [UUID] = []
+        for album in albums.sorted(by: { $0.id.uuidString < $1.id.uuidString })
+            where !linkedAlbumIDs.contains(album.id) && !namedTitles.contains(album.title) {
+            try deleteEnrichmentState(key: "album:" + album.id.uuidString)
+            delete(album)
+            removed.append(album.id)
+        }
+        return removed
+    }
+
+    /// Deletes the artists in `artistIDs` that no track or album links to and
+    /// no track names as its artist (when unlinked) or album artist, with their
+    /// enrichment state. One query per check covers the whole batch.
+    func deleteArtistsWithoutTracksOrAlbums(_ artistIDs: [UUID]) throws -> [UUID] {
+        guard !artistIDs.isEmpty else { return [] }
+        let artists = try fetch(FetchDescriptor<Artist>(predicate: #Predicate { artistIDs.contains($0.id) }))
+        var trackDescriptor = FetchDescriptor<Track>(predicate: #Predicate { track in
+            if let artist = track.artistRelation { artistIDs.contains(artist.id) } else { false }
+        })
+        trackDescriptor.propertiesToFetch = [\Track.id, \Track.artistRelation]
+        var linkedArtistIDs = Set(try fetch(trackDescriptor).compactMap { $0.artistRelation?.id })
+        var albumDescriptor = FetchDescriptor<Album>(predicate: #Predicate { album in
+            if let artist = album.artistRelation { artistIDs.contains(artist.id) } else { false }
+        })
+        albumDescriptor.propertiesToFetch = [\Album.id, \Album.artistRelation]
+        linkedArtistIDs.formUnion(try fetch(albumDescriptor).compactMap { $0.artistRelation?.id })
+        let names = artists.map(\.name)
+        var unlinkedDescriptor = FetchDescriptor<Track>(predicate: #Predicate { track in
+            track.artistRelation == nil && names.contains(track.artist)
+        })
+        unlinkedDescriptor.propertiesToFetch = [\Track.id, \Track.artist]
+        var namedArtists = Set(try fetch(unlinkedDescriptor).map(\.artist))
+        var albumArtistDescriptor = FetchDescriptor<Track>(predicate: #Predicate { track in
+            if let albumArtist = track.albumArtist { names.contains(albumArtist) } else { false }
+        })
+        albumArtistDescriptor.propertiesToFetch = [\Track.id, \Track.albumArtist]
+        namedArtists.formUnion(try fetch(albumArtistDescriptor).compactMap(\.albumArtist))
+
+        var removed: [UUID] = []
+        for artist in artists.sorted(by: { $0.id.uuidString < $1.id.uuidString })
+            where !linkedArtistIDs.contains(artist.id) && !namedArtists.contains(artist.name) {
+            try deleteEnrichmentState(key: "artist:" + artist.id.uuidString)
+            delete(artist)
+            removed.append(artist.id)
+        }
+        return removed
     }
 
     /// Whether any row matches. This decides deletes, so it fetches rather

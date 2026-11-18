@@ -574,6 +574,24 @@ final class TrackDataActorTests: XCTestCase {
         )
     }
 
+    func testSweepChecksEachBatchWithBulkQueries() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let context = ModelContext(environment.container)
+        let albums = (0 ..< 5).map { Album(title: "Empty \($0)", albumArtist: "Nobody") }
+        albums.forEach(context.insert)
+        try context.save()
+        // An unlinked track names one album in the second batch by title; the
+        // batch query must keep that album and delete the others.
+        let named = albums[3]
+        context.insert(Track(url: URL(filePath: "/tmp/late.flac"), title: "Late", artist: "Nobody", album: named.title, audioFormat: "FLAC"))
+        try context.save()
+
+        let pruned = try await environment.actor.sweepEmptyAlbumsAndArtists(batchSize: 2)
+
+        XCTAssertEqual(Set(pruned.albumIDs), Set(albums.map(\.id)).subtracting([named.id]))
+        XCTAssertEqual(try ModelContext(environment.container).fetch(FetchDescriptor<Album>()).map(\.id), [named.id])
+    }
+
     func testPruneKeepsAnArtistThatRemainingTracksNameAsAlbumArtist() async throws {
         let environment = try makeEnvironment(testCase: self)
         let context = ModelContext(environment.container)
