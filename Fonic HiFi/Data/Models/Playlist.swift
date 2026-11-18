@@ -145,51 +145,6 @@ public final class Playlist {
             dateModified = Date()
         }
     }
-
-    /// Add multiple tracks to the playlist
-    public func addTracks(_ trackIds: [UUID]) {
-        guard type == .static else { return }
-        for trackId in trackIds {
-            addTrack(trackId)
-        }
-    }
-
-    /// Remove a track from the playlist
-    public func removeTrack(_ trackId: UUID) {
-        guard type == .static else { return }
-        if let index = trackIds.firstIndex(of: trackId) {
-            trackIds.remove(at: index)
-            dateModified = Date()
-        }
-    }
-
-    /// Remove track at specific index
-    public func removeTrack(at index: Int) {
-        guard type == .static, index >= 0, index < trackIds.count else { return }
-        trackIds.remove(at: index)
-        dateModified = Date()
-    }
-
-    /// Move track from one position to another
-    public func moveTrack(from sourceIndex: Int, to destinationIndex: Int) {
-        guard type == .static,
-              sourceIndex >= 0, sourceIndex < trackIds.count,
-              destinationIndex >= 0, destinationIndex < trackIds.count else { return }
-
-        let trackId = trackIds.remove(at: sourceIndex)
-        trackIds.insert(trackId, at: destinationIndex)
-        dateModified = Date()
-    }
-
-    // MARK: - Smart Playlist Management
-
-    /// Add a smart filter rule
-    public func addSmartFilter(_ rule: SmartPlaylistRule) {
-        guard type == .smart else { return }
-        smartFilters.append(rule)
-        dateModified = Date()
-    }
-
 }
 
 // MARK: - Playlist Types
@@ -361,67 +316,5 @@ extension Playlist: Hashable {
 
     public static func == (lhs: Playlist, rhs: Playlist) -> Bool {
         lhs.id == rhs.id
-    }
-}
-
-// MARK: - Search and Filtering
-
-public extension Playlist {
-    /// Check if playlist matches search query
-    func matches(searchQuery: String) -> Bool {
-        let query = searchQuery.lowercased()
-        return name.lowercased().contains(query) ||
-            (playlistDescription?.lowercased().contains(query) ?? false) ||
-            userTags.contains { $0.lowercased().contains(query) }
-    }
-}
-
-// MARK: - Built-in Playlists
-
-public extension Playlist {
-    /// Create a "Recently Added" smart playlist
-    static func recentlyAdded() -> Playlist {
-        let playlist = Playlist(name: "Recently Added", type: .smart)
-        playlist.systemIcon = "clock"
-        playlist.addSmartFilter(SmartPlaylistRule(
-            field: .dateAdded,
-            operator: .inTheLast,
-            value: "30", // 30 days
-        ))
-        playlist.sortOrder = .dateAdded
-        playlist.maxTracks = 100
-        return playlist
-    }
-
-    /// Create a "Hi-Res" smart playlist
-    static func hiRes() -> Playlist {
-        let playlist = Playlist(name: "Hi-Res Audio", type: .smart)
-        playlist.systemIcon = "waveform"
-        playlist.addSmartFilter(SmartPlaylistRule(
-            field: .sampleRate,
-            operator: .greaterThan,
-            value: "48000",
-            logicalOperator: .or,
-        ))
-        playlist.addSmartFilter(SmartPlaylistRule(
-            field: .bitDepth,
-            operator: .greaterThan,
-            value: "16",
-        ))
-        playlist.sortOrder = .sampleRate
-        return playlist
-    }
-
-    /// Create a "Favorites" smart playlist
-    static func favorites() -> Playlist {
-        let playlist = Playlist(name: "Favorites", type: .smart)
-        playlist.systemIcon = "heart"
-        playlist.addSmartFilter(SmartPlaylistRule(
-            field: .isFavorite,
-            operator: .isTrue,
-            value: "true",
-        ))
-        playlist.sortOrder = .dateAdded
-        return playlist
     }
 }
