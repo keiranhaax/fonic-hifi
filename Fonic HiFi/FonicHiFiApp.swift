@@ -29,7 +29,11 @@ struct FonicHiFiApp: App {
 
     @State private var launchError: LaunchError?
     @State private var showInitializationError: Bool
-    @State private var isUsingFallbackServices: Bool
+    @State private var isLaunchPreparationComplete = false
+    /// The audio system failed to start at launch. This is separate from the
+    /// data fallback: it says nothing about storage, and it clears once
+    /// playback initializes.
+    @State private var audioStartupFailed = false
 
     private let logger = Log.logger(.app)
     private let fallbackError: DataManagerError?
@@ -82,30 +86,25 @@ struct FonicHiFiApp: App {
 
         var launchError = resolution.launchError
         let showInitializationError = resolution.showInitializationError
-        let usingFallback = resolution.usingFallback
         let resolvedDataManager = resolution.dataManager
-
-        let fallbackActive = usingFallback || (resolvedDataManager?.isFallback ?? false)
 
         _launchError = State(initialValue: launchError)
         _showInitializationError = State(initialValue: showInitializationError)
-        _isUsingFallbackServices = State(initialValue: fallbackActive)
 
         if resolvedDataManager == nil {
             if launchError == nil {
                 let fallbackMessage = fallbackError?.localizedDescription
-                    ?? "Fonic HiFi could not initialize a recovery data store."
+                    ?? String(localized: "Fonic HiFi could not initialize a recovery data store.")
                 let fallbackLaunchError = LaunchError(message: fallbackMessage)
                 launchError = fallbackLaunchError
                 _launchError = State(initialValue: fallbackLaunchError)
             }
-            _isUsingFallbackServices = State(initialValue: true)
             _showInitializationError = State(initialValue: true)
         }
 
         if launchError == nil, resolvedDataManager?.isFallback == true {
             launchError = LaunchError(
-                message: "Fonic HiFi is operating in recovery mode due to a storage issue.",
+                message: String(localized: "Fonic HiFi is operating in recovery mode due to a storage issue."),
             )
             _launchError = State(initialValue: launchError)
             _showInitializationError = State(initialValue: true)
@@ -141,7 +140,7 @@ struct FonicHiFiApp: App {
         using dataManager: DataManager,
         importService: LibraryImportService,
     ) -> some View {
-        ContentView()
+        ContentView(importService: importService)
             .audioEngine(audioService)
             .dataManager(dataManager)
             .libraryRepository(dataManager.makeLibraryRepository())
@@ -149,6 +148,7 @@ struct FonicHiFiApp: App {
             .importService(importService)
             .artworkService(artworkService)
             .environment(\.artworkRevision, artworkRevision)
+            .environment(\.isLaunchPreparationComplete, isLaunchPreparationComplete)
             .modelContext(dataManager.mainContext)
             .task {
                 await initializeApp()
@@ -170,6 +170,10 @@ struct FonicHiFiApp: App {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 dataManager.metadataEnrichmentService.setActive(phase == .active)
                 dataManager.loudnessAnalysisCoordinator.setActive(phase == .active)
+                SuspensionSave { [audioService] in
+                    await audioService.persistQueueStateForSuspension()
+                }
+                .sceneDidChange(to: phase)
             }
             .onReceive(importService.$importOutcome) { outcome in
                 switch outcome {
@@ -191,22 +195,17 @@ struct FonicHiFiApp: App {
                 guard !Task.isCancelled else { return }
                 await widgetCoordinator?.syncCurrentState(refreshingArtwork: true)
             }
-            .task(id: scenePhase) {
-                guard scenePhase == .background else { return }
-                await audioService.persistQueueStateForSuspension()
-            }
             .overlay(alignment: .top) {
-                if let recoveryState = dataManager.importRecoveryState {
-                    RecoveryModeBanner(state: recoveryState)
-                } else if isUsingFallbackServices {
-                    RecoveryModeBanner(
-                        state: .init(
-                            mode: .ephemeralStorage,
-                            headline: "Limited Mode Active",
-                            message: "Fonic HiFi is using fallback services due to initialization issues.",
-                            guidance: "Restart the app after the issue is resolved to return to full functionality.",
-                        ),
-                    )
+                VStack(spacing: 0) {
+                    if dataManager.isFallback || dataManager.importRecoveryState != nil {
+                        RecoveryModeBanner(
+                            content: .libraryFallback(mode: dataManager.importRecoveryState?.mode ?? .readOnly)
+                        )
+                        .accessibilityIdentifier("LibraryRecoveryBanner")
+                    }
+                    PlaybackStartupIssueBanner(audioService: audioService, isPresented: $audioStartupFailed) {
+                        await retryAudioStartup()
+                    }
                 }
             }
             .alert("Initialization Issue", isPresented: $showInitializationError) {
@@ -214,7 +213,7 @@ struct FonicHiFiApp: App {
             } message: {
                 if let launchError {
                     let fallbackDescription = launchError.errorDescription
-                        ?? "An unknown error occurred. The app is running with limited functionality."
+                        ?? String(localized: "An unknown error occurred. The app is running with limited functionality.")
                     Text(fallbackDescription)
                 } else {
                     Text(
@@ -252,6 +251,7 @@ struct FonicHiFiApp: App {
                     logger: logger
                 )
             }
+            isLaunchPreparationComplete = true
             // The launch track is restored; replace the previous session's widget payload.
             widgetCoordinator?.activate()
 
@@ -269,7 +269,8 @@ struct FonicHiFiApp: App {
             let startupError = LaunchError(message: error.localizedDescription)
             launchError = startupError
             showInitializationError = true
-            isUsingFallbackServices = true
+            audioStartupFailed = true
+            isLaunchPreparationComplete = true
 
             // Track app launch time even if initialization fails
             let launchDuration = Date().timeIntervalSince(appLaunchStartTime)
@@ -279,6 +280,28 @@ struct FonicHiFiApp: App {
             await performanceMonitor.recordError(error, context: "App initialization")
 
             logger.warning("Continuing in limited mode after startup failure")
+        }
+    }
+
+    /// Try Again on the playback startup banner. `initialize()` joins an
+    /// attempt already running, so this cannot race a play command's retry.
+    @MainActor
+    private func retryAudioStartup() async {
+        do {
+            try await audioService.initialize()
+            if let dataManager {
+                await Self.restoreRecentTrackIfNeeded(
+                    audioService: audioService,
+                    dataManager: dataManager,
+                    logger: logger
+                )
+            }
+            audioStartupFailed = false
+        } catch is CancellationError {
+            return
+        } catch {
+            logger.error("Audio startup retry failed: \(error.localizedDescription, privacy: .private)")
+            audioService.reportPlaybackControlError(error)
         }
     }
 
@@ -353,6 +376,26 @@ struct FonicHiFiApp: App {
     }
 }
 
+// MARK: - Suspension Save
+
+/// Saves the queue when the scene goes to the background, in a task of its
+/// own: a quick return to the foreground changes the scene phase but must not
+/// cancel the save midway, as a `.task(id: scenePhase)` would.
+@MainActor
+struct SuspensionSave {
+    let persist: @MainActor () async -> Void
+
+    /// Starts the save for `.background` and returns its task; other phases
+    /// start nothing and cancel nothing.
+    @discardableResult
+    func sceneDidChange(to phase: ScenePhase) -> Task<Void, Never>? {
+        guard phase == .background else { return nil }
+        return Task { @MainActor in
+            await persist()
+        }
+    }
+}
+
 // MARK: - Launch Error Representation
 
 struct LaunchError: Identifiable, LocalizedError {
@@ -373,7 +416,6 @@ private extension FonicHiFiApp {
         let widgetCoordinator: WidgetDataCoordinator?
         let launchError: LaunchError?
         let showInitializationError: Bool
-        let usingFallback: Bool
         let fallbackError: DataManagerError?
     }
 
@@ -402,7 +444,6 @@ private extension FonicHiFiApp {
                 widgetCoordinator: previewServices.widgetCoordinator,
                 launchError: nil,
                 showInitializationError: false,
-                usingFallback: previewServices.dataManager?.isFallback ?? false,
                 fallbackError: previewServices.recoveryError
             )
         }
@@ -418,7 +459,6 @@ private extension FonicHiFiApp {
                 widgetCoordinator: services.widgetCoordinator,
                 launchError: nil,
                 showInitializationError: false,
-                usingFallback: false,
                 fallbackError: nil,
             )
         } catch {
@@ -435,7 +475,6 @@ private extension FonicHiFiApp {
                 widgetCoordinator: fallback.widgetCoordinator,
                 launchError: LaunchError(message: error.localizedDescription),
                 showInitializationError: true,
-                usingFallback: fallback.dataManager != nil,
                 fallbackError: fallback.recoveryError,
             )
         }
@@ -502,7 +541,9 @@ private extension FonicHiFiApp {
             )
         }
 
-        guard let dataManager = DataManager.makePreviewDataManager()
+        // -UITestRecoveryMode starts on the recovery store a failed launch uses.
+        let recoveryMode = ProcessInfo.processInfo.arguments.contains("-UITestRecoveryMode")
+        guard let dataManager = (recoveryMode ? nil : DataManager.makePreviewDataManager())
             ?? DataManager.makeFallbackDataManager() else {
             return nil
         }

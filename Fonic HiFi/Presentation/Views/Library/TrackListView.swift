@@ -17,6 +17,13 @@ struct TrackListView: View {
     @Environment(\.locale) private var locale
     @State private var sortOrder = TrackSortOrder.title
     @State private var selectedTrack: Track?
+    @State private var sortCache = DerivedValueCache<SortKey, [Track]>()
+
+    private struct SortKey: Equatable {
+        let order: TrackSortOrder
+        let tracks: [Track]
+        let values: [TrackSortValue]
+    }
 
     enum TrackSortOrder: String, CaseIterable {
         case title = "Title"
@@ -36,7 +43,24 @@ struct TrackListView: View {
         }
     }
 
+    /// Sorted once per change of the tracks, their sorted-on values or the
+    /// order, not on every body pass.
     var sortedTracks: [Track] {
+        let key = SortKey(order: sortOrder, tracks: tracks, values: tracks.map { Self.sortValue(of: $0, by: sortOrder) })
+        return sortCache.value(for: key) { Self.sorted(tracks, by: sortOrder) }
+    }
+
+    static func sortValue(of track: Track, by order: TrackSortOrder) -> TrackSortValue {
+        switch order {
+        case .title: .text(track.title)
+        case .artist: .text(track.artist)
+        case .album: .text(track.album)
+        case .dateAdded: .date(track.dateAdded)
+        case .duration: .number(track.duration)
+        }
+    }
+
+    static func sorted(_ tracks: [Track], by sortOrder: TrackSortOrder) -> [Track] {
         tracks.sorted { track1, track2 in
             switch sortOrder {
             case .title:
@@ -63,6 +87,8 @@ struct TrackListView: View {
                 } label: {
                     Image(systemName: "info.circle")
                         .frame(width: 44, height: 44)
+                        // A plain button hit-tests only the glyph without this.
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Track information for \(track.title)")
@@ -78,6 +104,7 @@ struct TrackListView: View {
         .sheet(item: $selectedTrack) { track in
             TrackDetailView(track: track)
         }
+        .trackActionsHost()
     }
 
     private var sortBar: some View {
@@ -188,6 +215,10 @@ struct TrackDetailView: View {
 
     init(track: TrackEntity) {
         details = TrackDetailPresentation(track: track)
+    }
+
+    init(details: TrackDetailPresentation) {
+        self.details = details
     }
 
     var body: some View {

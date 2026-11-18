@@ -3,7 +3,7 @@
 //  Fonic HiFi
 //
 //  Lazy-loading artwork component that fetches artwork on-demand via ArtworkService.
-//  Supports multiple lookup modes: by track ID, album ID, or album title/artist.
+//  Supports lookup by track ID, album ID, or artist ID.
 //
 
 import SwiftUI
@@ -16,8 +16,6 @@ struct LazyArtworkView: View {
 
     private let trackId: UUID?
     private let albumId: UUID?
-    private let albumTitle: String?
-    private let albumArtist: String?
     private let artistId: UUID?
 
     // MARK: - Appearance
@@ -31,6 +29,7 @@ struct LazyArtworkView: View {
 
     @Environment(\.artworkService) private var artworkService
     @Environment(\.artworkRevision) private var artworkRevision
+    @Environment(\.displayScale) private var displayScale
     @StateObject private var presentation = ArtworkPresentation()
 
     // MARK: - Convenience Initializers
@@ -40,8 +39,6 @@ struct LazyArtworkView: View {
         self.artistId = nil
         self.trackId = trackId
         self.albumId = nil
-        self.albumTitle = nil
-        self.albumArtist = nil
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderIcon = placeholderIcon
@@ -52,20 +49,6 @@ struct LazyArtworkView: View {
         self.artistId = nil
         self.trackId = nil
         self.albumId = albumId
-        self.albumTitle = nil
-        self.albumArtist = nil
-        self.size = size
-        self.cornerRadius = cornerRadius
-        self.placeholderIcon = placeholderIcon
-    }
-
-    /// Initialize with album title and artist for lazy loading (useful for SwiftData models)
-    init(albumTitle: String, albumArtist: String, size: CGFloat, cornerRadius: CGFloat = 8, placeholderIcon: String = "square.stack") {
-        self.artistId = nil
-        self.trackId = nil
-        self.albumId = nil
-        self.albumTitle = albumTitle
-        self.albumArtist = albumArtist
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderIcon = placeholderIcon
@@ -76,8 +59,6 @@ struct LazyArtworkView: View {
         self.artistId = nil
         self.trackId = track.id
         self.albumId = nil
-        self.albumTitle = nil
-        self.albumArtist = nil
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderIcon = "music.note"
@@ -89,8 +70,6 @@ struct LazyArtworkView: View {
         self.artistId = nil
         self.trackId = nil
         self.albumId = album.id
-        self.albumTitle = nil
-        self.albumArtist = nil
         self.size = size
         self.cornerRadius = cornerRadius
         self.placeholderIcon = "square.stack"
@@ -100,8 +79,6 @@ struct LazyArtworkView: View {
         self.artistId = artistId
         trackId = nil
         albumId = nil
-        albumTitle = nil
-        albumArtist = nil
         self.size = size
         self.cornerRadius = cornerRadius
         placeholderIcon = "person.fill"
@@ -113,7 +90,9 @@ struct LazyArtworkView: View {
         artworkContent
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .task(id: taskIdentifier + ":\(artworkRevision)") {
+            // The pixel length is part of the identity, so a tile that grows
+            // (a mosaic pinch) decodes a sharper thumbnail.
+            .task(id: taskIdentifier + ":\(artworkRevision):\(Int(pixelLength))") {
                 await loadArtwork()
             }
     }
@@ -124,8 +103,13 @@ struct LazyArtworkView: View {
         if let artistId { return "artist:\(artistId)" }
         if let trackId { return "track:\(trackId)" }
         if let albumId { return "album:\(albumId)" }
-        if let title = albumTitle, let artist = albumArtist { return "name:\(title):\(artist)" }
         return "none"
+    }
+
+    /// The displayed size in pixels, which the cover is decoded for.
+    private var pixelLength: CGFloat {
+        guard size.isFinite, size > 0 else { return 0 }
+        return (size * displayScale).rounded(.up)
     }
 
     // MARK: - Content Views
@@ -156,7 +140,7 @@ struct LazyArtworkView: View {
     // MARK: - Loading
 
     private func loadArtwork() async {
-        await presentation.load {
+        await presentation.load(pixelLength: pixelLength > 0 ? pixelLength : nil) {
             guard let service = artworkService else { return nil }
             if let artistId { return await service.artistArtwork(for: artistId) }
             if let trackId {
@@ -164,9 +148,6 @@ struct LazyArtworkView: View {
             }
             if let albumId {
                 return await service.albumArtwork(for: albumId)
-            }
-            if let title = albumTitle, let artist = albumArtist {
-                return await service.albumArtwork(title: title, artist: artist)
             }
             return nil
         }
@@ -182,10 +163,5 @@ struct LazyArtworkView: View {
 
 #Preview("Album Artwork") {
     LazyArtworkView(albumId: UUID(), size: 150)
-        .padding()
-}
-
-#Preview("Album by Name") {
-    LazyArtworkView(albumTitle: "Test Album", albumArtist: "Test Artist", size: 120)
         .padding()
 }

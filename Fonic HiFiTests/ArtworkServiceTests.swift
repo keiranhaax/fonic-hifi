@@ -75,28 +75,31 @@ final class ArtworkServiceTests: XCTestCase {
         XCTAssertNil(result)
     }
 
-    func testAlbumArtworkByTitleAndArtistUsesCache() async throws {
+    func testAlbumArtworkFallsBackToItsTracksAndUsesCache() async throws {
         let track = try makeTrack(
             title: "Query Track",
             artist: "Query Artist",
             album: "Query Album",
             artwork: makePNGData(color: .systemPurple)
         )
+        let album = Album(title: "Query Album", albumArtist: "Query Artist")
+        track.albumRelation = album
+        context.insert(album)
         let originalData = track.artwork
         try context.save()
 
-        let first = await service.albumArtwork(title: "Query Album", artist: "Query Artist")
+        let first = await service.albumArtwork(for: album.id)
         XCTAssertEqual(first, originalData)
 
         track.artwork = makePNGData(color: .black)
         let updatedData = track.artwork
         try context.save()
 
-        let cached = await service.albumArtwork(title: "Query Album", artist: "Query Artist")
+        let cached = await service.albumArtwork(for: album.id)
         XCTAssertEqual(cached, originalData)
 
         service.clearCache()
-        let refreshed = await service.albumArtwork(title: "Query Album", artist: "Query Artist")
+        let refreshed = await service.albumArtwork(for: album.id)
         XCTAssertEqual(refreshed, updatedData)
     }
 
@@ -130,10 +133,8 @@ final class ArtworkServiceTests: XCTestCase {
         context.insert(other)
         try context.save()
         let byID = await service.albumArtwork(for: album.id)
-        let byName = await service.albumArtwork(title: album.title, artist: album.albumArtist)
         let sibling = await service.artwork(for: other.id)
         XCTAssertEqual(byID, embedded)
-        XCTAssertEqual(byName, embedded)
         XCTAssertEqual(sibling, embedded)
     }
 
@@ -146,9 +147,7 @@ final class ArtworkServiceTests: XCTestCase {
         context.insert(album)
         try context.save()
         let byID = await service.albumArtwork(for: album.id)
-        let byName = await service.albumArtwork(title: album.title, artist: album.albumArtist)
         XCTAssertEqual(byID, manual)
-        XCTAssertEqual(byName, manual)
     }
 
     func testArtistArtworkFallsBackToAnAlbumThenATrack() async throws {
