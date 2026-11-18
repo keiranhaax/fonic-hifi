@@ -284,7 +284,8 @@ public final class AudioEngineFacade: ObservableObject {
                         await self.releaseAudioSessionAfterPlaybackEnded()
                         throw error
                     }
-                    try Task.checkCancellation()
+                    // A started successor is committed; its session starts even
+                    // if a newer command cancelled this request meanwhile.
                     guard didAdvance else {
                         // Queue exhaustion is a genuine end of playback. The
                         // coordinator already stopped the engine; release
@@ -367,7 +368,6 @@ public final class AudioEngineFacade: ObservableObject {
             sessionService.resumeSession()
         } else if let engine = engineManager.currentEngine {
             let duration = await engine.duration
-            try Task.checkCancellation()
             await sessionService.startSession(trackId: trackID, duration: duration)
         }
         if appliedRestoredPosition != nil {
@@ -801,8 +801,10 @@ public final class AudioEngineFacade: ObservableObject {
             reconcileSessionAfterFailedStart()
             throw error
         }
-        try Task.checkCancellation()
 
+        // Playback owns the track now: commit it to the queue and start its
+        // session even if a pause or newer request cancelled this one; that
+        // command then applies to the committed track.
         commitQueue?()
         let wasAlreadyInQueue = queueManager.tracks.contains { $0.id == snapshot.id }
         guard queueManager.setCurrentTrack(snapshot.audioTrack) else {
@@ -819,7 +821,6 @@ public final class AudioEngineFacade: ObservableObject {
 
         if let engine = engineManager.currentEngine {
             let duration = await engine.duration
-            try Task.checkCancellation()
             await sessionService?.startSession(trackId: track.id, duration: duration)
             if appliedRestoredPosition != nil {
                 sessionService?.recordSeek()
@@ -846,7 +847,6 @@ public final class AudioEngineFacade: ObservableObject {
             }
 
             try await self.playbackController.resume()
-            try Task.checkCancellation()
             self.sessionService?.resumeSession()
         }
     }
@@ -878,7 +878,7 @@ public final class AudioEngineFacade: ObservableObject {
             reconcileSessionAfterFailedStart()
             throw error
         }
-        try Task.checkCancellation()
+        // The reloaded track owns playback; finish its bookkeeping.
         if restoredPosition != nil {
             pendingRestoredPosition = nil
         }
@@ -1054,7 +1054,8 @@ public final class AudioEngineFacade: ObservableObject {
             reconcileSessionAfterFailedStart()
             throw error
         }
-        try Task.checkCancellation()
+        // A started track is committed; its session starts even if this
+        // request was cancelled meanwhile.
         if didStartTrack {
             await startSessionForCurrentQueueTrack()
         }

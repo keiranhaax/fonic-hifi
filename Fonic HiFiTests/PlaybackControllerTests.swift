@@ -87,6 +87,73 @@ struct PlaybackControllerTests {
         ))
     }
 
+    @Test("a cancellation after the engine committed finishes the start instead of stopping")
+    @MainActor
+    func cancellationAfterCommitFinishesTheStart() async throws {
+        let first = makeAudioTrack(name: "commit-first", duration: 180)
+        let second = makeAudioTrack(name: "commit-second", duration: 200)
+        let provider = ControlledArtworkProvider(
+            firstTrackID: first.id, firstArtwork: Data(), secondArtwork: Data()
+        )
+        let info = AudioFileInfo(
+            url: first.url, format: .flac, duration: first.duration,
+            bitDepth: 24, sampleRate: 48_000, channels: 2, fileSize: 1_024
+        )
+        let harness = makeHarness(
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            artworkDataProvider: { await provider.artwork(for: $0) }
+        )
+        harness.queueManager.enqueue(tracks: [first, second])
+        _ = harness.queueManager.setCurrentTrack(first)
+
+        let start = Task { @MainActor in
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        }
+        // The engine is playing the track; publication is still in flight.
+        await provider.waitForFirstRequest()
+        start.cancel()
+        await provider.releaseFirstRequest()
+
+        let result = await start.result
+        #expect(throws: Never.self) { try result.get() }
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.uiState.currentTrack?.id == first.id)
+        #expect(harness.engine.stopCallCount == 0)
+        #expect(harness.engine.scheduledTransitions.map(\.url) == [second.url])
+    }
+
+    @Test("a cancellation before the engine changed keeps the prior track and its armed successor")
+    @MainActor
+    func cancellationBeforeCommitKeepsThePriorTrack() async throws {
+        let first = makeAudioTrack(name: "precommit-first", duration: 180)
+        let second = makeAudioTrack(name: "precommit-second", duration: 200)
+        let third = makeAudioTrack(name: "precommit-third", duration: 220)
+        let harness = makeSmartHarness(tracks: [first, second, third], crossfadeDuration: 0, mode: .off)
+        let profiles = PlaybackControllerSuspendingLoudnessProvider()
+        harness.controller.setLoudnessProfileProvider(profiles)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        let playingState = harness.stateManager.currentState
+        #expect(harness.engine.scheduledTransitions.map(\.url) == [second.url])
+
+        profiles.suspendedTrackID = second.id
+        let start = Task { @MainActor in
+            try await harness.controller.play(track: makeDisplayTrack(from: second), queueEntry: second)
+        }
+        await profiles.waitUntilSuspended()
+        start.cancel()
+        profiles.release()
+
+        await #expect(throws: CancellationError.self) { try await start.value }
+        #expect(harness.stateManager.currentState == playingState, "no error state")
+        #expect(harness.uiState.currentTrack?.id == first.id)
+        #expect(harness.engine.loadedURLs == [first.url])
+        #expect(harness.engine.stopCallCount == 0)
+        // The successor the engine still holds is still the controller's.
+        await harness.controller.refreshPreparedTransition()
+        #expect(harness.engine.invalidateCallCount == 0)
+    }
+
     @Test("seek routes to engine and updates playing state on success")
     @MainActor
     func seekRoutesToEngineOnSuccess() async throws {
@@ -1918,6 +1985,38 @@ private final class PlaybackControllerSessionServiceStub: AudioSessionService {
 
     func getAvailableOutputs() async -> [AudioDevice] { [] }
     func setPreferredOutput(_: AudioDevice) async throws {}
+}
+
+/// Answers no analysis; the lookup for `suspendedTrackID` waits until
+/// `release()`, so a test can act while a start or an arming is mid-flight.
+@MainActor
+private final class PlaybackControllerSuspendingLoudnessProvider: LoudnessProfileProviding {
+    var suspendedTrackID: UUID?
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func loudnessProfile(forTrack id: UUID) async -> TrackLoudnessProfile? {
+        guard id == suspendedTrackID else { return nil }
+        suspendedTrackID = nil
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let waiting = waiters
+            waiters.removeAll()
+            waiting.forEach { $0.resume() }
+        }
+        return nil
+    }
+
+    func waitUntilSuspended() async {
+        guard continuation == nil else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        let suspended = continuation
+        continuation = nil
+        suspended?.resume()
+    }
 }
 
 @MainActor

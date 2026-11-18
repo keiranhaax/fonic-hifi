@@ -290,11 +290,20 @@ final class PlaybackController {
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
         let previousOutputRequest = activeOutputRequest
+        let previousNegotiation = lastOutputNegotiation
+        let previousLoudnessProfile = activeLoudnessProfile
+        let previousChannelCount = activeChannelCount
         var requestedOutput = false
         // Everything before the engine is touched (format detection and
         // session activation) leaves the current transport audible. A failure
         // there keeps the prior playback; after it, the engine is stopped.
         var engineTouched = false
+        // Set once the engine renders, or is about to load, the new track:
+        // the prior track can no longer resume. From then on a cancellation
+        // (pause, seek, a newer request) lets the start finish, and the
+        // cancelling command applies to the started track.
+        var transportCommitted = false
+        var armedSuccessor: PreparedSuccessor?
         var activeEngine: AudioEngineService?
 
         do {
@@ -309,7 +318,7 @@ final class PlaybackController {
             logger.info("Detected format for playback: \(info.format.displayName, privacy: .public)")
 
             engineTouched = true
-            let armedSuccessor = preparedSuccessor
+            armedSuccessor = preparedSuccessor
             preparedSuccessor = nil
             let preparedEngine = engineManager.currentEngine
             let preparedTransition = if let preparedEngine {
@@ -326,22 +335,28 @@ final class PlaybackController {
                         "Adopted preloaded track with a stop/start fallback; no render-boundary gapless claim"
                     )
                 }
+                // The engine already renders the adopted track.
+                transportCommitted = true
             } else {
                 engine = try await engineManager.ensureEngine(for: info)
+                if !Self.isSameEngine(engine, preparedEngine) {
+                    // A replacement engine: the prior one no longer renders.
+                    transportCommitted = true
+                }
             }
             activeEngine = engine
-            try Task.checkCancellation()
+            if !transportCommitted { try Task.checkCancellation() }
 
             // Verify what the session gave before anything is loaded. An
             // adopted gapless transition already renders at this rate, so it
             // takes the session as it is instead of waiting out settle windows.
             let negotiation = await negotiator.verify(request, allowSettling: !adoptedPreparedTransition)
             lastOutputNegotiation = negotiation
-            try Task.checkCancellation()
+            if !transportCommitted { try Task.checkCancellation() }
 
             activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
             activeChannelCount = info.channels > 0 ? Int(info.channels) : nil
-            try Task.checkCancellation()
+            if !transportCommitted { try Task.checkCancellation() }
             // The plan validated here is the plan applied below, so the
             // eligibility verdict and the rendered chain cannot disagree. An
             // adopted transition keeps the plan its chain was armed with only
@@ -367,28 +382,27 @@ final class PlaybackController {
                         negotiation: negotiation
                     )
                 )
-                try Task.checkCancellation()
+                if !transportCommitted { try Task.checkCancellation() }
                 if !validation.isValid {
                     logger.warning("Bit-perfect eligibility check failed: \(validation.mismatchReason?.userFriendlyDescription ?? "Unknown", privacy: .private)")
                 }
             }
 
+            // Loading replaces what the engine renders: the start commits here.
+            transportCommitted = true
             stateManager.forceUpdateState(.loading())
 
             if !adoptedPreparedTransition {
                 try await engine.load(url: audioTrack.url)
-                try Task.checkCancellation()
             }
             activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
             await applyPlaybackParameters(engine: engine, gainStage: gainStage.plan)
-            try Task.checkCancellation()
 
             // Set completion handler for auto-advance.
             engine.setCompletionHandler(Self.makeCompletionHandler(owner: self))
 
             if !adoptedPreparedTransition {
                 try await engine.play()
-                try Task.checkCancellation()
             }
 
             let startingTime: TimeInterval
@@ -400,7 +414,6 @@ final class PlaybackController {
                initialPosition > 0,
                initialPosition < info.duration {
                 try await engine.seek(to: initialPosition)
-                try Task.checkCancellation()
                 startingTime = initialPosition
                 appliedInitialPosition = initialPosition
             } else if adoptedPreparedTransition {
@@ -422,19 +435,27 @@ final class PlaybackController {
                 duration: info.duration,
                 currentTime: startingTime
             )
-            try Task.checkCancellation()
 
             startProgressTracking(engine: engine)
             await diagnosticsHandler(displayTrack, info)
-            try Task.checkCancellation()
             await prepareUpcomingTrack(engine: engine, after: audioTrack.id)
-            try Task.checkCancellation()
             return appliedInitialPosition
         } catch {
             guard engineTouched else {
                 await keepPriorTransportAfterUntouchedFailure(
                     reasserting: requestedOutput ? previousOutputRequest : nil
                 )
+                throw error
+            }
+            if !transportCommitted, error is CancellationError {
+                // Cancelled before the engine changed what it renders: the
+                // prior track is still loaded and audible, with its armed
+                // successor. Keep it, as for an untouched failure.
+                preparedSuccessor = armedSuccessor
+                lastOutputNegotiation = previousNegotiation
+                activeLoudnessProfile = previousLoudnessProfile
+                activeChannelCount = previousChannelCount
+                await keepPriorTransportAfterUntouchedFailure(reasserting: previousOutputRequest)
                 throw error
             }
 
@@ -491,21 +512,18 @@ final class PlaybackController {
         }
 
         try await engine.play()
-        try Task.checkCancellation()
 
+        // The engine is audible again. Publish that even if this request was
+        // cancelled meanwhile: the command that cancelled it applies next, to
+        // a transport whose state matches the engine.
         let currentTime = await engine.currentTime
-        try Task.checkCancellation()
         let duration = await engine.duration
-        try Task.checkCancellation()
         publishTransportState(.playing(currentTime: currentTime, duration: duration))
 
         if let track = uiState.currentTrack {
             await updateNowPlayingInfo(track: track, duration: duration, currentTime: currentTime)
-            try Task.checkCancellation()
             await prepareUpcomingTrack(engine: engine, after: track.id)
-            try Task.checkCancellation()
             await diagnosticsHandler(track, nil)
-            try Task.checkCancellation()
         }
 
         startProgressTracking(engine: engine)
@@ -857,6 +875,11 @@ final class PlaybackController {
     }
 
     // MARK: - Helpers
+
+    private static func isSameEngine(_ lhs: AudioEngineService?, _ rhs: AudioEngineService?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        return (lhs as AnyObject) === (rhs as AnyObject)
+    }
 
     private nonisolated static func makeCompletionHandler(
         owner: PlaybackController
