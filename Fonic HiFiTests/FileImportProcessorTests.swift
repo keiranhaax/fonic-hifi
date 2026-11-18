@@ -202,7 +202,8 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(results.count, 3)
         XCTAssertEqual(results.filter { $0.identifier != nil }.count, 2)
         XCTAssertEqual(results.filter { $0.error != nil }.count, 1)
-        XCTAssertTrue(results.contains { $0.error?.message.contains("metadata") == true })
+        // An unrecognized error is reported with the generic reason, not its internal text.
+        XCTAssertTrue(results.contains { $0.error?.message == ImportFailureText.generic })
     }
 
     func testDiscoverAudioFilesStreamEnumeratesDirectory() async throws {
@@ -359,6 +360,41 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).count, 1)
         let trackCount = try await trackActor.getTracksCount()
         XCTAssertEqual(trackCount, 1)
+    }
+
+    @MainActor
+    func testDamagedFileFailsWithOneReasonThatNeverNamesTheStagedCopy() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceDirectory = try makeTemporaryTestDirectory(named: "DamagedImport", testCase: self)
+        let sourceURL = sourceDirectory.appendingPathComponent("Damaged Song.wav")
+        // A real WAV whose payload was cut short, as an interrupted download leaves it.
+        try makeValidPCMTestWAVData().dropLast(4_000).write(to: sourceURL)
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let file = FileImportProcessor.DiscoveredAudioFile(originalURL: sourceURL, securityScopedBookmark: nil)
+
+        let results = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+        let message = try XCTUnwrap(results.first?.error?.message)
+        XCTAssertEqual(message, ImportFailureText.damaged)
+        XCTAssertFalse(message.contains(ImportStagingName.prefix))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).isEmpty)
+    }
+
+    func testFailureReasonsAreUserFacing() {
+        let staged = URL(filePath: "/Music/" + ImportStagingName.stagedFileName(for: "Song.flac"))
+        XCTAssertEqual(
+            FileImportProcessor.importFailureReason(for: MetadataExtractionError.invalidFormat(staged)),
+            ImportFailureText.undecodable
+        )
+        XCTAssertEqual(FileImportProcessor.importFailureReason(for: CocoaError(.fileWriteOutOfSpace)), ImportFailureText.outOfSpace)
+        XCTAssertEqual(
+            FileImportProcessor.importFailureReason(for: FileImportProcessor.UbiquitousDownloadError.stalled),
+            FileImportProcessor.UbiquitousDownloadError.stalled.errorDescription
+        )
+        XCTAssertEqual(FileImportProcessor.importFailureReason(for: URLError(.badURL)), ImportFailureText.generic)
     }
 
     func testChunkedCopyCopiesEveryByte() throws {

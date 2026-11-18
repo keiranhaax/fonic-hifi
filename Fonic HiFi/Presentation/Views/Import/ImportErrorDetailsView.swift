@@ -19,13 +19,10 @@ struct ImportErrorDetailsView: View {
                             .font(.headline)
                     }
 
+                    // One reason per file; the underlying error is only logged.
                     Text(error.message)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-
-                    Text(error.error.localizedDescription)
-                        .font(.caption)
-                        .foregroundStyle(.red)
                 }
                 .padding(.vertical, 4)
                 .accessibilityElement(children: .combine)

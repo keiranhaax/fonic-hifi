@@ -155,9 +155,12 @@ actor FileImportProcessor {
         var errorDescription: String? {
             switch self {
             case .stalled:
-                "The audio file stopped downloading. Check your connection and try again."
+                String(
+                    localized: "The audio file stopped downloading. Check your connection and try again.",
+                    comment: "Import failure reason"
+                )
             case .timedOut:
-                "The audio file could not be downloaded in time."
+                String(localized: "The audio file could not be downloaded in time.", comment: "Import failure reason")
             }
         }
     }
@@ -662,10 +665,55 @@ actor FileImportProcessor {
             )
             return ProcessedFileResult(
                 file: file,
-                outcome: .failed(ProcessedFileError(message: error.localizedDescription)),
+                outcome: .failed(ProcessedFileError(message: Self.importFailureReason(for: error))),
                 duration: duration,
             )
         }
+    }
+
+    /// One user-facing reason per failed file. Internal error text names the
+    /// staged copy and uses developer wording, so it goes to the log only.
+    static func importFailureReason(for error: any Error) -> String {
+        if let error = error as? ImportValidationError {
+            return error.errorDescription ?? ImportFailureText.generic
+        }
+        if let error = error as? UbiquitousDownloadError {
+            return error.errorDescription ?? ImportFailureText.generic
+        }
+        if let error = error as? DataMutationError {
+            return error.errorDescription ?? ImportFailureText.generic
+        }
+        if let error = error as? DetectionError {
+            switch error {
+            case .fileNotFound: return ImportFailureText.notFound
+            case .accessDenied: return ImportFailureText.noPermission
+            case .unknownFormat: return ImportFailureText.unsupported
+            case .invalidFile: return ImportFailureText.damaged
+            case .timeout: return ImportFailureText.timedOut
+            case .assetLoadingFailed, .metadataExtractionFailed: return ImportFailureText.undecodable
+            }
+        }
+        if let error = error as? MetadataExtractionError {
+            switch error {
+            case .fileNotFound: return ImportFailureText.notFound
+            case .fileNotAccessible: return ImportFailureText.noPermission
+            case .noAudioTrack: return ImportFailureText.noAudio
+            case .invalidFormat: return ImportFailureText.undecodable
+            case .extractionFailed: return ImportFailureText.unreadableDetails
+            }
+        }
+        if error is TrackDataError {
+            return ImportFailureText.notSaved
+        }
+        if let error = error as? CocoaError {
+            switch error.code {
+            case .fileWriteOutOfSpace: return ImportFailureText.outOfSpace
+            case .fileReadNoPermission, .fileWriteNoPermission: return ImportFailureText.noPermission
+            case .fileReadNoSuchFile, .fileNoSuchFile: return ImportFailureText.notFound
+            default: return ImportFailureText.notCopied
+            }
+        }
+        return ImportFailureText.generic
     }
 
     private static func logQueueProgressIfNeeded(
@@ -1239,19 +1287,51 @@ private enum ImportValidationError: Error, LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .emptyFile:
-            "The audio file is empty."
+            String(localized: "The audio file is empty.", comment: "Import failure reason")
         case .stagedFileSizeMismatch:
-            "The copied audio file was incomplete and was not added to your library."
+            String(
+                localized: "The copied audio file was incomplete and was not added to your library.",
+                comment: "Import failure reason"
+            )
         case .invalidFormat:
-            "The audio file could not be decoded."
+            ImportFailureText.undecodable
         case .invalidMetadata:
-            "The audio file contains invalid metadata."
-        case .stagingFailed:
-            "The audio file could not be staged."
-        case .destinationCollisionLimit:
-            "The managed file name could not be made unique."
+            String(localized: "The audio file contains invalid metadata.", comment: "Import failure reason")
+        case .stagingFailed, .destinationCollisionLimit:
+            ImportFailureText.notCopied
         }
     }
+}
+
+/// User-facing import failure reasons, shown once per file next to its name.
+enum ImportFailureText {
+    static let generic = String(localized: "The file could not be imported.", comment: "Import failure reason")
+    static let notFound = String(localized: "The file could not be found.", comment: "Import failure reason")
+    static let noPermission = String(
+        localized: "Fonic HiFi does not have permission to read this file.",
+        comment: "Import failure reason"
+    )
+    static let unsupported = String(localized: "This audio format is not supported.", comment: "Import failure reason")
+    static let damaged = String(localized: "The audio file is damaged or incomplete.", comment: "Import failure reason")
+    static let undecodable = String(localized: "The audio file could not be decoded.", comment: "Import failure reason")
+    static let noAudio = String(localized: "The file does not contain audio.", comment: "Import failure reason")
+    static let unreadableDetails = String(
+        localized: "The details in this audio file could not be read.",
+        comment: "Import failure reason"
+    )
+    static let timedOut = String(localized: "Reading the audio file took too long.", comment: "Import failure reason")
+    static let notSaved = String(
+        localized: "The track could not be saved to your library.",
+        comment: "Import failure reason"
+    )
+    static let outOfSpace = String(
+        localized: "There is not enough storage to import this file.",
+        comment: "Import failure reason"
+    )
+    static let notCopied = String(
+        localized: "The file could not be copied into your library.",
+        comment: "Import failure reason"
+    )
 }
 
 private extension TrackMetadata {

@@ -208,7 +208,8 @@ final class ImportPipelineTests: XCTestCase {
                 successes += 1
             } else {
                 failures += 1
-                XCTAssertEqual(result.error?.message, StubExtractionError.failure.localizedDescription)
+                // Internal error text stays in the log; people see one user-facing reason.
+                XCTAssertEqual(result.error?.message, ImportFailureText.generic)
             }
         }
 
