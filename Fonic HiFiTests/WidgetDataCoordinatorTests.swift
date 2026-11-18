@@ -435,6 +435,78 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertEqual(manager.playbackState.currentTime, 12)
     }
 
+    func testArtworkRefreshBeforeActivationWaitsAndIsReplayedByActivation() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let cache = RecordingWidgetArtworkCache()
+        let provider = StubArtworkProvider(artworkData: Data([0x0B]))
+        let previousTrack = WidgetTrackInfo(
+            id: UUID(),
+            title: "Previous Session",
+            artist: "Artist",
+            album: "Album",
+            duration: 200,
+            artworkKey: nil,
+            audioFormat: "FLAC",
+            isLossless: true
+        )
+        manager.updateTrackInfo(previousTrack)
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: cache,
+            artworkDataProvider: { trackId in provider.artwork(for: trackId) },
+            waitsForActivation: true
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        // An enrichment revision lands while the engine is still initializing
+        // and the queue is not restored yet.
+        await coordinator.syncCurrentState(refreshingArtwork: true)
+
+        XCTAssertEqual(manager.trackInfo?.id, previousTrack.id, "No empty snapshot before activation")
+        XCTAssertTrue(manager.persistedPlaybackStates.isEmpty)
+        XCTAssertEqual(manager.reloadCount, 0)
+        XCTAssertTrue(provider.requestedTrackIds.isEmpty)
+
+        let restored = makeTrack(title: "Restored")
+        await cache.seed([restored.id])
+        source.sendQueue(QueueState(tracks: [restored], currentIndex: 0))
+        coordinator.activate()
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+
+        let storedTrackIds = await cache.storedTrackIds
+        XCTAssertEqual(manager.trackInfo?.id, restored.id)
+        XCTAssertEqual(manager.trackInfo?.artworkKey, restored.id.uuidString)
+        XCTAssertEqual(provider.requestedTrackIds, [restored.id], "The missed refresh runs on activation")
+        XCTAssertEqual(storedTrackIds, [restored.id])
+    }
+
+    func testIntentSyncBeforeTheEngineIsReadyPublishesNothing() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let readiness = EngineReadiness()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            waitsForActivation: true,
+            isEngineReady: { readiness.isReady }
+        )
+        await coordinator.waitForPendingQueueUpdate()
+        let track = makeTrack(title: "Not Yet")
+        source.queueState = QueueState(tracks: [track], currentIndex: 0)
+
+        await coordinator.syncCurrentState()
+        XCTAssertNil(manager.trackInfo)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        readiness.isReady = true
+        await coordinator.syncCurrentState()
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+    }
+
     func testIntentSyncPublishesBeforeTheLaunchTaskActivates() async {
         let source = WidgetCoordinatorSource()
         let manager = RecordingWidgetSharedStateManager()
@@ -579,7 +651,8 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         artworkDataProvider: (@MainActor @Sendable (UUID) async -> Data?)? = nil,
         reloadDelay: @escaping @Sendable () async throws -> Void = {},
         terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
-        waitsForActivation: Bool = false
+        waitsForActivation: Bool = false,
+        isEngineReady: @escaping @MainActor @Sendable () -> Bool = { true }
     ) -> WidgetDataCoordinator {
         WidgetDataCoordinator(
             playbackStateProvider: { source.playbackState },
@@ -593,7 +666,8 @@ final class WidgetDataCoordinatorTests: XCTestCase {
             artworkCache: cache,
             reloadDelay: reloadDelay,
             terminationPublisher: terminationPublisher,
-            waitsForActivation: waitsForActivation
+            waitsForActivation: waitsForActivation,
+            isEngineReady: isEngineReady
         )
     }
 
@@ -761,6 +835,11 @@ private final class StubArtworkProvider {
 }
 
 private struct ArtworkLookupFailure: Error {}
+
+@MainActor
+private final class EngineReadiness {
+    var isReady = false
+}
 
 private actor ArtworkDataGate {
     private struct DataWaiter {

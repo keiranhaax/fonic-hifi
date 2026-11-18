@@ -56,8 +56,11 @@ public final class WidgetDataCoordinator: ObservableObject {
     /// have restored its queue yet. The App Group keeps the previous session's
     /// payload until then instead of an empty or 0:00 interim snapshot.
     private var isPublishing: Bool
+    /// An artwork refresh requested before activation, replayed by it.
+    private var artworkRefreshPending = false
     /// A change is written but its debounced reload has not run yet.
     private var hasPendingReload = false
+    private let isEngineReady: @MainActor @Sendable () -> Bool
     private static let playbackCheckpointInterval: TimeInterval = 60
     private static let orphanLookupBatchSize = 200
 
@@ -100,7 +103,8 @@ public final class WidgetDataCoordinator: ObservableObject {
                 .publisher(for: UIApplication.willTerminateNotification)
                 .map { _ in }
                 .eraseToAnyPublisher(),
-            waitsForActivation: true
+            waitsForActivation: true,
+            isEngineReady: { audioService.isReady }
         )
     }
 
@@ -116,7 +120,8 @@ public final class WidgetDataCoordinator: ObservableObject {
         artworkCache: any WidgetArtworkCaching,
         reloadDelay: @escaping @Sendable () async throws -> Void,
         terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher(),
-        waitsForActivation: Bool = false
+        waitsForActivation: Bool = false,
+        isEngineReady: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
         self.playbackStateProvider = playbackStateProvider
         self.playbackRateProvider = playbackRateProvider
@@ -126,6 +131,7 @@ public final class WidgetDataCoordinator: ObservableObject {
         self.artworkCache = artworkCache
         self.reloadDelay = reloadDelay
         isPublishing = !waitsForActivation
+        self.isEngineReady = isEngineReady
 
         let initialQueueState = queueStateProvider()
         latestQueueState = initialQueueState
@@ -264,6 +270,11 @@ public final class WidgetDataCoordinator: ObservableObject {
     private func handleQueueStateChange(_ state: QueueState) {
         latestQueueState = state
         guard isPublishing else { return }
+        publishQueueState(state, refreshingArtwork: false)
+    }
+
+    private func publishQueueState(_ state: QueueState, refreshingArtwork: Bool) {
+        latestQueueState = state
         queueGeneration &+= 1
         let generation = queueGeneration
 
@@ -276,7 +287,11 @@ public final class WidgetDataCoordinator: ObservableObject {
         let changed = applyQueuePayload(state, artworkKeys: persistedArtworkKeys)
         recordChange(changed)
 
-        let task = makeArtworkEnrichmentTask(for: state, generation: generation)
+        let task = makeArtworkEnrichmentTask(
+            for: state,
+            generation: generation,
+            refreshingArtwork: refreshingArtwork
+        )
         queuePayloadTask = task
     }
 
@@ -288,8 +303,10 @@ public final class WidgetDataCoordinator: ObservableObject {
     public func activate() {
         guard !isPublishing else { return }
         isPublishing = true
+        let refreshingArtwork = artworkRefreshPending
+        artworkRefreshPending = false
         logger.info("Widget publishing activated")
-        handleQueueStateChange(queueStateProvider())
+        publishQueueState(queueStateProvider(), refreshingArtwork: refreshingArtwork)
     }
 
     /// Perform a full, awaited sync of current state to App Group.
@@ -297,9 +314,20 @@ public final class WidgetDataCoordinator: ObservableObject {
     /// - Parameter refreshingArtwork: Re-read the current track's artwork even
     ///   when a thumbnail exists, after the library's artwork changed.
     public func syncCurrentState(refreshingArtwork: Bool = false) async {
-        // Intents run this only after the engine is ready, which can precede the
-        // launch task's own activation when an intent launched the app.
-        isPublishing = true
+        if !isPublishing {
+            // Before activation only an intent's sync may start publishing: it
+            // follows a playback action on the ready engine, and an intent can
+            // launch the app without the launch task that calls activate(). An
+            // artwork refresh (for example an enrichment revision during launch)
+            // waits for activation, which replays it.
+            if refreshingArtwork {
+                artworkRefreshPending = true
+            }
+            guard !refreshingArtwork, isEngineReady() else { return }
+            isPublishing = true
+        }
+        let refreshesArtwork = refreshingArtwork || artworkRefreshPending
+        artworkRefreshPending = false
         isSyncing = true
         defer {
             isSyncing = false
@@ -323,7 +351,7 @@ public final class WidgetDataCoordinator: ObservableObject {
         let task = makeArtworkEnrichmentTask(
             for: currentQueueState,
             generation: generation,
-            refreshingArtwork: refreshingArtwork
+            refreshingArtwork: refreshesArtwork
         )
         queuePayloadTask = task
         await withTaskCancellationHandler {
