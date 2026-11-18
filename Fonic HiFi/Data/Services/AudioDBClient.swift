@@ -44,6 +44,12 @@ struct AudioDBRecord: Decodable, Sendable {
     }
 }
 
+/// A finished lookup and how long until the target is due again.
+struct LookupCheckpoint: Sendable {
+    let target: MetadataEnrichmentTarget
+    let retryIn: TimeInterval
+}
+
 struct MetadataEnrichmentResult: Sendable {
     let record: AudioDBRecord
     let tracks: [AudioDBRecord]
@@ -135,10 +141,7 @@ actor AudioDBClient {
     func setCheckpointScope(_ scope: String) { checkpointScope = scope }
 
     func pendingTargets(_ targets: [MetadataEnrichmentTarget], now: Date = Date(), force: Set<String> = []) -> [MetadataEnrichmentTarget] {
-        if checkpoints == nil {
-            checkpoints = checkpointURL.flatMap { try? Data(contentsOf: $0) }
-                .flatMap { try? JSONDecoder().decode([String: Checkpoint].self, from: $0) } ?? [:]
-        }
+        if checkpoints == nil { checkpoints = loadCheckpoints() }
         let keys = Set(targets.map(\.cacheKey))
         checkpoints = checkpoints?.filter { keys.contains($0.key) }
         return targets.filter { target in
@@ -149,7 +152,20 @@ actor AudioDBClient {
     }
 
     func recordAttempt(_ target: MetadataEnrichmentTarget, retryIn: TimeInterval = 7 * 24 * 60 * 60) {
-        checkpoints?[target.cacheKey] = Checkpoint(signature: checkpointScope + target.signature, retryAfter: Date().addingTimeInterval(retryIn))
+        recordAttempts([LookupCheckpoint(target: target, retryIn: retryIn)])
+    }
+
+    /// Records several finished lookups with one write of the checkpoint file.
+    func recordAttempts(_ attempts: [LookupCheckpoint]) {
+        guard !attempts.isEmpty else { return }
+        if checkpoints == nil { checkpoints = loadCheckpoints() }
+        let now = Date()
+        for attempt in attempts {
+            checkpoints?[attempt.target.cacheKey] = Checkpoint(
+                signature: checkpointScope + attempt.target.signature,
+                retryAfter: now.addingTimeInterval(attempt.retryIn)
+            )
+        }
         guard let checkpointURL, let checkpoints else { return }
         do {
             try FileManager.default.createDirectory(at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -158,6 +174,11 @@ actor AudioDBClient {
             // This cache is disposable; the accepted metadata is already in the library.
             Log.logger(.dataMetadataExtraction).warning("Could not save metadata lookup checkpoints")
         }
+    }
+
+    private func loadCheckpoints() -> [String: Checkpoint] {
+        checkpointURL.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode([String: Checkpoint].self, from: $0) } ?? [:]
     }
 
     func fetch(_ target: MetadataEnrichmentTarget) async throws -> MetadataEnrichmentResult? {

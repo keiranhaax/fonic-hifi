@@ -220,6 +220,47 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(afterImport - afterRelaunch, 2, "Only the changed album and its tracks need another lookup")
     }
 
+    func testInterruptedPassKeepsFinishedLookupsAndContinuesOnNextActivation() async throws {
+        let fixture = try makeFixture()
+        let context = ModelContext(fixture.container)
+        let artist = try XCTUnwrap(context.fetch(FetchDescriptor<Artist>()).first)
+        let second = Album(title: "Second Album", albumArtist: artist.name)
+        second.artistRelation = artist
+        let track = Track(
+            url: fixture.audioURL, title: "Other song", artist: artist.name, album: second.title,
+            audioFormat: "WAV", duration: 1
+        )
+        track.albumArtist = artist.name
+        track.albumRelation = second
+        track.artistRelation = artist
+        context.insert(track)
+        try context.save()
+        let requested = expectation(description: "Second album lookup started")
+        let transport = AlbumGateTransport(
+            base: FixtureTransport(image: makeImage()), blockedAlbum: second.title, requested: requested
+        )
+        let service = MetadataEnrichmentService(dataActor: fixture.actor, client: AudioDBClient(
+            interval: .zero, checkpointURL: fixture.checkpointURL, transport: { request, _ in
+                try await transport.data(for: request)
+            }
+        ))
+
+        service.setEnabled(true)
+        service.setActive(true)
+        await fulfillment(of: [requested], timeout: 5)
+        // Leaving the foreground cancels the run partway through the album pass.
+        service.setActive(false)
+        await transport.release()
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+
+        let searches = await transport.albumSearches
+        XCTAssertEqual(searches.filter { $0 == "Fixture Album" }.count, 1, "A finished album is not looked up again")
+        XCTAssertEqual(searches.filter { $0 == "Second Album" }.count, 2, "The interrupted album is looked up again")
+        XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Artist>()).first?.biography, "Fixture biography")
+    }
+
     func testOfflineFailureStopsOnceAndResumesOnNextActivation() async throws {
         let fixture = try makeFixture()
         let transport = FixtureTransport(image: makeImage(), failure: URLError(.notConnectedToInternet))
@@ -786,6 +827,44 @@ private actor AppleAuthorizationPrompt {
     }
     func answer(_ status: MusicAuthorization.Status) { continuation?.resume(returning: status); continuation = nil }
     func checkAccess() { accessChecks += 1 }
+}
+
+/// Blocks the first search for one album until released, and records the
+/// album name of every search.
+private actor AlbumGateTransport {
+    let base: FixtureTransport
+    let blockedAlbum: String
+    let requested: XCTestExpectation
+    private(set) var albumSearches: [String] = []
+    private var isBlocking = true
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(base: FixtureTransport, blockedAlbum: String, requested: XCTestExpectation) {
+        self.base = base
+        self.blockedAlbum = blockedAlbum
+        self.requested = requested
+    }
+
+    func data(for request: URLRequest) async throws -> Data {
+        if let url = request.url, url.lastPathComponent == "searchalbum.php",
+           let album = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+               .queryItems?.first(where: { $0.name == "a" })?.value {
+            albumSearches.append(album)
+            if album == blockedAlbum, isBlocking {
+                isBlocking = false
+                await withCheckedContinuation { continuation in
+                    self.continuation = continuation
+                    requested.fulfill()
+                }
+            }
+        }
+        return try await base.data(for: request)
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
 }
 
 private actor FixtureTransport {

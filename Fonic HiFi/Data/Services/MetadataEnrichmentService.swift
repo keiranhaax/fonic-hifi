@@ -37,6 +37,11 @@ final class MetadataEnrichmentService: ObservableObject {
     private var forcedTargets: Set<String> = []
     private var candidates: [String: MetadataEnrichmentResult] = [:]
     private var task: Task<Void, Never>?
+    /// Finished lookups not yet written as checkpoints, with their retry delay.
+    private var pendingCheckpoints: [String: TimeInterval] = [:]
+    private var lastCheckpointFlush = ContinuousClock.now
+    private static let checkpointFlushCount = 20
+    private static let checkpointFlushInterval: Duration = .seconds(30)
 
     init(
         dataActor: TrackDataActor,
@@ -218,13 +223,14 @@ final class MetadataEnrichmentService: ObservableObject {
                 requestRun()
             }
         }
+        pendingCheckpoints = [:]
+        lastCheckpointFlush = .now
         do {
             await client.setCheckpointScope("audiodb-v2|mb=\(musicBrainzEnabled)|apple=\(musicKitEnabled)")
             for kind in [MetadataEnrichmentTarget.Kind.album, .artist] {
                 // Album identities can establish artist identity before the artist pass.
                 let targets = try await dataActor.metadataEnrichmentTargets()
                 let pending = await client.pendingTargets(targets, force: forcedTargets).filter { $0.kind == kind }
-                var retries: [String: TimeInterval] = [:]
                 for original in pending {
                     try Task.checkCancellation()
                     var target = original
@@ -238,7 +244,7 @@ final class MetadataEnrichmentService: ObservableObject {
                         if results.isEmpty { unresolved += 1 }
                         for result in results {
                             try Task.checkCancellation()
-                            guard enabled, active else { return }
+                            guard enabled, active else { throw CancellationError() }
                             if result.providerFailed { failures += 1 }
                             if result.providerFailed || result.artworkFailed || result.tracksFailed {
                                 retryIn = min(retryIn, max(60 * 60, result.retryAfter ?? 0))
@@ -264,26 +270,22 @@ final class MetadataEnrichmentService: ObservableObject {
                             }
                         }
                         try Task.checkCancellation()
-                        retries[target.cacheKey] = retryIn
+                        try await recordFinishedLookup(target, retryIn: retryIn)
                     } catch {
                         try Task.checkCancellation()
                         if error is CancellationError { throw error }
                         failures += 1
                         if case let AudioDBClient.Failure.throttled(delay) = error {
-                            await client.recordAttempt(target, retryIn: delay)
+                            noteFinishedLookup(target, retryIn: delay)
                             throw error
                         }
                         if error is URLError { throw error }
                         if case let AudioDBClient.Failure.http(code) = error, [401, 403, 429].contains(code) || code >= 500 { throw error }
                         AudioDBClient.logFailure(error, phase: phase)
-                        await client.recordAttempt(target, retryIn: 60 * 60)
+                        try await recordFinishedLookup(target, retryIn: 60 * 60)
                     }
                 }
-                // Cache the post-save signature, so filling a year or image does not cause an immediate repeat.
-                let refreshed = try await dataActor.metadataEnrichmentTargets()
-                for target in refreshed {
-                    if let delay = retries[target.cacheKey] { await client.recordAttempt(target, retryIn: delay) }
-                }
+                try await flushCheckpoints()
             }
             try Task.checkCancellation()
             let hadFailures = failures > 0 || imageFailures > 0
@@ -293,6 +295,9 @@ final class MetadataEnrichmentService: ObservableObject {
                 : unresolved > 0 ? String(localized: "Some matches need review. Existing details were kept.")
                 : String(localized: "Finished checking the library.")
         } catch {
+            // Keep what this run finished, so the next activation continues
+            // where it stopped instead of repeating every lookup.
+            await flushCheckpointsAfterStop()
             if Task.isCancelled || error is CancellationError {
                 outcome = "cancelled"
                 return
@@ -305,6 +310,51 @@ final class MetadataEnrichmentService: ObservableObject {
             Log.logger(.dataMetadataExtraction).notice("Automatic metadata update paused")
         }
         await refreshReviewItems()
+    }
+
+    private func noteFinishedLookup(_ target: MetadataEnrichmentTarget, retryIn: TimeInterval) {
+        pendingCheckpoints[target.cacheKey] = min(pendingCheckpoints[target.cacheKey] ?? retryIn, retryIn)
+    }
+
+    /// Records a finished lookup and writes checkpoints in batches, so an
+    /// interruption loses little work and the file is not rewritten per target.
+    private func recordFinishedLookup(_ target: MetadataEnrichmentTarget, retryIn: TimeInterval) async throws {
+        noteFinishedLookup(target, retryIn: retryIn)
+        let isDue = pendingCheckpoints.count >= Self.checkpointFlushCount ||
+            lastCheckpointFlush.duration(to: .now) >= Self.checkpointFlushInterval
+        guard isDue else { return }
+        try await flushCheckpoints()
+    }
+
+    /// Checkpoints use each target's post-save signature, so filling a year or
+    /// image does not make the target look changed and cause an immediate repeat.
+    private func flushCheckpoints() async throws {
+        guard !pendingCheckpoints.isEmpty else { return }
+        let refreshed = try await dataActor.metadataEnrichmentTargets()
+        await writeCheckpoints(for: refreshed)
+    }
+
+    /// The stopped run's task is cancelled, so the library read that gives each
+    /// finished target its current signature runs in its own short task.
+    private func flushCheckpointsAfterStop() async {
+        guard !pendingCheckpoints.isEmpty else { return }
+        let dataActor = dataActor
+        let refreshed = await Task { try? await dataActor.metadataEnrichmentTargets() }.value
+        guard let refreshed else {
+            pendingCheckpoints = [:]
+            return
+        }
+        await writeCheckpoints(for: refreshed)
+    }
+
+    private func writeCheckpoints(for refreshed: [MetadataEnrichmentTarget]) async {
+        let pending = pendingCheckpoints
+        pendingCheckpoints = [:]
+        lastCheckpointFlush = .now
+        let attempts = refreshed.compactMap { target in
+            pending[target.cacheKey].map { LookupCheckpoint(target: target, retryIn: $0) }
+        }
+        await client.recordAttempts(attempts)
     }
 
     private func lookup(_ target: MetadataEnrichmentTarget) async throws -> [MetadataEnrichmentResult] {
