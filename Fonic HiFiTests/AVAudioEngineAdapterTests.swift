@@ -206,6 +206,177 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testConfigurationRecoveryAfterEngineStopResumesFromLastRenderedPosition() async throws {
+        var reportedFailures: [PlaybackHealthEvent.Kind] = []
+        let adapter = try AVAudioEngineAdapter(configurationRecoveryFailureHandler: { kind, _ in
+            reportedFailures.append(kind)
+        })
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        let observedTime = await adapter.currentTime
+
+        // AVAudioEngine stops before it posts the configuration change.
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let isPlaying = await adapter.isPlaying
+        XCTAssertTrue(isPlaying)
+        let recoveredTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(
+            recoveredTime,
+            observedTime - 1.0 / 44_100,
+            "Recovery must resume at the last rendered position, not the track start"
+        )
+        XCTAssertTrue(reportedFailures.isEmpty)
+        await adapter.stop()
+    }
+
+    func testRouteLossPauseAfterEngineStopKeepsTheLastRenderedPosition() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        let observedTime = await adapter.currentTime
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        // Route loss pauses playback inside the debounce window, and the burst
+        // can post another notification after that pause.
+        await adapter.pause()
+        adapter.captureConfigurationChangeTransport()
+        let pausedTime = await adapter.currentTime
+        XCTAssertEqual(pausedTime, observedTime, accuracy: 1.0 / 44_100, "The pause stores the rendered position")
+
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0, "The rebuild must not undo the pause")
+        let recoveredTime = await adapter.currentTime
+        XCTAssertEqual(recoveredTime, observedTime, accuracy: 1.0 / 44_100)
+
+        try await adapter.play()
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(resumedTime, observedTime - 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testEngineStopDoesNotDeliverCompletionAndRecoveryCompletesOnce() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let spuriousCompletion = expectation(description: "Engine stop is not a natural finish")
+        spuriousCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            spuriousCompletion.fulfill()
+        }
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+
+        adapter.stopEngineForTesting()
+        await fulfillment(of: [spuriousCompletion], timeout: 0.6)
+        XCTAssertEqual(completionCount, 0)
+
+        let naturalCompletion = expectation(description: "Recovered playback completes once")
+        let duplicateCompletion = expectation(description: "Recovered playback does not complete twice")
+        duplicateCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            if completionCount == 1 {
+                naturalCompletion.fulfill()
+            } else {
+                duplicateCompletion.fulfill()
+            }
+        }
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        await fulfillment(of: [naturalCompletion], timeout: 1.5)
+        await fulfillment(of: [duplicateCompletion], timeout: 0.1)
+        XCTAssertEqual(completionCount, 1)
+        await adapter.stop()
+    }
+
+    func testPlayBeforeDebouncedRecoveryRebuildsFromCapturedPosition() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        await adapter.pause()
+        let pausedTime = await adapter.currentTime
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        try await adapter.play()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(resumedTime, pausedTime - 1.0 / 44_100)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "the rebuilt chain fades back to its gain")
+
+        // The rebuild already ran; a late debounced call must not disturb it.
+        adapter.recoverAfterConfigurationChange()
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let isPlaying = await adapter.isPlaying
+        XCTAssertTrue(isPlaying)
+        await adapter.stop()
+    }
+
+    func testPlayAfterEngineStopWhilePausedReschedulesFromThePausedPosition() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let spuriousCompletion = expectation(description: "An engine stop while paused is not a finish")
+        spuriousCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            spuriousCompletion.fulfill()
+        }
+        let duration: TimeInterval = 0.8
+        let url = try makePCMTestAudioFile(duration: duration, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.2)
+        await adapter.pause()
+        let pausedTime = await adapter.currentTime
+
+        // An interruption stops the engine without a configuration change.
+        adapter.stopEngineForTesting()
+        await fulfillment(of: [spuriousCompletion], timeout: 0.3)
+        XCTAssertEqual(completionCount, 0)
+
+        let completion = expectation(description: "Rebuilt schedule completes")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            completion.fulfill()
+        }
+        let resumeStart = ContinuousClock.now
+        try await adapter.play()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(resumedTime, pausedTime - 1.0 / 44_100)
+        await fulfillment(of: [completion], timeout: 2)
+        XCTAssertEqual(completionCount, 1)
+        let remaining = duration - pausedTime
+        XCTAssertGreaterThanOrEqual(
+            ContinuousClock.now - resumeStart,
+            .milliseconds(Int(remaining * 500)),
+            "The rest of the track rendered before it completed"
+        )
+        await adapter.stop()
+    }
+
     func testMonitoringTapIsInstalledOnlyWhileRuntimeMonitoringIsActive() async throws {
         let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
         let adapter = try AVAudioEngineAdapter()

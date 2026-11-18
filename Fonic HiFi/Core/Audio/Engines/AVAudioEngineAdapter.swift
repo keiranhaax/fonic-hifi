@@ -226,7 +226,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     ///
     /// `AVAudioPlayerNode.playerTime(forNodeTime:)` reports time relative to the
     /// scheduled segment, so a seek must retain its source-frame base.
-    private var scheduledStartFrame: AVAudioFramePosition = 0
+    private var scheduledStartFrame: AVAudioFramePosition = 0 {
+        // A new schedule base invalidates a position observed on the old one.
+        didSet { lastRenderedPlaybackFrame = nil }
+    }
+
+    /// Last absolute source frame read from the rendering player.
+    /// AVAudioEngine stops before it reports a configuration change or
+    /// interruption, after which the player has no render time; transport
+    /// falls back to this observation rather than to the schedule's start.
+    private var lastRenderedPlaybackFrame: AVAudioFramePosition?
 
     /// Last render time for tracking playback position
     private var lastRenderTime: AVAudioTime?
@@ -371,19 +380,25 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         guard audioFile != nil else { return 0 }
 
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
-        let nodeSampleTime: AVAudioFramePosition
-        if let renderTime = activePlayer.lastRenderTime,
-           let playerTime = activePlayer.playerTime(forNodeTime: renderTime) {
-            nodeSampleTime = playerTime.sampleTime
-        } else {
-            nodeSampleTime = 0
+        guard let renderTime = activePlayer.lastRenderTime,
+              let playerTime = activePlayer.playerTime(forNodeTime: renderTime)
+        else {
+            // No render time: the schedule has not started rendering, or the
+            // engine stopped under the player.
+            return lastRenderedPlaybackFrame ?? Self.absolutePlaybackFrame(
+                scheduledStartFrame: scheduledStartFrame,
+                nodeSampleTime: 0,
+                totalFrames: totalFrames
+            )
         }
 
-        return Self.absolutePlaybackFrame(
+        let frame = Self.absolutePlaybackFrame(
             scheduledStartFrame: scheduledStartFrame,
-            nodeSampleTime: nodeSampleTime,
+            nodeSampleTime: playerTime.sampleTime,
             totalFrames: totalFrames
         )
+        lastRenderedPlaybackFrame = frame
+        return frame
     }
 
     public var duration: TimeInterval {
@@ -503,6 +518,30 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         // Audio session is managed by AudioSessionManager, not here
 
+        // The graph stopped under a captured or suspended transport: a route or
+        // hardware change whose debounced rebuild has not run yet, an
+        // interruption, or a failed rebuild. The stop discarded the player's
+        // schedule, so rebuild from the recorded position now instead of
+        // resuming an empty node or restarting the track.
+        if pendingConfigurationRecoveryWasPlaying != nil || (!engine.isRunning && suspendedPlaybackFrame != nil) {
+            pendingConfigurationRecoveryWasPlaying = true
+            configurationRecoveryScheduler?.cancel()
+            let fadeGeneration = UUID()
+            transportFadeGeneration = fadeGeneration
+            activeGainNode.outputVolume = 0
+            do {
+                try performConfigurationRecovery()
+            } catch {
+                transportFadeGeneration = nil
+                throw error
+            }
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
+            if transportFadeGeneration == fadeGeneration {
+                transportFadeGeneration = nil
+            }
+            return
+        }
+
         // Start playback
         if !engine.isRunning {
             try startEngine()
@@ -571,7 +610,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         transportFadeGeneration = nil
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
         let hasPendingSchedule = audioFile != nil && playbackGeneration != nil
-        let pausedFrame = suspendedPlaybackFrame ?? currentAbsolutePlaybackFrame()
+        // While a configuration recovery is pending the stopped player has no
+        // render time; the captured position is authoritative.
+        let pausedFrame = suspendedPlaybackFrame ?? pendingConfigurationRecoveryFrame ?? currentAbsolutePlaybackFrame()
         isSuspendedWithPendingSchedule = hasPendingSchedule
         suspendedPlaybackFrame = hasPendingSchedule ? pausedFrame : nil
         // A pause that lands between a configuration change and its debounced
@@ -1013,8 +1054,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
     }
 
+    /// Record the transport the engine was in when it stopped. The first
+    /// capture of a notification burst is kept; later ones would only observe
+    /// the already stopped graph. A seek drops the captured position but not
+    /// the playing intent, so a later notification does not capture again.
     // Internal for deterministic contract tests.
     func captureConfigurationChangeTransport() {
+        guard audioFile != nil, pendingConfigurationRecoveryWasPlaying == nil else { return }
         pendingConfigurationRecoveryFrame = currentAbsolutePlaybackFrame()
         pendingConfigurationRecoveryWasPlaying = playbackState.isPlaying
     }
@@ -1036,6 +1082,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     // Internal for deterministic contract tests; production notifications
     // still enter through the debounced observer above.
     func recoverAfterConfigurationChange() {
+        // A failure has already been reported through the recovery handler.
+        try? performConfigurationRecovery()
+    }
+
+    private func performConfigurationRecovery() throws {
         guard let file = audioFile else { return }
 
         let wasPlaying = pendingConfigurationRecoveryWasPlaying ?? playbackState.isPlaying
@@ -1076,6 +1127,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 suspendedPlaybackFrame = nil
                 playbackState = .stopped
                 logger.info("AVAudioEngine configuration recovery reached track end")
+                // Nothing remains to render. Deliver the finish that the engine
+                // stop may have discarded so the queue can advance.
+                if wasPlaying {
+                    completionHandler?()
+                }
                 return
             }
 
@@ -1123,6 +1179,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             logger.error(
                 "Failed to recover AVAudioEngine after configuration change: \(error.localizedDescription, privacy: .private)"
             )
+            throw error
         }
     }
 
@@ -1351,6 +1408,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     var isEngineRunningForTesting: Bool {
         engine.isRunning
+    }
+
+    /// Stops the engine the way a hardware or route change does before
+    /// AVAudioEngine posts its configuration-change notification.
+    func stopEngineForTesting() {
+        engine.stop()
     }
 
     /// AVAudioEngine allows one tap per bus, so this one tap feeds both
@@ -1588,6 +1651,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         totalFrames = targetFile.length
         scheduledStartFrame = 0
         playbackGeneration = targetGeneration
+        // A position captured for a pending configuration recovery belongs to
+        // the outgoing file.
+        pendingConfigurationRecoveryFrame = nil
         activeGainStage = crossfadeTargetGainStage
         activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
@@ -1814,6 +1880,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     private func handlePlaybackCompletion(generation: UUID) {
+        // AVAudioEngine stops, discarding player schedules, before it reports
+        // a configuration change or interruption. A callback observed while
+        // the graph is stopped is not a natural finish; recovery or the next
+        // play() reschedules from the recorded position under a new generation.
+        guard engine.isRunning else { return }
         // A crossfade owns both schedules until the transition commits. The
         // source callback is intentionally ignored (it only marks the old
         // node complete), while a target callback cannot supersede the
