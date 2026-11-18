@@ -33,8 +33,9 @@ public enum WidgetConstants {
         /// Maximum cache size in bytes (50MB)
         public static let maxCacheSize: Int64 = 50 * 1024 * 1024
 
-        /// Thumbnail size for widget artwork
-        public static let thumbnailSize: CGFloat = 200
+        /// Longest edge of widget artwork thumbnails, in pixels. Covers are drawn
+        /// at up to 120 points (StandBy), which is 360 pixels on 3x screens.
+        public static let thumbnailSize: CGFloat = 360
 
         /// JPEG compression quality for thumbnails
         public static let compressionQuality: CGFloat = 0.7

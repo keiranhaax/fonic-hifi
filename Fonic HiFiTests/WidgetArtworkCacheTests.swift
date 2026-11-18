@@ -24,6 +24,41 @@ final class WidgetArtworkCacheTests: XCTestCase {
         XCTAssertGreaterThan(size, 0)
     }
 
+    func testStoredThumbnailsAreSizedForThreeTimesTheLargestCover() async throws {
+        let cache = makeCache()
+        let trackId = UUID()
+        let sourceData = try makeImageData(
+            color: .systemTeal,
+            size: CGSize(width: 1400, height: 1000)
+        )
+
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
+        let stored = try await cache.loadArtworkData(forKey: trackId.uuidString)
+
+        let image = try XCTUnwrap(stored.flatMap(UIImage.init(data:)))
+        let pixelSize = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        XCTAssertEqual(max(pixelSize.width, pixelSize.height), 360, accuracy: 0.5)
+    }
+
+    func testThumbnailsFromAnEarlierFormatAreDiscardedWhenTheCacheOpens() async throws {
+        let directory = makeCacheDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacyId = UUID()
+        let legacyData = try makeImageData(color: .brown, size: CGSize(width: 200, height: 200))
+        // Earlier releases wrote 200-pixel files and no format marker.
+        try legacyData.write(to: directory.appendingPathComponent("\(legacyId.uuidString).jpg"))
+
+        let cache = WidgetArtworkCache(cacheDirectory: directory)
+        let afterOpen = await cache.cachedTrackIds()
+        XCTAssertTrue(afterOpen.isEmpty)
+
+        let currentId = UUID()
+        _ = try await cache.storeArtworkData(legacyData, forTrackId: currentId)
+        let reopened = WidgetArtworkCache(cacheDirectory: directory)
+        let afterReopen = await reopened.cachedTrackIds()
+        XCTAssertEqual(afterReopen, [currentId], "Files in the current format survive a relaunch")
+    }
+
     func testStoreArtworkDataRejectsInvalidImageData() async throws {
         let cache = makeCache()
         let key = try await cache.storeArtworkData(

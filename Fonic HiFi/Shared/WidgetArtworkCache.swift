@@ -102,6 +102,12 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
 
     public static let shared = WidgetArtworkCache()
 
+    /// How stored thumbnails are encoded. When the cache opens a directory
+    /// written in another format (earlier releases wrote 200-pixel thumbnails
+    /// and no marker), it discards those files so they are written again.
+    static let thumbnailFormat = "jpeg-\(Int(WidgetConstants.ArtworkCache.thumbnailSize))px"
+        + "-q\(Int((WidgetConstants.ArtworkCache.compressionQuality * 100).rounded()))"
+
     // MARK: - Private Properties
 
     private let logger = Log.logger(.widgetData)
@@ -325,12 +331,40 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             cacheURL = url
+            discardThumbnailsInOtherFormats(at: url)
             loadAccessDates()
             logger.info("Widget artwork cache initialized")
             return url
         } catch {
             logger.error("Failed to create artwork cache directory: \(error.localizedDescription, privacy: .private)")
             return nil
+        }
+    }
+
+    private func discardThumbnailsInOtherFormats(at cacheURL: URL) {
+        let markerURL = cacheURL.appendingPathComponent(".format")
+        let storedFormat = try? String(contentsOf: markerURL, encoding: .utf8)
+        guard storedFormat != Self.thumbnailFormat else { return }
+
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: cacheURL,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        var removedCount = 0
+        for fileURL in contents where fileURL.pathExtension == "jpg" {
+            if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                removedCount += 1
+            }
+        }
+        try? FileManager.default.removeItem(at: cacheURL.appendingPathComponent(".access_dates.plist"))
+
+        do {
+            try Data(Self.thumbnailFormat.utf8).write(to: markerURL, options: .atomic)
+        } catch {
+            logger.error("Failed to record widget artwork format: \(error.localizedDescription, privacy: .private)")
+        }
+        if removedCount > 0 {
+            logger.info("Discarded \(removedCount, privacy: .public) widget thumbnails from an earlier format")
         }
     }
 
