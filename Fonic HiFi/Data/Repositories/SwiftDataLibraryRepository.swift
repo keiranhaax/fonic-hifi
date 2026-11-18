@@ -229,6 +229,47 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         try makeContext().uniqueLibraryGenres()
     }
 
+    public func track(id: UUID) async throws -> TrackEntity? {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        return try context.fetch(descriptor).first.map(TrackEntity.init(track:))
+    }
+
+    public func lyrics(forTrack id: UUID) async throws -> String? {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        descriptor.propertiesToFetch = [\Track.lyrics]
+        return try context.fetch(descriptor).first?.lyrics
+    }
+
+    public func tracks(
+        inGenre genre: String,
+        page: Int,
+        pageSize: Int,
+        sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<TrackEntity> {
+        let context = try makeContext()
+        let descriptor = FetchDescriptor<Track>(
+            predicate: #Predicate<Track> { $0.genre == genre },
+            sortBy: trackSortDescriptors(for: sort)
+        )
+        let fetch = PaginatedModelFetch(
+            descriptor: descriptor,
+            page: page,
+            pageSize: pageSize,
+            includeTotalCount: page == 0
+        )
+        let result = try fetch.execute(in: context)
+        return Page(
+            items: result.items.map(TrackEntity.init(track:)),
+            hasMore: result.hasMore,
+            nextPage: page + 1,
+            totalCount: result.totalCount
+        )
+    }
+
     nonisolated func invalidateLibraryStatisticsCache() {
         invalidationGeneration.withLock { $0 &+= 1 }
     }

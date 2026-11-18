@@ -457,6 +457,11 @@ private actor ControlledLibraryRepository: LibraryRepository {
     func artist(id: UUID) async throws -> ArtistEntity? { nil }
     func albums(by artist: String) async throws -> [AlbumEntity] { [] }
     func tracks(by artist: String) async throws -> [TrackEntity] { [] }
+    func track(id _: UUID) async throws -> TrackEntity? { nil }
+    func lyrics(forTrack _: UUID) async throws -> String? { nil }
+    func tracks(inGenre _: String, page: Int, pageSize _: Int, sort _: LibrarySortOption) async throws -> Page<TrackEntity> {
+        Page(items: [], hasMore: false, nextPage: page + 1, totalCount: 0)
+    }
 
     private struct TrackRequestKey: Hashable {
         let page: Int
@@ -589,6 +594,11 @@ private actor MockLibraryRepository: LibraryRepository {
     func artist(id: UUID) async throws -> ArtistEntity? { nil }
     func albums(by artist: String) async throws -> [AlbumEntity] { [] }
     func tracks(by artist: String) async throws -> [TrackEntity] { [] }
+    func track(id _: UUID) async throws -> TrackEntity? { nil }
+    func lyrics(forTrack _: UUID) async throws -> String? { nil }
+    func tracks(inGenre _: String, page: Int, pageSize _: Int, sort _: LibrarySortOption) async throws -> Page<TrackEntity> {
+        Page(items: [], hasMore: false, nextPage: page + 1, totalCount: 0)
+    }
 
     private var trackPages: [Page<TrackEntity>] = []
     private var trackErrors: [Int: Error] = [:]

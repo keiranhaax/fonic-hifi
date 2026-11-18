@@ -408,6 +408,12 @@ private struct PreviewLibraryRepository: LibraryRepository {
     func artist(id: UUID) async throws -> ArtistEntity? { sampleArtists.first { $0.id == id } }
     func albums(by artist: String) async throws -> [AlbumEntity] { sampleAlbums.filter { $0.albumArtist == artist } }
     func tracks(by artist: String) async throws -> [TrackEntity] { sampleTracks.filter { $0.artist == artist || $0.albumArtist == artist } }
+    func track(id: UUID) async throws -> TrackEntity? { sampleTracks.first { $0.id == id } }
+    func lyrics(forTrack id: UUID) async throws -> String? { nil }
+    func tracks(inGenre genre: String, page: Int, pageSize: Int, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        let matches = sampleTracks.filter { $0.genre == genre }
+        return Page(items: matches, hasMore: false, nextPage: page + 1, totalCount: matches.count)
+    }
 
     func tracks(
         page: Int,
