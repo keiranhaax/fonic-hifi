@@ -229,6 +229,21 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         try makeContext().uniqueLibraryGenres()
     }
 
+    /// Every track as a Sendable entity, newest first, for Shuffle All. Runs
+    /// on this actor with only the columns `TrackEntity` reads, so the main
+    /// actor never materializes the library as live models.
+    public func allTracksForPlayback() async throws -> [TrackEntity] {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(sortBy: [SortDescriptor(\.dateAdded, order: .reverse)])
+        descriptor.propertiesToFetch = Self.trackEntityProperties
+        var result: [TrackEntity] = []
+        try context.enumerate(descriptor, batchSize: 500) { track in
+            try Task.checkCancellation()
+            result.append(TrackEntity(track: track))
+        }
+        return result
+    }
+
     /// Hearted tracks as Sendable entities, for the Home Favorites card and a
     /// Favorites list. Only the columns `TrackEntity` reads are loaded.
     public func favoriteTracks(

@@ -76,6 +76,34 @@ final class DataManagerPaginationTests: XCTestCase {
         XCTAssertEqual(finalPage.tracks.last?.title, "Track-119")
     }
 
+    func testLibraryTracksForPlaybackReturnsEveryTrackNewestFirst() async throws {
+        let container = try makeInMemoryContainer()
+        let dataManager = await makeDataManager(container: container)
+        for index in 0 ..< 1_001 {
+            let track = Track(
+                url: URL(fileURLWithPath: "/tmp/playback-track-\(index).flac"),
+                title: "Track \(index)",
+                artist: "Artist",
+                album: "Album",
+                audioFormat: "FLAC"
+            )
+            track.dateAdded = Date(timeIntervalSince1970: 1_700_000_000 + Double(index))
+            track.trackNumber = index
+            track.replayGainTrack = -3
+            dataManager.mainContext.insert(track)
+        }
+        try dataManager.mainContext.save()
+
+        let tracks = try await dataManager.libraryTracksForPlayback()
+
+        XCTAssertEqual(tracks.count, 1_001, "no page cap")
+        XCTAssertEqual(tracks.first?.title, "Track 1000")
+        XCTAssertEqual(tracks.last?.title, "Track 0")
+        let representation = try XCTUnwrap(tracks.first).asTrackRepresentation()
+        XCTAssertEqual(representation.trackNumber, 1_000)
+        XCTAssertEqual(representation.replayGainTrack, -3)
+    }
+
     func testFetchAllTracksInBatchesHasNoThousandTrackCap() async throws {
         let container = try makeInMemoryContainer()
         let dataManager = await makeDataManager(container: container)

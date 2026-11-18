@@ -102,6 +102,20 @@ public extension DataManager {
         }
     }
 
+    /// Every track as a Sendable entity, newest first, for Shuffle All. The
+    /// fetch runs off the main actor on the repository; turn entities into
+    /// playable tracks with `asTrackRepresentation()`.
+    func libraryTracksForPlayback() async throws -> [TrackEntity] {
+        do {
+            return try await swiftDataLibraryRepository.allTracksForPlayback()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logger.error("Failed to load tracks for playback: \(error.localizedDescription, privacy: .private)")
+            throw DataManagerError.fetchFailed(error)
+        }
+    }
+
     func fetchAllTracksInBatches(
         batchSize: Int = defaultPageSize,
     ) async throws -> [Track] {
