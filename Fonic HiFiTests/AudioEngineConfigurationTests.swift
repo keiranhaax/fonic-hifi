@@ -13,15 +13,8 @@ final class AudioEngineConfigurationTests: XCTestCase {
     func testEveryCopyChangesOnlyItsOwnSetting() {
         // Every setting away from its default, so a copy that resets one shows.
         let base = AudioEngineConfiguration(
-            bufferSize: 1024,
-            sampleRate: 96000,
-            bitDepth: 24,
-            enableBitPerfect: false,
             enableGapless: false,
             performanceMode: .quality,
-            maxBufferMemoryMB: 64,
-            enableHardwareAcceleration: false,
-            fadeDuration: 0.5,
             crossfadeDuration: 4,
             replayGainMode: .album,
             playbackRate: 1.25,
@@ -51,6 +44,16 @@ final class AudioEngineConfigurationTests: XCTestCase {
             let changed = settings(copy).filter { original[$0.key] != $0.value }.map(\.key)
             XCTAssertEqual(changed, [setting], setting)
         }
+    }
+
+    func testConfigurationHoldsOnlySettingsThatAreRead() {
+        let names = Set(Mirror(reflecting: AudioEngineConfiguration()).children.compactMap(\.label))
+        XCTAssertEqual(names, [
+            "enableGapless", "performanceMode", "crossfadeDuration", "replayGainMode", "playbackRate",
+            "equalizerEnabled", "transitionMode", "outputSampleRatePolicy", "fixedOutputSampleRate",
+            "positiveGainEnabled", "headroomEnabled",
+        ])
+        XCTAssertEqual(AudioEngineConfiguration.bitPerfect.performanceMode, .quality)
     }
 
     func testChainedCopiesKeepEarlierChanges() {

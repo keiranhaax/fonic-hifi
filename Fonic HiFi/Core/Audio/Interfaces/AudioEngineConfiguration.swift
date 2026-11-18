@@ -9,32 +9,11 @@ import Foundation
 
 /// Configuration settings for audio engine initialization and operation
 public struct AudioEngineConfiguration: Sendable {
-    /// Buffer size in frames (affects latency vs CPU usage)
-    public private(set) var bufferSize: Int
-
-    /// Preferred sample rate in Hz (nil = use source rate)
-    public private(set) var sampleRate: Double?
-
-    /// Preferred bit depth (nil = use source depth)
-    public private(set) var bitDepth: Int?
-
-    /// Enable bit-perfect playback when possible
-    public private(set) var enableBitPerfect: Bool
-
     /// Enable gapless playback between tracks
     public private(set) var enableGapless: Bool
 
     /// Performance mode affecting quality vs battery life
     public private(set) var performanceMode: PerformanceMode
-
-    /// Maximum memory usage for buffering (in MB)
-    public private(set) var maxBufferMemoryMB: Int
-
-    /// Enable hardware acceleration when available
-    public private(set) var enableHardwareAcceleration: Bool
-
-    /// Fade duration for play/pause operations (0 = instant)
-    public private(set) var fadeDuration: TimeInterval
 
     /// Crossfade duration between tracks (0 = gapless fallback)
     public private(set) var crossfadeDuration: TimeInterval
@@ -68,15 +47,8 @@ public struct AudioEngineConfiguration: Sendable {
 
     /// Default initializer with sensible defaults
     public init(
-        bufferSize: Int = 512,
-        sampleRate: Double? = nil,
-        bitDepth: Int? = nil,
-        enableBitPerfect: Bool = true,
         enableGapless: Bool = true,
         performanceMode: PerformanceMode = .balanced,
-        maxBufferMemoryMB: Int = 100,
-        enableHardwareAcceleration: Bool = true,
-        fadeDuration: TimeInterval = 0.1,
         crossfadeDuration: TimeInterval = 0,
         replayGainMode: ReplayGainMode = .off,
         playbackRate: Double = 1.0,
@@ -87,15 +59,8 @@ public struct AudioEngineConfiguration: Sendable {
         positiveGainEnabled: Bool = false,
         headroomEnabled: Bool = false,
     ) {
-        self.bufferSize = bufferSize
-        self.sampleRate = sampleRate
-        self.bitDepth = bitDepth
-        self.enableBitPerfect = enableBitPerfect
         self.enableGapless = enableGapless
         self.performanceMode = performanceMode
-        self.maxBufferMemoryMB = maxBufferMemoryMB
-        self.enableHardwareAcceleration = enableHardwareAcceleration
-        self.fadeDuration = fadeDuration
         self.crossfadeDuration = crossfadeDuration
         self.replayGainMode = replayGainMode
         self.playbackRate = playbackRate
@@ -133,25 +98,9 @@ public struct AudioEngineConfiguration: Sendable {
         AudioEngineConfiguration()
     }
 
-    /// Create configuration optimized for bit-perfect playback
+    /// Configuration in the quality performance mode.
     public static var bitPerfect: AudioEngineConfiguration {
-        AudioEngineConfiguration(
-            bufferSize: 2048,
-            enableBitPerfect: true,
-            performanceMode: .quality,
-            fadeDuration: 0,
-        )
-    }
-
-    /// Create configuration optimized for battery life
-    public static var batterySaver: AudioEngineConfiguration {
-        AudioEngineConfiguration(
-            bufferSize: 4096,
-            enableBitPerfect: false,
-            performanceMode: .efficiency,
-            maxBufferMemoryMB: 50,
-            enableHardwareAcceleration: false,
-        )
+        AudioEngineConfiguration(performanceMode: .quality)
     }
 
     /// Create a copy with modified performance mode
