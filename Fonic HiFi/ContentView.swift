@@ -475,8 +475,9 @@ private struct SearchTab: View {
     }
 
     var body: some View {
+        // SearchView attaches the one search field itself, with the submit
+        // action that records recent searches wrapped around it.
         SearchView(searchText: $searchText, viewModel: viewModel)
-            .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
             // Search result rows present track actions from this host, which
             // outlives the rows a new query replaces.
             .trackActionsHost()
