@@ -1094,10 +1094,20 @@ public final class AudioEngineFacade: ObservableObject {
 
     public func enqueue(_ tracks: [Track]) {
         queueCoordinator.enqueue(tracks)
+        presentQueuedSelectionIfSurfaceIsEmpty()
     }
 
     public func enqueueNext(_ track: Track) {
         queueCoordinator.enqueueNext(track)
+        presentQueuedSelectionIfSurfaceIsEmpty()
+    }
+
+    /// Queueing with nothing selected selects the first entry; with nothing
+    /// on the playback surface, show it there, paused, so Play starts it.
+    /// This starts no audio.
+    private func presentQueuedSelectionIfSurfaceIsEmpty() {
+        guard uiStateStore.currentTrack == nil, let entry = queueManager.currentTrack else { return }
+        uiStateStore.restorePersistedTrack(PlayableTrackSnapshot(audioTrack: entry).makeDisplayTrack())
     }
 
     public func replaceQueue(with tracks: [Track], startIndex: Int? = nil) {
