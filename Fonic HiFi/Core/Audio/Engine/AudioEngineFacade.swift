@@ -328,8 +328,7 @@ public final class AudioEngineFacade: ObservableObject {
         self.sleepTimerManager.isPlaybackActive = { [weak self] in
             // Loading, seeking and buffering are about to play: a timer that
             // expires then must still stop playback.
-            guard let state = self?.stateManager.currentState else { return false }
-            return state.isActive && !state.isPaused
+            self?.stateManager.currentState.isPlayingOrStarting ?? false
         }
         self.sleepTimerManager.onVolumeChange = { [weak self] volume in
             Task { @MainActor [weak self] in
@@ -1054,9 +1053,11 @@ public final class AudioEngineFacade: ObservableObject {
     /// to a resumable error state and tell the listener; Play reloads the
     /// track at its position.
     func handleEngineConfigurationRecoveryFailure() async {
-        // A command in flight (a resume restarting the engine) settles first,
-        // so it cannot publish playing on the abandoned transport afterwards.
-        await cancelPlaybackRequestAndWait()
+        // A command in flight (a Play while paused, a resume) finishes first,
+        // uncancelled: if it restarted the engine the failure is overcome, and
+        // if it failed it reports its own error. Cancelling it would lose the
+        // tap without a word.
+        await waitForPlaybackRequestsInFlight()
         guard await playbackController.handleEngineConfigurationRecoveryFailure() else { return }
         sessionService?.pauseSession()
         reportPlaybackControlError(
@@ -1686,8 +1687,28 @@ public final class AudioEngineFacade: ObservableObject {
     /// boundary) or have finished the track, so cancelling the advance would
     /// leave the display, queue and saved position on the finished track and
     /// replay it. The command then applies to the track the advance started.
+    ///
+    /// It repeats until nothing is in flight, so an advance installed while it
+    /// waited on a cancelled user request (the track ended meanwhile) is
+    /// waited for too.
     private func settlePlaybackRequestBeforeTransportCommand() async {
-        while let task = playbackRequestTask, playbackRequestIsNaturalAdvance {
+        while let task = playbackRequestTask {
+            let requestID = playbackRequestID
+            if !playbackRequestIsNaturalAdvance {
+                task.cancel()
+            }
+            _ = await task.result
+            if playbackRequestID == requestID {
+                playbackRequestTask = nil
+                playbackRequestID = nil
+                playbackRequestIsNaturalAdvance = false
+            }
+        }
+    }
+
+    /// Waits, without cancelling, until no playback request is in flight.
+    private func waitForPlaybackRequestsInFlight() async {
+        while let task = playbackRequestTask {
             let requestID = playbackRequestID
             _ = await task.result
             if playbackRequestID == requestID {
@@ -1696,7 +1717,6 @@ public final class AudioEngineFacade: ObservableObject {
                 playbackRequestIsNaturalAdvance = false
             }
         }
-        await cancelPlaybackRequestAndWait()
     }
 
     private func setupServiceIntegrations(lifecycleID initializationLifecycleID: UUID) async throws {

@@ -294,6 +294,34 @@ struct StateCoordinatorTests {
         #expect(owner.diagnosticsRefreshCount == 1)
     }
 
+    @Test("An interruption or route loss while a track is loading pauses it")
+    @MainActor
+    func interruptionAndRouteLossDuringLoadingPause() async {
+        for event in ["interruption", "route loss"] {
+            let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+            let owner = StateCoordinatorOwnerSpy(stateManager: stateManager)
+            let coordinator = StateCoordinator(
+                stateManager: stateManager,
+                queueManager: AudioQueueManager(),
+                sessionManager: AudioSessionManager(),
+                uiStateStore: AudioUIState(),
+                facade: owner,
+                monitor: StateCoordinatorMonitorStub()
+            )
+            stateManager.forceUpdateState(.loading())
+
+            if event == "interruption" {
+                await coordinator.handleSessionInterruption(.began)
+            } else {
+                await coordinator.handleRouteChange(
+                    AudioRouteChange(reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker")
+                )
+            }
+
+            #expect(owner.pauseCount == 1, Comment(rawValue: event))
+        }
+    }
+
     @Test("Every route change asks for the signal path to be re-measured")
     @MainActor
     func routeChangesRemeasureTheSignalPath() async {

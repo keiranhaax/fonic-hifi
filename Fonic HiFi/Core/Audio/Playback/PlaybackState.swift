@@ -64,6 +64,12 @@ public enum PlaybackState: Sendable, Equatable, CustomStringConvertible {
         return false
     }
 
+    /// Whether audio is playing or about to (loading, seeking, buffering):
+    /// a pause, interruption, route loss or sleep timer must stop it.
+    public var isPlayingOrStarting: Bool {
+        isActive && !isPaused
+    }
+
     /// Whether the state represents an active operation
     public var isActive: Bool {
         switch self {

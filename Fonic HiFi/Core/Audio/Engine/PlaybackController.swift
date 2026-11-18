@@ -674,30 +674,43 @@ final class PlaybackController {
     /// alone: the listener heard nothing stop, and resuming surfaces any
     /// failure that remains. A failure that a later command already overcame
     /// (the engine plays again) is stale. Returns whether transport changed.
+    ///
+    /// The error state is published before anything else is awaited, so a
+    /// start or resume from then on sees it and reloads with a fresh start
+    /// (a new transport and completion handler). Returns whether the failed
+    /// transport still owns playback afterwards; a reload that began while the
+    /// engine was being silenced owns it otherwise.
     @discardableResult
     func handleEngineConfigurationRecoveryFailure() async -> Bool {
         guard stateManager.currentState.isPlaying, let engine = engineManager.currentEngine else { return false }
-        guard !(await engine.isPlaying), stateManager.currentState.isPlaying,
+        let transport = transportGeneration
+        // The position comes from the engine before anything pauses it; a
+        // pause may not keep the frame.
+        let enginePosition = await engine.currentTime
+        guard !(await engine.isPlaying),
+              transport == transportGeneration,
+              stateManager.currentState.isPlaying,
               Self.isSameEngine(engine, engineManager.currentEngine)
         else {
             return false
         }
         let statePosition = stateManager.currentState.currentTime
         let duration = stateManager.currentState.duration
+        let position = enginePosition.isFinite && enginePosition > 0 ? enginePosition : statePosition
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
         dropPreparedSuccessor()
-        transportGeneration = nextTransportGeneration()
+        let failedTransport = nextTransportGeneration()
+        transportGeneration = failedTransport
         progressTimer.stop()
-        // Nothing may render under the error state, even if the graph comes
-        // back on its own.
-        await engine.pause()
-        let enginePosition = await engine.currentTime
-        let position = enginePosition.isFinite && enginePosition > 0 ? enginePosition : statePosition
         stateManager.forceUpdateState(.error(
             .playbackFailed(reason: "Audio engine could not restart after a configuration change"),
             lastKnownTime: position
         ))
+        // Nothing may render under the error state, even if the graph comes
+        // back on its own.
+        await engine.pause()
+        guard transportGeneration == failedTransport else { return false }
         if let track = uiState.currentTrack {
             await updateNowPlayingInfo(
                 track: track,
@@ -706,7 +719,7 @@ final class PlaybackController {
                 playbackRate: 0
             )
         }
-        return true
+        return transportGeneration == failedTransport
     }
 
     /// Re-negotiate the active output request after the system changes

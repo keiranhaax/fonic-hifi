@@ -197,7 +197,8 @@ public final class StateCoordinator {
     public func handleSessionInterruption(_ interruption: AudioInterruptionType) async {
         switch interruption {
         case .began:
-            shouldResumeAfterInterruption = stateManager.currentState.isPlaying
+            // A track that is loading or seeking is about to play: pause it too.
+            shouldResumeAfterInterruption = stateManager.currentState.isPlayingOrStarting
             guard shouldResumeAfterInterruption else {
                 logger.info("Audio session interrupted while playback was not active")
                 return
@@ -244,7 +245,7 @@ public final class StateCoordinator {
             // when playback is no longer running; otherwise an interruption
             // .ended(shouldResume:) would resume onto the new route.
             shouldResumeAfterInterruption = false
-            if stateManager.currentState.isPlaying, let facade {
+            if stateManager.currentState.isPlayingOrStarting, let facade {
                 await facade.pause()
             }
         case .newDeviceAvailable:
