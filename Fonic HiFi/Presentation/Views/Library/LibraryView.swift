@@ -101,8 +101,11 @@ struct LibraryView: View {
 
     private let logger = Log.logger(.library)
 
-    init(viewModel: LibraryViewModel) {
-        _viewModel = StateObject(wrappedValue: viewModel)
+    /// The view model is built once per Library identity: `StateObject`
+    /// evaluates its autoclosure only the first time, so the root view's
+    /// passes do not allocate and discard view models.
+    init(repository: LibraryRepository) {
+        _viewModel = StateObject(wrappedValue: LibraryViewModel(repository: repository))
     }
 
     /// The blocking loading card shows only while a section has nothing to

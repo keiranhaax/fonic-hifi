@@ -141,7 +141,7 @@ struct FonicHiFiApp: App {
         using dataManager: DataManager,
         importService: LibraryImportService,
     ) -> some View {
-        ContentView()
+        ContentView(importService: importService)
             .audioEngine(audioService)
             .dataManager(dataManager)
             .libraryRepository(dataManager.makeLibraryRepository())

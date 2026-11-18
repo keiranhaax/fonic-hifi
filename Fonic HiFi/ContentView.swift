@@ -12,7 +12,6 @@ import SwiftUI
 struct ContentView: View {
     @Environment(\.dataManager) private var dataManager
     @EnvironmentObject private var audioService: AudioEngineFacade
-    @EnvironmentObject private var importService: LibraryImportService
     @Environment(\.libraryRepository) private var libraryRepository
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.colorScheme) private var colorScheme
@@ -26,7 +25,6 @@ struct ContentView: View {
 
     @Namespace private var miniPlayerNamespace
     @State private var showingNowPlaying = false
-    @State private var searchText = ""
     @State private var isMiniPlayerVisible = false
     @State private var hasAppliedRestoredMiniPlayerVisibility = false
     /// Shared by every tab's import status surface so acknowledging a finished
@@ -39,8 +37,18 @@ struct ContentView: View {
     @State private var showingFilePicker = false
     @State private var pickerFailure: ImportPickerFailure?
     @State private var showingCreatePlaylist = false
+    /// Mirrors the one import value the root needs. Progress ticks publish
+    /// several times per file; observing the whole service would re-run this
+    /// body, and rebuild every tab's inputs, on each of them.
+    @State private var isImporting = false
 
+    /// Held without observation; see `isImporting`.
+    private let importService: LibraryImportService
     private let logger = Log.logger(.presentation)
+
+    init(importService: LibraryImportService) {
+        self.importService = importService
+    }
 
     private var miniPlayerActive: Bool {
         audioService.showMiniPlayer && audioService.currentTrack != nil
@@ -54,7 +62,7 @@ struct ContentView: View {
         QuickActionsContext(
             availability: QuickActionAvailability(
                 isReadOnly: isReadOnly,
-                isImporting: importService.isImporting,
+                isImporting: isImporting,
                 isSurpriseMeRunning: surpriseMeRequestGate.isRunning
             ),
             select: performQuickAction
@@ -74,7 +82,7 @@ struct ContentView: View {
             Tab {
                 Group {
                     if let repository = libraryRepository {
-                        LibraryView(viewModel: LibraryViewModel(repository: repository))
+                        LibraryView(repository: repository)
                             .environment(\.showingNowPlaying, $showingNowPlaying)
                     } else {
                         LibraryUnavailableView()
@@ -88,13 +96,9 @@ struct ContentView: View {
             Tab {
                 NavigationStack {
                     if let repository = libraryRepository {
-                        SearchView(
-                            searchText: $searchText,
-                            viewModel: LibraryViewModel(repository: repository, configuration: .init(pageSize: 25))
-                        )
-                        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
-                        .environment(\.showingNowPlaying, $showingNowPlaying)
-                        .audioEngine(audioService)
+                        SearchTab(repository: repository)
+                            .environment(\.showingNowPlaying, $showingNowPlaying)
+                            .audioEngine(audioService)
                     } else {
                         ContentUnavailableView(
                             "Search Unavailable", systemImage: "magnifyingglass",
@@ -116,6 +120,9 @@ struct ContentView: View {
         }
         .preferredColorScheme(appearance.colorScheme)
         .environment(\.quickActions, quickActionsContext)
+        .onReceive(importService.$isImporting.removeDuplicates()) { importing in
+            isImporting = importing
+        }
         .fileImporter(
             isPresented: $showingFilePicker,
             allowedContentTypes: AudioImportContentTypes.all + [.folder],
@@ -381,6 +388,24 @@ private enum QuickActionError: LocalizedError {
     }
 }
 
+/// The Search tab owns its query and view model, so typing re-evaluates
+/// this tab rather than the root view and every other tab.
+private struct SearchTab: View {
+    @StateObject private var viewModel: LibraryViewModel
+    @State private var searchText = ""
+
+    init(repository: LibraryRepository) {
+        _viewModel = StateObject(
+            wrappedValue: LibraryViewModel(repository: repository, configuration: .init(pageSize: 25))
+        )
+    }
+
+    var body: some View {
+        SearchView(searchText: $searchText, viewModel: viewModel)
+            .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
+    }
+}
+
 private struct LibraryUnavailableView: View {
     var body: some View {
         VStack(spacing: 16) {
@@ -533,7 +558,7 @@ private struct PreviewLibraryRepository: LibraryRepository {
 
 #Preview {
     if let importService = DataManager.makePreviewImportService() {
-        ContentView()
+        ContentView(importService: importService)
             .importService(importService)
             .audioEngine(AudioEngineFacade())
             .libraryRepository(PreviewLibraryRepository())
