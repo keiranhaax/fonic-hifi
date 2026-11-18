@@ -58,18 +58,21 @@ struct HomeLoadFailure: Equatable {
     var title: String {
         switch context {
         case .initial:
-            "Couldn't Load Home"
+            String(localized: "Couldn't Load Home", comment: "Home load failure title when nothing could be shown")
         case .refresh:
-            "Home Couldn't Refresh"
+            String(localized: "Home Couldn't Refresh", comment: "Home refresh failure title over existing content")
         }
     }
 
     var message: String {
         switch context {
         case .initial:
-            "Your library couldn't be loaded. Try again."
+            String(localized: "Your library couldn't be loaded. Try again.", comment: "Home load failure message")
         case .refresh:
-            "Your existing music is still available. Try refreshing again."
+            String(
+                localized: "Your existing music is still available. Try refreshing again.",
+                comment: "Home refresh failure message; the shown content stays"
+            )
         }
     }
 }

@@ -609,8 +609,8 @@ struct NowPlayingContent: View {
         .contentShape([.interaction, .accessibility], .rect(cornerRadius: DesignTokens.CornerRadius.medium))
         .disabled(audioService.currentTrack == nil)
         .accessibilityLabel(
-            audioService.currentTrack.map { "Track information for \($0.title)" }
-                ?? "Track information"
+            audioService.currentTrack.map { String(localized: "Track information for \($0.title)") }
+                ?? String(localized: "Track information")
         )
         .accessibilityHint("Shows details for the current track")
         .accessibilityIdentifier("NowPlayingArtwork")
@@ -625,7 +625,7 @@ struct NowPlayingContent: View {
 
         return layout {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
-                Text(audioService.currentTrack?.title ?? "Not Playing")
+                Text(audioService.currentTrack?.title ?? String(localized: "Not Playing"))
                     .font(.title2.weight(.semibold))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .fixedSize(horizontal: false, vertical: true)
@@ -633,7 +633,7 @@ struct NowPlayingContent: View {
                     .contentTransition(motionEnabled ? .opacity : .identity)
                     .accessibilityIdentifier("NowPlayingTrackTitle")
 
-                Text(audioService.currentTrack?.artist ?? "No Artist")
+                Text(audioService.currentTrack?.artist ?? String(localized: "No Artist"))
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.75))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
@@ -894,9 +894,9 @@ struct NowPlayingContent: View {
 
     private var repeatModeAccessibilityValue: String {
         switch repeatMode {
-        case .none: "Off"
-        case .all: "All"
-        case .one: "One"
+        case .none: String(localized: "Off", comment: "Repeat mode value: no repeat")
+        case .all: String(localized: "All", comment: "Repeat mode value: repeat the queue")
+        case .one: String(localized: "One", comment: "Repeat mode value: repeat the current track")
         }
     }
 
@@ -1205,12 +1205,12 @@ private struct PlaybackProgressSection: View {
 
     private var loopAccessibilityLabel: String {
         if abLoopState.isEnabled {
-            return "Clear loop"
+            return String(localized: "Clear loop")
         }
         if abLoopState.pointA != nil {
-            return "Set loop point B"
+            return String(localized: "Set loop point B")
         }
-        return "Set loop point A"
+        return String(localized: "Set loop point A")
     }
 
     private func timeLabel(_ time: TimeInterval) -> some View {

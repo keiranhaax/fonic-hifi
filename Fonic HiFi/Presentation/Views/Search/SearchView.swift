@@ -24,18 +24,21 @@ enum StandardSearchFailure: Equatable {
     var title: String {
         switch self {
         case .serviceUnavailable:
-            "Search Unavailable"
+            String(localized: "Search Unavailable", comment: "Search failure title when the library cannot be reached")
         case .requestFailed:
-            "Search Failed"
+            String(localized: "Search Failed", comment: "Search failure title when the query failed")
         }
     }
 
     var message: String {
         switch self {
         case .serviceUnavailable:
-            "Your library isn't available to search right now. Try again."
+            String(
+                localized: "Your library isn't available to search right now. Try again.",
+                comment: "Search failure message when the library cannot be reached"
+            )
         case .requestFailed:
-            "Fonic HiFi couldn't search your library. Try again."
+            String(localized: "Fonic HiFi couldn't search your library. Try again.", comment: "Search failure message")
         }
     }
 }

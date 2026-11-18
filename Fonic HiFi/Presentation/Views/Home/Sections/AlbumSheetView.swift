@@ -90,8 +90,8 @@ struct AlbumSheetView: View {
                                 Text(label).font(.footnote).foregroundStyle(.secondary)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 32)
+                        .padding(.horizontal, DesignTokens.Spacing.large)
+                        .padding(.bottom, DesignTokens.Spacing.section)
                     }
                 }
                 .accessibilityIdentifier("AlbumDetailScroll")

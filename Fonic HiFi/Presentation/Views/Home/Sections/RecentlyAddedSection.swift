@@ -103,12 +103,12 @@ struct HomeFeatureCard: View {
                 )
             }
         }
-        .clipShape(.rect(cornerRadius: DesignTokens.Spacing.xLarge))
+        .clipShape(.rect(cornerRadius: DesignTokens.CornerRadius.xLarge))
         .overlay {
-            RoundedRectangle(cornerRadius: DesignTokens.Spacing.xLarge)
+            RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.xLarge)
                 .strokeBorder(.white.opacity(0.16), lineWidth: 1)
         }
-        .contentShape(.rect(cornerRadius: DesignTokens.Spacing.xLarge))
+        .contentShape(.rect(cornerRadius: DesignTokens.CornerRadius.xLarge))
         .accessibilityElement(children: .ignore)
     }
 }
