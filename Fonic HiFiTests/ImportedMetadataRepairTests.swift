@@ -174,6 +174,59 @@ final class ImportedMetadataRepairTests: XCTestCase {
         XCTAssertTrue(finalReads.isEmpty, "A completed backfill does not run again")
     }
 
+    func testUnreadableFilesSurviveACancelledPassAndAreStillRetried() async throws {
+        let store = try makeStore()
+        let tracks = ["Unreadable", "Second", "Third"].enumerated().map { index, title in
+            let track = makeTrack(title: title)
+            track.dateAdded = Date(timeIntervalSince1970: TimeInterval(index + 1))
+            return track
+        }
+        let context = ModelContext(store.container)
+        tracks.forEach(context.insert)
+        try context.save()
+        let unreadablePath = tracks[0].url.path
+
+        // The first launch reads the unreadable file, then stops at the second.
+        let interrupted = ScriptedTagReader(cancellingAt: tracks[1].url.path, failingAt: unreadablePath)
+        _ = await makeRepair(store.actor, reader: interrupted, batchSize: 1).runIfNeeded()
+        XCTAssertEqual(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsUnreadableKey), [tracks[0].id.uuidString])
+        XCTAssertNil(defaults.object(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey), "An unfinished pass is not an attempt")
+
+        // The next launch resumes after it and finishes the pass.
+        let resumed = ScriptedTagReader(failingAt: unreadablePath)
+        _ = await makeRepair(store.actor, reader: resumed, batchSize: 1).runIfNeeded()
+        let resumedReads = await resumed.readPaths
+        XCTAssertEqual(resumedReads, [tracks[1].url.path, tracks[2].url.path])
+        XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+        XCTAssertEqual(defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey), 1)
+        XCTAssertEqual(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey), [tracks[0].id.uuidString])
+
+        let retried = ScriptedTagReader()
+        _ = await makeRepair(store.actor, reader: retried, batchSize: 1).runIfNeeded()
+        let retriedReads = await retried.readPaths
+        XCTAssertEqual(retriedReads, [unreadablePath], "The file unreadable before the interruption is retried")
+        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+    }
+
+    func testFailedLibraryWritesCountAsAttemptsAndEndTheBackfill() async throws {
+        let store = try makeStore()
+        let context = ModelContext(store.container)
+        context.insert(makeTrack(title: "Unsaved"))
+        try context.save()
+        let failingStore = FailingWriteBackfillStore(actor: store.actor)
+
+        for attempt in 1 ..< ImportedMetadataRepair.maximumIncompleteAttempts {
+            _ = await makeRepair(store.actor, reader: ScriptedTagReader(), backfillStore: failingStore).runIfNeeded()
+            XCTAssertFalse(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey))
+            XCTAssertEqual(defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey), attempt)
+        }
+        _ = await makeRepair(store.actor, reader: ScriptedTagReader(), backfillStore: failingStore).runIfNeeded()
+
+        XCTAssertTrue(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey), "Done after the last attempt")
+        let writes = await failingStore.writeAttempts
+        XCTAssertEqual(writes, ImportedMetadataRepair.maximumIncompleteAttempts)
+    }
+
     func testRetriedFileThatBecomesReadableCompletesTheBackfill() async throws {
         let store = try makeStore()
         let track = makeTrack(title: "Late")
@@ -352,9 +405,12 @@ final class ImportedMetadataRepairTests: XCTestCase {
     private func makeRepair(
         _ actor: TrackDataActor,
         reader: any EmbeddedTagReading = ScriptedTagReader(returnsTags: false),
-        batchSize: Int = 50
+        batchSize: Int = 50,
+        backfillStore: (any ImportedTagBackfillStore)? = nil
     ) -> ImportedMetadataRepair {
-        ImportedMetadataRepair(trackDataActor: actor, tagReader: reader, defaults: defaults, batchSize: batchSize)
+        ImportedMetadataRepair(
+            trackDataActor: actor, tagReader: reader, defaults: defaults, batchSize: batchSize, backfillStore: backfillStore
+        )
     }
 
     private func makeTrack(title: String, url: URL? = nil) -> Track {
@@ -422,5 +478,32 @@ private actor ScriptedTagReader: EmbeddedTagReading {
         if url.path == failingPath { throw CocoaError(.fileReadCorruptFile) }
         guard returnsTags else { return EmbeddedTagValues() }
         return EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)", trackNumber: trackNumber)
+    }
+}
+
+/// Reads through the real store but fails every write, as a full disk would.
+private actor FailingWriteBackfillStore: ImportedTagBackfillStore {
+    let actor: TrackDataActor
+    private(set) var writeAttempts = 0
+
+    init(actor: TrackDataActor) {
+        self.actor = actor
+    }
+
+    func importedTagBackfillPositions() async throws -> [ImportedTagBackfillPosition] {
+        try await actor.importedTagBackfillPositions()
+    }
+
+    func importedTagBackfillCandidates(ids: [UUID]) async throws -> [ImportedTagBackfillCandidate] {
+        try await actor.importedTagBackfillCandidates(ids: ids)
+    }
+
+    func applyImportedTagBackfill(_: [ImportedTagBackfillUpdate]) async throws -> Int {
+        writeAttempts += 1
+        throw TrackDataError.saveFailed(CocoaError(.fileWriteOutOfSpace))
+    }
+
+    func metadataEnrichmentTargets() async throws -> [MetadataEnrichmentTarget] {
+        try await actor.metadataEnrichmentTargets()
     }
 }

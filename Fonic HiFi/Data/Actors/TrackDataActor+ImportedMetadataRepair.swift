@@ -80,6 +80,17 @@ struct ImportedTagBackfillUpdate: Sendable {
     let tags: EmbeddedTagValues
 }
 
+/// The library side of the embedded-tag backfill. `TrackDataActor` is the
+/// app's store; the seam lets tests make a write fail.
+protocol ImportedTagBackfillStore: Sendable {
+    func importedTagBackfillPositions() async throws -> [ImportedTagBackfillPosition]
+    func importedTagBackfillCandidates(ids: [UUID]) async throws -> [ImportedTagBackfillCandidate]
+    func applyImportedTagBackfill(_ updates: [ImportedTagBackfillUpdate]) async throws -> Int
+    func metadataEnrichmentTargets() async throws -> [MetadataEnrichmentTarget]
+}
+
+extension TrackDataActor: ImportedTagBackfillStore {}
+
 extension TrackDataActor {
     /// Every track in backfill order. Only identifiers and dates are loaded,
     /// from a context that is discarded afterward.
@@ -213,6 +224,8 @@ struct ImportedMetadataRepair {
     static let embeddedTagsPositionKey = "library.importedMetadataRepair.embeddedTags.v1.position"
     static let embeddedTagsAttemptsKey = "library.importedMetadataRepair.embeddedTags.v1.incompleteAttempts"
     static let embeddedTagsRetryKey = "library.importedMetadataRepair.embeddedTags.v1.retryTrackIDs"
+    /// Tracks the current pass could not read, kept across a cancelled launch.
+    static let embeddedTagsUnreadableKey = "library.importedMetadataRepair.embeddedTags.v1.unreadableTrackIDs"
     /// Matches the other one-time library repairs.
     static let maximumIncompleteAttempts = 3
     private static let maximumStoredRetryTrackIDs = 1_000
@@ -222,6 +235,7 @@ struct ImportedMetadataRepair {
     private let defaults: UserDefaults
     private let batchSize: Int
     private let checkpointCarrier: (any EnrichmentCheckpointCarrying)?
+    private let backfillStore: any ImportedTagBackfillStore
     private let logger = Log.logger(.dataTrackActor)
 
     /// `checkpointCarrier` keeps online lookups from treating albums whose
@@ -234,13 +248,15 @@ struct ImportedMetadataRepair {
         ),
         checkpointCarrier: (any EnrichmentCheckpointCarrying)? = nil,
         defaults: UserDefaults = .standard,
-        batchSize: Int = 50
+        batchSize: Int = 50,
+        backfillStore: (any ImportedTagBackfillStore)? = nil
     ) {
         self.trackDataActor = trackDataActor
         self.tagReader = tagReader
         self.checkpointCarrier = checkpointCarrier
         self.defaults = defaults
         self.batchSize = max(1, batchSize)
+        self.backfillStore = backfillStore ?? trackDataActor
     }
 
     /// Runs the steps that have not completed yet. Returns `true` when library
@@ -281,13 +297,13 @@ struct ImportedMetadataRepair {
     private func backfillEmbeddedTagsIfNeeded() async -> Bool {
         guard !defaults.bool(forKey: Self.embeddedTagsCompletedKey) else { return false }
         var changedCount = 0
-        var unreadableTrackIDs: [UUID] = []
         var scannedCount = 0
         var lookupTargets: [MetadataEnrichmentTarget]?
 
         func process(_ ids: [UUID]) async throws {
-            let candidates = try await trackDataActor.importedTagBackfillCandidates(ids: ids)
+            let candidates = try await backfillStore.importedTagBackfillCandidates(ids: ids)
             var updates: [ImportedTagBackfillUpdate] = []
+            var unreadableTrackIDs: [UUID] = []
             for candidate in candidates {
                 try Task.checkCancellation()
                 do {
@@ -304,13 +320,14 @@ struct ImportedMetadataRepair {
             if !updates.isEmpty {
                 await carryLookupSchedules(for: updates, targets: &lookupTargets)
             }
-            changedCount += try await trackDataActor.applyImportedTagBackfill(updates)
+            changedCount += try await backfillStore.applyImportedTagBackfill(updates)
             scannedCount += ids.count
+            recordUnreadable(unreadableTrackIDs)
         }
 
         do {
             if checkpointCarrier != nil {
-                lookupTargets = try? await trackDataActor.metadataEnrichmentTargets()
+                lookupTargets = try? await backfillStore.metadataEnrichmentTargets()
             }
             if let retryIDs = storedRetryTrackIDs() {
                 for start in stride(from: 0, to: retryIDs.count, by: batchSize) {
@@ -319,7 +336,7 @@ struct ImportedMetadataRepair {
                 }
             } else {
                 let resumePosition = storedBackfillPosition()
-                let positions = try await trackDataActor.importedTagBackfillPositions().filter { position in
+                let positions = try await backfillStore.importedTagBackfillPositions().filter { position in
                     resumePosition.map { position > $0 } ?? true
                 }
                 var start = positions.startIndex
@@ -334,6 +351,7 @@ struct ImportedMetadataRepair {
                     start = end
                 }
             }
+            let unreadableTrackIDs = storedTrackIDs(forKey: Self.embeddedTagsUnreadableKey) ?? []
             finishBackfillPass(unreadableTrackIDs: unreadableTrackIDs)
             logger.info(
                 """
@@ -347,6 +365,9 @@ struct ImportedMetadataRepair {
             return false
         } catch {
             logger.error("Embedded tag backfill failed: \(error.localizedDescription, privacy: .private)")
+            // A pass that could not finish counts toward the same limit, and
+            // the next launch resumes from the saved position.
+            recordIncompleteAttempt()
         }
         return changedCount > 0
     }
@@ -375,14 +396,11 @@ struct ImportedMetadataRepair {
     /// never be read do not keep it running on every launch.
     private func finishBackfillPass(unreadableTrackIDs: [UUID]) {
         defaults.removeObject(forKey: Self.embeddedTagsPositionKey)
-        let attempts = defaults.integer(forKey: Self.embeddedTagsAttemptsKey) + 1
-        guard !unreadableTrackIDs.isEmpty, attempts < Self.maximumIncompleteAttempts else {
-            defaults.set(true, forKey: Self.embeddedTagsCompletedKey)
-            defaults.removeObject(forKey: Self.embeddedTagsAttemptsKey)
-            defaults.removeObject(forKey: Self.embeddedTagsRetryKey)
+        defaults.removeObject(forKey: Self.embeddedTagsUnreadableKey)
+        guard !unreadableTrackIDs.isEmpty, recordIncompleteAttempt() else {
+            completeBackfill()
             return
         }
-        defaults.set(attempts, forKey: Self.embeddedTagsAttemptsKey)
         if unreadableTrackIDs.count <= Self.maximumStoredRetryTrackIDs {
             defaults.set(unreadableTrackIDs.map(\.uuidString), forKey: Self.embeddedTagsRetryKey)
         } else {
@@ -391,8 +409,46 @@ struct ImportedMetadataRepair {
         }
     }
 
+    /// Counts one incomplete attempt. Returns `false` when that was the last
+    /// allowed attempt, in which case the backfill is now complete.
+    @discardableResult
+    private func recordIncompleteAttempt() -> Bool {
+        let attempts = defaults.integer(forKey: Self.embeddedTagsAttemptsKey) + 1
+        guard attempts < Self.maximumIncompleteAttempts else {
+            completeBackfill()
+            return false
+        }
+        defaults.set(attempts, forKey: Self.embeddedTagsAttemptsKey)
+        return true
+    }
+
+    private func completeBackfill() {
+        defaults.set(true, forKey: Self.embeddedTagsCompletedKey)
+        for key in [
+            Self.embeddedTagsAttemptsKey, Self.embeddedTagsRetryKey, Self.embeddedTagsUnreadableKey,
+            Self.embeddedTagsPositionKey,
+        ] {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// Keeps the current pass's unreadable tracks across a cancelled launch,
+    /// capped one past the retry list's limit so an overflow stays detectable.
+    private func recordUnreadable(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        var stored = storedTrackIDs(forKey: Self.embeddedTagsUnreadableKey) ?? []
+        for id in ids where !stored.contains(id) && stored.count <= Self.maximumStoredRetryTrackIDs {
+            stored.append(id)
+        }
+        defaults.set(stored.map(\.uuidString), forKey: Self.embeddedTagsUnreadableKey)
+    }
+
     private func storedRetryTrackIDs() -> [UUID]? {
-        defaults.stringArray(forKey: Self.embeddedTagsRetryKey).map { $0.compactMap(UUID.init(uuidString:)) }
+        storedTrackIDs(forKey: Self.embeddedTagsRetryKey)
+    }
+
+    private func storedTrackIDs(forKey key: String) -> [UUID]? {
+        defaults.stringArray(forKey: key).map { $0.compactMap(UUID.init(uuidString:)) }
     }
 
     private func storedBackfillPosition() -> ImportedTagBackfillPosition? {
