@@ -498,6 +498,32 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(track.dateModified.timeIntervalSince1970, modified.timeIntervalSince1970, accuracy: 1)
     }
 
+    func testWriteErrorDuringTheByteCopyEndsTheCopyWithThatError() throws {
+        let directory = try makeTemporaryTestDirectory(named: "CopyWriteError", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        try Data(repeating: 7, count: 8 * 1_048_576).write(to: source)
+        let destination = directory.appendingPathComponent("copy.bin")
+
+        // A file-size limit makes copyfile's writes fail partway, like a full
+        // disk. Without stopping on the error, copyfile would retry forever.
+        let previousHandler = signal(SIGXFSZ, SIG_IGN)
+        var previousLimit = rlimit()
+        getrlimit(RLIMIT_FSIZE, &previousLimit)
+        var limit = rlimit(rlim_cur: 1_048_576, rlim_max: previousLimit.rlim_max)
+        setrlimit(RLIMIT_FSIZE, &limit)
+        let outcome = Result {
+            try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 65_536, allowsClone: false)
+        }
+        setrlimit(RLIMIT_FSIZE, &previousLimit)
+        signal(SIGXFSZ, previousHandler)
+
+        XCTAssertThrowsError(try outcome.get()) { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .EFBIG)
+            XCTAssertEqual(FileImportProcessor.importFailureReason(for: error), ImportFailureText.notCopied)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+    }
+
     func testChunkedCopyCopiesEveryByte() throws {
         let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
         let source = directory.appendingPathComponent("source.bin")

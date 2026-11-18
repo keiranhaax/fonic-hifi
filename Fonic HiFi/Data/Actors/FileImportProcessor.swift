@@ -51,9 +51,11 @@ enum ImportStagingName {
     }
 }
 
-/// Carries a copy's progress reporter into copyfile's C callback.
+/// Carries a copy's progress reporter into copyfile's C callback, and the
+/// error the callback saw when it stopped a failing copy.
 private final class CopyProgressContext {
     let report: (Int) -> Void
+    var failure: Int32?
 
     init(report: @escaping (Int) -> Void) {
         self.report = report
@@ -1208,11 +1210,17 @@ actor FileImportProcessor {
         var blockSize = max(1, chunkSize)
         copyfile_state_set(state, UInt32(COPYFILE_STATE_BSIZE), &blockSize)
         let progressCallback: copyfile_callback_t = { what, stage, state, _, _, context in
-            guard what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS else { return COPYFILE_CONTINUE }
-            if let state, let context {
+            let progress = context.map { Unmanaged<CopyProgressContext>.fromOpaque($0).takeUnretainedValue() }
+            if stage == COPYFILE_ERR {
+                // Continuing would retry the failed step, so a write on a full
+                // disk would spin forever. Stop, and report the error.
+                progress?.failure = errno
+                return COPYFILE_QUIT
+            }
+            if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS, let state, let progress {
                 var copied: off_t = 0
                 copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
-                Unmanaged<CopyProgressContext>.fromOpaque(context).takeUnretainedValue().report(Int(copied))
+                progress.report(Int(copied))
             }
             return Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
         }
@@ -1226,13 +1234,13 @@ actor FileImportProcessor {
             return withExtendedLifetime(context) {
                 copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(context).toOpaque())
                 let result = copyfile(sourceURL.path, destinationURL.path, state, flags)
-                return (result, errno)
+                return (result, context.failure ?? errno)
             }
         }
 
         guard result == 0, !Task.isCancelled else {
             try? FileManager.default.removeItem(at: destinationURL)
-            if result == 0 || failure == ECANCELED || Task.isCancelled { throw CancellationError() }
+            if result == 0 || Task.isCancelled || failure == ECANCELED { throw CancellationError() }
             throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
         }
     }
