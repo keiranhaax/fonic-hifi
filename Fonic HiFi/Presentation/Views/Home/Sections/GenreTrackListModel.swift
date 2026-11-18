@@ -88,8 +88,9 @@ final class GenreTrackListModel: ObservableObject {
         let request = generation
         isLoadingMore = true
         pageFailed = false
-        let task = Task { [weak self] () async -> Void in
-            await self?.fetchNextPage(request: request)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await fetchNextPage(request: request)
         }
         pageTask = task
         await task.value
