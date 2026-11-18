@@ -50,9 +50,9 @@ struct TrackRowView: View {
         self.onPlay = onPlay
     }
 
-    init(track: TrackEntity) {
+    init(track: TrackEntity, onPlay: (() -> Void)? = nil) {
         source = .snapshot(track)
-        onPlay = nil
+        self.onPlay = onPlay
     }
 
     /// The track number column's text; files without a number show a dash.

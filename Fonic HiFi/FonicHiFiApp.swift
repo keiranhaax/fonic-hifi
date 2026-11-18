@@ -599,6 +599,7 @@ private extension FonicHiFiApp {
             track.lastPlayed = .now
             track.playCount = 5
             album.isFavorite = true
+            track.isFavorite = true
             if ProcessInfo.processInfo.arguments.contains("-UITestArtwork") {
                 track.artwork = makePreviewArtwork()
                 album.artwork = track.artwork

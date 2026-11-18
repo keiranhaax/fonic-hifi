@@ -5,7 +5,8 @@
 //  Horizontal scrolling genre pills section
 //
 
-import SwiftData
+import Combine
+import OSLog
 import SwiftUI
 
 @MainActor
@@ -36,57 +37,221 @@ struct GenresSection: View {
     }
 }
 
+/// One genre's tracks, paged through the library repository like the
+/// Library tab, so a large genre never loads as live models on the main actor.
 @MainActor
 struct GenreTracksView: View {
     let genre: String
-    let onPlay: ([Track], Int) -> Void
-    let onShuffle: ([Track]) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Query private var tracks: [Track]
-
-    init(
-        genre: String,
-        onPlay: @escaping ([Track], Int) -> Void,
-        onShuffle: @escaping ([Track]) -> Void
-    ) {
-        self.genre = genre
-        self.onPlay = onPlay
-        self.onShuffle = onShuffle
-
-        let selectedGenre = genre
-        _tracks = Query(
-            filter: #Predicate<Track> { track in
-                track.genre == selectedGenre
-            },
-            sort: [SortDescriptor(\Track.title)]
-        )
-    }
+    @Environment(\.libraryRepository) private var libraryRepository
+    @Environment(\.dataManager) private var dataManager
 
     var body: some View {
         NavigationStack {
-            TrackListView(tracks: tracks, searchText: .constant(""))
-                .safeAreaBar(edge: .top) {
-                    CollectionPlaybackButtons(
-                        isEmpty: tracks.isEmpty,
-                        play: { onPlay(tracks, 0) },
-                        shuffle: { onShuffle(tracks) }
+            Group {
+                if let repository = libraryRepository ?? dataManager?.makeLibraryRepository() {
+                    GenreTrackList(model: GenreTrackListModel(genre: genre, repository: repository))
+                } else {
+                    ContentUnavailableView(
+                        "Genre Unavailable",
+                        systemImage: "music.note.list",
+                        description: Text("Your library isn't available right now.")
                     )
-                    .padding(.horizontal, DesignTokens.Spacing.large)
-                    .padding(.vertical, DesignTokens.Spacing.small)
                 }
-                .navigationTitle(genre)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") {
-                            dismiss()
-                        }
+            }
+            .navigationTitle(genre)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
                     }
                 }
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+@MainActor
+private struct GenreTrackList: View {
+    @StateObject private var model: GenreTrackListModel
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.dataManager) private var dataManager
+    @Environment(\.artworkService) private var artworkService
+    @Environment(\.locale) private var locale
+    @State private var detailTrack: TrackEntity?
+
+    private let logger = Log.logger(.library)
+
+    init(model: @autoclosure @escaping () -> GenreTrackListModel) {
+        _model = StateObject(wrappedValue: model())
+    }
+
+    var body: some View {
+        content
+            // TrackRowView's shared menu presents Add to Playlist, Track Info
+            // and removal through this host, inside the sheet.
+            .trackActionsHost()
+            .safeAreaBar(edge: .top) {
+                header
+            }
+            .task {
+                await model.reload()
+            }
+            // An import, removal or edit elsewhere refreshes the open sheet.
+            .onReceive(libraryRevisionPublisher) { _ in
+                Task { await model.reload() }
+            }
+            .sheet(item: $detailTrack) { track in
+                TrackDetailView(track: track)
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if model.tracks.isEmpty {
+            switch model.phase {
+            case .loading:
+                ProgressView("Loading tracks…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed:
+                ContentUnavailableView {
+                    Label("Couldn't Load Tracks", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("This genre couldn't be loaded. Try again.")
+                } actions: {
+                    Button("Try Again") {
+                        Task { await model.reload() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            case .loaded:
+                ContentUnavailableView(
+                    "No Tracks",
+                    systemImage: "music.note",
+                    description: Text("No tracks in your library have this genre.")
+                )
+            }
+        } else {
+            List {
+                ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
+                    HStack(spacing: DesignTokens.Spacing.small) {
+                        TrackRowView(track: track) { playFromRow(index) }
+
+                        Button {
+                            detailTrack = track
+                        } label: {
+                            Image(systemName: "info.circle")
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .contentShape(.rect)
+                        .accessibilityLabel("Track information for \(track.title)")
+                    }
+                    .task {
+                        await model.loadMoreIfNeeded(currentIndex: index)
+                    }
+                }
+
+                if model.isLoadingMore {
+                    ProgressView("Loading more tracks…")
+                        .frame(maxWidth: .infinity)
+                } else if model.pageFailed {
+                    Button("Load More Tracks") {
+                        Task { await model.loadMoreIfNeeded(currentIndex: .max) }
+                    }
+                    .frame(minHeight: 44)
+                }
+            }
+            .listStyle(.plain)
+        }
+    }
+
+    private var header: some View {
+        VStack(spacing: DesignTokens.Spacing.small) {
+            CollectionPlaybackButtons(
+                isEmpty: model.tracks.isEmpty,
+                play: { playGenre(shuffled: false) },
+                shuffle: { playGenre(shuffled: true) }
+            )
+
+            HStack {
+                Picker("Sort", selection: Binding(
+                    get: { model.sort },
+                    set: { option in Task { await model.reload(sort: option) } }
+                )) {
+                    ForEach(LibrarySortOption.options(for: .tracks), id: \.self) { option in
+                        Text(GenreTrackListModel.sortTitle(option)).tag(option)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.caption)
+
+                Spacer()
+
+                if let totalCount = model.totalCount {
+                    Text(verbatim: LocalizedFormatters.trackCount(totalCount, locale: locale))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.large)
+        .padding(.vertical, DesignTokens.Spacing.small)
+    }
+
+    private var libraryRevisionPublisher: AnyPublisher<UInt64, Never> {
+        guard let dataManager else { return Empty(completeImmediately: false).eraseToAnyPublisher() }
+        return dataManager.$libraryRevision.dropFirst().eraseToAnyPublisher()
+    }
+
+    /// Play and Shuffle queue the whole genre, not only the loaded pages.
+    private func playGenre(shuffled: Bool) {
+        Task {
+            do {
+                let tracks = try await model.allTracks()
+                guard let startIndex = shuffled ? tracks.indices.randomElement() : tracks.indices.first else { return }
+                let artwork = await artworkService?.artwork(for: tracks[startIndex].id)
+                var collection = tracks.map { $0.asTrackRepresentation() }
+                collection[startIndex] = tracks[startIndex].asTrackRepresentation(artwork: artwork)
+                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Genre playback failed: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+            }
+        }
+    }
+
+    /// A row plays the loaded list from that track, keeping the listener's
+    /// shuffle choice.
+    private func playFromRow(_ index: Int) {
+        let visible = model.tracks
+        guard visible.indices.contains(index) else { return }
+        let shuffled = audioEngine.queueManager.shuffleMode.isActive
+        Task {
+            let artwork = await artworkService?.artwork(for: visible[index].id)
+            guard let collection = TrackEntityCollectionPlayback.playableCollection(
+                visible,
+                startIndex: index,
+                startArtwork: artwork
+            ) else {
+                logger.info("Unavailable track selection ignored")
+                return
+            }
+            do {
+                try await audioEngine.playCollection(collection, startIndex: index, shuffled: shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Genre track playback failed: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+            }
+        }
     }
 }
 

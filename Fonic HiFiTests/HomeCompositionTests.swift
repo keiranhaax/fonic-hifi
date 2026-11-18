@@ -149,33 +149,85 @@ final class HomeCompositionTests: XCTestCase {
         XCTAssertTrue(additions.shelf.isEmpty)
     }
 
+    /// The card used to read Album.isFavorite, which nothing but the UI-test
+    /// seed writes, so it never appeared for a hearted track.
+    func testFavoritesCardComesFromHeartedTracks() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let dataManager = DataManager(container: container, isFallback: false)
+        let hearted = makeTracks(1, prefix: "Hearted")[0]
+        let other = makeTracks(1, prefix: "Other")[0]
+        [hearted, other].forEach(container.mainContext.insert)
+        try container.mainContext.save()
+        try await dataManager.trackDataActor.setFavorite(trackUUID: hearted.id, isFavorite: true)
+
+        let favorites = try await dataManager.getFavoriteTracks(limit: 10).map { $0.asTrackRepresentation() }
+        let collections = HomeCollection.madeForYou(mostListened: [], favorites: favorites, rediscover: [])
+
+        XCTAssertEqual(collections.map(\.kind), [.favorites])
+        XCTAssertEqual(collections.first?.tracks.map(\.id), [hearted.id])
+    }
+
+    func testScaledCardWidthsStayInsideTheShelf() {
+        // Default text: the scaled width is used as is.
+        XCTAssertEqual(HomeCardMetrics.cappedWidth(scaled: 140, available: 402, inset: 48), 140)
+        // Largest accessibility sizes: capped to what the shelf shows.
+        XCTAssertEqual(HomeCardMetrics.cappedWidth(scaled: 430, available: 402, inset: 48), 354)
+        // Not yet measured: no cap.
+        XCTAssertEqual(HomeCardMetrics.cappedWidth(scaled: 430, available: 0, inset: 48), 430)
+    }
+
+    func testForYouCardKeepsOnlyTracksThatStillExist() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let dataManager = DataManager(container: container, isFallback: false)
+        let kept = makeTracks(1, prefix: "Kept")[0]
+        let removed = makeTracks(1, prefix: "Removed")[0]
+        [kept, removed].forEach(container.mainContext.insert)
+        try container.mainContext.save()
+        let card = TimeBasedGreeting(
+            greeting: "Good Evening", trackIDs: [kept.id, removed.id], moodDescription: "Generated", source: .onDeviceModel
+        )
+        let removedID = removed.id
+        let other = ModelContext(container)
+        try other.fetch(FetchDescriptor<Track>(predicate: #Predicate { $0.id == removedID })).forEach(other.delete)
+        try other.save()
+        let local = TimeBasedGreeting(greeting: "Good Evening", trackIDs: [kept.id], moodDescription: "Local")
+
+        let keptTracks = try dataManager.fetchTracks(by: card.trackIDs)
+        let interim = HomeGreetingCard.interim(
+            current: card, keptTracks: keptTracks, local: local, localTracks: [kept], modelAvailable: true
+        )
+
+        XCTAssertEqual(interim.greeting?.source, .onDeviceModel, "The current card stays while the model refreshes")
+        XCTAssertEqual(interim.tracks.map(\.id), [kept.id], "A deleted track must not stay on the kept card")
+
+        let noneLeft = HomeGreetingCard.interim(
+            current: card, keptTracks: [Track](), local: local, localTracks: [kept], modelAvailable: true
+        )
+        XCTAssertEqual(noneLeft.greeting?.source, .local)
+    }
+
     func testMixNeedsListeningHistoryOfItsOwn() {
-        let collections = HomeCollection.madeForYou(mostListened: [], favoriteAlbums: [], rediscover: [])
+        let collections = HomeCollection.madeForYou(mostListened: [], favorites: [], rediscover: [])
 
         XCTAssertTrue(collections.isEmpty, "My Mix must not borrow recently added tracks")
     }
 
     func testEachCollectionPlaysOnlyItsOwnSet() throws {
-        let container = try ModelContainer(
-            for: Track.self, Album.self, Artist.self, Playlist.self,
-            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
-        )
-        let context = container.mainContext
         let mostListened = makeTracks(2, prefix: "Played")
         let rediscover = makeTracks(1, prefix: "Neglected")
         let favoriteTrack = makeTracks(1, prefix: "Favorite")[0]
-        let album = Album(title: "Loved", albumArtist: "Artist")
-        album.isFavorite = true
-        favoriteTrack.albumRelation = album
-        context.insert(album)
-        for track in mostListened + rediscover + [favoriteTrack] {
-            context.insert(track)
-        }
-        try context.save()
 
         let collections = HomeCollection.madeForYou(
             mostListened: mostListened,
-            favoriteAlbums: [album],
+            favorites: [favoriteTrack],
             rediscover: rediscover
         )
 

@@ -106,6 +106,20 @@ public protocol LibraryRepository: Sendable {
     func libraryStatistics() async throws -> LibraryStatisticsEntity
     func uniqueGenres() async throws -> [String]
 
+    /// One track read fresh from the store by its durable ID, or `nil` when
+    /// the library no longer has it.
+    func track(id: UUID) async throws -> TrackEntity?
+    /// The track's stored lyrics. They are not part of `TrackEntity`, so list
+    /// pages do not carry them.
+    func lyrics(forTrack id: UUID) async throws -> String?
+    /// One page of the tracks whose genre is exactly `genre`; the first page
+    /// also carries the total count.
+    func tracks(
+        inGenre genre: String,
+        page: Int,
+        pageSize: Int,
+        sort: LibrarySortOption
+    ) async throws -> Page<TrackEntity>
     /// Every track matching `searchQuery`, in `sort` order, for playing a
     /// whole Library list rather than the pages loaded so far.
     func allTracks(searchQuery: String?, sort: LibrarySortOption) async throws -> [TrackEntity]

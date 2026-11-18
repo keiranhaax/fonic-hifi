@@ -70,26 +70,30 @@ struct ArtistDetailView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .sheet(item: $selectedAlbum) { album in
-                AlbumSheetView(album: album, onTrackTap: playTrack, onPlay: onPlay, onShuffle: onShuffle)
+                AlbumSheetView(album: album, onPlay: onPlay, onShuffle: onShuffle)
             }
             .trackActionsHost()
         }
         .presentationDragIndicator(.visible)
     }
 
-    /// Playback stays in context: the mini player reflects the new track.
+    /// Playback stays in context: the artist's tracks play from the tapped one,
+    /// keeping the shuffle mode, and the mini player reflects the new track.
     private func playTrack(_ track: Track) {
         if let onTrackTap {
             onTrackTap(track)
-        } else {
-            Task {
-                do {
-                    try await audioEngine.play(track: track)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    audioEngine.reportPlaybackControlError(error)
-                }
+            return
+        }
+        let collection = tracks
+        guard let index = collection.firstIndex(where: { $0.id == track.id }) else { return }
+        let shuffled = audioEngine.queueManager.shuffleMode.isActive
+        Task {
+            do {
+                try await audioEngine.playCollection(collection, startIndex: index, shuffled: shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                audioEngine.reportPlaybackControlError(error)
             }
         }
     }

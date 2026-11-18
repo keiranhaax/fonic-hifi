@@ -516,4 +516,107 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertEqual(ordered.map(\.title), ["Disc 1 Track 1", "Disc 1 Track 2", "Disc 2 Track 1"])
         XCTAssertTrue(empty.isEmpty)
     }
+
+    func testTrackByIDReadsTheFavoriteSavedByTheDataActor() async throws {
+        let container = try makeInMemoryContainer()
+        let track = Track(
+            url: URL(fileURLWithPath: "/tmp/favorite-read.flac"),
+            title: "Favorite",
+            artist: "Artist",
+            audioFormat: "FLAC",
+            sampleRate: 96_000,
+            bitDepth: 24,
+            isLossless: true
+        )
+        track.genre = "Jazz"
+        track.year = 2021
+        track.bitrate = 2_304
+        track.fileSize = 42_000_000
+        container.mainContext.insert(track)
+        try container.mainContext.save()
+
+        let repository = SwiftDataLibraryRepository(container: container)
+        let before = try await repository.track(id: track.id)
+        XCTAssertEqual(before?.isFavorite, false)
+
+        // The heart writes through the data actor's own context.
+        let persisted = try await TrackDataActor(modelContainer: container).toggleFavorite(trackUUID: track.id)
+        let refreshed = try await repository.track(id: track.id)
+        let after = try XCTUnwrap(refreshed)
+
+        XCTAssertTrue(persisted)
+        XCTAssertTrue(after.isFavorite)
+        XCTAssertEqual(after.genre, "Jazz")
+        XCTAssertEqual(after.year, 2021)
+        XCTAssertEqual(after.bitrate, 2_304)
+        XCTAssertEqual(after.fileSize, 42_000_000)
+        XCTAssertEqual(after.sampleRate, 96_000)
+        XCTAssertEqual(after.bitDepth, 24)
+        let missing = try await repository.track(id: UUID())
+        XCTAssertNil(missing)
+    }
+
+    func testLyricsAreReadByTrackID() async throws {
+        let container = try makeInMemoryContainer()
+        let withLyrics = Track(
+            url: URL(fileURLWithPath: "/tmp/lyrics.flac"),
+            title: "Sung",
+            artist: "Artist",
+            audioFormat: "FLAC"
+        )
+        withLyrics.lyrics = "First line\nSecond line"
+        let instrumental = Track(
+            url: URL(fileURLWithPath: "/tmp/instrumental.flac"),
+            title: "Instrumental",
+            artist: "Artist",
+            audioFormat: "FLAC"
+        )
+        [withLyrics, instrumental].forEach(container.mainContext.insert)
+        try container.mainContext.save()
+
+        let repository = SwiftDataLibraryRepository(container: container)
+        let lyrics = try await repository.lyrics(forTrack: withLyrics.id)
+        let none = try await repository.lyrics(forTrack: instrumental.id)
+        let unknown = try await repository.lyrics(forTrack: UUID())
+
+        XCTAssertEqual(lyrics, "First line\nSecond line")
+        XCTAssertNil(none)
+        XCTAssertNil(unknown)
+    }
+
+    func testGenrePagesMatchTheGenreExactlyAndReportTheTotal() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        for index in 0 ..< 5 {
+            let track = Track(
+                url: URL(fileURLWithPath: "/tmp/genre-\(index).flac"),
+                title: "Jazz \(4 - index)",
+                artist: "Artist",
+                audioFormat: "FLAC"
+            )
+            track.genre = "Jazz"
+            context.insert(track)
+        }
+        let other = Track(
+            url: URL(fileURLWithPath: "/tmp/genre-other.flac"),
+            title: "Acid Jazz",
+            artist: "Artist",
+            audioFormat: "FLAC"
+        )
+        other.genre = "Acid Jazz"
+        context.insert(other)
+        try context.save()
+
+        let repository = SwiftDataLibraryRepository(container: container)
+        let first = try await repository.tracks(inGenre: "Jazz", page: 0, pageSize: 2, sort: .titleAscending)
+        let second = try await repository.tracks(inGenre: "Jazz", page: 1, pageSize: 2, sort: .titleAscending)
+        let last = try await repository.tracks(inGenre: "Jazz", page: 2, pageSize: 2, sort: .titleAscending)
+
+        XCTAssertEqual(first.items.map(\.title), ["Jazz 0", "Jazz 1"])
+        XCTAssertEqual(first.totalCount, 5)
+        XCTAssertTrue(first.hasMore)
+        XCTAssertEqual(second.items.map(\.title), ["Jazz 2", "Jazz 3"])
+        XCTAssertEqual(last.items.map(\.title), ["Jazz 4"])
+        XCTAssertFalse(last.hasMore)
+    }
 }

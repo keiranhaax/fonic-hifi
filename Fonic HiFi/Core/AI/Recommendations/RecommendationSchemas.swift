@@ -2,12 +2,10 @@
 import Foundation
 import FoundationModels
 
-/// Generated time-based greeting whose candidate tokens are resolved locally.
+/// Generated recommendation whose candidate tokens are resolved locally. Home
+/// shows its own time-of-day header, so the model writes no greeting.
 @Generable
 struct GeneratedTimeBasedGreeting: Sendable {
-    @Guide(description: "A time-appropriate greeting like 'Good Morning', 'Good Afternoon', 'Good Evening', or 'Late Night'")
-    var greeting: String
-
     @Guide(description: "Candidate tokens that match the time of day mood", .count(5))
     var candidateTokens: [String]
 

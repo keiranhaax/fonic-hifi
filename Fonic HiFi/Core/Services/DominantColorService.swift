@@ -149,48 +149,6 @@ final class DominantColorService: ObservableObject {
         publishPaletteChange()
     }
 
-    /// Extract dominant color for the given album.
-    /// Uses cache if available, otherwise extracts asynchronously.
-    func extractColor(for album: Album?) async {
-        extractionGeneration += 1
-        let generation = extractionGeneration
-        guard let album else {
-            rawDominantColor = .accentColor
-            currentTrackID = nil
-            publishPaletteChange()
-            return
-        }
-
-        // Check cache first (reusing same cache as tracks)
-        if let cached = colorCache[album.id] {
-            rawDominantColor = cached
-            currentTrackID = album.id
-            publishPaletteChange()
-            return
-        }
-
-        // No artwork - use default
-        guard let artworkData = album.artwork else {
-            rawDominantColor = .accentColor
-            currentTrackID = album.id
-            publishPaletteChange()
-            return
-        }
-
-        let extractedColor = await Self.extractDominantColor(from: artworkData)
-
-        guard !Task.isCancelled, generation == extractionGeneration else { return }
-
-        // Cache result
-        colorCache[album.id] = extractedColor
-        maintainCacheSize()
-
-        // Apply with animation
-        rawDominantColor = extractedColor
-        currentTrackID = album.id
-        publishPaletteChange()
-    }
-
     /// Clear the cache and reset to default color
     func reset() {
         // Invalidate any provider/quantization task that is still awaiting
@@ -200,13 +158,6 @@ final class DominantColorService: ObservableObject {
         currentTrackID = nil
         rawDominantColor = .accentColor
         rebuildPalette()
-    }
-
-    /// Pre-compute and cache album colors without updating the active palette.
-    func prewarmColorCache(for albums: [Album]) async {
-        for album in albums {
-            await prewarmColorCache(for: album)
-        }
     }
 
     // MARK: - Private Helpers
@@ -250,23 +201,6 @@ final class DominantColorService: ObservableObject {
         let overflow = colorCache.count - maxCacheSize
         let keysToRemove = Array(colorCache.keys.prefix(overflow))
         keysToRemove.forEach { colorCache.removeValue(forKey: $0) }
-    }
-
-    private func prewarmColorCache(for album: Album) async {
-        if colorCache[album.id] != nil {
-            return
-        }
-
-        guard let artworkData = album.artwork else {
-            colorCache[album.id] = .accentColor
-            maintainCacheSize()
-            return
-        }
-
-        let extractedColor = await Self.extractDominantColor(from: artworkData)
-
-        colorCache[album.id] = extractedColor
-        maintainCacheSize()
     }
 
     /// Deterministic, bounded dominant-color extraction used by production and

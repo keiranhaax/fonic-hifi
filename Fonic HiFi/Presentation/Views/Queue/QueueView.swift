@@ -40,6 +40,12 @@ struct QueueView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            // The sheet covers Now Playing's banner, so a failed row tap shows here.
+            .playbackErrorOverlay(
+                audioService.playbackError,
+                accessibilityIdentifier: "QueuePlaybackErrorBanner",
+                dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
+            )
         }
     }
 
