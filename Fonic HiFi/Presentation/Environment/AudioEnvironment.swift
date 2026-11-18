@@ -72,6 +72,22 @@ extension EnvironmentValues {
     }
 }
 
+// MARK: - Launch Preparation
+
+private struct LaunchPreparationCompleteKey: EnvironmentKey {
+    /// Views outside the app root, such as previews, have nothing to wait for.
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Whether the launch has finished restoring the playback surface (the
+    /// persisted queue or the most recent track), successfully or not.
+    var isLaunchPreparationComplete: Bool {
+        get { self[LaunchPreparationCompleteKey.self] }
+        set { self[LaunchPreparationCompleteKey.self] = newValue }
+    }
+}
+
 // MARK: - Library Revision
 
 /// Counts library changes after the view appears, so a detail screen can key

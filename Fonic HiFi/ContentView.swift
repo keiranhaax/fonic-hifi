@@ -17,6 +17,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.isLaunchPreparationComplete) private var isLaunchPreparationComplete
 
     @ObservedObject private var colorService = DominantColorService.shared
     @AppStorage(AppPreferenceKey.appearance) private var appearance = AppearanceMode.initialValue()
@@ -25,6 +26,9 @@ struct ContentView: View {
 
     @Namespace private var miniPlayerNamespace
     @State private var showingNowPlaying = false
+    @State private var selectedTab = RootTab.home
+    /// A Now Playing link that arrived before launch restoration finished.
+    @State private var pendingLink: AppLink?
     @State private var isMiniPlayerVisible = false
     @State private var hasAppliedRestoredMiniPlayerVisibility = false
     /// Shared by every tab's import status surface so acknowledging a finished
@@ -70,8 +74,8 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView {
-            Tab {
+        TabView(selection: $selectedTab) {
+            Tab(value: RootTab.home) {
                 HomeView(recommendationService: recommendationService)
                     .environment(\.showingNowPlaying, $showingNowPlaying)
                     .importStatusBar(acknowledgement: $importAcknowledgement)
@@ -79,7 +83,7 @@ struct ContentView: View {
                 tabLabel("Home", systemImage: "house.fill")
             }
 
-            Tab {
+            Tab(value: RootTab.library) {
                 Group {
                     if let repository = libraryRepository {
                         LibraryView(repository: repository)
@@ -93,7 +97,7 @@ struct ContentView: View {
                 tabLabel("Library", systemImage: "music.note.list")
             }
 
-            Tab {
+            Tab(value: RootTab.search) {
                 NavigationStack {
                     if let repository = libraryRepository {
                         SearchTab(repository: repository)
@@ -111,7 +115,7 @@ struct ContentView: View {
                 tabLabel("Search", systemImage: "magnifyingglass")
             }
 
-            Tab {
+            Tab(value: RootTab.settings) {
                 SettingsView()
                     .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
@@ -222,10 +226,31 @@ struct ContentView: View {
             colorService.updateLightModeThemingEnabled(artworkThemingLightMode)
         }
         .onOpenURL { url in
-            guard url.scheme == "fonichifi", url.host == "nowplaying", url.path.isEmpty else {
-                return
-            }
+            guard let link = AppLink(url: url) else { return }
+            open(link)
+        }
+        .onChange(of: isLaunchPreparationComplete) { _, isComplete in
+            guard isComplete, let link = pendingLink else { return }
+            pendingLink = nil
+            open(link)
+        }
+    }
+
+    private func open(_ link: AppLink) {
+        switch AppLinkAction.resolve(
+            link,
+            hasCurrentTrack: audioService.currentTrack != nil,
+            isLaunchPreparationComplete: isLaunchPreparationComplete
+        ) {
+        case .openNowPlaying:
             showingNowPlaying = true
+        case .selectLibrary:
+            showingNowPlaying = false
+            selectedTab = .library
+        case .waitForLaunch:
+            pendingLink = link
+        case .ignore:
+            break
         }
     }
 
@@ -371,6 +396,53 @@ struct ContentView: View {
                 if !isPresented { pickerFailure = nil }
             }
         )
+    }
+}
+
+private enum RootTab: Hashable {
+    case home
+    case library
+    case search
+    case settings
+}
+
+/// The app's `fonichifi://` links, sent by the widgets.
+enum AppLink: Equatable {
+    case nowPlaying
+    case library
+
+    init?(url: URL) {
+        guard url.scheme == "fonichifi", url.path.isEmpty else { return nil }
+        switch url.host {
+        case "nowplaying": self = .nowPlaying
+        case "library": self = .library
+        default: return nil
+        }
+    }
+}
+
+/// What the root view does with a link.
+enum AppLinkAction: Equatable {
+    case openNowPlaying
+    case selectLibrary
+    /// Launch restoration may still publish the current track.
+    case waitForLaunch
+    case ignore
+
+    /// Now Playing opens only over a current track, so a widget showing Not
+    /// Playing does not open an empty player. On a cold start the link waits
+    /// for the persisted track to be restored before deciding.
+    static func resolve(_ link: AppLink, hasCurrentTrack: Bool, isLaunchPreparationComplete: Bool) -> Self {
+        switch link {
+        case .library:
+            .selectLibrary
+        case .nowPlaying where hasCurrentTrack:
+            .openNowPlaying
+        case .nowPlaying where !isLaunchPreparationComplete:
+            .waitForLaunch
+        case .nowPlaying:
+            .ignore
+        }
     }
 }
 

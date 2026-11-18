@@ -29,6 +29,7 @@ struct FonicHiFiApp: App {
 
     @State private var launchError: LaunchError?
     @State private var showInitializationError: Bool
+    @State private var isLaunchPreparationComplete = false
     @State private var isUsingFallbackServices: Bool
 
     private let logger = Log.logger(.app)
@@ -149,6 +150,7 @@ struct FonicHiFiApp: App {
             .importService(importService)
             .artworkService(artworkService)
             .environment(\.artworkRevision, artworkRevision)
+            .environment(\.isLaunchPreparationComplete, isLaunchPreparationComplete)
             .modelContext(dataManager.mainContext)
             .task {
                 await initializeApp()
@@ -252,6 +254,7 @@ struct FonicHiFiApp: App {
                     logger: logger
                 )
             }
+            isLaunchPreparationComplete = true
 
             // Track app launch time
             let launchDuration = Date().timeIntervalSince(appLaunchStartTime)
@@ -267,6 +270,7 @@ struct FonicHiFiApp: App {
             launchError = startupError
             showInitializationError = true
             isUsingFallbackServices = true
+            isLaunchPreparationComplete = true
 
             // Track app launch time even if initialization fails
             let launchDuration = Date().timeIntervalSince(appLaunchStartTime)
