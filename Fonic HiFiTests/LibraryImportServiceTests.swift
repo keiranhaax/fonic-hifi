@@ -175,6 +175,33 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertEqual(service.importOutcome, .cancelled(sessionID: sessionID))
     }
 
+    func testDiscoveryCountsEveryFileWhileTheImportQueueIsFull() async throws {
+        // One worker holds the first file, so the bounded queue (four files per
+        // worker) cannot take more. Discovery must still count the whole folder.
+        let metadataExtractor = ControlledMetadataExtractor()
+        let environment = try makeImportTestEnvironment(
+            metadataExtractor: metadataExtractor,
+            fileProcessingConcurrency: 1
+        )
+        let service = environment.service
+        let files = try makeTemporaryAudioFiles(count: 24, testCase: self)
+        let directory = try XCTUnwrap(files.first?.deletingLastPathComponent())
+
+        service.importFiles(from: [directory])
+        try await waitUntil({ !service.isDiscoveringFiles && service.totalFiles == files.count }, timeout: 5)
+
+        XCTAssertTrue(service.isImporting)
+        XCTAssertEqual(service.filesProcessed, 0)
+        XCTAssertEqual(service.importProgress, 0)
+
+        await metadataExtractor.releaseAll()
+        try await waitUntil({ !service.isImporting }, timeout: 10)
+        XCTAssertEqual(service.totalFiles, files.count)
+        XCTAssertEqual(service.filesProcessed, files.count)
+        XCTAssertEqual(service.importProgress, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(service.isDiscoveringFiles)
+    }
+
     func testImportPipelineStreamsDiscoveryCounts() async throws {
         let environment = try makeImportTestEnvironment(metadataExtractor: SlowMetadataExtractor(delay: 0.01))
         let service = environment.service

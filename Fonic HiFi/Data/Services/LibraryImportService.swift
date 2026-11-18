@@ -57,8 +57,11 @@ public final class LibraryImportService: ObservableObject {
     /// Number of files processed
     @Published public private(set) var filesProcessed: Int = 0
 
-    /// Total number of files to process
+    /// Total number of files to process. It grows while discovery runs.
     @Published public private(set) var totalFiles: Int = 0
+
+    /// Whether discovery is still finding files, so `totalFiles` is not final.
+    @Published public private(set) var isDiscoveringFiles: Bool = false
 
     /// Import errors encountered
     @Published public private(set) var importErrors: [ImportError] = []
@@ -84,6 +87,7 @@ public final class LibraryImportService: ObservableObject {
 
     private var importTask: Task<Void, Never>?
     private var importGeneration: UUID?
+    private var isCancellationRequested = false
 
     // MARK: - Initialization
 
@@ -134,6 +138,8 @@ public final class LibraryImportService: ObservableObject {
         isImportComplete = false
         filesProcessed = 0
         totalFiles = 0
+        isDiscoveringFiles = false
+        isCancellationRequested = false
         importErrors.removeAll()
         recentlyImported.removeAll()
         isImporting = true
@@ -171,6 +177,7 @@ public final class LibraryImportService: ObservableObject {
         // drained discovery and worker cleanup. This prevents a retrigger from
         // overlapping the previous import.
         task.cancel()
+        isCancellationRequested = true
         isImportComplete = false
         importOutcome = .cancelling(sessionID: sessionID)
         statusMessage = ImportStatus.cancelled
@@ -235,6 +242,8 @@ public final class LibraryImportService: ObservableObject {
         isImportComplete = false
         filesProcessed = 0
         totalFiles = 0
+        isDiscoveringFiles = false
+        isCancellationRequested = false
         importErrors.removeAll()
         recentlyImported.removeAll()
         isImporting = true
@@ -265,9 +274,9 @@ public final class LibraryImportService: ObservableObject {
         var duplicates = 0
         var failures = 0
         var accumulatedDuration: TimeInterval = 0
-        var totalDiscovered = 0
 
         self.statusMessage = ImportStatus.scanning
+        self.isDiscoveringFiles = true
 
         let queueCapacity = max(1, concurrency * 4)
         let queueSemaphore = AsyncSemaphore(value: queueCapacity)
@@ -299,31 +308,32 @@ public final class LibraryImportService: ObservableObject {
             }
         }
 
+        // Discovery runs ahead of the bounded import queue, so it reports its
+        // own count. Only the newest count matters; older ones are dropped.
+        let (discoveryCounts, discoveryCountContinuation) = AsyncStream<Int>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        let discoveryCountUpdates = Task(priority: .userInitiated) {
+            for await count in discoveryCounts where self.ownsImportState(generation) {
+                self.recordDiscoveredFileCount(count)
+            }
+            guard self.ownsImportState(generation) else { return }
+            self.finishDiscovery()
+            let discoveryElapsed = Date().timeIntervalSince(discoveryStarted)
+            self.logger.info("import.discovery.summary discovered=\(self.totalFiles, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
+        }
+
         let discoveryTask = Task(priority: .userInitiated) {
-            let discovery = await self.fileProcessor.startDiscovery(from: urls)
+            let discovery = await self.fileProcessor.startDiscovery(from: urls) { count, isFinished in
+                discoveryCountContinuation.yield(count)
+                if isFinished { discoveryCountContinuation.finish() }
+            }
 
             await withTaskCancellationHandler {
                 for await file in discovery.stream {
                     if Task.isCancelled { break }
 
                     guard await enqueue(file) else { break }
-
-                    await MainActor.run {
-                        guard self.ownsImportState(generation) else { return }
-                        totalDiscovered += 1
-                        self.totalFiles = totalDiscovered
-                        if totalDiscovered == 1 {
-                            self.statusMessage = ImportStatus.importingSingleFile(concurrency: concurrency)
-                        } else {
-                            self.statusMessage = ImportStatus.importingFiles(
-                                totalDiscovered,
-                                concurrency: concurrency
-                            )
-                            if totalDiscovered % 25 == 0 {
-                                self.logger.info("import.discovery.progress discovered=\(totalDiscovered, privacy: .public) concurrency=\(concurrency, privacy: .public)")
-                            }
-                        }
-                    }
 
                     Metrics.increment(.importsDiscovered, metadata: [
                         "file": LogPrivacy.filename(file.originalURL)
@@ -335,12 +345,7 @@ public final class LibraryImportService: ObservableObject {
             }
 
             queueContinuation.finish()
-
-            let discoveryElapsed = Date().timeIntervalSince(discoveryStarted)
-            await MainActor.run {
-                guard self.ownsImportState(generation) else { return }
-                self.logger.info("import.discovery.summary discovered=\(totalDiscovered, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
-            }
+            await discoveryCountUpdates.value
         }
 
         let processingStarted = Date()
@@ -426,6 +431,7 @@ public final class LibraryImportService: ObservableObject {
         }
 
         guard ownsImportState(generation) else { return }
+        let totalDiscovered = totalFiles
         if successes > 0 {
             statisticsInvalidator()
         }
@@ -497,11 +503,29 @@ public final class LibraryImportService: ObservableObject {
     /// Update import progress
     private func updateProgress() {
         self.filesProcessed += 1
-        self.importProgress = self.totalFiles > 0 ? Double(self.filesProcessed) / Double(self.totalFiles) : 0.0
-        self.statusMessage = ImportStatus.processed(
-            self.filesProcessed,
-            total: self.totalFiles
-        )
+        publishProgress()
+    }
+
+    private func recordDiscoveredFileCount(_ count: Int) {
+        guard count > totalFiles else { return }
+        totalFiles = count
+        publishProgress()
+    }
+
+    private func finishDiscovery() {
+        isDiscoveringFiles = false
+        publishProgress()
+    }
+
+    /// The progress fraction only means something once discovery has a final
+    /// total; until then the surface shows an indeterminate bar. A cancelled
+    /// session keeps its "Import cancelled" status.
+    private func publishProgress() {
+        importProgress = totalFiles > 0 ? Double(filesProcessed) / Double(totalFiles) : 0.0
+        guard !isCancellationRequested else { return }
+        statusMessage = isDiscoveringFiles
+            ? ImportStatus.discovering(totalFiles)
+            : ImportStatus.processed(filesProcessed, total: totalFiles)
     }
 
     private func ownsImportState(_ generation: UUID?) -> Bool {
@@ -539,17 +563,10 @@ private enum ImportStatus {
         comment: "Import progress status when discovery finds no supported audio files"
     )
 
-    static func importingSingleFile(concurrency: Int) -> String {
+    static func discovering(_ count: Int) -> String {
         String(
-            localized: "Importing 1 file (concurrency \(concurrency))",
-            comment: "Import progress status after discovering the first audio file"
-        )
-    }
-
-    static func importingFiles(_ count: Int, concurrency: Int) -> String {
-        String(
-            localized: "Importing \(count) files (concurrency \(concurrency))",
-            comment: "Import progress status with discovered file and worker counts"
+            localized: "Found \(count) audio files so far",
+            comment: "Import progress status while discovery is still finding audio files"
         )
     }
 

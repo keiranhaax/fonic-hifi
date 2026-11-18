@@ -123,6 +123,9 @@ struct ImportProgressPresentationState: Equatable {
     let isImportComplete: Bool
     let errors: [ImportError]
     let outcome: ImportSessionOutcome
+    /// Discovery is still finding files, so `totalFiles` can still grow and
+    /// `progress` is not yet meaningful.
+    let isDiscovering: Bool
 
     @MainActor
     init(importService: LibraryImportService) {
@@ -134,7 +137,8 @@ struct ImportProgressPresentationState: Equatable {
             isImporting: importService.isImporting,
             isImportComplete: importService.isImportComplete,
             errors: importService.importErrors,
-            outcome: importService.importOutcome
+            outcome: importService.importOutcome,
+            isDiscovering: importService.isDiscoveringFiles
         )
     }
 
@@ -146,7 +150,8 @@ struct ImportProgressPresentationState: Equatable {
         isImporting: Bool,
         isImportComplete: Bool,
         errors: [ImportError],
-        outcome: ImportSessionOutcome? = nil
+        outcome: ImportSessionOutcome? = nil,
+        isDiscovering: Bool = false
     ) {
         self.progress = progress
         self.filesProcessed = filesProcessed
@@ -155,6 +160,7 @@ struct ImportProgressPresentationState: Equatable {
         self.isImporting = isImporting
         self.isImportComplete = isImportComplete
         self.errors = errors
+        self.isDiscovering = isDiscovering
         self.outcome = outcome ?? Self.legacyOutcome(
             statusMessage: statusMessage,
             totalFiles: totalFiles,
@@ -193,6 +199,12 @@ struct ImportProgressPresentationState: Equatable {
 
     var failedFileCount: Int {
         errors.count
+    }
+
+    /// A determinate fraction needs a final total. While discovery runs the
+    /// total keeps growing, so a bar would jump backward.
+    var showsDeterminateProgress: Bool {
+        !isDiscovering && totalFiles > 0
     }
 
     var phase: ImportOverlayPhase {

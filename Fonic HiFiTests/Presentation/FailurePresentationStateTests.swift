@@ -151,6 +151,34 @@ struct FailurePresentationStateTests {
         #expect(firstError.message == "Failed to import file")
     }
 
+    @Test("Progress stays indeterminate until discovery has a final total")
+    func importProgressWaitsForDiscovery() {
+        let discovering = ImportProgressPresentationState(
+            progress: 0.5,
+            filesProcessed: 8,
+            totalFiles: 16,
+            statusMessage: "Found 16 audio files so far",
+            isImporting: true,
+            isImportComplete: false,
+            errors: [],
+            outcome: .running(sessionID: UUID()),
+            isDiscovering: true
+        )
+        let counted = ImportProgressPresentationState(
+            progress: 0.5,
+            filesProcessed: 8,
+            totalFiles: 16,
+            statusMessage: "Processed 8 of 16 files",
+            isImporting: true,
+            isImportComplete: false,
+            errors: [],
+            outcome: .running(sessionID: UUID())
+        )
+
+        #expect(!discovering.showsDeterminateProgress)
+        #expect(counted.showsDeterminateProgress)
+    }
+
     @Test(
         "Only clean import completion dismisses automatically",
         arguments: [

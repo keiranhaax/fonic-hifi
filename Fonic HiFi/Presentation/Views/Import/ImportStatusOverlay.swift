@@ -75,8 +75,7 @@ struct ImportStatusOverlay: View {
             }
 
             if phase.isInProgress {
-                ProgressView(value: presentation.progress)
-                    .accessibilityLabel(Text("Import progress"))
+                progressBar
             } else if phase.requiresAcknowledgement {
                 acknowledgementButtons(showsDetails: showsDetails(for: phase))
             }
@@ -90,6 +89,19 @@ struct ImportStatusOverlay: View {
         // is visible.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ImportStatusOverlay")
+    }
+
+    /// Indeterminate until discovery has a final file count.
+    @ViewBuilder
+    private var progressBar: some View {
+        if presentation.showsDeterminateProgress {
+            ProgressView(value: presentation.progress)
+                .accessibilityLabel(Text("Import progress"))
+        } else {
+            ProgressView()
+                .progressViewStyle(.linear)
+                .accessibilityLabel(Text("Import progress"))
+        }
     }
 
     /// Text beside its action normally; stacked at accessibility sizes so
@@ -198,13 +210,20 @@ struct ImportStatusOverlay: View {
     private func detail(for phase: ImportOverlayPhase) -> Text {
         switch phase {
         case .idle, .running, .cancelling:
-            // Discovery has no file count yet; the service reports what it is doing.
-            presentation.totalFiles > 0
-                ? Text(
+            if presentation.showsDeterminateProgress {
+                Text(
                     "Processed \(presentation.filesProcessed) of \(presentation.totalFiles) files",
                     comment: "Import status progress count"
                 )
-                : Text(verbatim: presentation.statusMessage)
+            } else if presentation.totalFiles > 0 {
+                Text(
+                    "Found \(presentation.totalFiles) audio files so far",
+                    comment: "Import status while discovery is still finding audio files"
+                )
+            } else {
+                // Discovery has no file count yet; the service reports what it is doing.
+                Text(verbatim: presentation.statusMessage)
+            }
         case let .completed(imported, skipped, failed):
             Text(
                 "\(imported) added, \(skipped) already in your library, \(failed) failed",

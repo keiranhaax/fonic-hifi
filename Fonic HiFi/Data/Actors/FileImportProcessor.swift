@@ -219,6 +219,10 @@ actor FileImportProcessor {
 
     // MARK: - Public Methods
 
+    /// Reports how many files discovery has yielded so far, and once more with
+    /// `isFinished` when discovery ends, including after cancellation.
+    typealias DiscoveryProgress = @Sendable (_ discoveredCount: Int, _ isFinished: Bool) -> Void
+
     /// Discover all audio files from URLs (handles directories recursively)
     func discoverAudioFiles(from urls: [URL]) async -> [DiscoveredAudioFile] {
         var audioFiles: [DiscoveredAudioFile] = []
@@ -240,11 +244,13 @@ actor FileImportProcessor {
     }
 
     /// The consumer owns both termination and the producer's completed cleanup.
-    func startDiscovery(from urls: [URL]) -> (
+    /// Discovery is not held back by the consumer, so `progress` counts files as
+    /// they are found rather than as they are taken for import.
+    func startDiscovery(from urls: [URL], progress: DiscoveryProgress? = nil) -> (
         stream: AsyncStream<DiscoveredAudioFile>, producer: Task<Void, Never>
     ) {
         let (stream, continuation) = AsyncStream<DiscoveredAudioFile>.makeStream()
-        let producer = Task { await self.emitDiscoveredFiles(from: urls, to: continuation) }
+        let producer = Task { await self.emitDiscoveredFiles(from: urls, to: continuation, progress: progress) }
         continuation.onTermination = { @Sendable _ in
             producer.cancel()
         }
@@ -711,8 +717,10 @@ actor FileImportProcessor {
     private func emitDiscoveredFiles(
         from urls: [URL],
         to continuation: AsyncStream<DiscoveredAudioFile>.Continuation,
+        progress: DiscoveryProgress? = nil,
     ) async {
         var totalYielded = 0
+        defer { progress?(totalYielded, true) }
 
         for url in urls {
             if Task.isCancelled {
@@ -743,6 +751,7 @@ actor FileImportProcessor {
                         return false
                     }
                     totalYielded += 1
+                    progress?(totalYielded, false)
                     return true
                 }
                 if !completed {
@@ -760,6 +769,7 @@ actor FileImportProcessor {
                     break
                 }
                 totalYielded += 1
+                progress?(totalYielded, false)
                 await Task.yield()
             } else {
                 if accessed {
