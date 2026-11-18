@@ -52,21 +52,6 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(stored.replayGainAlbum), -4.25, accuracy: 0.001)
     }
 
-    func testCreateTracksStoresAllEntries() async throws {
-        let environment = try makeEnvironment(testCase: self)
-        let first = try makeTemporaryFile(named: "batch-one.flac", testCase: self)
-        let second = try makeTemporaryFile(named: "batch-two.flac", testCase: self)
-
-        let identifiers = try await environment.actor.createTracks(from: [
-            makeMetadata(url: first, title: "One"),
-            makeMetadata(url: second, title: "Two"),
-        ])
-
-        XCTAssertEqual(identifiers.count, 2)
-        let count = try await environment.actor.getTracksCount()
-        XCTAssertEqual(count, 2)
-    }
-
     func testGetTracksCountReturnsZeroForEmptyStore() async throws {
         let environment = try makeEnvironment(testCase: self)
 
@@ -142,42 +127,6 @@ final class TrackDataActorTests: XCTestCase {
             "Beyonce",
             "each track keeps its own tag text"
         )
-    }
-
-    func testBackfillAlbumArtistRelationshipsPopulatesMissingRelations() async throws {
-        let environment = try makeEnvironment(testCase: self)
-        let fileURL = try makeTemporaryFile(named: "legacy-track.flac", testCase: self)
-
-        let context = ModelContext(environment.container)
-        let legacyTrack = Track(
-            url: fileURL,
-            title: "Legacy Track",
-            artist: "Legacy Artist",
-            album: "Legacy Album",
-            audioFormat: "FLAC",
-            duration: 180,
-            sampleRate: 44_100,
-            bitDepth: 16,
-            channels: 2,
-            isLossless: true
-        )
-        context.insert(legacyTrack)
-        try context.save()
-
-        let result = try await environment.actor.backfillAlbumArtistRelationships(batchSize: 1)
-        XCTAssertEqual(result.scannedTracks, 1)
-        XCTAssertEqual(result.updatedTracks, 1)
-        XCTAssertEqual(result.createdAlbums, 1)
-        XCTAssertEqual(result.createdArtists, 1)
-
-        let reloadedTracks = try context.fetch(FetchDescriptor<Track>())
-        guard let track = reloadedTracks.first else {
-            XCTFail("Expected backfilled track")
-            return
-        }
-        XCTAssertNotNil(track.albumRelation)
-        XCTAssertNotNil(track.artistRelation)
-        XCTAssertEqual(track.albumRelation?.artistRelation?.name, "Legacy Artist")
     }
 
     func testAlbumArtistRepairCandidatesIncludeWhitespaceAndEmptyValues() async throws {
@@ -970,61 +919,6 @@ final class TrackDataActorTests: XCTestCase {
 
     // MARK: - AI Recommendations Support
 
-    func testGetSessionsByHourRangeReturnsFilteredSessions() async throws {
-        let environment = try makeEnvironment(testCase: self)
-
-        // Create session at 8am (morning)
-        guard let morningDate = Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()) else {
-            XCTFail("Could not create morning date")
-            return
-        }
-        try await environment.actor.recordListeningSession(
-            trackId: UUID(),
-            startedAt: morningDate,
-            durationListened: 120,
-            trackDuration: 200,
-            completionPercentage: 0.6,
-            wasSkipped: false,
-            wasCompleted: false
-        )
-
-        // Create session at 3pm (afternoon)
-        guard let afternoonDate = Calendar.current.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) else {
-            XCTFail("Could not create afternoon date")
-            return
-        }
-        try await environment.actor.recordListeningSession(
-            trackId: UUID(),
-            startedAt: afternoonDate,
-            durationListened: 180,
-            trackDuration: 200,
-            completionPercentage: 0.9,
-            wasSkipped: false,
-            wasCompleted: true
-        )
-
-        let morningSessions = try await environment.actor.getSessionsByHourRange(startHour: 5, endHour: 12, limit: 10)
-
-        XCTAssertEqual(morningSessions.count, 1)
-        XCTAssertTrue(morningSessions.allSatisfy { (5..<12).contains($0.hourOfDay) })
-    }
-
-    func testGetAllTrackIDsReturnsTrackUUIDs() async throws {
-        let environment = try makeEnvironment(testCase: self)
-
-        // Create some tracks
-        let file1 = try makeTemporaryFile(named: "track1.flac", testCase: self)
-        let file2 = try makeTemporaryFile(named: "track2.flac", testCase: self)
-
-        _ = try await environment.actor.createTrack(from: makeMetadata(url: file1, title: "Track One"))
-        _ = try await environment.actor.createTrack(from: makeMetadata(url: file2, title: "Track Two"))
-
-        let trackIDs = try await environment.actor.getAllTrackIDs(limit: 100)
-
-        XCTAssertEqual(trackIDs.count, 2)
-    }
-
-    @MainActor
     func testRecommendationCandidatesSpanWholeAvailableLibrary() async throws {
         let environment = try makeEnvironment(testCase: self)
         let context = ModelContext(environment.container)

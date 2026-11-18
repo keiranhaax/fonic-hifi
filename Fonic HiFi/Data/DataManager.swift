@@ -44,9 +44,6 @@ public final class DataManager: ObservableObject {
     /// The main model context for UI operations
     public let mainContext: ModelContext
 
-    /// Background context for import operations
-    public let backgroundContext: ModelContext
-
     /// Track data actor for concurrency-safe operations
     public let trackDataActor: TrackDataActor
 
@@ -110,13 +107,11 @@ public final class DataManager: ObservableObject {
     ) {
         self.container = container
         mainContext = container.mainContext
-        backgroundContext = ModelContext(container)
         self.isFallback = isFallback
         self.mutationPolicy = mutationPolicy
         self.importRecoveryState = importRecoveryState
 
         mainContext.autosaveEnabled = true
-        backgroundContext.autosaveEnabled = false
 
         let formatDetectionService = AudioFormatDetectionManager()
         metadataExtractor = MetadataExtractionService(formatDetectionService: formatDetectionService)
