@@ -43,16 +43,20 @@ struct NowPlayingTrackDetails: Equatable {
 enum NowPlayingFavoriteUpdate {
     /// Stores `isFavorite` with the data layer's explicit set, so a heart that
     /// was stale can never flip a saved favorite the wrong way, then updates
-    /// every queued entry of the track with the persisted value. The queue
-    /// update does not depend on what is playing afterwards, so a track
-    /// change during the save cannot skip it. Returns the persisted value.
+    /// every queued entry of the track with the persisted value and reports
+    /// the library change, so lists that show favorites (Home's card, the
+    /// Library's Favorites) refresh. Neither step depends on what is playing
+    /// afterwards, so a track change during the save cannot skip them.
+    /// Returns the persisted value.
     static func set(
         _ isFavorite: Bool,
         save: (Bool) async throws -> Bool,
-        updateQueuedEntries: (Bool) -> Void
+        updateQueuedEntries: (Bool) -> Void,
+        libraryDidChange: () -> Void
     ) async throws -> Bool {
         let persisted = try await save(isFavorite)
         updateQueuedEntries(persisted)
+        libraryDidChange()
         return persisted
     }
 }

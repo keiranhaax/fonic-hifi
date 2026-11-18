@@ -89,8 +89,6 @@ struct SearchView: View {
     /// A submitted query whose search had not finished; it becomes a recent
     /// search once its results arrive.
     @State private var pendingRecentQuery: String?
-    /// The query whose search last finished, which produced the live results.
-    @State private var committedQuery: String?
 
     private let logger = Log.logger(.search)
 
@@ -107,11 +105,19 @@ struct SearchView: View {
     private var displayedResults: HeldSearchResults {
         HeldSearchResults.displayed(
             live: searchResults,
-            committedQuery: committedQuery,
-            typedQuery: searchText,
+            liveQueries: loadedQueries,
             held: heldResults,
             isSearching: isSearching
         )
+    }
+
+    /// The query each section's current rows were loaded with.
+    private var loadedQueries: [LibraryViewModel.Section: String] {
+        var queries: [LibraryViewModel.Section: String] = [:]
+        for section in LibraryViewModel.Section.allCases {
+            queries[section] = viewModel.query(for: section)
+        }
+        return queries
     }
 
     var body: some View {
@@ -151,19 +157,19 @@ struct SearchView: View {
                     results: displayed.results,
                     isRefreshing: displayed.isHeld,
                     onTrackSelected: { tracks, index in
-                        recordRecentSearch(displayed.query)
+                        recordRecentSearch(displayed.query(for: .tracks))
                         playTrackResults(tracks, from: index)
                     },
                     onAlbumSelected: { album in
-                        recordRecentSearch(displayed.query)
+                        recordRecentSearch(displayed.query(for: .albums))
                         openCollection(fetch: { try dataManager?.album(id: album.id) }, selection: $selectedAlbum)
                     },
                     onArtistSelected: { artist in
-                        recordRecentSearch(displayed.query)
+                        recordRecentSearch(displayed.query(for: .artists))
                         openCollection(fetch: { try dataManager?.artist(id: artist.id) }, selection: $selectedArtist)
                     },
                     onPlaylistSelected: { playlist in
-                        recordRecentSearch(displayed.query)
+                        recordRecentSearch(displayed.query(for: .playlists))
                         openCollection(fetch: { try dataManager?.playlist(id: playlist.id) }, selection: $selectedPlaylist)
                     },
                     onLoadMore: loadMore,
@@ -242,7 +248,6 @@ struct SearchView: View {
             viewModel.clearSearch()
             heldResults = nil
             pendingRecentQuery = nil
-            committedQuery = nil
             isSearching = false
             // Refresh so searches recorded this session appear immediately.
             searchTask = Task {
@@ -254,7 +259,7 @@ struct SearchView: View {
         // The current results stay up until the new ones commit.
         let shown = displayedResults
         if !shown.results.isEmpty {
-            heldResults = HeldSearchResults(query: shown.query, results: shown.results, isHeld: true)
+            heldResults = HeldSearchResults(queries: shown.queries, results: shown.results, isHeld: true)
         }
         isSearching = true
         searchTask = Task {
@@ -277,7 +282,6 @@ struct SearchView: View {
         guard !Task.isCancelled, query == searchText else { return }
         isSearching = false
         heldResults = nil
-        committedQuery = query
         if viewModel.lastError != nil {
             standardSearchPresentation.recordFailure(query: query)
             return
@@ -305,8 +309,8 @@ struct SearchView: View {
         }
     }
 
-    private func recordRecentSearch(_ query: String) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func recordRecentSearch(_ query: String?) {
+        let trimmed = (query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let dataManager else { return }
         Task {
             do {
@@ -429,28 +433,31 @@ private struct StandardSearchFailureView: View {
 
 // MARK: - Search Results List View
 
-/// Results with the query that produced them; `isHeld` marks the previous
-/// results shown while a newer search runs.
+/// Results with the query each section was loaded with; `isHeld` marks the
+/// previous results shown while a newer search runs.
 struct HeldSearchResults: Equatable {
-    let query: String
+    let queries: [LibraryViewModel.Section: String]
     let results: SearchResults
     let isHeld: Bool
 
+    /// The query that loaded `section`'s rows, recorded when one is opened.
+    /// Sections commit separately, so each keeps its own.
+    func query(for section: LibraryViewModel.Section) -> String? {
+        queries[section]
+    }
+
     /// The previous results stay up while a newer search has nothing yet;
-    /// once it finishes, even with no results, its own results show. Live
-    /// results carry the query that produced them (`committedQuery`), not
-    /// text typed since, so a recent search names what was actually found.
+    /// once it finishes, even with no results, its own results show.
     static func displayed(
         live: SearchResults,
-        committedQuery: String?,
-        typedQuery: String,
+        liveQueries: [LibraryViewModel.Section: String],
         held: HeldSearchResults?,
         isSearching: Bool
     ) -> HeldSearchResults {
         if isSearching, live.isEmpty, let held {
             return held
         }
-        return HeldSearchResults(query: committedQuery ?? typedQuery, results: live, isHeld: false)
+        return HeldSearchResults(queries: liveQueries, results: live, isHeld: false)
     }
 }
 
@@ -570,6 +577,8 @@ private struct AlbumRowView: View {
             }
             Spacer()
         }
+        // The whole row is the button's target, including the space after the text.
+        .contentShape(.rect)
     }
 }
 
@@ -584,6 +593,7 @@ private struct SearchArtistRow: View {
                 .font(.body)
             Spacer()
         }
+        .contentShape(.rect)
     }
 }
 
@@ -609,6 +619,7 @@ private struct PlaylistSearchRowView: View {
             }
             Spacer()
         }
+        .contentShape(.rect)
     }
 }
 

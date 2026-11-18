@@ -571,11 +571,17 @@ struct NowPlayingContent: View {
     /// and volume below keep their positions and stay available.
     private var artworkRegion: some View {
         ZStack {
-            // Hidden rather than removed, so the cover does not reload when lyrics close.
-            albumArtworkView
-                .opacity(showingLyrics ? 0 : 1)
-                .allowsHitTesting(!showingLyrics)
-                .accessibilityHidden(showingLyrics)
+            // The sleeve is hidden rather than removed, so the cover does not
+            // reload when lyrics close. In the immersive layout this is only an
+            // invisible detail-button region over the background cover, and
+            // hiding it left it exposed to VoiceOver behind the lyrics, so it
+            // is left out while lyrics show.
+            if !(showingLyrics && usesImmersiveArtwork) {
+                albumArtworkView
+                    .opacity(showingLyrics ? 0 : 1)
+                    .allowsHitTesting(!showingLyrics)
+                    .accessibilityHidden(showingLyrics)
+            }
 
             if showingLyrics {
                 LyricsView(
@@ -1049,7 +1055,8 @@ struct NowPlayingContent: View {
                 let persistedValue = try await NowPlayingFavoriteUpdate.set(
                     requested,
                     save: { try await trackDataActor.setFavorite(trackUUID: trackID, isFavorite: $0) },
-                    updateQueuedEntries: { audioService.updateQueuedFavorite($0, forTrackID: trackID) }
+                    updateQueuedEntries: { audioService.updateQueuedFavorite($0, forTrackID: trackID) },
+                    libraryDidChange: { dataManager?.invalidateLibrary() }
                 )
                 track.isFavorite = persistedValue
                 if trackDetails?.trackID == trackID {

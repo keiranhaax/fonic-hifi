@@ -91,16 +91,19 @@ final class NowPlayingTrackDetailsTests: XCTestCase {
         let staleHeart = false
 
         var queuedUpdates: [Bool] = []
+        var libraryChanges = 0
         let persisted = try await NowPlayingFavoriteUpdate.set(
             !staleHeart,
             save: { try await actor.setFavorite(trackUUID: stored.id, isFavorite: $0) },
-            updateQueuedEntries: { queuedUpdates.append($0) }
+            updateQueuedEntries: { queuedUpdates.append($0) },
+            libraryDidChange: { libraryChanges += 1 }
         )
 
         XCTAssertTrue(persisted)
         let reread = try await repository.track(id: stored.id)
         XCTAssertEqual(reread?.isFavorite, true, "The tap must not remove the favorite")
         XCTAssertEqual(queuedUpdates, [true], "Queued entries must learn the stored value")
+        XCTAssertEqual(libraryChanges, 1, "Home and Library favorites must hear about the change")
     }
 
     func testRemovingAFavoriteSavesAndUpdatesTheQueue() async throws {
@@ -110,16 +113,19 @@ final class NowPlayingTrackDetailsTests: XCTestCase {
         let actor = TrackDataActor(modelContainer: container)
 
         var queuedUpdates: [Bool] = []
+        var libraryChanges = 0
         let persisted = try await NowPlayingFavoriteUpdate.set(
             false,
             save: { try await actor.setFavorite(trackUUID: stored.id, isFavorite: $0) },
-            updateQueuedEntries: { queuedUpdates.append($0) }
+            updateQueuedEntries: { queuedUpdates.append($0) },
+            libraryDidChange: { libraryChanges += 1 }
         )
 
         XCTAssertFalse(persisted)
         let reread = try await repository.track(id: stored.id)
         XCTAssertEqual(reread?.isFavorite, false)
         XCTAssertEqual(queuedUpdates, [false])
+        XCTAssertEqual(libraryChanges, 1)
     }
 
     func testFailedChangeIsThrownAndLeavesTheQueueAlone() async throws {
@@ -127,17 +133,20 @@ final class NowPlayingTrackDetailsTests: XCTestCase {
         let actor = TrackDataActor(modelContainer: container)
         let unknownTrack = UUID()
         var queuedUpdates: [Bool] = []
+        var libraryChanges = 0
 
         do {
             _ = try await NowPlayingFavoriteUpdate.set(
                 true,
                 save: { try await actor.setFavorite(trackUUID: unknownTrack, isFavorite: $0) },
-                updateQueuedEntries: { queuedUpdates.append($0) }
+                updateQueuedEntries: { queuedUpdates.append($0) },
+                libraryDidChange: { libraryChanges += 1 }
             )
             XCTFail("A favorite change for a track the library does not store must fail")
         } catch {
             XCTAssertFalse(error is CancellationError)
         }
         XCTAssertTrue(queuedUpdates.isEmpty)
+        XCTAssertEqual(libraryChanges, 0)
     }
 }

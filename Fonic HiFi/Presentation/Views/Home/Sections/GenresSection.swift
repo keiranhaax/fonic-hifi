@@ -101,9 +101,10 @@ private struct GenreTrackList: View {
             .task {
                 await model.reload()
             }
-            // An import, removal or edit elsewhere refreshes the open sheet.
+            // An import, removal or edit elsewhere refreshes the open sheet,
+            // keeping every loaded page; bursts collapse into one reload.
             .onReceive(libraryRevisionPublisher) { _ in
-                Task { await model.reload() }
+                model.scheduleRefresh()
             }
             .sheet(item: $detailTrack) { track in
                 TrackDetailView(track: track)

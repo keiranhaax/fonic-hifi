@@ -33,6 +33,7 @@ final class GenreTrackListModel: ObservableObject {
     /// The next-page fetch. It belongs to the model, not to the row that asked
     /// for it, so a row scrolling away cannot drop a fetched page and stall paging.
     private var pageTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
     /// Advanced by every reload, so a page that finishes after the sort
     /// changed is dropped.
     private var generation: UInt = 0
@@ -49,9 +50,14 @@ final class GenreTrackListModel: ObservableObject {
         prefetchThreshold = configuration.prefetchThreshold
     }
 
-    /// Loads the first page, replacing what is shown only when it arrives.
+    /// Replaces the list when the new items arrive. A new sort starts again at
+    /// the first page. A refresh in the same order (a library change) reloads
+    /// every page already shown, and a page still loading, in one request,
+    /// so the list keeps its length and the listener's place in it.
     func reload(sort newSort: LibrarySortOption? = nil) async {
+        let isRefresh = newSort == nil || newSort == sort
         if let newSort { sort = newSort }
+        let pageCount = isRefresh ? max(1, nextPage + (pageTask == nil ? 0 : 1)) : 1
         generation &+= 1
         let request = generation
         pageTask?.cancel()
@@ -60,11 +66,16 @@ final class GenreTrackListModel: ObservableObject {
         isLoadingMore = false
         pageFailed = false
         do {
-            let page = try await repository.tracks(inGenre: genre, page: 0, pageSize: pageSize, sort: sort)
+            let page = try await repository.tracks(
+                inGenre: genre,
+                page: 0,
+                pageSize: pageSize * pageCount,
+                sort: sort
+            )
             guard request == generation, !Task.isCancelled else { return }
             tracks = page.items
             totalCount = page.totalCount ?? page.items.count
-            nextPage = page.nextPage
+            nextPage = pageCount
             hasMore = page.hasMore
             phase = .loaded
         } catch is CancellationError {
@@ -73,6 +84,20 @@ final class GenreTrackListModel: ObservableObject {
             guard request == generation else { return }
             logger.error("Genre tracks could not be loaded: \(error.localizedDescription, privacy: .private)")
             phase = .failed
+        }
+    }
+
+    /// Refreshes after a library change. Bursts (an import, enrichment, a run
+    /// of menu actions) collapse into one reload after a short pause.
+    func scheduleRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            await self?.reload()
         }
     }
 
