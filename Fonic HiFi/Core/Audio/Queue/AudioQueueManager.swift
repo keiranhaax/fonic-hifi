@@ -120,6 +120,19 @@ public final class AudioQueueManager: AudioQueue {
     @ObservationIgnored
     private var restoredFallbackNeedsPersistence = false
 
+    /// Logical mutations committed so far, so a restore can tell whether
+    /// the queue changed while it loaded.
+    @ObservationIgnored
+    private var committedMutationCount: UInt = 0
+
+    /// Restores whose load is running. Saves wait for them, so an edit made
+    /// meanwhile cannot replace the stored queue before it has been read.
+    @ObservationIgnored
+    private var restoreLoadsInFlight = 0
+
+    @ObservationIgnored
+    private var saveDeferredByRestore = false
+
     /// The entry a navigation is starting but has not committed yet. See
     /// `beginNavigation(to:)`.
     @ObservationIgnored
@@ -851,11 +864,30 @@ public final class AudioQueueManager: AudioQueue {
 
         guard queueStateEmissionPending else { return }
         queueStateEmissionPending = false
+        committedMutationCount &+= 1
         let finalState = queueState
         queueStateSubject.send(finalState)
         guard queueStatePersistenceSuppressionDepth == 0 else { return }
+        guard restoreLoadsInFlight == 0 else {
+            saveDeferredByRestore = true
+            return
+        }
+        saveDeferredByRestore = false
         restoredFallbackNeedsPersistence = false
         queueStatePersister.requestSave(finalState, parts: takeUnsavedParts())
+    }
+
+    /// Saves edits whose write waited for a restore that found nothing.
+    private func saveChangesDeferredByRestoreIfNeeded() {
+        guard saveDeferredByRestore,
+              restoreLoadsInFlight == 0,
+              queueStatePersistenceSuppressionDepth == 0
+        else {
+            return
+        }
+        saveDeferredByRestore = false
+        restoredFallbackNeedsPersistence = false
+        queueStatePersister.requestSave(queueState, parts: takeUnsavedParts())
     }
 
     /// The records to write now: every unsaved one plus the cursor.
@@ -1087,30 +1119,53 @@ public final class AudioQueueManager: AudioQueue {
         await queueStatePersister.save(state, parts: takeUnsavedParts())
     }
 
-    /// Restore queue state from persistence
+    /// Restore queue state from persistence. Entries queued while the stored
+    /// queue loads are kept: they follow the restored entries in play order,
+    /// as an Add to Queue made after the load would, and their selection is
+    /// kept only when the stored queue has none.
     /// - Returns: true if state was restored, false otherwise
     @discardableResult
     public func restoreState() async -> Bool {
-        guard let validatedState = await queueStatePersister.load(),
-              !validatedState.isEmpty
-        else {
+        let mutationsBeforeLoad = committedMutationCount
+        restoreLoadsInFlight += 1
+        let loadedState = await queueStatePersister.load()
+        restoreLoadsInFlight -= 1
+
+        guard let validatedState = loadedState, !validatedState.isEmpty else {
+            saveChangesDeferredByRestoreIfNeeded()
             return false
         }
 
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
 
+        // Captured before the modes change, because changing them reorders
+        // the entries currently queued.
+        let queuedWhileLoading = committedMutationCount == mutationsBeforeLoad
+            ? nil
+            : (tracks: tracks, canonical: originalOrder, currentIndex: currentIndex)
+
         // Set modes before restoring tracks so shuffle observers cannot reorder persisted traversal.
         shuffleMode = validatedState.shuffleMode
         repeatMode = validatedState.repeatMode
-        tracks = validatedState.tracks
-        originalOrder = validatedState.originalTracks ?? validatedState.tracks
-        currentIndex = validatedState.currentIndex
+        let restoredTracks = validatedState.tracks
+        let restoredCanonical = validatedState.originalTracks ?? restoredTracks
+        if let queuedWhileLoading {
+            tracks = restoredTracks + queuedWhileLoading.tracks
+            originalOrder = shuffleMode.isActive ? restoredCanonical + queuedWhileLoading.canonical : tracks
+            currentIndex = validatedState.currentIndex
+                ?? queuedWhileLoading.currentIndex.map { restoredTracks.count + $0 }
+            lastPlaybackPosition = validatedState.currentIndex == nil ? 0 : validatedState.lastPlaybackPosition
+        } else {
+            tracks = restoredTracks
+            originalOrder = restoredCanonical
+            currentIndex = validatedState.currentIndex
+            lastPlaybackPosition = validatedState.lastPlaybackPosition
+        }
         shuffleSequence = shuffleMode.isActive ? Array(tracks.indices) : []
 
         // Restore history
         history = validatedState.history
-        lastPlaybackPosition = validatedState.lastPlaybackPosition
 
         // Update navigation state
         markNavigationStateDirty()

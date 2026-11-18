@@ -221,6 +221,67 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: QueueState.cursorPersistenceKey))
     }
 
+    // MARK: - Restore while the queue is edited
+
+    func testEntriesQueuedWhileTheStoredQueueLoadsFollowIt() async throws {
+        let stored = ["A", "B"].map { makeTrack(title: $0) }
+        let persister = GatedLoadPersister(
+            stored: QueueState(tracks: stored, currentIndex: 1, history: [stored[0]], lastPlaybackPosition: 20)
+        )
+        let queue = AudioQueueManager(queueStatePersister: persister)
+
+        let restore = Task { @MainActor in await queue.restoreState() }
+        await persister.waitUntilLoadStarts()
+        let queued = makeTrack(title: "Queued while loading")
+        queue.enqueue(tracks: [queued])
+        // The edit's write waits, so it cannot replace the stored queue
+        // before the load has read it.
+        XCTAssertTrue(persister.requestedStates.isEmpty)
+        persister.releaseLoad()
+        let didRestore = await restore.value
+
+        XCTAssertTrue(didRestore)
+        XCTAssertEqual(queue.tracks.map(\.id), [stored[0].id, stored[1].id, queued.id])
+        XCTAssertEqual(queue.currentIndex, 1)
+        XCTAssertEqual(queue.queueState.lastPlaybackPosition, 20, accuracy: 0.001)
+        XCTAssertEqual(queue.history.map(\.id), [stored[0].id])
+        XCTAssertEqual(persister.requestedStates.count, 1)
+        XCTAssertEqual(persister.requestedStates.last?.tracks.map(\.id), queue.tracks.map(\.id))
+    }
+
+    func testASelectionMadeWhileLoadingIsKeptWhenTheStoredQueueHasNone() async {
+        let stored = ["A", "B"].map { makeTrack(title: $0) }
+        let persister = GatedLoadPersister(stored: QueueState(tracks: stored, currentIndex: nil))
+        let queue = AudioQueueManager(queueStatePersister: persister)
+
+        let restore = Task { @MainActor in await queue.restoreState() }
+        await persister.waitUntilLoadStarts()
+        let queued = makeTrack(title: "Selected while loading")
+        queue.enqueue(tracks: [queued])
+        XCTAssertTrue(queue.setCurrentIndex(0))
+        persister.releaseLoad()
+        _ = await restore.value
+
+        XCTAssertEqual(queue.tracks.map(\.id), [stored[0].id, stored[1].id, queued.id])
+        XCTAssertEqual(queue.currentTrack?.id, queued.id)
+    }
+
+    func testEditsMadeWhileLoadingAreSavedWhenNothingWasStored() async {
+        let persister = GatedLoadPersister(stored: nil)
+        let queue = AudioQueueManager(queueStatePersister: persister)
+
+        let restore = Task { @MainActor in await queue.restoreState() }
+        await persister.waitUntilLoadStarts()
+        let queued = makeTrack(title: "Queued")
+        queue.enqueue(tracks: [queued])
+        persister.releaseLoad()
+        let didRestore = await restore.value
+
+        XCTAssertFalse(didRestore)
+        XCTAssertEqual(queue.tracks.map(\.id), [queued.id])
+        XCTAssertEqual(persister.requestedStates.map { $0.tracks.map(\.id) }, [[queued.id]])
+    }
+
     // MARK: - Helpers
 
     private func storedBody() throws -> [String: Any] {
@@ -308,6 +369,54 @@ enum LegacyQueuePayload {
             record["replayGainAlbum"] = replayGainAlbum
         }
         return record
+    }
+}
+
+/// Holds `load()` until the test releases it, so the queue can be edited
+/// while a restore is loading.
+@MainActor
+private final class GatedLoadPersister: QueueStatePersisting {
+    private let stored: QueueState?
+    private var loadStarted = false
+    private var loadStartWaiter: CheckedContinuation<Void, Never>?
+    private var loadRelease: CheckedContinuation<Void, Never>?
+    private(set) var requestedStates: [QueueState] = []
+
+    init(stored: QueueState?) {
+        self.stored = stored
+    }
+
+    func requestSave(_ state: QueueState) {
+        requestedStates.append(state)
+    }
+
+    func save(_ state: QueueState) async {
+        requestedStates.append(state)
+    }
+
+    func load() async -> QueueState? {
+        loadStarted = true
+        loadStartWaiter?.resume()
+        loadStartWaiter = nil
+        await withCheckedContinuation { continuation in
+            loadRelease = continuation
+        }
+        return stored
+    }
+
+    func clear() async {}
+    func flush() async {}
+
+    func waitUntilLoadStarts() async {
+        guard !loadStarted else { return }
+        await withCheckedContinuation { continuation in
+            loadStartWaiter = continuation
+        }
+    }
+
+    func releaseLoad() {
+        loadRelease?.resume()
+        loadRelease = nil
     }
 }
 
