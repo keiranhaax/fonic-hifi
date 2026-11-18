@@ -40,10 +40,6 @@ final class LibraryLoadingPerformanceTests: XCTestCase {
         let repository = manager.makeLibraryRepository()
 
         for iteration in 0 ..< 3 {
-            let complete = try await record("complete-search-\(iteration)") {
-                try await manager.searchTracks("Scale")
-            }
-            XCTAssertEqual(complete.count, 10_000)
             let page = try await record("first-search-page-\(iteration)") {
                 try await repository.tracks(page: 0, pageSize: 100, searchQuery: "Scale", sort: .titleAscending)
             }

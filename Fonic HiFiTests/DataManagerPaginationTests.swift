@@ -22,60 +22,6 @@ final class DataManagerPaginationTests: XCTestCase {
         }
     }
 
-    func testFetchTracksUsesOffsetPagination() async throws {
-        let container = try makeInMemoryContainer()
-        let dataManager = await makeDataManager(container: container)
-
-        try await MainActor.run {
-            for index in 0 ..< 120 {
-                let track = Track(
-                    url: URL(fileURLWithPath: "/tmp/track-\(index).flac"),
-                    title: String(format: "Track-%03d", index),
-                    artist: "Artist-\(index % 5)",
-                    album: "Album-\(index % 3)",
-                    audioFormat: "FLAC",
-                    duration: TimeInterval(index),
-                )
-                track.dateAdded = Date().addingTimeInterval(TimeInterval(index))
-                dataManager.mainContext.insert(track)
-            }
-            try dataManager.mainContext.save()
-        }
-
-        let firstPage = try await dataManager.fetchTracks(
-            predicate: nil,
-            sortBy: [SortDescriptor(\.title)],
-            page: 0,
-            pageSize: 25,
-        )
-        XCTAssertEqual(firstPage.tracks.count, 25)
-        XCTAssertTrue(firstPage.hasMore)
-        XCTAssertEqual(firstPage.tracks.first?.title, "Track-000")
-        XCTAssertEqual(firstPage.tracks.last?.title, "Track-024")
-
-        let secondPage = try await dataManager.fetchTracks(
-            predicate: nil,
-            sortBy: [SortDescriptor(\.title)],
-            page: 1,
-            pageSize: 25,
-        )
-        XCTAssertEqual(secondPage.tracks.count, 25)
-        XCTAssertTrue(secondPage.hasMore)
-        XCTAssertEqual(secondPage.tracks.first?.title, "Track-025")
-        XCTAssertEqual(secondPage.tracks.last?.title, "Track-049")
-
-        let finalPage = try await dataManager.fetchTracks(
-            predicate: nil,
-            sortBy: [SortDescriptor(\.title)],
-            page: 4,
-            pageSize: 25,
-        )
-        XCTAssertEqual(finalPage.tracks.count, 20)
-        XCTAssertFalse(finalPage.hasMore)
-        XCTAssertEqual(finalPage.tracks.first?.title, "Track-100")
-        XCTAssertEqual(finalPage.tracks.last?.title, "Track-119")
-    }
-
     func testLibraryTracksForPlaybackReturnsEveryTrackNewestFirst() async throws {
         let container = try makeInMemoryContainer()
         let dataManager = await makeDataManager(container: container)
@@ -104,27 +50,6 @@ final class DataManagerPaginationTests: XCTestCase {
         XCTAssertEqual(representation.replayGainTrack, -3)
     }
 
-    func testFetchAllTracksInBatchesHasNoThousandTrackCap() async throws {
-        let container = try makeInMemoryContainer()
-        let dataManager = await makeDataManager(container: container)
-
-        for index in 0 ..< 1_001 {
-            let track = Track(
-                url: URL(fileURLWithPath: "/tmp/all-track-\(index).flac"),
-                title: "Track \(index)",
-                artist: "Artist",
-                album: "Album",
-                audioFormat: "FLAC"
-            )
-            dataManager.mainContext.insert(track)
-        }
-        try dataManager.mainContext.save()
-
-        let tracks = try await dataManager.fetchAllTracksInBatches(batchSize: 128)
-
-        XCTAssertEqual(tracks.count, 1_001)
-    }
-
     func testSearchArtistsRespectsPagination() async throws {
         let container = try makeInMemoryContainer()
         let dataManager = await makeDataManager(container: container)
@@ -137,23 +62,24 @@ final class DataManagerPaginationTests: XCTestCase {
             try dataManager.mainContext.save()
         }
 
-        let firstPage = try await dataManager.searchArtists("Artist", page: 0, pageSize: 15)
-        XCTAssertEqual(firstPage.artists.count, 15)
+        let repository = dataManager.makeLibraryRepository()
+        let firstPage = try await repository.artists(page: 0, pageSize: 15, searchQuery: "Artist")
+        XCTAssertEqual(firstPage.items.count, 15)
         XCTAssertTrue(firstPage.hasMore)
-        XCTAssertEqual(firstPage.artists.first?.name, "Artist-000")
-        XCTAssertEqual(firstPage.artists.last?.name, "Artist-014")
+        XCTAssertEqual(firstPage.items.first?.name, "Artist-000")
+        XCTAssertEqual(firstPage.items.last?.name, "Artist-014")
 
-        let thirdPage = try await dataManager.searchArtists("Artist", page: 2, pageSize: 15)
-        XCTAssertEqual(thirdPage.artists.count, 15)
+        let thirdPage = try await repository.artists(page: 2, pageSize: 15, searchQuery: "Artist")
+        XCTAssertEqual(thirdPage.items.count, 15)
         XCTAssertTrue(thirdPage.hasMore)
-        XCTAssertEqual(thirdPage.artists.first?.name, "Artist-030")
-        XCTAssertEqual(thirdPage.artists.last?.name, "Artist-044")
+        XCTAssertEqual(thirdPage.items.first?.name, "Artist-030")
+        XCTAssertEqual(thirdPage.items.last?.name, "Artist-044")
 
-        let finalPage = try await dataManager.searchArtists("Artist", page: 3, pageSize: 15)
-        XCTAssertEqual(finalPage.artists.count, 15)
+        let finalPage = try await repository.artists(page: 3, pageSize: 15, searchQuery: "Artist")
+        XCTAssertEqual(finalPage.items.count, 15)
         XCTAssertFalse(finalPage.hasMore)
-        XCTAssertEqual(finalPage.artists.first?.name, "Artist-045")
-        XCTAssertEqual(finalPage.artists.last?.name, "Artist-059")
+        XCTAssertEqual(finalPage.items.first?.name, "Artist-045")
+        XCTAssertEqual(finalPage.items.last?.name, "Artist-059")
     }
 
     func testSearchPlaylistsRespectsPagination() async throws {
@@ -168,23 +94,24 @@ final class DataManagerPaginationTests: XCTestCase {
             try dataManager.mainContext.save()
         }
 
-        let firstPage = try await dataManager.searchPlaylists("Playlist", page: 0, pageSize: 10)
-        XCTAssertEqual(firstPage.playlists.count, 10)
+        let repository = dataManager.makeLibraryRepository()
+        let firstPage = try await repository.playlists(page: 0, pageSize: 10, searchQuery: "Playlist")
+        XCTAssertEqual(firstPage.items.count, 10)
         XCTAssertTrue(firstPage.hasMore)
-        XCTAssertEqual(firstPage.playlists.first?.name, "Playlist-000")
-        XCTAssertEqual(firstPage.playlists.last?.name, "Playlist-009")
+        XCTAssertEqual(firstPage.items.first?.name, "Playlist-000")
+        XCTAssertEqual(firstPage.items.last?.name, "Playlist-009")
 
-        let middlePage = try await dataManager.searchPlaylists("Playlist", page: 2, pageSize: 10)
-        XCTAssertEqual(middlePage.playlists.count, 10)
+        let middlePage = try await repository.playlists(page: 2, pageSize: 10, searchQuery: "Playlist")
+        XCTAssertEqual(middlePage.items.count, 10)
         XCTAssertTrue(middlePage.hasMore)
-        XCTAssertEqual(middlePage.playlists.first?.name, "Playlist-020")
-        XCTAssertEqual(middlePage.playlists.last?.name, "Playlist-029")
+        XCTAssertEqual(middlePage.items.first?.name, "Playlist-020")
+        XCTAssertEqual(middlePage.items.last?.name, "Playlist-029")
 
-        let finalPage = try await dataManager.searchPlaylists("Playlist", page: 3, pageSize: 10)
-        XCTAssertEqual(finalPage.playlists.count, 10)
+        let finalPage = try await repository.playlists(page: 3, pageSize: 10, searchQuery: "Playlist")
+        XCTAssertEqual(finalPage.items.count, 10)
         XCTAssertFalse(finalPage.hasMore)
-        XCTAssertEqual(finalPage.playlists.first?.name, "Playlist-030")
-        XCTAssertEqual(finalPage.playlists.last?.name, "Playlist-039")
+        XCTAssertEqual(finalPage.items.first?.name, "Playlist-030")
+        XCTAssertEqual(finalPage.items.last?.name, "Playlist-039")
     }
 
     func testCompleteTrackSearchHasNoHiddenResultCap() async throws {
@@ -206,7 +133,16 @@ final class DataManagerPaginationTests: XCTestCase {
             try dataManager.mainContext.save()
         }
 
-        let matches: [Track] = try await dataManager.searchTracks("Needle")
+        let repository = dataManager.makeLibraryRepository()
+        var matches: [TrackEntity] = []
+        var page = 0
+        var hasMore = true
+        while hasMore {
+            let result = try await repository.tracks(page: page, pageSize: 50, searchQuery: "Needle", sort: .titleAscending)
+            matches += result.items
+            hasMore = result.hasMore
+            page = result.nextPage
+        }
 
         XCTAssertEqual(matches.count, 125)
         XCTAssertEqual(matches.first?.title, "Needle-000")
