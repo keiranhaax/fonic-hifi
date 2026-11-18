@@ -590,6 +590,36 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(try ModelContext(environment.container).fetchCount(FetchDescriptor<Artist>()), 1)
     }
 
+    func testRepairKeepsAnAlbumThatStillHasATrackWhileOthersMoveOut() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        var trackIDs: [UUID] = []
+        for index in 0 ..< 5 {
+            let fileURL = try makeTemporaryFile(named: "mixed-\(index).flac", testCase: self)
+            let identifier = try await environment.actor.createTrack(
+                from: TrackMetadata(
+                    url: fileURL, title: "Song \(index)", artist: "Guest Artist", album: "Mixed",
+                    audioFormat: "FLAC", duration: 60, sampleRate: 44_100, bitDepth: 16, channels: 2,
+                    isLossless: true, sourceURL: fileURL
+                )
+            )
+            trackIDs.append(try XCTUnwrap(ModelContext(environment.container).model(for: identifier) as? Track).id)
+        }
+        let oldAlbumID = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Album>()).first?.id)
+
+        // Four tracks move to the compilation album in one unsaved batch; the
+        // prune must still see the fifth track in the old album.
+        _ = try await environment.actor.repairAlbumArtists(
+            trackIDs.dropLast().map {
+                AlbumArtistRepairUpdate(trackID: $0, albumArtist: "Various Artists", album: "Mixed", artist: "Guest Artist")
+            }
+        )
+
+        let context = ModelContext(environment.container)
+        let oldAlbum = try XCTUnwrap(context.fetch(FetchDescriptor<Album>()).first { $0.id == oldAlbumID })
+        XCTAssertEqual(oldAlbum.tracks.map(\.id), [trackIDs[4]])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Album>()), 2)
+    }
+
     func testSweepRemovesOnlyAlbumsAndArtistsWithoutTracks() async throws {
         let environment = try makeEnvironment(testCase: self)
         let fileURL = try makeTemporaryFile(named: "sweep-kept.flac", testCase: self)

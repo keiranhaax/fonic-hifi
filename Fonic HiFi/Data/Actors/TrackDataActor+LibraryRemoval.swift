@@ -176,10 +176,11 @@ extension TrackDataActor {
             }
             do {
                 let sharedURL = fileURL
-                let stillReferenced = try modelContext.fetchCount(
-                    FetchDescriptor<Track>(predicate: #Predicate { $0.url == sharedURL || $0.url == storedURL })
+                let stillReferenced = try modelContext.containsAny(
+                    #Predicate<Track> { $0.url == sharedURL || $0.url == storedURL },
+                    loading: \Track.id
                 )
-                guard stillReferenced == 0 else { continue }
+                guard !stillReferenced else { continue }
                 try fileManager.removeItem(at: fileURL)
             } catch {
                 retained.append(trackID)
@@ -295,15 +296,15 @@ extension ModelContext {
             var albumDescriptor = FetchDescriptor<Album>(predicate: #Predicate { $0.id == albumID })
             albumDescriptor.fetchLimit = 1
             guard let album = try fetch(albumDescriptor).first else { continue }
-            let linkedTracks = try fetchCount(FetchDescriptor<Track>(predicate: #Predicate { track in
+            let hasLinkedTrack = try containsAny(#Predicate<Track> { track in
                 track.albumRelation?.id == albumID && !excludedTrackIDs.contains(track.id)
-            }))
-            guard linkedTracks == 0 else { continue }
+            }, loading: \Track.id)
+            guard !hasLinkedTrack else { continue }
             let title = album.title
-            let unlinkedTracks = try fetchCount(FetchDescriptor<Track>(predicate: #Predicate { track in
+            let hasUnlinkedTrack = try containsAny(#Predicate<Track> { track in
                 track.albumRelation == nil && track.album == title && !excludedTrackIDs.contains(track.id)
-            }))
-            guard unlinkedTracks == 0 else { continue }
+            }, loading: \Track.id)
+            guard !hasUnlinkedTrack else { continue }
 
             if let artistID = album.artistRelation?.id {
                 artistCandidates.insert(artistID)
@@ -318,26 +319,41 @@ extension ModelContext {
             var artistDescriptor = FetchDescriptor<Artist>(predicate: #Predicate { $0.id == artistID })
             artistDescriptor.fetchLimit = 1
             guard let artist = try fetch(artistDescriptor).first else { continue }
-            let linkedTracks = try fetchCount(FetchDescriptor<Track>(predicate: #Predicate { track in
+            let hasLinkedTrack = try containsAny(#Predicate<Track> { track in
                 track.artistRelation?.id == artistID && !excludedTrackIDs.contains(track.id)
-            }))
-            guard linkedTracks == 0 else { continue }
-            let linkedAlbums = try fetchCount(FetchDescriptor<Album>(predicate: #Predicate { album in
+            }, loading: \Track.id)
+            guard !hasLinkedTrack else { continue }
+            let hasLinkedAlbum = try containsAny(#Predicate<Album> { album in
                 album.artistRelation?.id == artistID && !removedAlbumIDs.contains(album.id)
-            }))
-            guard linkedAlbums == 0 else { continue }
+            }, loading: \Album.id)
+            guard !hasLinkedAlbum else { continue }
             let name = artist.name
-            let namingTracks = try fetchCount(FetchDescriptor<Track>(predicate: #Predicate { track in
+            let hasNamingTrack = try containsAny(#Predicate<Track> { track in
                 !excludedTrackIDs.contains(track.id) &&
                     ((track.artistRelation == nil && track.artist == name) || track.albumArtist == name)
-            }))
-            guard namingTracks == 0 else { continue }
+            }, loading: \Track.id)
+            guard !hasNamingTrack else { continue }
 
             try deleteEnrichmentState(key: "artist:" + artistID.uuidString)
             delete(artist)
             result.artistIDs.append(artistID)
         }
         return result
+    }
+
+    /// Whether any row matches. This decides deletes, so it fetches rather
+    /// than counts and sets no fetch limit: after a failed save and rollback
+    /// fetchCount can keep counting the discarded rows, and with pending
+    /// relationship changes a limit of 1 can be filled by a stored row that is
+    /// moving away while the row that stays goes unseen. Only `idKeyPath`
+    /// loads.
+    func containsAny<Model: PersistentModel>(
+        _ predicate: Predicate<Model>,
+        loading idKeyPath: PartialKeyPath<Model>
+    ) throws -> Bool {
+        var descriptor = FetchDescriptor<Model>(predicate: predicate)
+        descriptor.propertiesToFetch = [idKeyPath]
+        return try !fetch(descriptor).isEmpty
     }
 
     private func deleteEnrichmentState(key: String) throws {
