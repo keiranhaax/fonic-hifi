@@ -6,6 +6,7 @@
 //  Environment values for audio and data service dependency injection
 //
 
+import Combine
 import SwiftUI
 
 // MARK: - Data Manager Environment
@@ -68,6 +69,38 @@ extension EnvironmentValues {
     var artworkRevision: UInt64 {
         get { self[ArtworkRevisionKey.self] }
         set { self[ArtworkRevisionKey.self] = newValue }
+    }
+}
+
+// MARK: - Library Revision
+
+/// Counts library changes after the view appears, so a detail screen can key
+/// its reload on them. The first value `libraryRevision` replays on
+/// subscription is the state the screen already loaded, so it is skipped.
+private struct LibraryChangeCounter: ViewModifier {
+    @Environment(\.dataManager) private var dataManager
+    @Binding var changes: Int
+
+    func body(content: Content) -> some View {
+        content.onReceive(publisher) { _ in
+            changes &+= 1
+        }
+    }
+
+    private var publisher: AnyPublisher<UInt64, Never> {
+        guard let dataManager else {
+            return Empty(completeImmediately: false).eraseToAnyPublisher()
+        }
+        return dataManager.$libraryRevision
+            .dropFirst()
+            .eraseToAnyPublisher()
+    }
+}
+
+extension View {
+    /// Increments `changes` each time the library changes while the view is shown.
+    func countingLibraryChanges(_ changes: Binding<Int>) -> some View {
+        modifier(LibraryChangeCounter(changes: changes))
     }
 }
 

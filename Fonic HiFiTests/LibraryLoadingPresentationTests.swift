@@ -23,6 +23,31 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         )
     }
 
+    func testRefreshOfItemsOnScreenDoesNotUseBlockingMessage() {
+        XCTAssertNil(
+            LibraryView.loadingOverlayMessage(
+                selectedTab: .tracks,
+                phase: .initial,
+                isSectionEmpty: false
+            )
+        )
+    }
+
+    func testSectionWhoseFirstLoadWasCancelledShowsNoEmptyState() {
+        XCTAssertEqual(
+            LibraryView.contentState(
+                for: .tracks,
+                phase: .idle,
+                isSectionEmpty: true,
+                failure: nil,
+                searchQuery: nil,
+                libraryTrackCount: nil,
+                hasLoaded: false
+            ),
+            .loading
+        )
+    }
+
     func testIdleSectionDoesNotUseBlockingMessage() {
         XCTAssertNil(
             LibraryView.loadingOverlayMessage(

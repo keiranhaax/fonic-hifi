@@ -20,6 +20,7 @@ struct ArtistEntityDetailView: View {
     @State private var retryGeneration = 0
     @State private var selectedAlbum: AlbumEntity?
     @State private var playlistRequest: AddToPlaylistRequest?
+    @State private var libraryChanges = 0
 
     var body: some View {
         Group {
@@ -55,7 +56,8 @@ struct ArtistEntityDetailView: View {
         .sheet(item: $playlistRequest) { request in
             AddToPlaylistSheet(trackIDs: request.trackIDs)
         }
-        .task(id: "\(retryGeneration):\(artworkRevision)") { await load() }
+        .task(id: "\(retryGeneration):\(artworkRevision):\(libraryChanges)") { await load() }
+        .countingLibraryChanges($libraryChanges)
     }
 
     private var trackList: some View {
@@ -79,11 +81,18 @@ struct ArtistEntityDetailView: View {
         }
     }
 
+    /// A reload of an artist already on screen (new artwork or a library
+    /// change) replaces its albums and tracks in place, keeping the scroll
+    /// position and the Albums or All Tracks choice. Only a first load or a
+    /// retry after a failure shows the spinner; a failed reload keeps what is shown.
     private func load() async {
-        isLoading = true
-        loadError = nil
+        let isReload = !isLoading && loadError == nil
+        if !isReload {
+            isLoading = true
+            loadError = nil
+        }
         do {
-            if artworkRevision > 0 {
+            if isReload || artworkRevision > 0 {
                 let updated = try await viewModel.artistDetails(id: artist.id)
                 try Task.checkCancellation()
                 refreshedArtist = updated
@@ -99,6 +108,10 @@ struct ArtistEntityDetailView: View {
             return
         } catch {
             guard !Task.isCancelled else { return }
+            guard !isReload else {
+                Log.logger(.library).error("Artist could not be refreshed: \(error.localizedDescription, privacy: .private)")
+                return
+            }
             loadError = error.localizedDescription
             isLoading = false
         }

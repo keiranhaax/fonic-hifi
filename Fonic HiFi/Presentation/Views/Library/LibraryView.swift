@@ -105,11 +105,14 @@ struct LibraryView: View {
         _viewModel = StateObject(wrappedValue: viewModel)
     }
 
+    /// The blocking loading card shows only while a section has nothing to
+    /// show; a refresh of items already on screen replaces them in place.
     static func loadingOverlayMessage(
         selectedTab: LibraryTab,
-        phase: LibraryViewModel.LoadPhase
+        phase: LibraryViewModel.LoadPhase,
+        isSectionEmpty: Bool = true
     ) -> String? {
-        guard phase == .initial else { return nil }
+        guard phase == .initial, isSectionEmpty else { return nil }
         return selectedTab.loadingDescription
     }
 
@@ -121,16 +124,19 @@ struct LibraryView: View {
     ///   - searchQuery: The query the section's items were loaded with.
     ///   - libraryTrackCount: The library's track count, when statistics
     ///     have loaded.
+    ///   - hasLoaded: Whether a first page has committed. A section whose
+    ///     first request was cancelled has proved nothing about being empty.
     static func contentState(
         for tab: LibraryTab,
         phase: LibraryViewModel.LoadPhase,
         isSectionEmpty: Bool,
         failure: LibraryViewModelError?,
         searchQuery: String?,
-        libraryTrackCount: Int?
+        libraryTrackCount: Int?,
+        hasLoaded: Bool = true
     ) -> ContentState {
         guard isSectionEmpty else { return .content }
-        guard phase == .idle else { return .loading }
+        guard phase == .idle, hasLoaded || failure != nil else { return .loading }
         if let failure {
             return .failed(message: failure.errorDescription ?? String(localized: "An unknown error occurred"))
         }
@@ -188,17 +194,19 @@ struct LibraryView: View {
             searchTask?.cancel()
             viewModel.cancelRequest(for: oldValue.section)
             Task { @MainActor in
-                await refresh(for: newValue)
+                await refreshIfNeeded(for: newValue)
             }
         }
         .onChange(of: searchText) { _, newValue in
             viewModel.cancelRequest(for: selectedTab.section)
             scheduleSearchRefresh(for: newValue)
         }
-        .onReceive(libraryRevisionPublisher) { _ in
+        // The publisher fires before the new value is stored, so the refresh
+        // uses the delivered revision rather than reading the data manager.
+        .onReceive(libraryRevisionPublisher) { revision in
             searchTask?.cancel()
             Task { @MainActor in
-                await refresh(for: selectedTab, resetExisting: false)
+                await refreshIfNeeded(for: selectedTab, libraryRevision: revision, clearsSelection: false)
                 await viewModel.reloadStatistics()
             }
         }
@@ -402,6 +410,7 @@ struct LibraryView: View {
             paginationFooter(for: .tracks)
         }
         .listStyle(.plain)
+        .id(viewModel.contentIdentity(for: .tracks))
     }
 
     @ViewBuilder
@@ -463,11 +472,12 @@ struct LibraryView: View {
                     .padding(.vertical, DesignTokens.Spacing.xLarge)
             } else if let failure = paginationFailure(for: .albums) {
                 LoadMoreFailureRow(message: failure) {
-                    retryNextPage(for: .albums)
+                    retry(.albums)
                 }
                 .padding(.horizontal)
             }
         }
+        .id(viewModel.contentIdentity(for: .albums))
     }
 
     private var artistsSection: some View {
@@ -489,6 +499,7 @@ struct LibraryView: View {
             paginationFooter(for: .artists)
         }
         .listStyle(.plain)
+        .id(viewModel.contentIdentity(for: .artists))
     }
 
     private var playlistsSection: some View {
@@ -510,6 +521,7 @@ struct LibraryView: View {
             paginationFooter(for: .playlists)
         }
         .listStyle(.plain)
+        .id(viewModel.contentIdentity(for: .playlists))
     }
 
     @ViewBuilder
@@ -518,7 +530,7 @@ struct LibraryView: View {
             LoadingListRow()
         } else if let failure = paginationFailure(for: section) {
             LoadMoreFailureRow(message: failure) {
-                retryNextPage(for: section)
+                retry(section)
             }
         }
     }
@@ -547,6 +559,7 @@ struct LibraryView: View {
                 trackActions(for: track)
             }
         }
+        .id(viewModel.contentIdentity(for: .tracks))
     }
 
     private var albumsMosaicSection: some View {
@@ -572,6 +585,7 @@ struct LibraryView: View {
             .buttonStyle(.plain)
             .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
         }
+        .id(viewModel.contentIdentity(for: .albums))
     }
 
     private var artistsMosaicSection: some View {
@@ -590,6 +604,7 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
         }
+        .id(viewModel.contentIdentity(for: .artists))
     }
 
     private var playlistsMosaicSection: some View {
@@ -614,6 +629,7 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
         }
+        .id(viewModel.contentIdentity(for: .playlists))
     }
 
     private func viewMode(for section: LibraryViewModel.Section) -> LibraryViewMode {
@@ -680,7 +696,8 @@ struct LibraryView: View {
             isSectionEmpty: isSectionEmpty(selectedTab.section),
             failure: viewModel.error(for: selectedTab.section),
             searchQuery: viewModel.query(for: selectedTab.section),
-            libraryTrackCount: viewModel.statistics?.trackCount
+            libraryTrackCount: viewModel.statistics?.trackCount,
+            hasLoaded: viewModel.hasLoaded(selectedTab.section)
         )
     }
 
@@ -693,8 +710,9 @@ struct LibraryView: View {
         }
     }
 
-    /// A failed next page for a section that already shows items. A failed
-    /// first page is shown by the section's error state instead.
+    /// A failed request for a section that already shows items: its next
+    /// page, or a refresh of the items on screen. A failed first page of an
+    /// empty section is shown by the section's error state instead.
     private func paginationFailure(for section: LibraryViewModel.Section) -> String? {
         guard !isSectionEmpty(section), let failure = viewModel.error(for: section) else { return nil }
         return failure.errorDescription
@@ -703,7 +721,8 @@ struct LibraryView: View {
     private var loadingMessage: String? {
         Self.loadingOverlayMessage(
             selectedTab: selectedTab,
-            phase: selectedLoadPhase
+            phase: selectedLoadPhase,
+            isSectionEmpty: isSectionEmpty(selectedTab.section)
         )
     }
 
@@ -720,15 +739,25 @@ struct LibraryView: View {
             .eraseToAnyPublisher()
     }
 
+    /// Runs each time the tab appears; items that still match the search,
+    /// sort and library revision stay as they are.
     private func ensureInitialLoad() async {
-        await refresh(for: selectedTab, resetExisting: false)
+        await refreshIfNeeded(for: selectedTab, clearsSelection: false)
         await viewModel.ensureStatisticsLoaded()
     }
 
-    private func refresh(for tab: LibraryTab, resetExisting: Bool = true) async {
+    private func refreshIfNeeded(
+        for tab: LibraryTab,
+        libraryRevision: UInt64? = nil,
+        clearsSelection: Bool = true
+    ) async {
         let query = normalized(searchText)
-        await viewModel.refresh(section: tab.section, query: query)
-        if resetExisting {
+        await viewModel.refreshIfNeeded(
+            section: tab.section,
+            query: query,
+            libraryRevision: libraryRevision ?? dataManager?.libraryRevision ?? 0
+        )
+        if clearsSelection {
             selectedTrack = nil
             selectedAlbum = nil
             selectedArtist = nil
@@ -737,8 +766,12 @@ struct LibraryView: View {
     }
 
     private func retrySelectedSection() {
+        retry(selectedTab.section)
+    }
+
+    private func retry(_ section: LibraryViewModel.Section) {
         Task { @MainActor in
-            await refresh(for: selectedTab, resetExisting: false)
+            await viewModel.retry(section: section)
         }
     }
 
@@ -751,10 +784,6 @@ struct LibraryView: View {
                 query: query
             )
         }
-    }
-
-    private func retryNextPage(for section: LibraryViewModel.Section) {
-        loadNextPage(for: section, index: .max)
     }
 
     /// The facade replaces the queue only once the chosen track has started, so
@@ -810,7 +839,7 @@ struct LibraryView: View {
         searchTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            await refresh(for: tab)
+            await refreshIfNeeded(for: tab)
         }
     }
 

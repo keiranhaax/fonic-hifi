@@ -21,6 +21,7 @@ struct AlbumDetailView: View {
     @State private var relatedRetry = 0
     @State private var selectedAlbum: AlbumEntity?
     @State private var playlistRequest: AddToPlaylistRequest?
+    @State private var libraryChanges = 0
 
     private enum LoadState {
         case loading
@@ -33,6 +34,7 @@ struct AlbumDetailView: View {
         let albumID: UUID
         let retryGeneration: Int
         let artworkRevision: UInt64
+        let libraryChanges: Int
     }
 
     var body: some View {
@@ -76,10 +78,16 @@ struct AlbumDetailView: View {
         .sheet(item: $playlistRequest) { request in
             AddToPlaylistSheet(trackIDs: request.trackIDs)
         }
-        .task(id: LoadTaskID(albumID: album.id, retryGeneration: retryGeneration, artworkRevision: artworkRevision)) {
+        .task(id: LoadTaskID(
+            albumID: album.id, retryGeneration: retryGeneration,
+            artworkRevision: artworkRevision, libraryChanges: libraryChanges
+        )) {
             await loadTracks()
         }
-        .task(id: LoadTaskID(albumID: album.id, retryGeneration: relatedRetry, artworkRevision: artworkRevision)) {
+        .task(id: LoadTaskID(
+            albumID: album.id, retryGeneration: relatedRetry,
+            artworkRevision: artworkRevision, libraryChanges: libraryChanges
+        )) {
             do {
                 let albums = try await viewModel.albums(by: album.albumArtist)
                 guard !Task.isCancelled else { return }
@@ -92,6 +100,7 @@ struct AlbumDetailView: View {
                 relatedFailed = true
             }
         }
+        .countingLibraryChanges($libraryChanges)
         .navigationDestination(item: $selectedAlbum) { album in
             AlbumDetailView(album: album, viewModel: viewModel, onPlayTrack: onPlayTrack, onPlayAlbum: onPlayAlbum)
         }
@@ -149,10 +158,19 @@ struct AlbumDetailView: View {
         }
     }
 
+    /// A reload of tracks already on screen (new artwork or a library change)
+    /// replaces them in place; only a first load or a retry after a failure
+    /// shows the spinner. A failed reload keeps what is shown.
     private func loadTracks() async {
-        loadState = .loading
+        let isReload = switch loadState {
+        case .loaded, .empty: true
+        case .loading, .failed: false
+        }
+        if !isReload {
+            loadState = .loading
+        }
         do {
-            if artworkRevision > 0 {
+            if isReload || artworkRevision > 0 {
                 let updated = try await viewModel.albumDetails(id: album.id)
                 try Task.checkCancellation()
                 refreshedAlbum = updated
@@ -164,6 +182,10 @@ struct AlbumDetailView: View {
             return
         } catch {
             guard !Task.isCancelled else { return }
+            guard !isReload else {
+                Log.logger(.library).error("Album could not be refreshed: \(error.localizedDescription, privacy: .private)")
+                return
+            }
             loadState = .failed(error.localizedDescription)
         }
     }

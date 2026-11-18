@@ -421,6 +421,191 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertEqual(model.loadPhase(for: .tracks), .idle)
     }
 
+    // MARK: - Refresh keeps the shown items (L1)
+
+    func testRefreshKeepsShownItemsUntilReplacementCommits() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository, configuration: .init(pageSize: 2, prefetchThreshold: 1))
+        let shown = [makeTrackEntity(index: 0), makeTrackEntity(index: 1)]
+        let initial = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: shown, hasMore: false, nextPage: 1))
+        await initial.value
+
+        let refresh = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(2)
+        XCTAssertEqual(viewModel.loadPhase(for: .tracks), .initial)
+        XCTAssertEqual(viewModel.tracks.map(\.id), shown.map(\.id), "A refresh must not empty the list before its page arrives")
+
+        let replacement = makeTrackEntity(index: 2)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [replacement], hasMore: false, nextPage: 1))
+        await refresh.value
+        XCTAssertEqual(viewModel.tracks.map(\.id), [replacement.id])
+        XCTAssertEqual(viewModel.loadPhase(for: .tracks), .idle)
+    }
+
+    func testCancelledRefreshKeepsShownItems() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository)
+        let shown = makeTrackEntity(index: 0)
+        let initial = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [shown], hasMore: false, nextPage: 1))
+        await initial.value
+
+        let search = Task { await viewModel.refresh(section: .tracks, query: "amb") }
+        await repository.waitForTrackRequestCount(2)
+        viewModel.cancelRequest(for: .tracks)
+        await repository.completeTrackRequest(page: 0, query: "amb", with: Page(items: [], hasMore: false, nextPage: 1))
+        await search.value
+
+        XCTAssertEqual(viewModel.tracks.map(\.id), [shown.id], "Typing during the debounce must not flash an empty list")
+        XCTAssertNil(viewModel.query(for: .tracks))
+        XCTAssertEqual(viewModel.loadPhase(for: .tracks), .idle)
+    }
+
+    func testNewQueryReplacesResultsAndContentIdentityOnlyWhenItsPageCommits() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository)
+        let shown = makeTrackEntity(index: 0)
+        let initial = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [shown], hasMore: false, nextPage: 1))
+        await initial.value
+        let unfiltered = viewModel.contentIdentity(for: .tracks)
+        XCTAssertEqual(unfiltered, LibraryViewModel.ContentIdentity(query: nil, sort: .recentlyAdded))
+
+        let search = Task { await viewModel.refresh(section: .tracks, query: "ambient") }
+        await repository.waitForTrackRequestCount(2)
+        XCTAssertEqual(viewModel.contentIdentity(for: .tracks), unfiltered)
+        XCTAssertEqual(viewModel.tracks.map(\.id), [shown.id])
+
+        let match = makeTrackEntity(index: 1)
+        await repository.completeTrackRequest(page: 0, query: "ambient", with: Page(items: [match], hasMore: false, nextPage: 1))
+        await search.value
+        XCTAssertEqual(viewModel.tracks.map(\.id), [match.id])
+        XCTAssertEqual(viewModel.query(for: .tracks), "ambient")
+        XCTAssertEqual(viewModel.contentIdentity(for: .tracks), LibraryViewModel.ContentIdentity(query: "ambient", sort: .recentlyAdded))
+    }
+
+    func testRefreshIfNeededSkipsUnchangedContentAndReloadsOnNewRevision() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository)
+        let first = Task { await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 3) }
+        await repository.waitForTrackRequestCount(1)
+
+        // A second appearance while the same load is in flight joins it.
+        await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 3)
+        var requestCount = await repository.trackRequestCount()
+        XCTAssertEqual(requestCount, 1)
+
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [makeTrackEntity(index: 0)], hasMore: false, nextPage: 1))
+        await first.value
+        XCTAssertFalse(viewModel.hasLoaded(.albums))
+        XCTAssertTrue(viewModel.hasLoaded(.tracks))
+
+        // Returning to the tab with nothing changed does not fetch again.
+        await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 3)
+        await viewModel.refreshIfNeeded(section: .tracks, query: "  ", libraryRevision: 3)
+        requestCount = await repository.trackRequestCount()
+        XCTAssertEqual(requestCount, 1)
+
+        let changed = Task { await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 4) }
+        await repository.waitForTrackRequestCount(2)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [], hasMore: false, nextPage: 1))
+        await changed.value
+        XCTAssertTrue(viewModel.tracks.isEmpty)
+    }
+
+    func testRevisionRefreshReloadsEveryPageAlreadyShown() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository, configuration: .init(pageSize: 2, prefetchThreshold: 1))
+        let firstPage = [makeTrackEntity(index: 0), makeTrackEntity(index: 1)]
+        let initial = Task { await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 1) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: firstPage, hasMore: true, nextPage: 1))
+        await initial.value
+        let next = Task { await viewModel.loadNextPageIfNeeded(section: .tracks, currentItemIndex: 1, query: nil) }
+        await repository.waitForTrackRequestCount(2)
+        let secondPage = [makeTrackEntity(index: 2), makeTrackEntity(index: 3)]
+        await repository.completeTrackRequest(page: 1, query: nil, with: Page(items: secondPage, hasMore: true, nextPage: 2))
+        await next.value
+        XCTAssertEqual(viewModel.tracks.count, 4)
+
+        let refresh = Task { await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 2) }
+        await repository.waitForTrackRequestCount(3)
+        let lastRequest = await repository.lastTrackRequest()
+        XCTAssertEqual(lastRequest?.page, 0)
+        XCTAssertEqual(lastRequest?.pageSize, 4, "Both shown pages reload together so the list keeps its length")
+        let reloaded = firstPage + secondPage
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: reloaded, hasMore: true, nextPage: 1))
+        await refresh.value
+        XCTAssertEqual(viewModel.tracks.map(\.id), reloaded.map(\.id))
+
+        // Pagination continues after the reloaded window.
+        let more = Task { await viewModel.loadNextPageIfNeeded(section: .tracks, currentItemIndex: 3, query: nil) }
+        await repository.waitForTrackRequestCount(4)
+        let continued = await repository.lastTrackRequest()
+        XCTAssertEqual(continued?.page, 2)
+        XCTAssertEqual(continued?.pageSize, 2)
+        await repository.completeTrackRequest(page: 2, query: nil, with: Page(items: [makeTrackEntity(index: 4)], hasMore: false, nextPage: 3))
+        await more.value
+        XCTAssertEqual(viewModel.tracks.count, 5)
+    }
+
+    func testFailedRefreshOfShownContentKeepsItemsAndRetryReloadsFirstPage() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository)
+        let shown = makeTrackEntity(index: 0)
+        let initial = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [shown], hasMore: false, nextPage: 1))
+        await initial.value
+
+        let refresh = Task { await viewModel.refreshIfNeeded(section: .tracks, query: nil, libraryRevision: 9) }
+        await repository.waitForTrackRequestCount(2)
+        await repository.failTrackRequest(page: 0, query: nil)
+        await refresh.value
+        XCTAssertEqual(viewModel.tracks.map(\.id), [shown.id])
+        XCTAssertNotNil(viewModel.error(for: .tracks))
+
+        let retry = Task { await viewModel.retry(section: .tracks) }
+        await repository.waitForTrackRequestCount(3)
+        let retried = await repository.lastTrackRequest()
+        XCTAssertEqual(retried?.page, 0)
+        let fresh = makeTrackEntity(index: 1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [shown, fresh], hasMore: false, nextPage: 1))
+        await retry.value
+        XCTAssertEqual(viewModel.tracks.map(\.id), [shown.id, fresh.id])
+        XCTAssertNil(viewModel.error(for: .tracks))
+    }
+
+    func testFailedFirstPageForNewQueryShowsFailureInsteadOfPreviousResults() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository)
+        let initial = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [makeTrackEntity(index: 0)], hasMore: false, nextPage: 1))
+        await initial.value
+
+        let search = Task { await viewModel.refresh(section: .tracks, query: "beta") }
+        await repository.waitForTrackRequestCount(2)
+        await repository.failTrackRequest(query: "beta")
+        await search.value
+
+        XCTAssertTrue(viewModel.tracks.isEmpty)
+        XCTAssertEqual(viewModel.query(for: .tracks), "beta")
+        XCTAssertEqual(viewModel.error(for: .tracks), .fetchFailed(section: .tracks, reason: MockError.expected.localizedDescription))
+
+        // Coming back with the same query loads it again rather than keeping the failure.
+        let again = Task { await viewModel.refreshIfNeeded(section: .tracks, query: "beta", libraryRevision: 0) }
+        await repository.waitForTrackRequestCount(3)
+        await repository.completeTrackRequest(page: 0, query: "beta", with: Page(items: [makeTrackEntity(index: 1)], hasMore: false, nextPage: 1))
+        await again.value
+        XCTAssertEqual(viewModel.tracks.count, 1)
+        XCTAssertNil(viewModel.error(for: .tracks))
+    }
+
     // MARK: - Helpers
 
     private func makeTrackEntity(index: Int) -> TrackEntity {
@@ -466,18 +651,20 @@ private actor ControlledLibraryRepository: LibraryRepository {
     private var trackContinuations:
         [TrackRequestKey: [CheckedContinuation<Page<TrackEntity>, any Error>]] = [:]
     private var trackRequests: [TrackRequestKey] = []
+    private var trackRequestPageSizes: [Int] = []
     private var requestCountWaiters: [
         (count: Int, continuation: CheckedContinuation<Void, Never>)
     ] = []
 
     func tracks(
         page: Int,
-        pageSize _: Int,
+        pageSize: Int,
         searchQuery: String?,
         sort _: LibrarySortOption
     ) async throws -> Page<TrackEntity> {
         let key = TrackRequestKey(page: page, query: searchQuery)
         trackRequests.append(key)
+        trackRequestPageSizes.append(pageSize)
         resumeSatisfiedWaiters()
 
         return try await withTaskCancellationHandler {
@@ -501,6 +688,11 @@ private actor ControlledLibraryRepository: LibraryRepository {
         trackRequests.count
     }
 
+    func lastTrackRequest() -> (page: Int, pageSize: Int, query: String?)? {
+        guard let key = trackRequests.last, let pageSize = trackRequestPageSizes.last else { return nil }
+        return (key.page, pageSize, key.query)
+    }
+
     func completeTrackRequest(
         page: Int,
         query: String?,
@@ -514,8 +706,8 @@ private actor ControlledLibraryRepository: LibraryRepository {
         continuation.resume(returning: result)
     }
 
-    func failTrackRequest(query: String) {
-        let key = TrackRequestKey(page: 0, query: query)
+    func failTrackRequest(page: Int = 0, query: String?) {
+        let key = TrackRequestKey(page: page, query: query)
         guard var continuations = trackContinuations[key], !continuations.isEmpty else { return }
         let continuation = continuations.removeFirst()
         trackContinuations[key] = continuations.isEmpty ? nil : continuations
