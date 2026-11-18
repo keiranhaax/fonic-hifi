@@ -1169,6 +1169,24 @@ struct PlaybackControllerTests {
         }
     }
 
+    @Test("the armed successor records the rate it was scheduled at, so a change during scheduling re-arms")
+    @MainActor
+    func armedRateIsTheSchedulingRate() async throws {
+        let first = makeAudioTrack(name: "arm-rate-first", duration: 120)
+        let second = makeAudioTrack(name: "arm-rate-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 0, mode: .off)
+        let engineManager = harness.engineManager
+        harness.engine.onScheduleTransition = {
+            await engineManager.updateConfiguration(engineManager.configuration.with(playbackRate: 2))
+        }
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(harness.engine.scheduledTransitions.count == 1)
+
+        await harness.controller.reapplyPlaybackParameters()
+
+        #expect(harness.engine.scheduledTransitions.count == 2, "scheduled at 1x, so the 2x rate re-arms it")
+    }
+
     @Test("a Replay Gain change never re-arms an overlap that may be sounding or a boundary that committed")
     @MainActor
     func reapplyNeverRearmsASoundingOverlap() async throws {
@@ -2736,9 +2754,17 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
         preparedURLs.append(url)
     }
 
+    /// Runs once inside the next `scheduleTransition`, as a change that
+    /// lands while the engine schedules.
+    var onScheduleTransition: (@MainActor () async -> Void)?
+
     func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
         preparedURLs.append(url)
         scheduledTransitions.append(ScheduledTransition(url: url, overlap: overlap, gainStage: gainStage))
+        if let hook = onScheduleTransition {
+            onScheduleTransition = nil
+            await hook()
+        }
     }
 
     func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {

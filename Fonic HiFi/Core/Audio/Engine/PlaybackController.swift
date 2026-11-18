@@ -1226,7 +1226,9 @@ final class PlaybackController {
         let ownerDuration = await engine.duration
         let ownerPosition = await engine.currentTime
         guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
+        // The clock and the rate the engine schedules against, read together.
         let armedAt = nowProvider()
+        let armedRate = engineManager.configuration.playbackRate
         await engine.scheduleTransition(to: nextTrack.url, overlap: overlap, gainStage: transition.nextGainStage.plan)
         guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
         preparedSuccessor = PreparedSuccessor(
@@ -1238,7 +1240,7 @@ final class PlaybackController {
             ownerDuration: ownerDuration,
             ownerPosition: ownerPosition,
             armedAt: armedAt,
-            playbackRate: engineManager.configuration.playbackRate
+            playbackRate: armedRate
         )
     }
 
