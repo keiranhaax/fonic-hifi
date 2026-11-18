@@ -1212,18 +1212,15 @@ actor FileImportProcessor {
         copyfile_state_set(state, UInt32(COPYFILE_STATE_BSIZE), &blockSize)
         let progressCallback: copyfile_callback_t = { what, stage, state, _, _, context in
             let progress = context.map { Unmanaged<CopyProgressContext>.fromOpaque($0).takeUnretainedValue() }
-            if stage == COPYFILE_ERR {
-                // Continuing would retry the failed step, so a write on a full
-                // disk would spin forever. Stop, and report the error.
+            if what == COPYFILE_COPY_DATA, stage == COPYFILE_ERR {
                 progress?.failure = errno
-                return COPYFILE_QUIT
             }
             if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS, let state, let progress {
                 var copied: off_t = 0
                 copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
                 progress.report(Int(copied))
             }
-            return Task.isCancelled ? COPYFILE_QUIT : COPYFILE_CONTINUE
+            return FileImportProcessor.copyStatusAction(what: what, stage: stage, isCancelled: Task.isCancelled)
         }
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(progressCallback, to: UnsafeRawPointer.self))
 
@@ -1244,6 +1241,17 @@ actor FileImportProcessor {
             if result == 0 || Task.isCancelled || failure == ECANCELED { throw CancellationError() }
             throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
         }
+    }
+
+    /// What copyfile should do after a status callback. A data error stops the
+    /// copy, because continuing would retry the failed write forever (for
+    /// example on a full disk), and its errno is reported. An extended
+    /// attribute that cannot be set on the copy is skipped, as before.
+    /// Cancellation stops any step.
+    nonisolated static func copyStatusAction(what: Int32, stage: Int32, isCancelled: Bool) -> Int32 {
+        if isCancelled { return COPYFILE_QUIT }
+        guard stage == COPYFILE_ERR else { return COPYFILE_CONTINUE }
+        return what == COPYFILE_COPY_DATA ? COPYFILE_QUIT : COPYFILE_SKIP
     }
 
     private nonisolated static func moveItem(_ sourceURL: URL, _ destinationURL: URL) throws {
