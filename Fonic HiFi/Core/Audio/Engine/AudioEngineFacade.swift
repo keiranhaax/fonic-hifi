@@ -326,7 +326,10 @@ public final class AudioEngineFacade: ObservableObject {
             }
         }
         self.sleepTimerManager.isPlaybackActive = { [weak self] in
-            self?.stateManager.currentState.isPlaying ?? false
+            // Loading, seeking and buffering are about to play: a timer that
+            // expires then must still stop playback.
+            guard let state = self?.stateManager.currentState else { return false }
+            return state.isActive && !state.isPaused
         }
         self.sleepTimerManager.onVolumeChange = { [weak self] volume in
             Task { @MainActor [weak self] in

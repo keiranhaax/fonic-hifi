@@ -198,6 +198,32 @@ final class SleepTimerManagerTests: XCTestCase {
         XCTAssertEqual(volumeChanges, [0.2, 0, 0.4], "the volume returns for the next play")
     }
 
+    func testFacadeCountsATransportAboutToPlayAsActive() throws {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let manager = SleepTimerManager()
+        let facade = AudioEngineFacade(
+            stateManager: stateManager,
+            runtimeMonitoringEnabled: false,
+            sleepTimerManager: manager
+        )
+        let isPlaybackActive = try XCTUnwrap(manager.isPlaybackActive)
+        let expectations: [(PlaybackState, Bool)] = [
+            (.playing(currentTime: 5, duration: 120), true),
+            (.loading(), true),
+            (.seeking(targetTime: 30, currentTime: 5), true),
+            (.buffering(progress: 0.5, currentTime: 5), true),
+            (.paused(currentTime: 5, duration: 120), false),
+            (.stopped, false),
+            (.idle, false),
+            (.error(.playbackFailed(reason: "test"), lastKnownTime: 5), false),
+        ]
+        for (state, expected) in expectations {
+            stateManager.forceUpdateState(state)
+            XCTAssertEqual(isPlaybackActive(), expected, "\(state)")
+        }
+        withExtendedLifetime(facade) {}
+    }
+
     func testFacadeStartsTheTimerWithoutALoadedEngine() async {
         let manager = SleepTimerManager()
         let facade = AudioEngineFacade(
