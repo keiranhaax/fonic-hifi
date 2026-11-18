@@ -92,6 +92,9 @@ private struct GenreTrackList: View {
 
     var body: some View {
         content
+            // TrackRowView's shared menu presents Add to Playlist, Track Info
+            // and removal through this host, inside the sheet.
+            .trackActionsHost()
             .safeAreaBar(edge: .top) {
                 header
             }
