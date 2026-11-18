@@ -189,6 +189,7 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(uiState.diagnosticsStatus.signalPath?.source.codec == "FLAC")
         #expect(uiState.diagnosticsStatus.signalPath?.engineIdentifier == AudioEngineType.avAudioEngine.rawValue)
         #expect(uiState.diagnosticsStatus.signalPath?.loadedFormat?.sampleRate == 96_000)
+        #expect(uiState.diagnosticsStatus.signalPath?.trackID == track.id)
         #expect(facade.diagnosticsStatus.signalPath == uiState.diagnosticsStatus.signalPath)
     }
 
