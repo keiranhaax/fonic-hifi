@@ -1170,13 +1170,48 @@ actor FileImportProcessor {
         var copyError: Error?
         coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { coordinatedURL in
             do {
-                try FileManager.default.copyItem(at: coordinatedURL, to: destinationURL)
+                try copyFileContents(from: coordinatedURL, to: destinationURL)
             } catch {
                 copyError = error
             }
         }
         if let coordinationError { throw coordinationError }
         if let copyError { throw copyError }
+    }
+
+    static let copyChunkSize = 1_048_576
+
+    /// Copies in bounded chunks and checks for cancellation between them, so
+    /// Cancel stops a large file promptly instead of after the whole copy. A
+    /// failed or cancelled copy removes its partial destination.
+    nonisolated static func copyFileContents(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        chunkSize: Int = copyChunkSize,
+        didCopyChunk: (Int) -> Void = { _ in },
+    ) throws {
+        let fileManager = FileManager.default
+        guard fileManager.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+
+        do {
+            let source = try FileHandle(forReadingFrom: sourceURL)
+            defer { try? source.close() }
+            let destination = try FileHandle(forWritingTo: destinationURL)
+            defer { try? destination.close() }
+
+            while true {
+                try Task.checkCancellation()
+                guard let chunk = try source.read(upToCount: max(1, chunkSize)), !chunk.isEmpty else { break }
+                try destination.write(contentsOf: chunk)
+                didCopyChunk(chunk.count)
+            }
+            try Task.checkCancellation()
+        } catch {
+            try? fileManager.removeItem(at: destinationURL)
+            throw error
+        }
     }
 
     private nonisolated static func moveItem(_ sourceURL: URL, _ destinationURL: URL) throws {

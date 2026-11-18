@@ -323,6 +323,47 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(track.replayGainTrack), -3, accuracy: 0.001)
     }
 
+    func testChunkedCopyCopiesEveryByte() throws {
+        let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        let payload = Data((0 ..< 10_000).map { UInt8($0 % 251) })
+        try payload.write(to: source)
+        let destination = directory.appendingPathComponent("copy.bin")
+        var chunkSizes: [Int] = []
+
+        try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 4_096) { chunkSizes.append($0) }
+
+        XCTAssertEqual(try Data(contentsOf: destination), payload)
+        XCTAssertEqual(chunkSizes, [4_096, 4_096, 1_808])
+    }
+
+    func testCancelledCopyStopsAtTheNextChunkAndRemovesThePartialFile() async throws {
+        let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
+        let source = directory.appendingPathComponent("source.bin")
+        try Data((0 ..< 8_192).map { UInt8($0 % 251) }).write(to: source)
+        let destination = directory.appendingPathComponent("copy.bin")
+
+        let copy = Task { () -> (chunks: Int, cancelled: Bool) in
+            var chunks = 0
+            do {
+                try FileImportProcessor.copyFileContents(from: source, to: destination, chunkSize: 1_024) { _ in
+                    chunks += 1
+                    // Cancel as if the person tapped Cancel during the first chunk.
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+                return (chunks, false)
+            } catch {
+                return (chunks, error is CancellationError)
+            }
+        }
+        let outcome = await copy.value
+
+        XCTAssertTrue(outcome.cancelled)
+        XCTAssertEqual(outcome.chunks, 1, "The copy must stop before reading the rest of the file")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
     @MainActor
     func testStalledSourceDownloadFailsOnlyThatFileBeforeCopying() async throws {
         let managedDirectory = try makeManagedImportDirectory(testCase: self)
