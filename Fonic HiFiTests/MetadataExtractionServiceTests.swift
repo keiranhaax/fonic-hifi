@@ -406,6 +406,188 @@ final class MetadataExtractionServiceTests: XCTestCase {
         }
     }
 
+    // MARK: - Native Tags in Real Files
+
+    func testReadsITunesLyricsNumbersGenreComposerCommentAndYear() async throws {
+        let url = try TaggedAudioFixture.m4a(testCase: self)
+
+        let metadata = try await extract(url, format: .aac)
+
+        XCTAssertEqual(metadata.title, "Tagged M4A")
+        XCTAssertEqual(metadata.artist, "M4A Artist")
+        XCTAssertEqual(metadata.album, "M4A Album")
+        XCTAssertEqual(metadata.lyrics, "M4A lyric one\nM4A lyric two")
+        XCTAssertEqual(metadata.genre, "M4A Genre")
+        XCTAssertEqual(metadata.composer, "M4A Composer")
+        XCTAssertEqual(metadata.comment, "M4A comment")
+        XCTAssertEqual(metadata.year, 2019)
+        XCTAssertEqual(metadata.trackNumber, 3)
+        XCTAssertEqual(metadata.totalTracks, 12)
+        XCTAssertEqual(metadata.discNumber, 2)
+        XCTAssertEqual(metadata.totalDiscs, 3)
+    }
+
+    func testReadsID3LyricsNumbersPeopleCommentAndReplayGain() async throws {
+        for version: UInt8 in [3, 4] {
+            let url = try TaggedAudioFixture.mp3(
+                frames: [
+                    .text("TIT2", "MP3 Title"),
+                    .text("TPE1", "MP3 Artist"),
+                    .text("TRCK", "3/12"),
+                    .text("TPOS", "2/3"),
+                    .text("TCOM", "MP3 Composer"),
+                    .text("TPE3", "MP3 Conductor"),
+                    .text(version == 4 ? "TDRC" : "TYER", "2001"),
+                    .lyrics("MP3 lyric one\nMP3 lyric two"),
+                    .comment(description: "iTunNORM", value: " 00000001 00000002"),
+                    .comment(description: "", value: "MP3 comment"),
+                    .userText(description: "REPLAYGAIN_TRACK_GAIN", value: "-6.50 dB"),
+                    .userText(description: "replaygain_album_gain", value: "-4.25 dB"),
+                ],
+                version: version,
+                testCase: self
+            )
+
+            let metadata = try await extract(url, format: .mp3)
+
+            let label = "ID3v2.\(version)"
+            XCTAssertEqual(metadata.title, "MP3 Title", label)
+            XCTAssertEqual(metadata.artist, "MP3 Artist", label)
+            XCTAssertEqual(metadata.lyrics, "MP3 lyric one\nMP3 lyric two", label)
+            XCTAssertEqual(metadata.trackNumber, 3, label)
+            XCTAssertEqual(metadata.totalTracks, 12, label)
+            XCTAssertEqual(metadata.discNumber, 2, label)
+            XCTAssertEqual(metadata.totalDiscs, 3, label)
+            XCTAssertEqual(metadata.composer, "MP3 Composer", label)
+            XCTAssertEqual(metadata.conductor, "MP3 Conductor", label)
+            XCTAssertEqual(metadata.year, 2001, label)
+            XCTAssertEqual(metadata.comment, "MP3 comment", "\(label): iTunes player notes are not comments")
+            XCTAssertEqual(try XCTUnwrap(metadata.replayGainTrack, label), -6.5, accuracy: 0.001)
+            XCTAssertEqual(try XCTUnwrap(metadata.replayGainAlbum, label), -4.25, accuracy: 0.001)
+        }
+    }
+
+    func testReadsVorbisLyricsNumbersPeopleCommentAndReplayGain() async throws {
+        let url = try TaggedAudioFixture.flac(
+            comments: [
+                ("TITLE", "Flac Title"),
+                ("ARTIST", "Flac Artist"),
+                ("ALBUM", "Flac Album"),
+                ("GENRE", "Flac Genre"),
+                ("COMPOSER", "Flac Composer"),
+                ("CONDUCTOR", "Flac Conductor"),
+                ("COMMENT", "Flac comment"),
+                ("DATE", "2019-05-01"),
+                ("TRACKNUMBER", "3"),
+                ("TRACKTOTAL", "12"),
+                ("DISCNUMBER", "2"),
+                ("DISCTOTAL", "3"),
+                ("LYRICS", "Flac lyric one\nFlac lyric two"),
+                ("REPLAYGAIN_TRACK_GAIN", "-6.50 dB"),
+                ("REPLAYGAIN_ALBUM_GAIN", "-4.25 dB"),
+            ],
+            testCase: self
+        )
+
+        let metadata = try await extract(url, format: .flac)
+
+        XCTAssertEqual(metadata.title, "Flac Title")
+        XCTAssertEqual(metadata.artist, "Flac Artist")
+        XCTAssertEqual(metadata.album, "Flac Album")
+        XCTAssertEqual(metadata.genre, "Flac Genre")
+        XCTAssertEqual(metadata.composer, "Flac Composer")
+        XCTAssertEqual(metadata.conductor, "Flac Conductor")
+        XCTAssertEqual(metadata.comment, "Flac comment")
+        XCTAssertEqual(metadata.year, 2019)
+        XCTAssertEqual(metadata.trackNumber, 3)
+        XCTAssertEqual(metadata.totalTracks, 12)
+        XCTAssertEqual(metadata.discNumber, 2)
+        XCTAssertEqual(metadata.totalDiscs, 3)
+        XCTAssertEqual(metadata.lyrics, "Flac lyric one\nFlac lyric two")
+        XCTAssertEqual(try XCTUnwrap(metadata.replayGainTrack), -6.5, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(metadata.replayGainAlbum), -4.25, accuracy: 0.001)
+    }
+
+    func testReadsAlternateVorbisLyricAndNumberFields() async throws {
+        let url = try TaggedAudioFixture.flac(
+            comments: [
+                ("UNSYNCED LYRICS", "Spaced lyric"),
+                ("TRACKNUMBER", "04/10"),
+                ("DISCNUMBER", "1"),
+                ("TOTALDISCS", "2"),
+            ],
+            testCase: self
+        )
+
+        let metadata = try await extract(url, format: .flac)
+
+        XCTAssertEqual(metadata.lyrics, "Spaced lyric")
+        XCTAssertEqual(metadata.trackNumber, 4)
+        XCTAssertEqual(metadata.totalTracks, 10)
+        XCTAssertEqual(metadata.discNumber, 1)
+        XCTAssertEqual(metadata.totalDiscs, 2)
+    }
+
+    func testRepeatedVorbisFieldsAreJoinedInFileOrder() async throws {
+        // AVFoundation reports one item per Vorbis field, so a repeated field
+        // must not overwrite the values before it.
+        let url = try TaggedAudioFixture.flac(
+            comments: [
+                ("TITLE", "First Title"),
+                ("TITLE", "Second Title"),
+                ("ARTIST", "Artist One"),
+                ("ARTIST", "Artist Two"),
+                ("ARTIST", "Artist One"),
+                ("GENRE", "Jazz"),
+                ("GENRE", "Blues"),
+                ("COMPOSER", "Composer A"),
+                ("COMPOSER", "Composer B"),
+                ("ALBUMARTIST", "Band A"),
+                ("ALBUMARTIST", "Band B"),
+            ],
+            testCase: self
+        )
+
+        let metadata = try await extract(url, format: .flac)
+
+        XCTAssertEqual(metadata.title, "First Title")
+        XCTAssertEqual(metadata.artist, "Artist One; Artist Two")
+        XCTAssertEqual(metadata.genre, "Jazz; Blues")
+        XCTAssertEqual(metadata.composer, "Composer A; Composer B")
+        XCTAssertEqual(metadata.albumArtist, "Band A; Band B")
+    }
+
+    func testEmbeddedTagReaderReturnsOnlyTagValues() async throws {
+        let url = try TaggedAudioFixture.flac(
+            comments: [("TITLE", "Ignored"), ("LYRICS", "Only lyrics"), ("TRACKNUMBER", "7")],
+            testCase: self
+        )
+        // Detection is never consulted, so the stub has no result for this file.
+        let service = MetadataExtractionService(formatDetectionService: StubFormatDetectionService())
+
+        let tags = try await service.extractEmbeddedTags(from: url)
+
+        XCTAssertEqual(tags, EmbeddedTagValues(lyrics: "Only lyrics", trackNumber: 7))
+    }
+
+    func testNumberPairsRejectZeroAndNonNumericValues() {
+        XCTAssertEqual(MetadataExtractionService.parseNumberPair(" 3 / 12 ").number, 3)
+        XCTAssertEqual(MetadataExtractionService.parseNumberPair(" 3 / 12 ").total, 12)
+        XCTAssertNil(MetadataExtractionService.parseNumberPair("0/12").number)
+        XCTAssertEqual(MetadataExtractionService.parseNumberPair("0/12").total, 12)
+        XCTAssertNil(MetadataExtractionService.parseNumberPair("A").number)
+        XCTAssertNil(MetadataExtractionService.parseNumberPair("/").total)
+        XCTAssertEqual(MetadataExtractionService.parseNumberPair("5/").number, 5)
+    }
+
+    private func extract(_ url: URL, format: AudioFormat) async throws -> TrackMetadata {
+        let detected = AudioFileInfo.create(url: url, format: format)
+        let service = MetadataExtractionService(
+            formatDetectionService: StubFormatDetectionService(results: [url: detected])
+        )
+        return try await service.extractTrackMetadata(from: url)
+    }
+
     // MARK: - Replay Gain Parsing Tests
 
     func testParseReplayGainValueWithNegativeDB() throws {

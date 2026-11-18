@@ -292,6 +292,38 @@ final class FileImportProcessorTests: XCTestCase {
     }
 
     @MainActor
+    func testImportStoresEmbeddedLyricsNumbersAndReplayGain() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let sourceURL = try TaggedAudioFixture.flac(
+            comments: [
+                ("TITLE", "Tagged Song"),
+                ("TRACKNUMBER", "5"),
+                ("TRACKTOTAL", "9"),
+                ("DISCNUMBER", "2"),
+                ("LYRICS", "First line\nSecond line"),
+                ("REPLAYGAIN_TRACK_GAIN", "-3.00 dB"),
+            ],
+            testCase: self
+        )
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let file = FileImportProcessor.DiscoveredAudioFile(originalURL: sourceURL, securityScopedBookmark: nil)
+
+        let results = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.title, "Tagged Song")
+        XCTAssertEqual(track.lyrics, "First line\nSecond line")
+        XCTAssertEqual(track.trackNumber, 5)
+        XCTAssertEqual(track.totalTracks, 9)
+        XCTAssertEqual(track.discNumber, 2)
+        XCTAssertEqual(try XCTUnwrap(track.replayGainTrack), -3, accuracy: 0.001)
+    }
+
+    @MainActor
     func testStalledSourceDownloadFailsOnlyThatFileBeforeCopying() async throws {
         let managedDirectory = try makeManagedImportDirectory(testCase: self)
         let sourceFiles = try makeTemporaryFiles(count: 2, testCase: self)
