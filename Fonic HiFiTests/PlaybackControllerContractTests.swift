@@ -163,9 +163,12 @@ struct PlaybackControllerContractTests {
         harness.progressTimer.stop()
     }
 
-    @Test("Refreshing respects gapless eligibility when crossfade is enabled")
+    // Crossfade mode used to make the successor ineligible, so enabling a
+    // crossfade dropped it. It now arms the duration as an overlap: the
+    // handover changed, so the successor is re-armed while it is silent.
+    @Test("Enabling a crossfade re-arms the successor with the overlap")
     @MainActor
-    func refreshRespectsCrossfadeEligibility() async throws {
+    func refreshRearmsTheSuccessorForACrossfade() async throws {
         let harness = ContractHarness()
         let tracks = harness.makeQueue(count: 2)
         try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
@@ -174,7 +177,25 @@ struct PlaybackControllerContractTests {
         )
         harness.engine.events.removeAll()
 
-        await harness.controller.refreshPreparedTransition()
+        await harness.controller.refreshPreparedTransitionAfterTransitionChange()
+
+        #expect(harness.engine.events == [.invalidate, .prepareNext(tracks[1].url)])
+        #expect(harness.engine.armedURL == tracks[1].url)
+        harness.progressTimer.stop()
+    }
+
+    @Test("Enabling a crossfade with gapless off drops the armed successor")
+    @MainActor
+    func refreshDropsTheSuccessorWhenGaplessIsOff() async throws {
+        let harness = ContractHarness()
+        let tracks = harness.makeQueue(count: 2)
+        try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
+        await harness.engineManager.updateConfiguration(
+            harness.engineManager.configuration.with(crossfadeDuration: 2).with(enableGapless: false)
+        )
+        harness.engine.events.removeAll()
+
+        await harness.controller.refreshPreparedTransitionAfterTransitionChange()
 
         #expect(harness.engine.events == [.invalidate])
         #expect(harness.engine.armedURL == nil)
