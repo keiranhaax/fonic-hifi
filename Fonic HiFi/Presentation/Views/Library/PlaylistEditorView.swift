@@ -13,7 +13,10 @@ struct PlaylistEditorView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
     @Environment(\.libraryPlaylistsDidChange) private var playlistsDidChange
+    @Environment(\.dismiss) private var dismiss
     @State private var showingTrackPicker = false
+    @State private var renaming: PlaylistManagementTarget?
+    @State private var deleting: PlaylistManagementTarget?
     private let fallbackTitle: String
 
     private let logger = Log.logger(.library)
@@ -57,9 +60,31 @@ struct PlaylistEditorView: View {
                         Label("Add Tracks", systemImage: "plus")
                     }
                     .disabled(viewModel.isSaving)
+
+                    Menu {
+                        PlaylistManagementMenuItems(
+                            target: PlaylistManagementTarget(id: playlist.id, name: playlist.name),
+                            isEnabled: dataManager?.mutationPolicy == .normal && !viewModel.isSaving,
+                            renaming: $renaming,
+                            deleting: $deleting
+                        )
+                    } label: {
+                        Label("Playlist Options", systemImage: "ellipsis")
+                    }
+                    .accessibilityIdentifier("PlaylistOptionsMenu")
                 }
             }
         }
+        .playlistManagement(
+            renaming: $renaming,
+            deleting: $deleting,
+            onRenamed: { _ in
+                Task { await viewModel.reload() }
+            },
+            onDeleted: { _ in
+                dismiss()
+            }
+        )
         .sheet(isPresented: $showingTrackPicker) {
             PlaylistTrackPickerView(
                 tracks: viewModel.availableTracks,

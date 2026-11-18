@@ -97,6 +97,8 @@ struct LibraryView: View {
     @State private var selectedArtist: ArtistEntity?
     @State private var selectedPlaylist: PlaylistEntity?
     @State private var playlistRequest: AddToPlaylistRequest?
+    @State private var renamingPlaylist: PlaylistManagementTarget?
+    @State private var deletingPlaylist: PlaylistManagementTarget?
     @State private var searchTask: Task<Void, Never>?
 
     private let logger = Log.logger(.library)
@@ -195,6 +197,9 @@ struct LibraryView: View {
         .sheet(item: $playlistRequest) { request in
             AddToPlaylistSheet(trackIDs: request.trackIDs)
         }
+        // The data manager bumps the library revision after each change, which
+        // refreshes the list in place.
+        .playlistManagement(renaming: $renamingPlaylist, deleting: $deletingPlaylist)
         .environment(\.libraryPlaylistsDidChange, { [viewModel] in
             Task { await viewModel.reload(section: .playlists) }
         })
@@ -537,6 +542,23 @@ struct LibraryView: View {
                     .buttonStyle(.plain)
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Open playlist \(playlist.name)")
+                    .contextMenu {
+                        playlistActions(for: playlist)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        if canEditPlaylists {
+                            Button(role: .destructive) {
+                                deletingPlaylist = PlaylistManagementTarget(playlist)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                            Button {
+                                renamingPlaylist = PlaylistManagementTarget(playlist)
+                            } label: {
+                                Label("Rename", systemImage: "pencil")
+                            }
+                        }
+                    }
                     .onAppear {
                         loadNextPage(for: .playlists, index: index)
                     }
@@ -651,6 +673,9 @@ struct LibraryView: View {
                     }
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                playlistActions(for: playlist)
+            }
         }
         .id(viewModel.contentIdentity(for: .playlists))
     }
@@ -658,6 +683,20 @@ struct LibraryView: View {
     /// Recovery mode opens an empty store that cannot be changed.
     private var isLibraryReadOnly: Bool {
         dataManager?.mutationPolicy == .readOnly
+    }
+
+    private var canEditPlaylists: Bool {
+        dataManager?.mutationPolicy == .normal
+    }
+
+    @ViewBuilder
+    private func playlistActions(for playlist: PlaylistEntity) -> some View {
+        PlaylistManagementMenuItems(
+            target: PlaylistManagementTarget(playlist),
+            isEnabled: canEditPlaylists,
+            renaming: $renamingPlaylist,
+            deleting: $deletingPlaylist
+        )
     }
 
     private func viewMode(for section: LibraryViewModel.Section) -> LibraryViewMode {
@@ -1284,6 +1323,7 @@ private struct PlaylistEntityDetailView: View {
             switch destination {
             case .resolving:
                 Color.clear
+                    .navigationTitle(playlist.name)
             case let .editor(store):
                 PlaylistEditorView(playlist: playlist, store: store)
             case let .smart(model):
@@ -1294,9 +1334,11 @@ private struct PlaylistEntityDetailView: View {
                     systemImage: "music.note.list",
                     description: Text("The playlist could not be loaded.")
                 )
+                .navigationTitle(playlist.name)
             }
         }
-        .navigationTitle(playlist.name)
+        // The editor and the smart-playlist view title themselves, so a rename
+        // shows at once; only the interim states use the row's name.
         .navigationBarTitleDisplayMode(.inline)
         .task(id: playlist.id) {
             resolveDestination()
