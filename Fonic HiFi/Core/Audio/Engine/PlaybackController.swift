@@ -62,7 +62,8 @@ extension PlaybackQueueHandling {
 @MainActor
 final class PlaybackController {
     typealias DiagnosticsHandler = @MainActor (Track, AudioFileInfo?) async -> Void
-    typealias TrackCompletionHandler = @MainActor () async -> Void
+    /// Receives the transport generation the completing track belonged to.
+    typealias TrackCompletionHandler = @MainActor (_ completedTransport: UInt64) async -> Void
     typealias LoopCheckHandler = @MainActor (TimeInterval) -> TimeInterval?
 
     /// Foreground cadence keeps the visible progress and A-B loop boundary
@@ -433,8 +434,8 @@ final class PlaybackController {
             activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
             await applyPlaybackParameters(engine: engine, gainStage: gainStage.plan)
 
-            // Set completion handler for auto-advance.
-            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self))
+            // Set completion handler for auto-advance, bound to this start.
+            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
 
             if !adoptedPreparedTransition {
                 try await engine.play()
@@ -849,6 +850,8 @@ final class PlaybackController {
             )
             guard crossfadeGeneration == generation else { throw CancellationError() }
             transportGeneration &+= 1
+            // The target's completion belongs to this transport.
+            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
             activeChannelCount = channelCount
             activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
             // The adapter has committed. Queue identity must commit before any
@@ -878,10 +881,11 @@ final class PlaybackController {
             crossfadeGeneration = nil
             if pendingCrossfadeCompletion {
                 pendingCrossfadeCompletion = false
+                let transport = transportGeneration
                 Task { @MainActor [weak self] in
                     guard let self, self.uiState.currentTrack?.id == displayTrack.id,
                           self.stateManager.currentState.isPlaying else { return }
-                    await self.handleTrackCompletion()
+                    await self.handleTrackCompletion(transport: transport)
                 }
             } else {
                 // The target owns transport now; arm its successor as a start does.
@@ -937,7 +941,7 @@ final class PlaybackController {
         let gainStage = resolveGainStage(for: audioTrack, profile: activeLoudnessProfile, engine: engine, channelCount: activeChannelCount)
         activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
         await applyPlaybackParameters(engine: engine, gainStage: gainStage.plan)
-        engine.setCompletionHandler(Self.makeCompletionHandler(owner: self))
+        engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
 
         if position > 0 {
             try await engine.seek(to: position)
@@ -971,12 +975,17 @@ final class PlaybackController {
         return (lhs as AnyObject) === (rhs as AnyObject)
     }
 
+    /// The handler carries the transport generation of the start that
+    /// installed it, so a completion is attributed to the track the engine
+    /// was rendering, not to whatever owns transport by the time it is
+    /// handled.
     private nonisolated static func makeCompletionHandler(
-        owner: PlaybackController
+        owner: PlaybackController,
+        transport: UInt64
     ) -> () -> Void {
         { [weak owner] in
             Task { @MainActor [weak owner] in
-                await owner?.handleTrackCompletion()
+                await owner?.handleTrackCompletion(transport: transport)
             }
         }
     }
@@ -1503,9 +1512,15 @@ final class PlaybackController {
     }
 
     /// Handle track completion - called when engine finishes playing naturally
-    private func handleTrackCompletion() async {
+    private func handleTrackCompletion(transport: UInt64) async {
         if crossfadeGeneration != nil {
             pendingCrossfadeCompletion = true
+            return
+        }
+        // A start, stop or recovery since this track's start owns transport;
+        // its progress and state must not be touched.
+        guard transport == transportGeneration else {
+            logger.info("Ignored the completion of a track that no longer owns transport")
             return
         }
         logger.info("Track completed naturally")
@@ -1513,7 +1528,7 @@ final class PlaybackController {
 
         // Invoke the completion callback (set by facade for auto-advance)
         if let onTrackComplete {
-            await onTrackComplete()
+            await onTrackComplete(transport)
         } else {
             // No callback set - just stop
             stateManager.updateState(.stopped)

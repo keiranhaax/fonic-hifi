@@ -257,13 +257,12 @@ public final class AudioEngineFacade: ObservableObject {
         _ = stateCoordinator
 
         // Wire up auto-advance when tracks complete
-        playbackController.onTrackComplete = { [weak self] in
+        playbackController.onTrackComplete = { [weak self] completedTransport in
             guard let self else { return }
-            // The transport this completion ended. A user request still in
-            // flight (a selection that was loading) is not superseded: the
-            // completion waits for it and advances only if no start committed
-            // since this track ended.
-            let completedTransport = self.playbackController.transportGeneration
+            // `completedTransport` is the transport the completed track
+            // belonged to. A user request still in flight (a selection that
+            // was loading) is not superseded: the completion waits for it and
+            // advances only if no start committed since that track's start.
 
             do {
                 try await self.performLatestPlaybackRequest(supersedingPending: false) {
