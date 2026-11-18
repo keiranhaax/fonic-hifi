@@ -16,7 +16,7 @@ enum ImportPickerSurface: Equatable, Sendable {
         case .fileSelection:
             String(localized: "Unable to Select Files")
         case .fileManager:
-            String(localized: "Unable to Import Files")
+            String(localized: "Unable to Copy Files")
         }
     }
 
@@ -25,7 +25,7 @@ enum ImportPickerSurface: Equatable, Sendable {
         case .fileSelection:
             String(localized: "The file picker could not complete your selection. Try again.")
         case .fileManager:
-            String(localized: "The file picker could not complete the import request. Try again.")
+            String(localized: "The file picker could not complete the copy. Try again.")
         }
     }
 }

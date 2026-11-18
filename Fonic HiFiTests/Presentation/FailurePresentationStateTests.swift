@@ -75,8 +75,8 @@ struct FailurePresentationStateTests {
             ),
             PickerFailureScenario(
                 surface: .fileManager,
-                expectedTitle: "Unable to Import Files",
-                expectedMessageFragment: "import request"
+                expectedTitle: "Unable to Copy Files",
+                expectedMessageFragment: "the copy"
             ),
         ]
     )
