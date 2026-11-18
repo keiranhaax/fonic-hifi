@@ -22,14 +22,65 @@ public protocol MetadataExtracting: Sendable {
 /// generated name, so file-name fallbacks must come from this source instead.
 public struct ImportedFileSource: Sendable, Equatable {
     public let url: URL
+    /// Folders from the folder the person picked down to the file's parent,
+    /// starting with the picked folder; empty for a file picked on its own.
+    public let folderNames: [String]
 
-    public init(url: URL) {
+    public init(url: URL, folderNames: [String] = []) {
         self.url = url
+        self.folderNames = folderNames
+    }
+}
+
+/// Values an untagged file falls back to, from its own name and the folders
+/// it was picked in: "Artist/Album/CD 2/01 Title.flac" gives artist, album,
+/// disc 2, track 1 and the title "Title". Tags always win over these.
+struct UntaggedFileNaming: Equatable {
+    let title: String
+    let trackNumber: Int?
+    let discNumber: Int?
+    let artist: String?
+    let album: String?
+
+    init(source: ImportedFileSource) {
+        let parsed = Self.parseFileName(source.url.deletingPathExtension().lastPathComponent)
+        var folders = source.folderNames
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var folderDisc: Int?
+        if let last = folders.last, let disc = Self.discNumber(fromFolderName: last) {
+            folderDisc = disc
+            folders.removeLast()
+        }
+        title = parsed.title
+        trackNumber = parsed.track
+        discNumber = parsed.disc ?? folderDisc
+        album = folders.last
+        artist = folders.count >= 2 ? folders[folders.count - 2] : nil
     }
 
-    /// The title an untagged file gets: its own name without the extension.
-    var fallbackTitle: String {
-        url.deletingPathExtension().lastPathComponent
+    /// Splits a leading track number from a file name. Only unambiguous forms
+    /// count: a zero-padded number ("01 Title"), a number followed by a
+    /// separator ("1. Title", "12 - Title", "3_Title"), or disc and track
+    /// ("1-03 Title"). "99 Luftballons" and "2001" stay whole.
+    static func parseFileName(_ name: String) -> (title: String, track: Int?, disc: Int?) {
+        let whole = (name, Int?.none, Int?.none)
+        if let match = name.wholeMatch(of: /(\d{1,2})-(\d{2,3})[\s._-]+(.*\S.*)/) {
+            return (String(match.3).trimmingCharacters(in: .whitespaces), Int(match.2), Int(match.1))
+        }
+        if let match = name.wholeMatch(of: /(0\d{1,2})[\s._-]+(.*\S.*)/) {
+            return (String(match.2).trimmingCharacters(in: .whitespaces), Int(match.1), nil)
+        }
+        if let match = name.wholeMatch(of: /(\d{1,3})\s*[._-]\s*(.*\S.*)/) {
+            return (String(match.2).trimmingCharacters(in: .whitespaces), Int(match.1), nil)
+        }
+        return whole
+    }
+
+    /// "CD 2", "Disc2", "disk 02": a folder that only names a disc of the album.
+    static func discNumber(fromFolderName name: String) -> Int? {
+        guard let match = name.wholeMatch(of: /(?i)(?:cd|disc|disk)\s*(\d{1,2})/) else { return nil }
+        return Int(match.1)
     }
 }
 
@@ -250,18 +301,19 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
             throw MetadataExtractionError.invalidFormat(url)
         }
 
-        // Create TrackMetadata with extracted information
+        // Missing tags fall back to the source's file and folder names.
+        let naming = UntaggedFileNaming(source: source)
         let trackMetadata = TrackMetadata(
             url: url,
-            title: metadataValues.title ?? source.fallbackTitle,
-            artist: metadataValues.artist ?? "Unknown Artist",
-            album: metadataValues.album ?? "Unknown Album",
+            title: metadataValues.title ?? naming.title,
+            artist: metadataValues.artist ?? naming.artist ?? "Unknown Artist",
+            album: metadataValues.album ?? naming.album ?? "Unknown Album",
             albumArtist: metadataValues.albumArtist,
             genre: metadataValues.genre,
             year: metadataValues.year,
-            trackNumber: metadataValues.trackNumber,
+            trackNumber: metadataValues.trackNumber ?? naming.trackNumber,
             totalTracks: metadataValues.trackCount,
-            discNumber: metadataValues.discNumber,
+            discNumber: metadataValues.discNumber ?? naming.discNumber,
             totalDiscs: metadataValues.discCount,
             composer: metadataValues.composer,
             conductor: metadataValues.conductor,

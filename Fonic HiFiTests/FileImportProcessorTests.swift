@@ -293,6 +293,31 @@ final class FileImportProcessorTests: XCTestCase {
     }
 
     @MainActor
+    func testUntaggedFilesInAPickedFolderTakeNamesFromTheirFolders() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let root = try makeTemporaryTestDirectory(named: "FolderNames", testCase: self)
+        let artistFolder = root.appendingPathComponent("Some Artist", isDirectory: true)
+        let albumFolder = artistFolder.appendingPathComponent("Some Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: albumFolder, withIntermediateDirectories: true)
+        try makeValidPCMTestWAVData().write(to: albumFolder.appendingPathComponent("01 First Light.wav"))
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+
+        let discovered = await environment.processor.discoverAudioFiles(from: [artistFolder])
+        XCTAssertEqual(discovered.first?.folderNames, ["Some Artist", "Some Album"])
+        let results = await environment.processor.processFiles(discovered, maxConcurrentTasks: 1)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 1)
+        let track = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.title, "First Light")
+        XCTAssertEqual(track.trackNumber, 1)
+        XCTAssertEqual(track.artist, "Some Artist")
+        XCTAssertEqual(track.album, "Some Album")
+    }
+
+    @MainActor
     func testImportStoresEmbeddedLyricsNumbersAndReplayGain() async throws {
         let managedDirectory = try makeManagedImportDirectory(testCase: self)
         let sourceURL = try TaggedAudioFixture.flac(

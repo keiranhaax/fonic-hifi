@@ -580,6 +580,70 @@ final class MetadataExtractionServiceTests: XCTestCase {
         XCTAssertEqual(MetadataExtractionService.parseNumberPair("5/").number, 5)
     }
 
+    // MARK: - Untagged File Fallbacks
+
+    func testFileNamesGiveATrackNumberOnlyWhenItIsUnambiguous() {
+        let cases: [(String, String, Int?, Int?)] = [
+            ("01 Morning", "Morning", 1, nil),
+            ("1. Morning", "Morning", 1, nil),
+            ("12 - Morning", "Morning", 12, nil),
+            ("03_Morning", "Morning", 3, nil),
+            ("1-03 Morning", "Morning", 3, 1),
+            ("99 Luftballons", "99 Luftballons", nil, nil),
+            ("2001", "2001", nil, nil),
+            ("01", "01", nil, nil),
+            ("Morning", "Morning", nil, nil),
+        ]
+        for (name, title, track, disc) in cases {
+            let parsed = UntaggedFileNaming.parseFileName(name)
+            XCTAssertEqual(parsed.title, title, name)
+            XCTAssertEqual(parsed.track, track, name)
+            XCTAssertEqual(parsed.disc, disc, name)
+        }
+    }
+
+    func testFoldersGiveArtistAlbumAndDiscForUntaggedFiles() {
+        let url = URL(filePath: "/picked/Music/Some Artist/Some Album/CD 2/04 Song.wav")
+        let naming = UntaggedFileNaming(
+            source: ImportedFileSource(url: url, folderNames: ["Music", "Some Artist", "Some Album", "CD 2"])
+        )
+        XCTAssertEqual(naming.artist, "Some Artist")
+        XCTAssertEqual(naming.album, "Some Album")
+        XCTAssertEqual(naming.discNumber, 2)
+        XCTAssertEqual(naming.trackNumber, 4)
+        XCTAssertEqual(naming.title, "Song")
+
+        let albumOnly = UntaggedFileNaming(source: ImportedFileSource(url: url, folderNames: ["Some Album"]))
+        XCTAssertEqual(albumOnly.album, "Some Album")
+        XCTAssertNil(albumOnly.artist)
+
+        let single = UntaggedFileNaming(source: ImportedFileSource(url: url))
+        XCTAssertNil(single.album)
+        XCTAssertNil(single.artist)
+    }
+
+    func testTagsWinOverFileAndFolderNames() async throws {
+        let url = try TaggedAudioFixture.flac(
+            comments: [("TITLE", "Tagged"), ("ARTIST", "Tag Artist"), ("ALBUM", "Tag Album"), ("TRACKNUMBER", "7")],
+            testCase: self
+        )
+        let detected = AudioFileInfo.create(url: url, format: .flac)
+        let service = MetadataExtractionService(
+            formatDetectionService: StubFormatDetectionService(results: [url: detected])
+        )
+        let source = ImportedFileSource(
+            url: URL(filePath: "/picked/Folder Artist/Folder Album/01 Folder Title.flac"),
+            folderNames: ["Folder Artist", "Folder Album"]
+        )
+
+        let metadata = try await service.extractTrackMetadata(from: url, source: source)
+
+        XCTAssertEqual(metadata.title, "Tagged")
+        XCTAssertEqual(metadata.artist, "Tag Artist")
+        XCTAssertEqual(metadata.album, "Tag Album")
+        XCTAssertEqual(metadata.trackNumber, 7)
+    }
+
     private func extract(_ url: URL, format: AudioFormat) async throws -> TrackMetadata {
         let detected = AudioFileInfo.create(url: url, format: format)
         let service = MetadataExtractionService(

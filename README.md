@@ -81,6 +81,8 @@ Online metadata enrichment is **off by default**. Each source is a separate togg
 | [MusicBrainz](https://musicbrainz.org) and [Cover Art Archive](https://coverartarchive.org) | Artist/album names, barcodes, or MusicBrainz IDs | Metadata and artwork |
 | Apple Music (MusicKit) | Artist and album names, barcodes, or Apple Music IDs, after you grant MusicKit access | Fallback metadata and artwork |
 
+For a file without artist or album tags, those names come from the folders it was imported from.
+
 Requests to TheAudioDB, MusicBrainz, and the Cover Art Archive, and artwork downloads from every source, are not made over a Low Data Mode connection; lookups resume when the connection allows them.
 
 Data returned by these services, including artwork, is subject to each provider's terms; the MIT license covers this source code only.

@@ -11,7 +11,9 @@ extension TrackDataActor {
     /// Restores titles that an earlier import took from its staged copy's name
     /// (`.staging-<UUID>-<name>`) when a file had no title tag. Only titles that
     /// still have that exact form change, so running it again changes nothing
-    /// and a title someone edited is left alone.
+    /// and a title someone edited is left alone. The name is read the way new
+    /// imports read it, so "01 Song" gives the title "Song" and fills an empty
+    /// track number.
     func repairStagedImportTitles(batchSize: Int = 100) throws -> Int {
         try requireMutationAllowed()
         let prefix = ImportStagingName.prefix
@@ -34,8 +36,11 @@ extension TrackDataActor {
         do {
             for track in tracks {
                 try Task.checkCancellation()
-                guard let title = ImportStagingName.sourceName(fromStagedName: track.title) else { continue }
-                track.title = title
+                guard let name = ImportStagingName.sourceName(fromStagedName: track.title) else { continue }
+                let parsed = UntaggedFileNaming.parseFileName(name)
+                track.title = parsed.title
+                if track.trackNumber == nil, let number = parsed.track { track.trackNumber = number }
+                if track.discNumber == nil, let disc = parsed.disc { track.discNumber = disc }
                 repairedCount += 1
                 pendingCount += 1
                 if pendingCount >= effectiveBatchSize {

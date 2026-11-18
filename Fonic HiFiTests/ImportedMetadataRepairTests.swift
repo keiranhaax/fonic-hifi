@@ -47,6 +47,26 @@ final class ImportedMetadataRepairTests: XCTestCase {
         XCTAssertEqual(secondPass, 0, "A repaired title no longer has the staged form")
     }
 
+    func testNumberedStagedTitleIsReadLikeANewImport() async throws {
+        let store = try makeStore()
+        let numbered = makeTrack(title: stagedTitle("03 Evening Song"))
+        let alreadyNumbered = makeTrack(title: stagedTitle("04 Night Song"))
+        alreadyNumbered.trackNumber = 9
+        let context = ModelContext(store.container)
+        [numbered, alreadyNumbered].forEach(context.insert)
+        try context.save()
+
+        _ = try await store.actor.repairStagedImportTitles()
+
+        let tracks = try ModelContext(store.container).fetch(FetchDescriptor<Track>())
+        let first = try XCTUnwrap(tracks.first { $0.id == numbered.id })
+        XCTAssertEqual(first.title, "Evening Song")
+        XCTAssertEqual(first.trackNumber, 3)
+        let second = try XCTUnwrap(tracks.first { $0.id == alreadyNumbered.id })
+        XCTAssertEqual(second.title, "Night Song")
+        XCTAssertEqual(second.trackNumber, 9, "An existing track number is kept")
+    }
+
     func testCompletedRepairDoesNotRunAgain() async throws {
         let store = try makeStore()
         let repair = makeRepair(store.actor)

@@ -65,6 +65,16 @@ actor FileImportProcessor {
     struct DiscoveredAudioFile: Sendable {
         let originalURL: URL
         let securityScopedBookmark: Data?
+        /// Folders from the picked folder down to the file's parent, which
+        /// untagged files take artist and album names from; empty for a file
+        /// picked on its own.
+        let folderNames: [String]
+
+        init(originalURL: URL, securityScopedBookmark: Data?, folderNames: [String] = []) {
+            self.originalURL = originalURL
+            self.securityScopedBookmark = securityScopedBookmark
+            self.folderNames = folderNames
+        }
     }
 
     struct ProcessedFileError: Error, Sendable, LocalizedError {
@@ -851,6 +861,7 @@ actor FileImportProcessor {
         ) else {
             return true
         }
+        let rootComponents = directoryURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
 
         while let fileURL = enumerator.nextObject() as? URL {
             if Task.isCancelled {
@@ -866,7 +877,16 @@ actor FileImportProcessor {
 
             if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
                 let bookmark = bookmarkData(for: fileURL, requiresSecurityScope: requiresSecurityScope)
-                guard yield(DiscoveredAudioFile(originalURL: fileURL, securityScopedBookmark: bookmark)) else {
+                let fileComponents = fileURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+                let folderNames = fileComponents.starts(with: rootComponents)
+                    ? [directoryURL.lastPathComponent] + fileComponents.dropFirst(rootComponents.count).dropLast()
+                    : []
+                let file = DiscoveredAudioFile(
+                    originalURL: fileURL,
+                    securityScopedBookmark: bookmark,
+                    folderNames: folderNames
+                )
+                guard yield(file) else {
                     return false
                 }
                 await Task.yield()
@@ -1004,7 +1024,7 @@ actor FileImportProcessor {
             // The staged copy has a generated name; untagged titles come from the source.
             let trackMetadata = try await metadataExtractor.extractTrackMetadata(
                 from: currentStagingURL,
-                source: ImportedFileSource(url: resolvedURL),
+                source: ImportedFileSource(url: resolvedURL, folderNames: file.folderNames),
             )
             guard Self.isFinite(trackMetadata) else {
                 throw ImportValidationError.invalidMetadata
