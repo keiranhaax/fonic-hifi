@@ -264,6 +264,13 @@ actor AudioDBClient {
         let signature: String
         let retryAfter: Date
         var reviewCandidate: ReviewCandidate?
+        /// The signature a carried checkpoint had just before; it is accepted
+        /// too while the local change that caused the carry is being written.
+        var previousSignature: String?
+
+        func matches(_ signature: String) -> Bool {
+            self.signature == signature || previousSignature == signature
+        }
     }
     private let checkpointURL: URL?
     private var checkpoints: [String: Checkpoint]?
@@ -291,7 +298,7 @@ actor AudioDBClient {
         return targets.filter { target in
             if force.contains(target.cacheKey) { return true }
             guard let previous = checkpoints?[target.cacheKey] else { return true }
-            return previous.signature != checkpointScope + target.signature || previous.retryAfter <= now
+            return !previous.matches(checkpointScope + target.signature) || previous.retryAfter <= now
         }
     }
 
@@ -320,7 +327,7 @@ actor AudioDBClient {
         var candidates: [String: ReviewCandidate] = [:]
         for target in targets {
             guard let checkpoint = checkpoints?[target.cacheKey],
-                  checkpoint.signature == checkpointScope + target.signature,
+                  checkpoint.matches(checkpointScope + target.signature),
                   let candidate = checkpoint.reviewCandidate
             else {
                 continue
@@ -330,10 +337,12 @@ actor AudioDBClient {
         return candidates
     }
 
-    /// Re-signs checkpoints for targets that changed only because a local
-    /// backfill filled song numbers, so that change alone does not make every
-    /// album due for another lookup. Checkpoints already re-signed by a
-    /// lookup, or targets that changed in any other way, are left alone.
+    /// Re-signs checkpoints for targets that change only because a local
+    /// backfill fills song numbers, so that change alone does not make every
+    /// album due for another lookup. The backfill calls this before it writes,
+    /// so the old signature stays accepted until the write lands. Checkpoints
+    /// already re-signed by a lookup, or targets that changed in any other way,
+    /// are left alone.
     func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to current: [MetadataEnrichmentTarget]) {
         if checkpoints == nil { checkpoints = loadCheckpoints() }
         let earlier = Dictionary(previous.map { ($0.cacheKey, $0) }, uniquingKeysWith: { first, _ in first })
@@ -350,7 +359,8 @@ actor AudioDBClient {
             checkpoints?[target.cacheKey] = Checkpoint(
                 signature: scope + target.signature,
                 retryAfter: checkpoint.retryAfter,
-                reviewCandidate: checkpoint.reviewCandidate
+                reviewCandidate: checkpoint.reviewCandidate,
+                previousSignature: checkpoint.signature
             )
             changed = true
         }

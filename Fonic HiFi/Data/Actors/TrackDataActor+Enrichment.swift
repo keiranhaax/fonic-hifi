@@ -19,7 +19,7 @@ struct MetadataEnrichmentTarget: Sendable {
     let title: String
     var year: Int?
     var needsArtwork: Bool
-    let songs: [Song]
+    var songs: [Song]
     var barcode: String?
     var country: String?
     var totalTracks: Int?
@@ -42,6 +42,21 @@ struct MetadataEnrichmentTarget: Sendable {
                       totalTracks.map(String.init) ?? "", String(needsArtwork)] + songValues +
             providerIDs.keys.sorted().map { $0 + "=" + (providerIDs[$0] ?? "") }
         return Data(values.joined(separator: "\n").utf8).sha256Hex()
+    }
+
+    /// This target as it will look once `tags` (by track ID) fill its songs'
+    /// empty numbers, the way the embedded-tag backfill writes them.
+    func fillingSongNumbers(from tags: [UUID: EmbeddedTagValues]) -> Self {
+        var filled = self
+        filled.songs = songs.map { song in
+            guard let values = tags[song.id] else { return song }
+            return Song(
+                id: song.id, title: song.title, artist: song.artist,
+                number: song.number ?? values.trackNumber, duration: song.duration,
+                disc: song.disc ?? values.discNumber, totalTracks: song.totalTracks ?? values.totalTracks
+            )
+        }
+        return filled
     }
 
     /// True when this target differs from `previous` only because song

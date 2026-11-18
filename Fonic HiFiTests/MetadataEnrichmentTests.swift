@@ -578,6 +578,38 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(ordered, ["C", "D", "B", "A", "E"])
     }
 
+    func testCarriedCheckpointAcceptsTheSignatureBeforeAndAfterFilledNumbers() async throws {
+        let directory = try makeTemporaryTestDirectory(named: "DualSignature", testCase: self)
+        let client = AudioDBClient(interval: .zero, checkpointURL: directory.appendingPathComponent("lookups.json"), transport: { _, _ in
+            throw URLError(.notConnectedToInternet)
+        })
+        let songID = UUID()
+        let target = MetadataEnrichmentTarget(
+            id: UUID(), kind: .album, artist: "Artist", title: "Album", year: nil, needsArtwork: false,
+            songs: [.init(id: songID, title: "Song", artist: "Artist", number: nil, duration: 100)]
+        )
+        _ = await client.pendingTargets([target])
+        await client.recordAttempt(target)
+        let filled = target.fillingSongNumbers(from: [songID: EmbeddedTagValues(trackNumber: 1)])
+
+        await client.carryCheckpoints(from: [target], to: [filled])
+
+        let dueBeforeWrite = await client.pendingTargets([target])
+        let dueAfterWrite = await client.pendingTargets([filled])
+        XCTAssertTrue(dueBeforeWrite.isEmpty, "Until the backfill writes, the old signature is still accepted")
+        XCTAssertTrue(dueAfterWrite.isEmpty)
+        var edited = filled
+        edited.year = 1999
+        let dueAfterEdit = await client.pendingTargets([edited])
+        XCTAssertEqual(dueAfterEdit.count, 1, "Any other change still makes the album due")
+
+        var renumbered = filled
+        renumbered.songs = [.init(id: songID, title: "Song", artist: "Artist", number: 2, duration: 100)]
+        await client.carryCheckpoints(from: [filled], to: [renumbered])
+        let dueAfterRenumber = await client.pendingTargets([renumbered])
+        XCTAssertEqual(dueAfterRenumber.count, 1, "Changing an existing number is not a fill and is not carried")
+    }
+
     func testCheckpointChangesWhenMatchingEvidenceOrArtworkNeedChanges() async throws {
         let fixture = try makeFixture()
         let client = client(fixture, transport: FixtureTransport(image: makeImage()))

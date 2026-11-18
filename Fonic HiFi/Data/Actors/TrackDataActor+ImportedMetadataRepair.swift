@@ -283,7 +283,7 @@ struct ImportedMetadataRepair {
         var changedCount = 0
         var unreadableTrackIDs: [UUID] = []
         var scannedCount = 0
-        var targetsBefore: [MetadataEnrichmentTarget]?
+        var lookupTargets: [MetadataEnrichmentTarget]?
 
         func process(_ ids: [UUID]) async throws {
             let candidates = try await trackDataActor.importedTagBackfillCandidates(ids: ids)
@@ -301,13 +301,16 @@ struct ImportedMetadataRepair {
                     unreadableTrackIDs.append(candidate.trackID)
                 }
             }
+            if !updates.isEmpty {
+                await carryLookupSchedules(for: updates, targets: &lookupTargets)
+            }
             changedCount += try await trackDataActor.applyImportedTagBackfill(updates)
             scannedCount += ids.count
         }
 
         do {
             if checkpointCarrier != nil {
-                targetsBefore = try? await trackDataActor.metadataEnrichmentTargets()
+                lookupTargets = try? await trackDataActor.metadataEnrichmentTargets()
             }
             if let retryIDs = storedRetryTrackIDs() {
                 for start in stride(from: 0, to: retryIDs.count, by: batchSize) {
@@ -345,10 +348,25 @@ struct ImportedMetadataRepair {
         } catch {
             logger.error("Embedded tag backfill failed: \(error.localizedDescription, privacy: .private)")
         }
-        if changedCount > 0 {
-            await carryEnrichmentCheckpoints(from: targetsBefore)
-        }
         return changedCount > 0
+    }
+
+    /// Before a batch is written, re-signs the lookup checkpoints of albums
+    /// that only gain song numbers, using the signature they will have. The
+    /// old signature stays accepted until the write lands, so neither a
+    /// relaunch mid-pass nor an enrichment run started meanwhile finds those
+    /// albums due.
+    private func carryLookupSchedules(
+        for updates: [ImportedTagBackfillUpdate],
+        targets: inout [MetadataEnrichmentTarget]?
+    ) async {
+        guard let checkpointCarrier, let current = targets else { return }
+        let tags = Dictionary(updates.map { ($0.trackID, $0.tags) }, uniquingKeysWith: { first, _ in first })
+        let upcoming = current.map { $0.fillingSongNumbers(from: tags) }
+        if zip(current, upcoming).contains(where: { $0.signature != $1.signature }) {
+            await checkpointCarrier.carryCheckpoints(from: current, to: upcoming)
+        }
+        targets = upcoming
     }
 
     /// A clean pass completes the backfill. A pass with unreadable files is an
@@ -375,16 +393,6 @@ struct ImportedMetadataRepair {
 
     private func storedRetryTrackIDs() -> [UUID]? {
         defaults.stringArray(forKey: Self.embeddedTagsRetryKey).map { $0.compactMap(UUID.init(uuidString:)) }
-    }
-
-    /// The run may have been cancelled, so the library read that gives each
-    /// target its new signature runs in its own short task.
-    private func carryEnrichmentCheckpoints(from targetsBefore: [MetadataEnrichmentTarget]?) async {
-        guard let targetsBefore, let checkpointCarrier else { return }
-        let trackDataActor = trackDataActor
-        let targetsAfter = await Task { try? await trackDataActor.metadataEnrichmentTargets() }.value
-        guard let targetsAfter else { return }
-        await checkpointCarrier.carryCheckpoints(from: targetsBefore, to: targetsAfter)
     }
 
     private func storedBackfillPosition() -> ImportedTagBackfillPosition? {

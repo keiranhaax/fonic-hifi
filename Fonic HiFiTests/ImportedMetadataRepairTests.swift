@@ -270,6 +270,60 @@ final class ImportedMetadataRepairTests: XCTestCase {
         }
     }
 
+    func testLookupSchedulesAreCarriedBatchByBatchDuringThePass() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let actor = TrackDataActor(modelContainer: container)
+        let context = ModelContext(container)
+        let artist = Artist(name: "Batch Artist")
+        var tracks: [Track] = []
+        for (index, title) in ["Album A", "Album B"].enumerated() {
+            let album = Album(title: title, albumArtist: artist.name)
+            album.artistRelation = artist
+            let track = makeTrack(title: "Song \(index)")
+            track.artist = artist.name
+            track.album = title
+            track.albumArtist = artist.name
+            track.artistRelation = artist
+            track.albumRelation = album
+            track.dateAdded = Date(timeIntervalSince1970: TimeInterval(index + 1))
+            context.insert(track)
+            tracks.append(track)
+        }
+        try context.save()
+        let directory = try makeTemporaryTestDirectory(named: "BatchCarry", testCase: self)
+        let client = AudioDBClient(interval: .zero, checkpointURL: directory.appendingPathComponent("lookups.json"), transport: { _, _ in
+            throw URLError(.notConnectedToInternet)
+        })
+        let service = MetadataEnrichmentService(dataActor: actor, client: client)
+        let targetsBefore = try await actor.metadataEnrichmentTargets()
+        _ = await client.pendingTargets(targetsBefore)
+        await client.recordAttempts(targetsBefore.map { LookupCheckpoint(target: $0, retryIn: 7 * 24 * 60 * 60) })
+        let reader = ScriptedTagReader(blockingAt: tracks[1].url.path, trackNumber: 3)
+        let repair = ImportedMetadataRepair(
+            trackDataActor: actor, tagReader: reader, checkpointCarrier: service, defaults: defaults, batchSize: 1
+        )
+
+        let run = Task { await repair.runIfNeeded() }
+        await reader.waitUntilBlocked()
+
+        // Mid-pass, as a relaunch or an enrichment run started now would see it.
+        let midPass = try await actor.metadataEnrichmentTargets()
+        XCTAssertEqual(midPass.first { $0.title == "Album A" }?.songs.first?.number, 3)
+        let dueMidPass = await client.pendingTargets(midPass)
+        XCTAssertTrue(dueMidPass.isEmpty, "The finished batch's album is carried before the pass ends")
+
+        await reader.release()
+        _ = await run.value
+        let afterPass = try await actor.metadataEnrichmentTargets()
+        XCTAssertEqual(afterPass.first { $0.title == "Album B" }?.songs.first?.number, 3)
+        let dueAfterPass = await client.pendingTargets(afterPass)
+        XCTAssertTrue(dueAfterPass.isEmpty)
+    }
+
     func testStagedNameParsingRequiresTheExactGeneratedForm() {
         let identifier = UUID()
         XCTAssertEqual(
@@ -327,22 +381,43 @@ final class ImportedMetadataRepairTests: XCTestCase {
 private actor ScriptedTagReader: EmbeddedTagReading {
     private let cancellingPath: String?
     private let failingPath: String?
+    private let blockingPath: String?
     private let returnsTags: Bool
     private let trackNumber: Int?
     private(set) var readPaths: [String] = []
+    private var blocked: CheckedContinuation<Void, Never>?
+    private var blockObservers: [CheckedContinuation<Void, Never>] = []
 
     init(
-        cancellingAt path: String? = nil, failingAt failingPath: String? = nil,
+        cancellingAt path: String? = nil, failingAt failingPath: String? = nil, blockingAt blockingPath: String? = nil,
         returnsTags: Bool = true, trackNumber: Int? = nil
     ) {
         cancellingPath = path
         self.failingPath = failingPath
+        self.blockingPath = blockingPath
         self.returnsTags = returnsTags
         self.trackNumber = trackNumber
     }
 
+    func waitUntilBlocked() async {
+        guard blocked == nil else { return }
+        await withCheckedContinuation { blockObservers.append($0) }
+    }
+
+    func release() {
+        blocked?.resume()
+        blocked = nil
+    }
+
     func extractEmbeddedTags(from url: URL) async throws -> EmbeddedTagValues {
         readPaths.append(url.path)
+        if url.path == blockingPath {
+            await withCheckedContinuation { continuation in
+                blocked = continuation
+                blockObservers.forEach { $0.resume() }
+                blockObservers = []
+            }
+        }
         if url.path == cancellingPath { throw CancellationError() }
         if url.path == failingPath { throw CocoaError(.fileReadCorruptFile) }
         guard returnsTags else { return EmbeddedTagValues() }
