@@ -79,7 +79,7 @@ extension TrackDataActor {
 
         if modelContext.hasChanges {
             do {
-                try modelContext.save()
+                try modelContext.saveOrRollback()
             } catch {
                 throw TrackDataError.saveFailed(error)
             }

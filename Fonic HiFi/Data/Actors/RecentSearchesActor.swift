@@ -56,7 +56,7 @@ public actor RecentSearchesActor {
         } else {
             modelContext.insert(RecentSearch(query: trimmedQuery, timestamp: Date()))
         }
-        try modelContext.save()
+        try modelContext.saveOrRollback()
 
         // Cleanup old searches (keep last 20)
         let cleanupDescriptor = FetchDescriptor<RecentSearch>(
@@ -67,7 +67,7 @@ public actor RecentSearchesActor {
             for search in allSearches.suffix(from: 20) {
                 modelContext.delete(search)
             }
-            try modelContext.save()
+            try modelContext.saveOrRollback()
         }
     }
 
@@ -89,7 +89,7 @@ public actor RecentSearchesActor {
         for search in allSearches {
             modelContext.delete(search)
         }
-        try modelContext.save()
+        try modelContext.saveOrRollback()
     }
 
     /// Remove a specific recent search
@@ -97,7 +97,7 @@ public actor RecentSearchesActor {
         try requireMutationAllowed()
         if let match = modelContext.model(for: search.id) as? RecentSearch {
             modelContext.delete(match)
-            try modelContext.save()
+            try modelContext.saveOrRollback()
         }
     }
 
@@ -113,7 +113,7 @@ public actor RecentSearchesActor {
             normalize($0.query) == normalizedQuery
         }) {
             existingSearch.resultCount = count
-            try modelContext.save()
+            try modelContext.saveOrRollback()
         }
     }
 

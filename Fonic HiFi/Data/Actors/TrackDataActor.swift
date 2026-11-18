@@ -409,7 +409,7 @@ public actor TrackDataActor {
         )
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.info("Successfully created track: \(track.id, privacy: .private(mask: .hash))")
             return track.persistentModelID
         } catch {
@@ -437,7 +437,7 @@ public actor TrackDataActor {
         )
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.info("Successfully claimed imported track: \(track.id, privacy: .private(mask: .hash))")
             return .created(track.persistentModelID)
         } catch {
@@ -468,7 +468,7 @@ public actor TrackDataActor {
         }
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.info("Successfully created \(identifiers.count, privacy: .public) tracks")
             return identifiers
         } catch {
@@ -549,7 +549,7 @@ public actor TrackDataActor {
 
             if pendingUpdatedTracks >= effectiveBatchSize {
                 do {
-                    try modelContext.save()
+                    try modelContext.saveOrRollback()
                     pendingUpdatedTracks = 0
                 } catch {
                     logger.error(
@@ -562,7 +562,7 @@ public actor TrackDataActor {
 
         if modelContext.hasChanges {
             do {
-                try modelContext.save()
+                try modelContext.saveOrRollback()
             } catch {
                 logger.error(
                     "Failed to save final relationship backfill batch: \(error.localizedDescription, privacy: .private)"
@@ -717,13 +717,13 @@ public actor TrackDataActor {
             pendingChanges += 1
 
             if pendingChanges >= effectiveBatchSize {
-                try modelContext.save()
+                try modelContext.saveOrRollback()
                 pendingChanges = 0
             }
         }
 
         if modelContext.hasChanges {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
         }
 
         return AlbumArtistBackfillResult(
@@ -889,7 +889,7 @@ public actor TrackDataActor {
         modelContext.delete(track)
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.info("Successfully deleted track: \(track.id, privacy: .private(mask: .hash))")
         } catch {
             logger.error("Failed to delete track: \(error.localizedDescription, privacy: .private)")
@@ -1027,7 +1027,7 @@ public actor TrackDataActor {
         track.isFavorite.toggle()
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             Log.logger(.data).info("Toggled favorite for track")
             return track.isFavorite
         } catch {
@@ -1063,7 +1063,7 @@ public actor TrackDataActor {
         modelContext.insert(session)
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             try enforceListeningSessionRetentionPolicy()
             logger.debug("Recorded listening session")
         } catch {
@@ -1084,7 +1084,7 @@ public actor TrackDataActor {
         for session in expiredSessions {
             modelContext.delete(session)
         }
-        try modelContext.save()
+        try modelContext.saveOrRollback()
     }
 
     /// Get recent listening sessions
@@ -1175,7 +1175,7 @@ public actor TrackDataActor {
         track.lastPlayed = Date()
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.debug("Incremented track play count to \(track.playCount, privacy: .public)")
         } catch {
             logger.error("Failed to increment play count: \(error.localizedDescription, privacy: .private)")

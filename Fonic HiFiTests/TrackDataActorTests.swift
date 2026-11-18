@@ -275,6 +275,81 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(repaired.albumRelation?.artistRelation?.id, expectedArtistID)
     }
 
+    func testFailedClaimSaveIsRolledBackInsteadOfLeftPending() async throws {
+        let container = try makeSaveRejectingContainer(testCase: self)
+        let actor = TrackDataActor(modelContainer: container)
+        let fileURL = try makeTemporaryFile(named: "claim-save-failure.flac", testCase: self)
+        let metadata = makeMetadata(url: fileURL)
+
+        do {
+            let result = try await actor.claimImportedTrack(from: metadata)
+            XCTFail("The claim must fail when the store rejects the save, got \(result)")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+
+        // Left pending, the insert would be counted, reported as a duplicate on
+        // the next claim, and committed by the next successful save.
+        let pendingCount = try await actor.getTracksCount()
+        XCTAssertEqual(pendingCount, 0)
+        do {
+            let retry = try await actor.claimImportedTrack(from: metadata)
+            XCTFail("A retried claim must not see the failed insert, got \(retry)")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+    }
+
+    func testFailedFavoriteAndPlayCountSavesAreRolledBack() async throws {
+        let trackID = UUID()
+        let container = try makeSaveRejectingContainer(testCase: self) { context in
+            let track = Track(id: trackID, url: URL(filePath: "/tmp/rollback.flac"), title: "Rollback", audioFormat: "FLAC")
+            context.insert(track)
+        }
+        let actor = TrackDataActor(modelContainer: container)
+
+        do {
+            _ = try await actor.toggleFavorite(trackUUID: trackID)
+            XCTFail("Toggling must fail when the store rejects the save")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+        do {
+            try await actor.incrementPlayCount(for: trackID)
+            XCTFail("Counting a play must fail when the store rejects the save")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+
+        let candidates = try await actor.getRecommendationCandidates(limit: 10)
+        let stored = try XCTUnwrap(candidates.first { $0.trackID == trackID })
+        XCTAssertFalse(stored.isFavorite, "the unsaved toggle must not survive in the actor context")
+        XCTAssertEqual(stored.playCount, 0)
+    }
+
+    func testFailedListeningSessionSaveIsRolledBack() async throws {
+        let container = try makeSaveRejectingContainer(testCase: self)
+        let actor = TrackDataActor(modelContainer: container)
+
+        do {
+            try await actor.recordListeningSession(
+                trackId: UUID(),
+                startedAt: Date(),
+                durationListened: 30,
+                trackDuration: 120,
+                completionPercentage: 0.25,
+                wasSkipped: false,
+                wasCompleted: false
+            )
+            XCTFail("Recording must fail when the store rejects the save")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+
+        let sessions = try await actor.getListeningSessions(limit: 10)
+        XCTAssertTrue(sessions.isEmpty)
+    }
+
     func testTrackExistsMatchesSourceURLAndBookmark() async throws {
         let environment = try makeEnvironment(testCase: self)
         let fileURL = try makeTemporaryFile(named: "duplicate-check.flac", testCase: self)
@@ -918,6 +993,36 @@ private func makeTrack(
     track.playCount = playCount
     track.lastPlayed = lastPlayed
     return track
+}
+
+/// Opens an on-disk store read-only, so every save on it fails the way a full
+/// disk would, after `seed` has written the starting rows through a writable
+/// container.
+private func makeSaveRejectingContainer(
+    testCase: XCTestCase,
+    seed: (ModelContext) throws -> Void = { _ in }
+) throws -> ModelContainer {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SaveRejectingStore-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    testCase.addTeardownBlock {
+        try? FileManager.default.removeItem(at: directory)
+    }
+    let schema = Schema(versionedSchema: SchemaV5.self)
+    let storeURL = directory.appendingPathComponent("Library.store")
+    do {
+        let writable = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, url: storeURL, cloudKitDatabase: .none)]
+        )
+        let context = ModelContext(writable)
+        try seed(context)
+        try context.save()
+    }
+    return try ModelContainer(
+        for: schema,
+        configurations: [ModelConfiguration(schema: schema, url: storeURL, allowsSave: false, cloudKitDatabase: .none)]
+    )
 }
 
 private func makeTemporaryFile(named name: String, testCase: XCTestCase) throws -> URL {

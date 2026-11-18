@@ -45,14 +45,14 @@ public actor LoudnessAnalysisStore: LoudnessProfileProviding {
         } else {
             modelContext.insert(TrackLoudnessAnalysis(profile: profile))
         }
-        try modelContext.save()
+        try modelContext.saveOrRollback()
     }
 
     public func deleteProfile(forTrack id: UUID) throws {
         try requireMutationAllowed()
         guard let row = try fetchRow(trackID: id) else { return }
         modelContext.delete(row)
-        try modelContext.save()
+        try modelContext.saveOrRollback()
     }
 
     // MARK: - Reads

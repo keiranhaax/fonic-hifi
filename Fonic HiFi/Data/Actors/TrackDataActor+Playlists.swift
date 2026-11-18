@@ -487,9 +487,8 @@ extension TrackDataActor: PlaylistMutationStore {
 
     private func savePlaylistMutation(operation: String) throws {
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
         } catch {
-            modelContext.rollback()
             throw PlaylistMutationError.persistenceFailure(
                 operation: operation,
                 reason: error.localizedDescription
