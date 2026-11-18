@@ -470,16 +470,32 @@ struct HomeView: View {
                 let candidates = try await dataManager.trackDataActor.getRecommendationCandidates(limit: 20)
                 let localGreeting = recommendationService.fallbackTimeBasedGreeting(candidates: candidates)
                 let localTracks = try dataManager.fetchTracks(by: localGreeting.trackIDs)
+                let modelAvailable = localTracks.isEmpty
+                    ? false
+                    : await recommendationService.isFoundationModelsAvailable()
                 guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
 
-                timeBasedGreeting = localTracks.isEmpty ? nil : localGreeting
-                greetingTracks = localTracks
-
-                guard !localTracks.isEmpty,
-                      await recommendationService.isFoundationModelsAvailable()
-                else {
-                    return
+                // A result already generated for this part of the day and these
+                // candidates is shown as is, with no second swap.
+                if modelAvailable,
+                   let cached = recommendationService.cachedTimeBasedGreeting(candidates: candidates) {
+                    let cachedTracks = try dataManager.fetchTracks(by: cached.trackIDs)
+                    if !cachedTracks.isEmpty {
+                        timeBasedGreeting = cached
+                        greetingTracks = cachedTracks
+                        return
+                    }
                 }
+
+                // The local mix shows at once when there is no card yet or the
+                // model can't run; otherwise the current card stays until the
+                // new one is ready.
+                if timeBasedGreeting == nil || !modelAvailable {
+                    timeBasedGreeting = localTracks.isEmpty ? nil : localGreeting
+                    greetingTracks = localTracks
+                }
+
+                guard modelAvailable else { return }
 
                 let sessions = try await dataManager.trackDataActor.getListeningSessions(limit: 50)
                 let greeting = try await recommendationService.generateTimeBasedGreeting(
