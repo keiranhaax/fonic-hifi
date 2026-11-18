@@ -224,6 +224,50 @@ struct PlaybackControllerTests {
         #expect(harness.uiState.currentTrack?.id == second.id)
     }
 
+    @Test("a crossfade to another rate or channel count starts through play and negotiates the output")
+    @MainActor
+    func crossfadeAcrossFormatsNegotiatesThroughPlay() async throws {
+        let first = makeAudioTrack(name: "rate-xf-first", duration: 180)
+        let second = makeAudioTrack(name: "rate-xf-second", duration: 200)
+        let third = makeAudioTrack(name: "rate-xf-third", duration: 220)
+        let fourth = makeAudioTrack(name: "rate-xf-fourth", duration: 240)
+        func info(_ track: AudioTrack, rate: Double, channels: UInt8) -> AudioFileInfo {
+            AudioFileInfo(
+                url: track.url, format: .flac, duration: track.duration,
+                bitDepth: 24, sampleRate: rate, channels: channels, fileSize: 1_024
+            )
+        }
+        let formats = PlaybackControllerFormatTableStub(infos: [
+            first.url: info(first, rate: 44_100, channels: 2),
+            second.url: info(second, rate: 96_000, channels: 2),
+            third.url: info(third, rate: 96_000, channels: 2),
+            fourth.url: info(fourth, rate: 96_000, channels: 1),
+        ])
+        let negotiator = PlaybackControllerNegotiatorSpy()
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(crossfadeDuration: 3),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: formats,
+            negotiator: negotiator
+        )
+        harness.queueManager.enqueue(tracks: [first, second, third, fourth])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        try await harness.controller.crossfade(to: second, displayTrack: makeDisplayTrack(from: second))
+        #expect(harness.engine.crossfadeCalls.isEmpty, "44.1 to 96 kHz renegotiates instead of fading")
+        #expect(harness.engine.loadedURLs.last == second.url)
+        #expect(negotiator.preparedRequests.last?.sampleRate == 96_000)
+
+        try await harness.controller.crossfade(to: third, displayTrack: makeDisplayTrack(from: third))
+        #expect(harness.engine.crossfadeCalls.map(\.url) == [third.url], "the same format still crossfades")
+
+        try await harness.controller.crossfade(to: fourth, displayTrack: makeDisplayTrack(from: fourth))
+        #expect(harness.engine.crossfadeCalls.count == 1, "a channel change renegotiates too")
+        #expect(harness.engine.loadedURLs.last == fourth.url)
+        #expect(negotiator.preparedRequests.last?.channelCount == 1)
+    }
+
     @Test("seek routes to engine and updates playing state on success")
     @MainActor
     func seekRoutesToEngineOnSuccess() async throws {
@@ -2217,6 +2261,32 @@ private final class PlaybackControllerValidatorSpy: BitPerfectValidatorService {
 
     func getSupportedOutputFormats() async -> [AudioOutputFormat] {
         await wrapped.getSupportedOutputFormats()
+    }
+}
+
+/// Answers each URL with its own format; unknown URLs fail as missing.
+private actor PlaybackControllerFormatTableStub: FormatDetectionService {
+    let infos: [URL: AudioFileInfo]
+
+    init(infos: [URL: AudioFileInfo]) {
+        self.infos = infos
+    }
+
+    func detectFormat(at url: URL) async throws -> AudioFileInfo {
+        guard let info = infos[url] else { throw DetectionError.fileNotFound(url) }
+        return info
+    }
+
+    func validateFile(at url: URL) async -> Bool {
+        infos[url] != nil
+    }
+
+    func isFormatSupported(_: AudioFormat) -> Bool {
+        true
+    }
+
+    func getFormatCapabilities(_: AudioFormat) -> FormatCapabilities? {
+        nil
     }
 }
 

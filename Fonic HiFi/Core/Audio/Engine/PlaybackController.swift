@@ -748,8 +748,16 @@ final class PlaybackController {
         // Validate the target before the engine is touched, as `play` does: an
         // unreadable or missing file keeps the current track audible and throws
         // a detection error that queue navigation can mark as unplayable.
-        _ = try await formatDetectionManager.detectFormat(at: audioTrack.url)
+        let info = try await formatDetectionManager.detectFormat(at: audioTrack.url)
         try Task.checkCancellation()
+        let targetRequest = outputRequest(for: info)
+        if let activeOutputRequest, Self.needsOutputNegotiation(from: activeOutputRequest, to: targetRequest) {
+            // A crossfade keeps the session as it is; another rate or channel
+            // count needs the output negotiation only a start runs.
+            try await play(snapshot: snapshot, queueEntry: audioTrack)
+            try commit()
+            return
+        }
 
         let generation = UUID()
         crossfadeGeneration = generation
@@ -761,7 +769,7 @@ final class PlaybackController {
         do {
             let profile = await loudnessProfile(for: audioTrack.id)
             guard crossfadeGeneration == generation else { throw CancellationError() }
-            let channelCount = snapshot.channels > 0 ? snapshot.channels : nil
+            let channelCount = info.channels > 0 ? Int(info.channels) : (snapshot.channels > 0 ? snapshot.channels : nil)
             let gainStage = resolveGainStage(for: audioTrack, profile: profile, engine: engine, channelCount: channelCount)
             activeLoudnessProfile = profile
             if hadArmedSuccessor {
@@ -785,18 +793,12 @@ final class PlaybackController {
             try commit()
 
             let displayTrack = snapshot.makeDisplayTrack()
-            if snapshot.sampleRate > 0, snapshot.sampleRate.isFinite {
+            if targetRequest.sampleRate > 0, targetRequest.sampleRate.isFinite {
                 // A crossfade does not re-prepare the session; it reports the
-                // session as it is so diagnostics describe the target track.
-                let request = OutputRequest(
-                    sampleRate: snapshot.sampleRate,
-                    channelCount: max(1, snapshot.channels),
-                    bitDepth: snapshot.bitDepth,
-                    performanceMode: engineManager.configuration.performanceMode,
-                    fixedSampleRate: engineManager.configuration.heldOutputSampleRate
-                )
-                activeOutputRequest = request
-                lastOutputNegotiation = await negotiator.verify(request, allowSettling: false)
+                // session as it is, graded against the target's detected format,
+                // so diagnostics describe the target track.
+                activeOutputRequest = targetRequest
+                lastOutputNegotiation = await negotiator.verify(targetRequest, allowSettling: false)
                 guard crossfadeGeneration == generation else { throw CancellationError() }
             }
             uiState.setCurrentTrack(displayTrack)
@@ -808,7 +810,7 @@ final class PlaybackController {
             )
             guard crossfadeGeneration == generation else { throw CancellationError() }
             startProgressTracking(engine: engine)
-            await diagnosticsHandler(displayTrack, nil)
+            await diagnosticsHandler(displayTrack, info)
             guard crossfadeGeneration == generation else { throw CancellationError() }
             crossfadeGeneration = nil
             if pendingCrossfadeCompletion {
@@ -892,6 +894,13 @@ final class PlaybackController {
     }
 
     // MARK: - Helpers
+
+    /// Whether moving from `current` to `target` changes what the session
+    /// is asked for: the requested rate (the source rate, or the held fixed
+    /// rate) or the channel count.
+    static func needsOutputNegotiation(from current: OutputRequest, to target: OutputRequest) -> Bool {
+        current.requestedSampleRate != target.requestedSampleRate || current.channelCount != target.channelCount
+    }
 
     private static func isSameEngine(_ lhs: AudioEngineService?, _ rhs: AudioEngineService?) -> Bool {
         guard let lhs, let rhs else { return false }
