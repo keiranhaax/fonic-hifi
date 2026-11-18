@@ -11,7 +11,7 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
             outputVolume: 0.5,
             mode: .voiceChat,
             hasSpatialAudioEnabled: true,
-            hasBluetoothOutput: false,
+            outputRoutes: [.usbAudio],
         )
 
         let detection = analyzer.detectProcessing(context: context)
@@ -34,7 +34,7 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
                 outputVolume: 1.0,
                 mode: mode,
                 hasSpatialAudioEnabled: false,
-                hasBluetoothOutput: false,
+                outputRoutes: [.usbAudio],
             ))
             XCTAssertEqual(detection.stages.count, 1, "\(mode.rawValue)")
             XCTAssertEqual(detection.stages.first?.affectsBitPerfect, false, "\(mode.rawValue)")
@@ -49,7 +49,7 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
             outputVolume: 1.0,
             mode: .default,
             hasSpatialAudioEnabled: false,
-            hasBluetoothOutput: true,
+            outputRoutes: [.bluetooth],
         )
 
         let detection = analyzer.detectProcessing(context: context)
@@ -57,6 +57,26 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         XCTAssertTrue(detection.hasProcessing)
         XCTAssertEqual(detection.stages.map(\.type), [.bluetoothCodec])
         XCTAssertEqual(detection.stages.map(\.quality), [.lossy])
+        XCTAssertEqual(detection.outputRoutes, [.bluetooth])
+    }
+
+    func testProcessingAnalyzerReportsTheRouteAndVolumeItGradedFrom() {
+        let analyzer = BitPerfectProcessingAnalyzer()
+        for route in OutputRouteClass.allCases where route != .bluetooth {
+            let detection = analyzer.detectProcessing(context: AudioSessionProcessingContext(
+                isOtherAudioPlaying: false,
+                outputVolume: 0.75,
+                mode: .default,
+                hasSpatialAudioEnabled: false,
+                outputRoutes: [route],
+            ))
+            XCTAssertEqual(detection.outputRoutes, [route])
+            XCTAssertEqual(detection.systemVolume, 0.75)
+            XCTAssertFalse(
+                detection.stages.contains { $0.type == .bluetoothCodec },
+                "only a lossy route adds the codec stage: \(route.rawValue)"
+            )
+        }
     }
 
     func testDeviceManagerCachesDACCompatibility() async {

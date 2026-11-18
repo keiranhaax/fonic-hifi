@@ -250,6 +250,35 @@ final class SignalPathTimelineModelTests: XCTestCase {
         }
     }
 
+    func testRouteNodeShowsHowFarTheRouteCanBeVerified() throws {
+        let cases: [([OutputRouteClass], String)] = [
+            ([.usbAudio], "Eligibility can be assessed on this route"),
+            ([.airPlay], "This route can't be verified"),
+            ([.bluetooth], "Lossy codec in this route"),
+        ]
+        for (routes, expected) in cases {
+            let model = SignalPathTimelineModel(snapshot: makeSnapshot(issues: [], outputRoutes: routes))
+            let route = try XCTUnwrap(model.nodes.first { $0.kind == .routeDevice })
+            let row = try XCTUnwrap(route.evidence.first { $0.id == "route-verification" })
+            XCTAssertEqual(row.value, expected)
+            XCTAssertEqual(row.level, .reported)
+        }
+
+        let ungraded = SignalPathTimelineModel(snapshot: makeSnapshot(issues: []))
+        XCTAssertFalse(
+            ungraded.nodes.contains { $0.evidence.contains { $0.id == "route-verification" } },
+            "No row without a graded route"
+        )
+    }
+
+    func testUnverifiableRouteDetailNamesTheRouteThatDecides() {
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.airPlay]).contains("AirPlay"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.usbAudio, .hdmi]).contains("display or receiver"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.builtIn]).contains("built-in speaker"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([.carAudio]).contains("car"))
+        XCTAssertTrue(SignalPathTimelineModel.unverifiableRouteDetail([]).contains("can't identify"))
+    }
+
     private func overRow(
         _ overs: OutputOverSummary?
     ) throws -> (node: SignalPathTimelineNode, row: SignalPathTimelineEvidence) {
@@ -270,7 +299,8 @@ final class SignalPathTimelineModelTests: XCTestCase {
         issues: [ValidationIssue],
         negotiation: OutputNegotiationResult? = nil,
         stages: [AudioProcessingStage] = [],
-        overs: OutputOverSummary? = nil
+        overs: OutputOverSummary? = nil,
+        outputRoutes: [OutputRouteClass] = []
     ) -> SignalPathSnapshot {
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/timeline.flac"),
@@ -315,6 +345,7 @@ final class SignalPathTimelineModelTests: XCTestCase {
             validationIssues: issues,
             deviceSupportsFormat: true,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: outputRoutes,
             hasAudioProcessing: !stages.isEmpty,
             processingStages: stages,
             systemVolume: 1,

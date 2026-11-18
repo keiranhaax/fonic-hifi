@@ -289,7 +289,7 @@ final class BitPerfectValidationEngine {
             )
         }
 
-        let systemVolume = session.outputVolume
+        let systemVolume = processingDetection.systemVolume
         let volumeIsOptimal = systemVolume == 1.0
         let applicationVolumeIsOptimal = context.applicationVolume == 1.0
 
@@ -345,6 +345,24 @@ final class BitPerfectValidationEngine {
             )
         }
 
+        // One port classification grades the route. A lossy route already
+        // contributes its codec stage; an unverifiable one cannot be eligible,
+        // whatever the software path shows.
+        let outputRoutes = processingDetection.outputRoutes
+        let routeIsUnverifiable = outputRoutes.verification == .unverifiable
+        if routeIsUnverifiable {
+            validationIssues.append(
+                ValidationIssue(
+                    type: .deviceLimitation,
+                    description: "This output route can't be verified",
+                    technicalDetails: "Route: \(outputRoutes.map(\.rawValue).joined(separator: ", "))",
+                    severity: .warning,
+                    suggestedResolution: "Use wired headphones, a USB DAC, or a line output to assess eligibility",
+                    canAutoResolve: false
+                )
+            )
+        }
+
         let mismatchReason: BitPerfectMismatchReason? = {
             if !sampleRateMatches { return .sampleRateMismatch }
             if !bitDepthMatches { return .bitDepthMismatch }
@@ -355,6 +373,7 @@ final class BitPerfectValidationEngine {
             if processingDetection.hasProcessing || context.hasDSP || engineProcessingActive {
                 return .audioProcessingActive
             }
+            if routeIsUnverifiable { return .outputRouteUnverifiable }
             return nil
         }()
 
@@ -366,7 +385,8 @@ final class BitPerfectValidationEngine {
             applicationVolumeIsOptimal &&
             !processingDetection.hasProcessing &&
             !context.hasDSP &&
-            !engineProcessingActive
+            !engineProcessingActive &&
+            !routeIsUnverifiable
 
         let recommendedSettings = recommendationEngine.recommendedSettings(
             sourceFormat: sourceFormat,
@@ -415,6 +435,7 @@ final class BitPerfectValidationEngine {
             deviceInfo: deviceInfo,
             deviceSupportsFormat: deviceSupportsFormat,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: outputRoutes,
             hasAudioProcessing: processingDetection.hasProcessing || context.hasDSP || engineProcessingActive,
             processingStages: processingStages,
             systemVolume: systemVolume,

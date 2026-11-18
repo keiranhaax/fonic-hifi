@@ -101,6 +101,10 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
     /// Whether device format support was inferred from route type or cached metadata
     public let deviceCapabilitiesAreEstimated: Bool
 
+    /// One class per output of the route that was graded. Empty when no
+    /// route was graded.
+    public let outputRoutes: [OutputRouteClass]
+
     // MARK: - Processing Chain Analysis
 
     /// Whether any audio processing is detected in the chain
@@ -146,6 +150,7 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         deviceInfo: DeviceValidationInfo? = nil,
         deviceSupportsFormat: Bool = true,
         deviceCapabilitiesAreEstimated: Bool = false,
+        outputRoutes: [OutputRouteClass] = [],
         hasAudioProcessing: Bool = false,
         processingStages: [AudioProcessingStage] = [],
         systemVolume: Float = 1.0,
@@ -196,6 +201,7 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         self.deviceInfo = deviceInfo
         self.deviceSupportsFormat = deviceSupportsFormat
         self.deviceCapabilitiesAreEstimated = deviceCapabilitiesAreEstimated
+        self.outputRoutes = outputRoutes
         self.hasAudioProcessing = hasAudioProcessing
         self.processingStages = processingStages
         self.systemVolume = systemVolume
@@ -336,6 +342,10 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
     case dspProcessingEnabled = "dsp_processing_enabled"
     case equalizerActive = "equalizer_active"
     case spatialAudioActive = "spatial_audio_active"
+    /// Nothing Fonic can see changes the samples, but the output route can
+    /// process them in ways Fonic cannot observe. Ranked last, so it is the
+    /// reason only when nothing else blocks eligibility.
+    case outputRouteUnverifiable = "output_route_unverifiable"
     case unknownIssue = "unknown_issue"
 
     /// User-friendly description of the mismatch reason
@@ -371,6 +381,8 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             "Audio equalizer is active"
         case .spatialAudioActive:
             "Spatial audio processing is active"
+        case .outputRouteUnverifiable:
+            "The output route can't be verified"
         case .unknownIssue:
             "Unknown issue preventing bit-perfect playback"
         }
@@ -409,6 +421,8 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             "Audio equalizer is applying frequency response modifications"
         case .spatialAudioActive:
             "Spatial audio processing is virtualizing the soundstage"
+        case .outputRouteUnverifiable:
+            "The output route, its receiver, or iOS can process the signal in ways the app cannot observe"
         case .unknownIssue:
             "An unidentified issue is preventing bit-perfect audio playback"
         }
@@ -427,6 +441,8 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             .warning
         case .bluetoothCompression, .airplayCompression:
             .info
+        case .outputRouteUnverifiable:
+            .warning
         case .dspProcessingEnabled, .equalizerActive, .spatialAudioActive:
             .warning
         case .unknownIssue:

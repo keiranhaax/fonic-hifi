@@ -122,7 +122,7 @@ struct SignalPathTimelineModel: Equatable {
                 title: String(localized: "Route / Device"),
                 summary: Self.deviceSummary(device),
                 systemImage: Self.deviceSystemImage(device),
-                evidence: Self.deviceEvidence(device),
+                evidence: Self.deviceEvidence(device) + Self.routeVerificationEvidence(snapshot.outputRoutes),
                 issues: ownership[.routeDevice] ?? [],
                 isProblem: !(ownership[.routeDevice] ?? []).isEmpty
             ),
@@ -390,14 +390,40 @@ struct SignalPathTimelineModel: Equatable {
                     : String(localized: "Not available"),
                 level: device.maxChannels > 0 ? .estimated : .unavailable
             ),
-            SignalPathTimelineEvidence(
-                id: "capability-status",
-                value: device.isAvailable
-                    ? String(localized: device.supportsBitPerfect ? "Bit-perfect capable" : "Standard output")
-                    : String(localized: "Not available"),
-                level: device.isAvailable ? .estimated : .unavailable
-            ),
         ]
+    }
+
+    /// How far Fonic can see into the route, from the one port
+    /// classification that also grades eligibility. The port type is
+    /// reported by the session; nothing past it is measured.
+    static func routeVerificationEvidence(_ routes: [OutputRouteClass]) -> [SignalPathTimelineEvidence] {
+        guard !routes.isEmpty else { return [] }
+        let value = switch routes.verification {
+        case .softwareVerifiable:
+            String(localized: "Eligibility can be assessed on this route")
+        case .unverifiable:
+            String(localized: "This route can't be verified")
+        case .lossyCodec:
+            String(localized: "Lossy codec in this route")
+        }
+        return [SignalPathTimelineEvidence(id: "route-verification", value: value, level: .reported)]
+    }
+
+    /// Why an unverifiable route keeps the verdict unverified, for the route
+    /// that decides it.
+    static func unverifiableRouteDetail(_ routes: [OutputRouteClass]) -> String {
+        switch routes.first(where: { $0.verification == .unverifiable }) {
+        case .builtIn:
+            String(localized: "iOS processes the built-in speaker's output, and Fonic can't observe that processing.")
+        case .airPlay:
+            String(localized: "The AirPlay receiver decides the format and processing, and Fonic can't observe them.")
+        case .carAudio:
+            String(localized: "The car's audio system decides the format and processing, and Fonic can't observe them.")
+        case .hdmi:
+            String(localized: "The connected display or receiver decides the format and processing, and Fonic can't observe them.")
+        default:
+            String(localized: "Fonic can't identify this output, so it can't assess eligibility.")
+        }
     }
 
     private static func deviceSampleRatesValue(_ sampleRates: [Double]) -> String {
@@ -653,6 +679,9 @@ struct SignalPathTimelineView: View {
             String(localized: "The measured engine output matches the source, tracked DSP is bypassed, and software volumes are at unity.")
         case .ineligible:
             String(localized: "At least one measured or reported condition prevents eligibility.")
+        case .unavailable where snapshot.mismatchReason == .outputRouteUnverifiable:
+            String(localized: "Fonic detects no conversion or processing in its own path.")
+                + " " + SignalPathTimelineModel.unverifiableRouteDetail(snapshot.outputRoutes)
         case .unavailable:
             String(localized: "Post-load engine output evidence is required before Fonic can assess eligibility.")
         }

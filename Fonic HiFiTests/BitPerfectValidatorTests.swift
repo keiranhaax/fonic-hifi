@@ -767,6 +767,113 @@ final class BitPerfectValidatorTests: XCTestCase {
         )
     }
 
+    /// A 16-bit 44.1 kHz stereo source on a path that matches it everywhere
+    /// Fonic can see: measured engine output at the source rate, unity
+    /// volumes, no processing. Only the route differs between cases.
+    private func validateMatchedCDPath(
+        routes: [OutputRouteClass],
+        stages: [AudioProcessingStage] = []
+    ) async -> (result: BitPerfectValidationResult, snapshot: SignalPathSnapshot) {
+        let validator = BitPerfectValidator(
+            audioSession: AVAudioSession.sharedInstance(),
+            deviceManager: MockDeviceManager(
+                capabilities: DeviceCapabilities(supportedSampleRates: [44100, 48000], maxBitDepth: 16, maxChannels: 2),
+                deviceInfo: nil,
+                bitDepthEstimate: 16
+            ),
+            processingAnalyzer: MockProcessingAnalyzer(
+                detection: BitPerfectProcessingDetection(
+                    hasProcessing: !stages.isEmpty,
+                    stages: stages,
+                    outputRoutes: routes,
+                    systemVolume: 1
+                )
+            ),
+            recommendationEngine: MockRecommendationEngine(
+                recommendedSettings: BitPerfectSettings(),
+                alternatives: [],
+                performanceImpact: .low,
+                confidence: 0.9
+            )
+        )
+        let source = AudioFileInfo(
+            url: URL(fileURLWithPath: "/music/cd.flac"),
+            format: .flac,
+            duration: 180,
+            bitDepth: 16,
+            sampleRate: 44100,
+            channels: 2,
+            fileSize: 30_000_000
+        )
+        let context = makeEvidenceContext(evidence: AudioEngineFormatEvidence(
+            isTrackLoaded: true,
+            loadedSampleRate: 44100,
+            loadedChannelCount: 2,
+            engineOutputSampleRate: 44100,
+            engineOutputChannelCount: 2,
+            hasEngineProcessing: false
+        ))
+        let result = await validator.validateBitPerfectPlayback(sourceFormat: source, outputDevice: nil, context: context)
+        let snapshot = SignalPathSnapshot(sourceFormat: source, context: context, validationResult: result, device: nil)
+        return (result, snapshot)
+    }
+
+    func testUnverifiableRoutesCannotGradeEligibleOnAMatchingPath() async {
+        let cases: [[OutputRouteClass]] = [[.airPlay], [.carAudio], [.hdmi], [.builtIn], [.other], [], [.usbAudio, .hdmi]]
+        for routes in cases {
+            let (result, snapshot) = await validateMatchedCDPath(routes: routes)
+            let label = routes.map(\.rawValue).joined(separator: "+")
+
+            XCTAssertFalse(result.isValid, label)
+            XCTAssertEqual(result.mismatchReason, .outputRouteUnverifiable, label)
+            XCTAssertEqual(result.outputRoutes, routes, label)
+            XCTAssertTrue(result.sampleRateMatches && result.bitDepthMatches && result.channelCountMatches, label)
+            XCTAssertEqual(
+                result.validationIssues.filter { $0.type == .deviceLimitation }.map(\.description),
+                ["This output route can't be verified"],
+                label
+            )
+            XCTAssertEqual(snapshot.eligibility, .unavailable, "an unverifiable route caps the verdict: \(label)")
+            XCTAssertEqual(snapshot.outputRoutes, routes, label)
+        }
+    }
+
+    func testSoftwareVerifiableRoutesKeepEligibilityOnAMatchingPath() async {
+        for route in [OutputRouteClass.usbAudio, .wiredHeadphones, .lineOut, .thunderbolt] {
+            let (result, snapshot) = await validateMatchedCDPath(routes: [route])
+
+            XCTAssertTrue(result.isValid, route.rawValue)
+            XCTAssertNil(result.mismatchReason, route.rawValue)
+            XCTAssertTrue(result.validationIssues.isEmpty, route.rawValue)
+            XCTAssertEqual(snapshot.eligibility, .eligible, route.rawValue)
+        }
+    }
+
+    func testUnverifiableRouteStaysIneligibleWhenSomethingFonicSeesAlsoBlocks() async {
+        let spatial = AudioProcessingStage(
+            type: .spatialAudio, description: "Spatial Audio processing is enabled", affectsBitPerfect: true, performanceImpact: 0.4
+        )
+        let (result, snapshot) = await validateMatchedCDPath(routes: [.airPlay], stages: [spatial])
+
+        XCTAssertFalse(result.isValid)
+        XCTAssertEqual(result.mismatchReason, .audioProcessingActive, "the route reason ranks last")
+        XCTAssertEqual(snapshot.eligibility, .ineligible)
+    }
+
+    func testBluetoothRouteGradesThroughItsCodecStageNotTheUnverifiableCap() async {
+        let codec = AudioProcessingStage(
+            type: .bluetoothCodec, description: "Bluetooth audio codec compression (AAC/SBC)",
+            affectsBitPerfect: true, performanceImpact: 0.2, quality: .lossy
+        )
+        let (result, snapshot) = await validateMatchedCDPath(routes: [.bluetooth], stages: [codec])
+
+        XCTAssertFalse(result.isValid)
+        XCTAssertEqual(result.mismatchReason, .audioProcessingActive)
+        XCTAssertFalse(result.validationIssues.contains { $0.type == .deviceLimitation })
+        XCTAssertEqual(snapshot.eligibility, .ineligible)
+        XCTAssertEqual(snapshot.processing.worstQuality, .lossy)
+    }
+
     private func makeEvidenceContext(
         evidence: AudioEngineFormatEvidence,
         replayGainEnabled: Bool = false,

@@ -18,7 +18,8 @@ public enum SignalPathEligibility: Sendable, Equatable {
     /// blocker.
     case ineligible
 
-    /// No current track, validation, or verifiable post-load engine path.
+    /// No current track, validation, or verifiable post-load engine path, or
+    /// an output route that cannot be verified.
     case unavailable
 }
 
@@ -112,6 +113,8 @@ public struct SignalPathSnapshot: Sendable, Equatable {
     /// an observation, not a stage: they change no grade or eligibility.
     public let outputOvers: OutputOverSummary?
     public let device: AudioDevice?
+    /// One class per output of the graded route.
+    public let outputRoutes: [OutputRouteClass]
     public let eligibility: SignalPathEligibility
     public let mismatchReason: BitPerfectMismatchReason?
     public let validationIssues: [ValidationIssue]
@@ -183,6 +186,7 @@ public struct SignalPathSnapshot: Sendable, Equatable {
         )
 
         self.device = device
+        outputRoutes = validationResult.outputRoutes
         mismatchReason = validationResult.mismatchReason
         validationIssues = validationResult.validationIssues
         self.updatedAt = updatedAt
@@ -196,6 +200,9 @@ public struct SignalPathSnapshot: Sendable, Equatable {
             eligibility = .unavailable
         } else if validationResult.isValid, processing.isBypassed {
             eligibility = .eligible
+        } else if validationResult.mismatchReason == .outputRouteUnverifiable, processing.isBypassed {
+            // Nothing Fonic can see changes the samples, but the route can.
+            eligibility = .unavailable
         } else {
             eligibility = .ineligible
         }
