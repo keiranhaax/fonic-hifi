@@ -319,6 +319,40 @@ public final class AudioQueueManager: AudioQueue {
         markQueueStateEmissionPending()
     }
 
+    /// Drops every entry of tracks that left the library, except the entry
+    /// now playing: entries still to come, entries already passed in the
+    /// traversal and its canonical order, and history. The rest keep their
+    /// order and the current entry stays selected, so playback continues.
+    ///
+    /// - Returns: Whether the current entry is one of `trackIDs`, so the
+    ///   caller can move playback off it. Calling again once playback has
+    ///   moved removes that entry too.
+    @discardableResult
+    public func removeEntries(forTrackIDs trackIDs: Set<UUID>) -> Bool {
+        beginQueueStateMutation()
+        defer { endQueueStateMutation() }
+
+        guard !trackIDs.isEmpty else { return false }
+        let currentEntryID = currentTrack?.entryID
+        let isRemoved = { (entry: AudioTrack) in
+            trackIDs.contains(entry.id) && entry.entryID != currentEntryID
+        }
+        let keptTracks = tracks.filter { !isRemoved($0) }
+        if keptTracks.count != tracks.count || originalOrder.contains(where: isRemoved) {
+            tracks = keptTracks
+            originalOrder.removeAll(where: isRemoved)
+            currentIndex = currentEntryID.flatMap { id in keptTracks.firstIndex { $0.entryID == id } }
+            markNavigationStateDirty()
+            recordQueueMutation("removeLibraryTracks", extra: ["delta": "\(trackIDs.count)"])
+            markQueueStateEmissionPending()
+        }
+        if history.contains(where: { trackIDs.contains($0.id) }) {
+            history.removeAll { trackIDs.contains($0.id) }
+            markQueueStateEmissionPending()
+        }
+        return currentTrack.map { trackIDs.contains($0.id) } ?? false
+    }
+
     public func clearHistory() {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
