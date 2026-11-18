@@ -207,9 +207,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// Tracks which player is currently active (true = primary)
     private var isPrimaryActive = true
 
-    /// File prepared for gapless playback on secondary player
-    private var preparedFile: AVAudioFile?
-
     /// Whether a next track has been prepared for gapless playback
     public private(set) var hasNextPrepared = false
 
@@ -226,10 +223,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     ///
     /// `AVAudioPlayerNode.playerTime(forNodeTime:)` reports time relative to the
     /// scheduled segment, so a seek must retain its source-frame base.
-    private var scheduledStartFrame: AVAudioFramePosition = 0
+    private var scheduledStartFrame: AVAudioFramePosition = 0 {
+        // A new schedule base invalidates a position observed on the old one.
+        didSet { lastRenderedPlaybackFrame = nil }
+    }
 
-    /// Last render time for tracking playback position
-    private var lastRenderTime: AVAudioTime?
+    /// Last absolute source frame read from the rendering player.
+    /// AVAudioEngine stops before it reports a configuration change or
+    /// interruption, after which the player has no render time; transport
+    /// falls back to this observation rather than to the schedule's start.
+    private var lastRenderedPlaybackFrame: AVAudioFramePosition?
 
     private struct PreparedGaplessTransition {
         let url: URL
@@ -248,6 +251,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private var playbackGeneration: UUID?
     private var preparedTransition: PreparedGaplessTransition?
     private var unconsumedPreparedURL: URL?
+    /// Generation of an armed incoming chain that finished before the source
+    /// boundary committed it.
+    private var earlyCompletedIncomingGeneration: UUID?
 
     /// The plan the active chain renders: what `applyGainStage` received,
     /// less any boost this graph cannot render.
@@ -277,6 +283,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         try await Task.sleep(for: $0)
     }
 
+    /// Starts the engine; a test replaces it to make the start fail.
+    private var engineStarter: @MainActor (AVAudioEngine) throws -> Void = {
+        try $0.start()
+    }
+
+    /// Formats the processing chain refuses to connect; set only by tests.
+    private var rejectsChainFormatForTesting: ((AVAudioFormat) -> Bool)?
+
     /// True when pause() suspended a node that still owns its unrendered schedule.
     /// A resume must not schedule the file again because doing so appends a second
     /// copy of the track behind the paused segment.
@@ -297,14 +311,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private let logger = Log.logger(.audioEngine)
 
-    /// Current configuration
-    private var configuration: AudioEngineConfiguration = .init()
-
     /// Completion handler for when playback finishes
     private var completionHandler: (() -> Void)?
 
     /// Performance metrics collector
-    private var metricsStartTime: Date?
     private let renderDiscontinuities = RenderDiscontinuityCounter(isRecording: false)
 
     /// Samples above full scale at the main mixer's output for the sounding
@@ -352,7 +362,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             let absoluteFrame = currentAbsolutePlaybackFrame()
             let visibleFrame: AVAudioFramePosition
             if let suspendedPlaybackFrame {
+                // With no schedule at all (a failed rebuild) the recorded
+                // frame is the position itself, not a floor to catch up to.
                 if !isSuspendedWithPendingSchedule,
+                   playbackGeneration != nil,
                    absoluteFrame >= suspendedPlaybackFrame {
                     self.suspendedPlaybackFrame = nil
                     visibleFrame = absoluteFrame
@@ -371,19 +384,25 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         guard audioFile != nil else { return 0 }
 
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
-        let nodeSampleTime: AVAudioFramePosition
-        if let renderTime = activePlayer.lastRenderTime,
-           let playerTime = activePlayer.playerTime(forNodeTime: renderTime) {
-            nodeSampleTime = playerTime.sampleTime
-        } else {
-            nodeSampleTime = 0
+        guard let renderTime = activePlayer.lastRenderTime,
+              let playerTime = activePlayer.playerTime(forNodeTime: renderTime)
+        else {
+            // No render time: the schedule has not started rendering, or the
+            // engine stopped under the player.
+            return lastRenderedPlaybackFrame ?? Self.absolutePlaybackFrame(
+                scheduledStartFrame: scheduledStartFrame,
+                nodeSampleTime: 0,
+                totalFrames: totalFrames
+            )
         }
 
-        return Self.absolutePlaybackFrame(
+        let frame = Self.absolutePlaybackFrame(
             scheduledStartFrame: scheduledStartFrame,
-            nodeSampleTime: nodeSampleTime,
+            nodeSampleTime: playerTime.sampleTime,
             totalFrames: totalFrames
         )
+        lastRenderedPlaybackFrame = frame
+        return frame
     }
 
     public var duration: TimeInterval {
@@ -454,31 +473,50 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         pendingConfigurationRecoveryFrame = nil
         pendingConfigurationRecoveryWasPlaying = nil
 
+        // Only a file that cannot be opened is the track's fault; queue
+        // navigation steps over a track that fails this way.
+        let file: AVAudioFile
         do {
-            // Create audio file
-            audioFile = try AVAudioFile(forReading: url)
-            guard let file = audioFile else {
-                throw AudioError.fileNotFound(url)
-            }
-
-            // Store total frames for duration calculation
-            totalFrames = file.length
-            scheduledStartFrame = 0
-
-            try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
-
-            // Connect player node if needed
-            if !engine.isRunning {
-                try startEngine()
-            }
-            beginOutputTrack()
-
-            playbackState = .idle
-
+            file = try AVAudioFile(forReading: url)
         } catch {
             updateOutputTap()
             throw AudioError.decodingFailed(reason: error.localizedDescription)
         }
+        audioFile = file
+
+        // Store total frames for duration calculation
+        totalFrames = file.length
+        scheduledStartFrame = 0
+
+        do {
+            try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
+        } catch is ProcessingGraphUnavailable {
+            updateOutputTap()
+            throw AudioError.engineInitializationFailed(reason: "The processing graph could not be rebuilt")
+        } catch {
+            // The graph rejected this file's processing format and still
+            // carries the previous one: the track's fault, so queue
+            // navigation steps over it.
+            updateOutputTap()
+            let format = file.processingFormat
+            throw AudioError.unsupportedFormat("\(Int(format.sampleRate)) Hz, \(format.channelCount) channels")
+        }
+
+        do {
+            // Connect player node if needed
+            if !engine.isRunning {
+                try startEngine()
+            }
+        } catch {
+            // The graph carries the file's format; the engine did not start.
+            // That is not the track's fault, so it must not mark a healthy
+            // track unplayable.
+            updateOutputTap()
+            throw AudioError.engineInitializationFailed(reason: error.localizedDescription)
+        }
+        beginOutputTrack()
+
+        playbackState = .idle
     }
 
     public func play() async throws {
@@ -503,6 +541,32 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
         // Audio session is managed by AudioSessionManager, not here
 
+        // The graph stopped under a captured or suspended transport: a route or
+        // hardware change whose debounced rebuild has not run yet, an
+        // interruption, or a failed rebuild, which leaves a recorded position
+        // with no schedule. The stop discarded the player's schedule, so
+        // rebuild from the recorded position now instead of resuming an empty
+        // node or restarting the track.
+        if pendingConfigurationRecoveryWasPlaying != nil
+            || (suspendedPlaybackFrame != nil && (!engine.isRunning || playbackGeneration == nil)) {
+            pendingConfigurationRecoveryWasPlaying = true
+            configurationRecoveryScheduler?.cancel()
+            let fadeGeneration = UUID()
+            transportFadeGeneration = fadeGeneration
+            activeGainNode.outputVolume = 0
+            do {
+                try performConfigurationRecovery()
+            } catch {
+                transportFadeGeneration = nil
+                throw error
+            }
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
+            if transportFadeGeneration == fadeGeneration {
+                transportFadeGeneration = nil
+            }
+            return
+        }
+
         // Start playback
         if !engine.isRunning {
             try startEngine()
@@ -514,6 +578,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if isSuspendedWithPendingSchedule,
            playbackGeneration != nil,
            scheduledStartFrame <= totalFrames {
+            // Paused at the end (a seek there): nothing remains to render, so
+            // resuming finishes the track as a natural completion does.
+            guard scheduledStartFrame < totalFrames else {
+                settleAtTrackEnd(wasPlaying: true)
+                return
+            }
             // Resume fades the chain back in from the silence the pause left.
             let fadeGeneration = UUID()
             transportFadeGeneration = fadeGeneration
@@ -521,7 +591,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             try activePlayer.playAudio()
             isSuspendedWithPendingSchedule = false
             playbackState = await .playing(currentTime: currentTime, duration: duration)
-            metricsStartTime = Date()
             await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
             if transportFadeGeneration == fadeGeneration {
                 transportFadeGeneration = nil
@@ -553,8 +622,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         playbackState = await .playing(currentTime: currentTime, duration: duration)
 
         // Progress timer is managed by AudioEngineFacade
-        // Record metrics start time
-        metricsStartTime = Date()
         renderDiscontinuities.reset()
     }
 
@@ -571,9 +638,17 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         transportFadeGeneration = nil
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
         let hasPendingSchedule = audioFile != nil && playbackGeneration != nil
-        let pausedFrame = suspendedPlaybackFrame ?? currentAbsolutePlaybackFrame()
+        // While a configuration recovery is pending the stopped player has no
+        // render time; the captured position is authoritative.
+        let pausedFrame = suspendedPlaybackFrame ?? pendingConfigurationRecoveryFrame ?? currentAbsolutePlaybackFrame()
         isSuspendedWithPendingSchedule = hasPendingSchedule
-        suspendedPlaybackFrame = hasPendingSchedule ? pausedFrame : nil
+        if hasPendingSchedule {
+            suspendedPlaybackFrame = pausedFrame
+        } else if audioFile == nil {
+            suspendedPlaybackFrame = nil
+        }
+        // A loaded file with no schedule keeps any recorded frame: after a
+        // failed rebuild it is the position the next play() rebuilds from.
         // A pause that lands between a configuration change and its debounced
         // recovery (for example route loss) must not be resumed by that rebuild.
         if pendingConfigurationRecoveryWasPlaying != nil {
@@ -606,7 +681,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         audioFile = nil
         totalFrames = 0
         scheduledStartFrame = 0
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         playbackGeneration = nil
@@ -635,14 +709,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let sampleRate = file.processingFormat.sampleRate
         let fileDuration = Double(file.length) / sampleRate
         guard sampleRate > 0,
-              time.isFinite,
-              time >= 0,
-              time < fileDuration
+              !time.isNaN,
+              time >= 0
         else {
             throw AudioError.invalidSeekPosition(time)
         }
-        let framePosition = AVAudioFramePosition(time * sampleRate)
-        guard framePosition >= 0, framePosition < file.length else {
+        // A seek to or past the end (a scrubber dragged fully right, or
+        // +infinity) finishes the track rather than being rejected, as the
+        // AudioKit adapter does.
+        let framePosition = time < fileDuration ? AVAudioFramePosition(time * sampleRate) : file.length
+        guard framePosition >= 0 else {
             throw AudioError.invalidSeekPosition(time)
         }
 
@@ -651,7 +727,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activePlayer.stop()
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -660,6 +735,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // The seek target supersedes a position captured for a pending
         // configuration recovery.
         pendingConfigurationRecoveryFrame = nil
+
+        guard framePosition < file.length else {
+            activeGainNode.outputVolume = linearGain(for: activeGainStage)
+            inactiveGainNode.outputVolume = 0
+            settleAtTrackEnd(wasPlaying: wasPlaying)
+            return
+        }
 
         // Create new segment
         let framesToPlay = file.length - framePosition
@@ -695,9 +777,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         secondaryPlayerNode.volume = clampedVolume
     }
 
-    public func configure(with configuration: AudioEngineConfiguration) async throws {
-        self.configuration = configuration
-    }
+    /// The engine-level configuration is not rendered here: rate, gain, EQ
+    /// and transitions arrive through their own calls.
+    public func configure(with _: AudioEngineConfiguration) async throws {}
 
     public func prepareNext(url: URL) async {
         await armTransition(url: url, overlap: 0, gainStage: activeGainStage)
@@ -717,15 +799,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // Get the inactive player for gapless preparation
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
 
+        // Arming never starts the engine: a stale arm after stop(), or one
+        // that lands while a configuration change has stopped the graph, must
+        // not restart an idle engine. With no render time the next track is
+        // only prepared; load, play and recovery own the restart.
         do {
-            // Ensure engine is running
-            if !engine.isRunning {
-                try startEngine()
-            }
-
             // Load the next file
-            preparedFile = try AVAudioFile(forReading: url)
-            guard let file = preparedFile else { return }
+            let file = try AVAudioFile(forReading: url)
 
             inactivePlayer.stop()
             hasNextPrepared = true
@@ -760,7 +840,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 sampleRate: sourceFile.processingFormat.sampleRate,
                 playbackRate: currentPlaybackRate
             )
-            let overlapSeconds = min(max(0, overlap), max(0, delay))
+            let overlapSeconds = Self.armedOverlap(
+                requested: overlap,
+                sourceRemaining: delay,
+                incomingDuration: Self.gaplessBoundaryDelay(
+                    remainingFrames: file.length,
+                    sampleRate: file.processingFormat.sampleRate,
+                    playbackRate: currentPlaybackRate
+                )
+            )
             let startDelay = delay - overlapSeconds
             let boundaryHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: delay)
             let startHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: startDelay)
@@ -800,7 +888,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             )
         } catch {
             logger.error("Failed to prepare next track: \(error.localizedDescription, privacy: .private)")
-            preparedFile = nil
             preparedTransition = nil
             hasNextPrepared = false
         }
@@ -808,6 +895,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     public func invalidatePreparedTransition() async {
         invalidateArmedInactivePlayer()
+    }
+
+    /// The armed handover's overlap. An arm falls back to the normal
+    /// transition, and this reads `nil`, when the source has not started or
+    /// has no render time to place the boundary against, or when the next
+    /// track's processing format differs.
+    public var armedTransitionOverlap: TimeInterval? {
+        get async { preparedTransition?.overlap }
     }
 
     public func consumePreparedTransition(to url: URL) async -> PreparedTrackTransition {
@@ -963,7 +1058,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private func startEngine() throws {
         if !engine.isRunning {
-            try engine.start()
+            try engineStarter(engine)
             renderDiscontinuities.resetTimeline()
         }
     }
@@ -982,7 +1077,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if hadOverlap, transportFadeGeneration == nil {
             activeGainNode.outputVolume = linearGain(for: activeGainStage)
         }
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -1013,8 +1107,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
     }
 
+    /// Record the transport the engine was in when it stopped. The first
+    /// capture of a notification burst is kept; later ones would only observe
+    /// the already stopped graph. A seek drops the captured position but not
+    /// the playing intent, so a later notification does not capture again.
     // Internal for deterministic contract tests.
     func captureConfigurationChangeTransport() {
+        guard audioFile != nil, pendingConfigurationRecoveryWasPlaying == nil else { return }
         pendingConfigurationRecoveryFrame = currentAbsolutePlaybackFrame()
         pendingConfigurationRecoveryWasPlaying = playbackState.isPlaying
     }
@@ -1036,6 +1135,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     // Internal for deterministic contract tests; production notifications
     // still enter through the debounced observer above.
     func recoverAfterConfigurationChange() {
+        // A failure has already been reported through the recovery handler.
+        try? performConfigurationRecovery()
+    }
+
+    private func performConfigurationRecovery() throws {
         guard let file = audioFile else { return }
 
         let wasPlaying = pendingConfigurationRecoveryWasPlaying ?? playbackState.isPlaying
@@ -1054,12 +1158,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let recoveryGeneration = UUID()
 
         do {
+            // A crossfade or an armed overlap cannot survive the restart. As
+            // with pause or seek, the source keeps ownership, a crossfade
+            // reports cancellation, and the source chain returns to its gain.
+            cancelCrossfade(rearmSourceCompletion: false)
+            invalidateArmedInactivePlayer()
             primaryPlayerNode.stop()
             secondaryPlayerNode.stop()
-            preparedFile = nil
-            preparedTransition = nil
-            unconsumedPreparedURL = nil
-            hasNextPrepared = false
 
             // The hardware format may have changed under the main mixer; the
             // output tap is reinstalled against the restarted graph.
@@ -1070,12 +1175,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             updateOutputTap()
 
             guard remainingFrames > 0 else {
-                playbackGeneration = nil
-                scheduledStartFrame = totalFrames
-                isSuspendedWithPendingSchedule = false
-                suspendedPlaybackFrame = nil
-                playbackState = .stopped
                 logger.info("AVAudioEngine configuration recovery reached track end")
+                // Nothing remains to render. Playing transport delivers the
+                // finish that the engine stop may have discarded, so the queue
+                // can advance; paused transport stays paused at the end.
+                settleAtTrackEnd(wasPlaying: wasPlaying)
                 return
             }
 
@@ -1123,6 +1227,27 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             logger.error(
                 "Failed to recover AVAudioEngine after configuration change: \(error.localizedDescription, privacy: .private)"
             )
+            throw error
+        }
+    }
+
+    /// Leave the transport at the end of the track with nothing scheduled.
+    /// Playing transport finishes as a natural completion does. Paused
+    /// transport keeps an empty schedule under its own generation, so it stays
+    /// paused at the end and the next play() finishes the track instead of
+    /// replaying it.
+    private func settleAtTrackEnd(wasPlaying: Bool) {
+        scheduledStartFrame = totalFrames
+        if wasPlaying {
+            isSuspendedWithPendingSchedule = false
+            suspendedPlaybackFrame = nil
+            playbackGeneration = nil
+            playbackState = .stopped
+            completionHandler?()
+        } else {
+            playbackGeneration = UUID()
+            isSuspendedWithPendingSchedule = true
+            suspendedPlaybackFrame = totalFrames
         }
     }
 
@@ -1148,10 +1273,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             // A graph rebuild must not leave playback disconnected. Restore
             // the previous topology before surfacing the original failure.
             disconnectProcessingChain()
+            var restoredPreviousFormat = false
             if let previousFormat {
                 do {
                     try connectProcessingChain(format: previousFormat)
                     activeChainFormat = previousFormat
+                    restoredPreviousFormat = true
                 } catch {
                     logger.fault(
                         "Failed to roll back AVAudioEngine processing graph: \(error.localizedDescription, privacy: .private)"
@@ -1161,6 +1288,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             if wasRunning {
                 try? startEngine()
             }
+            // A graph that still carries the previous format rejected this
+            // one; a graph that carries none is the engine's failure.
+            guard restoredPreviousFormat else { throw ProcessingGraphUnavailable() }
             throw error
         }
 
@@ -1171,15 +1301,22 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             channels=\(fileFormat.channelCount, privacy: .public)
             """
         )
-
-        if wasRunning {
-            try startEngine()
-        }
+        // Callers start the engine afterwards, so a start failure is never
+        // mistaken for a format the graph rejected.
     }
+
+    /// The processing graph could not be connected at any format.
+    private struct ProcessingGraphUnavailable: Error {}
+
+    /// Thrown by the test-only format rejection.
+    private struct ChainFormatRejectedForTesting: Error {}
 
     /// Connect every processing stage using one explicit chain format. The
     /// main mixer performs the only sample-rate conversion to hardware.
     private func connectProcessingChain(format: AVAudioFormat) throws {
+        if let rejectsChainFormatForTesting, rejectsChainFormatForTesting(format) {
+            throw ChainFormatRejectedForTesting()
+        }
         try engine.connectNode(primaryPlayerNode, to: primaryTimePitchNode, format: format)
         try engine.connectNode(primaryTimePitchNode, to: primaryGainNode, format: format)
         try engine.connectNode(primaryGainNode, to: submixNode, format: format)
@@ -1353,6 +1490,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         engine.isRunning
     }
 
+    /// Stops the engine the way a hardware or route change does before
+    /// AVAudioEngine posts its configuration-change notification.
+    func stopEngineForTesting() {
+        engine.stop()
+    }
+
+    func setEngineStarterForTesting(_ starter: @escaping @MainActor (AVAudioEngine) throws -> Void) {
+        engineStarter = starter
+    }
+
+    func setChainFormatRejectionForTesting(_ rejects: @escaping (AVAudioFormat) -> Bool) {
+        rejectsChainFormatForTesting = rejects
+    }
+
     /// AVAudioEngine allows one tap per bus, so this one tap feeds both
     /// counters: overs on every buffer, discontinuities while monitoring
     /// (the counter's recording gate). It never allocates, logs, or publishes
@@ -1383,6 +1534,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             return 0
         }
         return Double(remainingFrames) / sampleRate / playbackRate
+    }
+
+    /// The overlap an armed transition renders: what was asked for, within the
+    /// source's remaining time, and at most half the incoming track. The
+    /// incoming chain then keeps at least as much again after the boundary,
+    /// so its own completion arrives after the commit has handed it over.
+    static func armedOverlap(
+        requested: TimeInterval,
+        sourceRemaining: TimeInterval,
+        incomingDuration: TimeInterval
+    ) -> TimeInterval {
+        min(max(0, requested), max(0, sourceRemaining), max(0, incomingDuration) / 2)
     }
 
     static func absolutePlaybackFrame(
@@ -1588,10 +1751,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         totalFrames = targetFile.length
         scheduledStartFrame = 0
         playbackGeneration = targetGeneration
+        // A position captured for a pending configuration recovery belongs to
+        // the outgoing file.
+        pendingConfigurationRecoveryFrame = nil
         activeGainStage = crossfadeTargetGainStage
         activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -1748,6 +1913,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         preparedTransition?.overlap
     }
 
+    /// Delivers the armed incoming chain's completion as if its file had
+    /// rendered shorter than its reported length.
+    func completeArmedIncomingChainForTesting() {
+        guard let generation = preparedTransition?.nextGeneration else { return }
+        handlePlaybackCompletion(generation: generation)
+    }
+
     func setOverlapSleeperForTesting(
         _ sleeper: @escaping @MainActor (Swift.Duration) async throws -> Void
     ) {
@@ -1814,6 +1986,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     private func handlePlaybackCompletion(generation: UUID) {
+        // AVAudioEngine stops, discarding player schedules, before it reports
+        // a configuration change or interruption. A callback observed while
+        // the graph is stopped is not a natural finish; recovery or the next
+        // play() reschedules from the recorded position under a new generation.
+        guard engine.isRunning else { return }
         // A crossfade owns both schedules until the transition commits. The
         // source callback is intentionally ignored (it only marks the old
         // node complete), while a target callback cannot supersede the
@@ -1827,15 +2004,30 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 return
             }
         }
+        // The armed incoming chain finished before the source boundary
+        // committed it, which only a file shorter than its reported length
+        // allows once the overlap is capped. Remember it for the boundary.
+        if let transition = preparedTransition, generation == transition.nextGeneration {
+            earlyCompletedIncomingGeneration = generation
+            return
+        }
         guard playbackGeneration == generation else { return }
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
 
         if let transition = preparedTransition,
            transition.sourceGeneration == generation {
-            commitPreparedTransition(transition)
-            completionHandler?()
-            return
+            guard earlyCompletedIncomingGeneration == transition.nextGeneration else {
+                commitPreparedTransition(transition)
+                completionHandler?()
+                return
+            }
+            // Adopting a chain with nothing left to render would leave
+            // transport playing with no completion to come, and a second
+            // completion now would land while this one is still being
+            // adopted. Disarm it and finish the source as a plain
+            // completion, so the next track starts through a normal load.
+            invalidateArmedInactivePlayer()
         }
 
         playbackState = .stopped
@@ -1858,7 +2050,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         totalFrames = transition.file.length
         scheduledStartFrame = 0
         playbackGeneration = transition.nextGeneration
-        preparedFile = nil
         preparedTransition = nil
         hasNextPrepared = false
         unconsumedPreparedURL = transition.url

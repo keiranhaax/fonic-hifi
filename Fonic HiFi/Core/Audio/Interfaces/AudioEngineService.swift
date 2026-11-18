@@ -194,6 +194,14 @@ public protocol AudioEngineService: Sendable {
     /// prepares its honest fallback instead.
     func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async
 
+    /// Overlap, in seconds, of the handover armed against the engine's render
+    /// clock: `0` for a gapless boundary, otherwise the overlap the engine
+    /// renders (which can be shorter than requested). `nil` when nothing is
+    /// armed that way, including when the last arm fell back; the caller's
+    /// own fallback (a completion-time crossfade or a normal load) then owns
+    /// the handover.
+    var armedTransitionOverlap: TimeInterval? { get async }
+
     /// Invalidate any next-track preparation after the queue changes.
     func invalidatePreparedTransition() async
 
@@ -275,6 +283,11 @@ public extension AudioEngineService {
     /// Engines without overlap rendering fall back to their preparation path.
     func scheduleTransition(to url: URL, overlap _: TimeInterval, gainStage _: GainStagePlan) async {
         await prepareNext(url: url)
+    }
+
+    /// Engines without render-boundary arming never report an armed handover.
+    var armedTransitionOverlap: TimeInterval? {
+        get async { nil }
     }
 
     func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {

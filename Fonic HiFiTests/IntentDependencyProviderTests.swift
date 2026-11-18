@@ -132,6 +132,32 @@ struct IntentPlaybackActionTests {
         await fixture.tearDown()
     }
 
+    @Test("Skip Next on the last track under repeat-one reports no next track")
+    func skipNextOnLastTrackUnderRepeatOne() async throws {
+        let fixture = IntentFacadeFixture()
+        IntentDependencyProvider.shared.configure(audioEngine: fixture.facade, widgetCoordinator: nil)
+        let queueManager = fixture.facade.queueManager
+        let tracks = ["First", "Last"].map { title in
+            AudioTrack(
+                title: title,
+                url: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).flac"),
+                duration: 180,
+                audioFormat: "FLAC"
+            )
+        }
+        queueManager.replaceQueue(with: tracks, startIndex: 1)
+        queueManager.repeatMode = .one
+        // Natural completion would repeat the track, so the repeating flag is true.
+        #expect(fixture.facade.queueState.hasNext)
+
+        await #expect(throws: PlaybackIntentError.noNextTrack) {
+            _ = try await SkipNextIntent().perform()
+        }
+
+        #expect(queueManager.currentIndex == 1)
+        await fixture.tearDown()
+    }
+
     @Test("Toggle Shuffle initializes the engine, then toggles shuffle")
     func toggleShuffle() async throws {
         let fixture = IntentFacadeFixture()

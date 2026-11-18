@@ -105,9 +105,9 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(sessionManager.deactivationTransitionCount == 1)
     }
 
-    @Test("Pause and queue navigation do not release audio focus")
+    @Test("Pause keeps audio focus; Next with nothing after it ends playback and releases it")
     @MainActor
-    func pauseAndNavigationKeepSessionActive() async throws {
+    func pauseKeepsSessionActiveAndQueueEndReleasesIt() async throws {
         let sessionManager = AudioSessionManager(notificationCenter: NotificationCenter())
         let facade = AudioEngineFacade(
             sessionManager: sessionManager,
@@ -118,9 +118,13 @@ struct AudioEngineFacadeOrchestratorTests {
         try await facade.initialize()
         try await sessionManager.activateAudioSession()
         await facade.pause()
+        #expect(sessionManager.deactivationTransitionCount == 0)
+
+        // Navigation between queued tracks keeping focus is covered by
+        // PlaybackTransportRecoveryTests.manualNextAtEndOfQueueKeepsSurface.
         try? await facade.playNext()
 
-        #expect(sessionManager.deactivationTransitionCount == 0)
+        #expect(sessionManager.deactivationTransitionCount == 1)
         await facade.shutdown()
     }
 

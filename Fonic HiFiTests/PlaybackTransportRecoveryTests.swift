@@ -646,19 +646,26 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
-    @Test("Manual Next on the last track stops on the same surface without releasing focus")
+    @Test("Manual Next on the last track stops on the same surface and releases focus")
     @MainActor
     func manualNextAtEndOfQueueKeepsSurface() async throws {
-        let harness = try await TransportHarness.make(trackCount: 1)
+        let harness = try await TransportHarness.make(trackCount: 2)
         try await harness.facade.play(track: harness.tracks[0])
         let deactivationsBeforeNext = harness.sessionManager.deactivationTransitionCount
 
+        // Moving between queued tracks keeps audio focus.
+        try await harness.facade.playNext()
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[1].id)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext)
+
+        // Next on the last track ends playback, which releases focus as
+        // natural completion at the end of the queue does.
         try await harness.facade.playNext()
 
         #expect(harness.stateManager.currentState == .stopped)
-        #expect(harness.facade.currentTrack?.id == harness.tracks[0].id)
+        #expect(harness.facade.currentTrack?.id == harness.tracks[1].id)
         #expect(harness.facade.showMiniPlayer)
-        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext + 1)
         await harness.tearDown()
     }
 }

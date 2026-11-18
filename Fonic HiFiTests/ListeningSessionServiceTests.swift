@@ -1,4 +1,5 @@
 // Fonic HiFiTests/ListeningSessionServiceTests.swift
+import Combine
 import Foundation
 import Testing
 
@@ -131,6 +132,106 @@ struct ListeningSessionServiceTests {
 
         #expect(service.activeSession?.trackId == newestTrackID)
         #expect(mockActor.recordedSessions.map(\.trackId) == [firstTrackID])
+    }
+
+    @Test("A track shorter than the minimum that plays to its end counts as played")
+    @MainActor
+    func completedShortTrackCounts() async throws {
+        let mockActor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 1_000)
+        let service = makeService(mockActor: mockActor, now: { now })
+        let trackId = UUID()
+
+        await service.startSession(trackId: trackId, duration: 6)
+        now.addTimeInterval(6)
+        await service.endSession(wasSkipped: false, wasCompleted: true)
+
+        let session = try #require(mockActor.recordedSessions.first)
+        #expect(session.wasCompleted)
+        #expect(session.completionPercentage == 1)
+        #expect(mockActor.incrementedTrackIds.contains(trackId))
+    }
+
+    @Test("Short or seeked-through listens below the minimum are still not recorded")
+    @MainActor
+    func minimumStillAppliesToPartialListens() async {
+        let mockActor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 1_000)
+        let service = makeService(mockActor: mockActor, now: { now })
+
+        // A short track skipped before its end.
+        await service.startSession(trackId: UUID(), duration: 6)
+        now.addTimeInterval(3)
+        await service.endSession(wasSkipped: true, wasCompleted: false)
+        // A long track that reached its end after a seek to the last seconds.
+        await service.startSession(trackId: UUID(), duration: 240)
+        now.addTimeInterval(2)
+        await service.endSession(wasSkipped: false, wasCompleted: true)
+
+        #expect(mockActor.recordedSessions.isEmpty)
+        #expect(mockActor.incrementedTrackIds.isEmpty)
+    }
+
+    @Test("Listened time follows the playback rate, including a change mid-track")
+    @MainActor
+    func listenedTimeFollowsPlaybackRate() async throws {
+        let mockActor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 1_000)
+        var rate = 2.0
+        let rateChanges = PassthroughSubject<Double, Never>()
+        let service = makeService(mockActor: mockActor, now: { now })
+        service.observePlaybackRate({ rate }, changes: rateChanges.eraseToAnyPublisher())
+
+        // A full listen at 2x takes half the track's duration.
+        let fastTrack = UUID()
+        await service.startSession(trackId: fastTrack, duration: 240)
+        now.addTimeInterval(120)
+        await service.endSession(wasSkipped: false, wasCompleted: true)
+
+        let fast = try #require(mockActor.recordedSessions.first)
+        #expect(fast.durationListened == 240)
+        #expect(fast.completionPercentage == 1)
+
+        // 60 s at 1x, then 60 s at 2x: 180 s of a 300 s track.
+        rate = 1
+        await service.startSession(trackId: UUID(), duration: 300)
+        now.addTimeInterval(60)
+        rate = 2
+        rateChanges.send(2)
+        now.addTimeInterval(60)
+        await service.endSession(wasSkipped: true, wasCompleted: false)
+
+        let changed = try #require(mockActor.recordedSessions.last)
+        #expect(changed.durationListened == 180)
+        #expect(changed.completionPercentage == 0.6)
+    }
+
+    @Test("Session tracking follows the facade's playback rate")
+    @MainActor
+    func facadeFeedsPlaybackRateToSessions() async throws {
+        let suiteName = "ListeningSessionServiceTests.rate.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(notificationCenter: NotificationCenter()),
+            queueManager: AudioQueueManager(queueStateSuiteName: suiteName),
+            playbackSettingsStore: AudioPlaybackSettingsStore(suiteName: suiteName),
+            runtimeMonitoringEnabled: false
+        )
+        let mockActor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 1_000)
+        let service = makeService(mockActor: mockActor, now: { now })
+        facade.configureSessionTracking(service: service)
+
+        await facade.updatePlaybackRate(2)
+        await service.startSession(trackId: UUID(), duration: 200)
+        now.addTimeInterval(50)
+        await facade.updatePlaybackRate(1)
+        now.addTimeInterval(50)
+        await service.endSession(wasSkipped: true, wasCompleted: false)
+
+        let session = try #require(mockActor.recordedSessions.first)
+        #expect(session.durationListened == 150)
+        await facade.shutdown()
     }
 
     @MainActor
