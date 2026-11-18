@@ -271,6 +271,31 @@ struct StateCoordinatorTests {
         #expect(owner.renegotiateOutputCount == 2)
     }
 
+    @Test("Every route change asks for the signal path to be re-measured")
+    @MainActor
+    func routeChangesRemeasureTheSignalPath() async {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let owner = StateCoordinatorOwnerSpy(stateManager: stateManager)
+        let coordinator = StateCoordinator(
+            stateManager: stateManager,
+            queueManager: AudioQueueManager(),
+            sessionManager: AudioSessionManager(),
+            uiStateStore: AudioUIState(),
+            facade: owner,
+            monitor: StateCoordinatorMonitorStub()
+        )
+        stateManager.forceUpdateState(.playing(currentTime: 4, duration: 120))
+
+        let reasons: [AudioRouteChangeReason] = [.newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange]
+        for reason in reasons {
+            await coordinator.handleRouteChange(
+                AudioRouteChange(reason: reason, previousRoute: "Speaker", currentRoute: "Bluetooth")
+            )
+        }
+
+        #expect(owner.diagnosticsRefreshCount == reasons.count)
+    }
+
 }
 
 @MainActor
@@ -279,6 +304,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     private(set) var pauseCount = 0
     private(set) var resumeCount = 0
     private(set) var renegotiateOutputCount = 0
+    private(set) var diagnosticsRefreshCount = 0
 
     init(stateManager: PlaybackStateManager) {
         self.stateManager = stateManager
@@ -304,6 +330,10 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
 
     func renegotiateOutput() async {
         renegotiateOutputCount += 1
+    }
+
+    func scheduleDiagnosticsRefresh() {
+        diagnosticsRefreshCount += 1
     }
 }
 

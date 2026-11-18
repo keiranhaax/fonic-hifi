@@ -264,6 +264,8 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
             fileSize: 1024,
         )
 
+        // Only the current track's measurement publishes.
+        facade.setCurrentTrack(track)
         await facade.refreshDiagnostics(for: track, formatInfo: info)
 
         XCTAssertEqual(facade.diagnosticsStatus.track?.title, track.title)

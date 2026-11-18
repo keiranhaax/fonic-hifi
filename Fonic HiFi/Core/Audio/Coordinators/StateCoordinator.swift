@@ -23,6 +23,8 @@ protocol AudioStateCoordinatorOwner: AnyObject {
     func seek(to time: TimeInterval) async throws
     func renegotiateOutput() async
     func reportPlaybackControlError(_ error: Error)
+    /// Re-measure the signal path once output changes settle.
+    func scheduleDiagnosticsRefresh()
 }
 
 /// Handles state synchronization and notifications across the audio system
@@ -255,6 +257,9 @@ public final class StateCoordinator {
         default:
             break
         }
+        // Any route change can move the output the eligibility verdict was
+        // graded against (Bluetooth, AirPlay, a DAC unplugged).
+        facade?.scheduleDiagnosticsRefresh()
     }
 
     // MARK: - Remote Commands

@@ -158,6 +158,18 @@ public final class AudioEngineFacade: ObservableObject {
     /// Latest queue-driven gapless reconciliation. Each refresh waits for the
     /// previous one, and shutdown cancels the chain.
     private var preparedTransitionRefreshTask: Task<Void, Never>?
+    /// Pending debounced re-measurement of the signal path after a setting
+    /// or route change; a newer change replaces it and shutdown cancels it.
+    private var diagnosticsRefreshTask: Task<Void, Never>?
+    /// Orders diagnostics measurements: only the latest one may publish.
+    private var diagnosticsMeasurementGeneration: UInt64 = 0
+    /// Delay that coalesces a burst of changes (slider drags, route
+    /// renegotiation) into one re-measurement.
+    static let diagnosticsRefreshDebounce: Duration = .milliseconds(300)
+    /// Debounce sleep; a deterministic test seam.
+    var diagnosticsRefreshSleeper: @MainActor (Duration) async throws -> Void = { duration in
+        try await Task.sleep(for: duration)
+    }
     private var lastHandledPreference: String?
     private var preferenceObserver: NSKeyValueObservation?
     private let applicationNotificationCenter: NotificationCenter
@@ -390,6 +402,7 @@ public final class AudioEngineFacade: ObservableObject {
         // The duration is the armed overlap in crossfade mode and decides
         // between a boundary and a completion crossfade otherwise.
         await playbackController.refreshPreparedTransitionAfterTransitionChange()
+        scheduleDiagnosticsRefresh()
         objectWillChange.send()
     }
 
@@ -400,6 +413,7 @@ public final class AudioEngineFacade: ObservableObject {
         // The mode decides whether completion is armed in the engine or
         // crossfaded; re-plan the successor under the new rule.
         await playbackController.refreshPreparedTransitionAfterTransitionChange()
+        scheduleDiagnosticsRefresh()
         objectWillChange.send()
     }
 
@@ -426,6 +440,7 @@ public final class AudioEngineFacade: ObservableObject {
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setReplayGainMode(mode)
         await playbackController.reapplyPlaybackParameters()
+        scheduleDiagnosticsRefresh()
         objectWillChange.send()
     }
 
@@ -439,6 +454,7 @@ public final class AudioEngineFacade: ObservableObject {
         }
         await playbackController.reapplyPlaybackParameters()
         await playbackController.refreshNowPlayingMetadata()
+        scheduleDiagnosticsRefresh()
         if playbackRate != previousRate {
             playbackRateSubject.send(playbackRate)
         }
@@ -452,6 +468,7 @@ public final class AudioEngineFacade: ObservableObject {
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setPositiveGainEnabled(enabled)
         await playbackController.reapplyPlaybackParameters()
+        scheduleDiagnosticsRefresh()
         objectWillChange.send()
     }
 
@@ -462,6 +479,7 @@ public final class AudioEngineFacade: ObservableObject {
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setHeadroomEnabled(enabled)
         await playbackController.reapplyPlaybackParameters()
+        scheduleDiagnosticsRefresh()
         objectWillChange.send()
     }
 
@@ -483,6 +501,7 @@ public final class AudioEngineFacade: ObservableObject {
         equalizerApplicationResult = result
         // EQ feeds the headroom predicate of the gain plans.
         await playbackController.reapplyGainStageAfterEqualizerChange()
+        scheduleDiagnosticsRefresh()
 
         logger.debug(
             "Updated EQ configuration: \(LogPrivacy.truncated(configuration.presetName ?? "Custom", limit: 32), privacy: .private)"
@@ -694,6 +713,8 @@ public final class AudioEngineFacade: ObservableObject {
         preparedTransitionRefreshTask = nil
         pendingPreparedTransitionRefresh?.cancel()
         await pendingPreparedTransitionRefresh?.value
+        diagnosticsRefreshTask?.cancel()
+        diagnosticsRefreshTask = nil
         progressTimer.stop()
         await monitor.stopMonitoring()
         await sessionService?.endSession(
@@ -936,6 +957,8 @@ public final class AudioEngineFacade: ObservableObject {
         assertMainThread()
         guard isReady else { return }
         await playbackController.setVolume(volume)
+        // Application volume below unity changes the eligibility verdict.
+        scheduleDiagnosticsRefresh()
     }
 
     /// Wire the library's loudness analyses into playback once the store
@@ -1160,10 +1183,41 @@ public final class AudioEngineFacade: ObservableObject {
         await monitor.getCurrentMetrics()
     }
 
+    /// Measure and publish `track`'s diagnostics. Only the current track's
+    /// latest measurement publishes: a snapshot finished after another track
+    /// started, or overtaken by a newer measurement, is dropped.
     public func refreshDiagnostics(for track: Track, formatInfo: AudioFileInfo? = nil) async {
+        diagnosticsMeasurementGeneration &+= 1
+        let generation = diagnosticsMeasurementGeneration
         let status = await measureDiagnostics(for: track, formatInfo: formatInfo)
+        guard generation == diagnosticsMeasurementGeneration,
+              uiStateStore.currentTrack?.id == track.id
+        else { return }
         uiStateStore.diagnosticsStatus = status
         diagnosticsStatus = status
+    }
+
+    /// Re-measure the current track's signal path once a burst of changes to
+    /// what the eligibility verdict depends on (EQ, rate, gain, volume,
+    /// crossfade, route) has settled, so the badge does not keep the verdict
+    /// from track start.
+    func scheduleDiagnosticsRefresh() {
+        diagnosticsRefreshTask?.cancel()
+        let sleeper = diagnosticsRefreshSleeper
+        diagnosticsRefreshTask = Task { @MainActor [weak self] in
+            do {
+                try await sleeper(Self.diagnosticsRefreshDebounce)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshCurrentSignalPath()
+        }
+    }
+
+    /// Waits for a scheduled re-measurement; a deterministic test seam.
+    func settleDiagnosticsRefresh() async {
+        await diagnosticsRefreshTask?.value
     }
 
     /// Re-measure the current track's signal path, for example when the
@@ -1176,8 +1230,13 @@ public final class AudioEngineFacade: ObservableObject {
               uiStateStore.diagnosticsStatus.signalPath != nil,
               uiStateStore.diagnosticsStatus.track?.id == track.id
         else { return }
+        diagnosticsMeasurementGeneration &+= 1
+        let generation = diagnosticsMeasurementGeneration
         let status = await measureDiagnostics(for: track, formatInfo: nil)
-        guard status.signalPath != nil, uiStateStore.currentTrack?.id == track.id else { return }
+        guard generation == diagnosticsMeasurementGeneration,
+              status.signalPath != nil,
+              uiStateStore.currentTrack?.id == track.id
+        else { return }
         uiStateStore.diagnosticsStatus = status
         diagnosticsStatus = status
     }

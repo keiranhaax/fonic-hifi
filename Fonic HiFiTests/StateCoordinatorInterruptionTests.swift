@@ -123,6 +123,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     func seek(to _: TimeInterval) async throws {}
     func renegotiateOutput() async {}
     func reportPlaybackControlError(_: Error) {}
+    func scheduleDiagnosticsRefresh() {}
 }
 
 @MainActor
