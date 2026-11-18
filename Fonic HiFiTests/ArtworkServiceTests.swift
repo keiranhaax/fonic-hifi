@@ -151,6 +151,30 @@ final class ArtworkServiceTests: XCTestCase {
         XCTAssertEqual(byName, manual)
     }
 
+    func testArtistArtworkFallsBackToAnAlbumThenATrack() async throws {
+        let albumArt = makePNGData(color: .systemOrange)
+        let trackArt = makePNGData(color: .systemTeal)
+        let albumArtist = Artist(name: "Album Artist")
+        let album = Album(title: "Covered", albumArtist: albumArtist.name)
+        album.artwork = albumArt
+        album.artistRelation = albumArtist
+        let trackArtist = Artist(name: "Track Artist")
+        let track = try makeTrack(title: "Song", artist: trackArtist.name, album: "Loose", artwork: trackArt)
+        track.artistRelation = trackArtist
+        let bareArtist = Artist(name: "Bare Artist")
+        [albumArtist, trackArtist, bareArtist].forEach(context.insert)
+        context.insert(album)
+        try context.save()
+
+        let viaAlbum = await service.artistArtwork(for: albumArtist.id)
+        let viaTrack = await service.artistArtwork(for: trackArtist.id)
+        let none = await service.artistArtwork(for: bareArtist.id)
+
+        XCTAssertEqual(viaAlbum, albumArt)
+        XCTAssertEqual(viaTrack, trackArt)
+        XCTAssertNil(none)
+    }
+
     private func makeTrack(
         title: String,
         artist: String,

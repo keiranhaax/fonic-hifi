@@ -195,15 +195,7 @@ public actor TrackDataActor {
             return (cached, false)
         }
 
-        var descriptor = FetchDescriptor<Artist>(
-            predicate: #Predicate<Artist> { artist in
-                artist.name == normalizedName
-            },
-            sortBy: [SortDescriptor(\Artist.id, order: .forward)]
-        )
-        descriptor.fetchLimit = 1
-
-        if let existing = try modelContext.fetch(descriptor).first {
+        if let existing = try existingArtist(named: normalizedName, key: key) {
             if let genre, !genre.isEmpty {
                 if existing.primaryGenre == nil {
                     existing.primaryGenre = genre
@@ -240,15 +232,7 @@ public actor TrackDataActor {
             return (cached, false)
         }
 
-        var descriptor = FetchDescriptor<Album>(
-            predicate: #Predicate<Album> { album in
-                album.title == normalizedTitle && album.albumArtist == normalizedAlbumArtist
-            },
-            sortBy: [SortDescriptor(\Album.id, order: .forward)]
-        )
-        descriptor.fetchLimit = 1
-
-        if let existing = try modelContext.fetch(descriptor).first {
+        if let existing = try existingAlbum(title: normalizedTitle, albumArtist: normalizedAlbumArtist, key: key) {
             if existing.year == nil {
                 existing.year = year
             }
@@ -285,6 +269,60 @@ public actor TrackDataActor {
         modelContext.insert(album)
         cache[key] = album
         return (album, true)
+    }
+
+    /// The stored artist whose name folds to `key` (case and diacritics
+    /// ignored, as in the per-call cache), so "Beyoncé" and "Beyonce" or
+    /// "AC/DC" and "Ac/Dc" share one row. An exact match wins, then the lowest
+    /// ID. The store cannot compare folded keys, so a case- and
+    /// diacritic-insensitive contains fetch narrows the candidates first.
+    private func existingArtist(named name: String, key: String) throws -> Artist? {
+        var exact = FetchDescriptor<Artist>(
+            predicate: #Predicate<Artist> { artist in
+                artist.name == name
+            },
+            sortBy: [SortDescriptor(\Artist.id, order: .forward)]
+        )
+        exact.fetchLimit = 1
+        if let match = try modelContext.fetch(exact).first {
+            return match
+        }
+
+        var candidates = FetchDescriptor<Artist>(
+            predicate: #Predicate<Artist> { artist in
+                artist.name.localizedStandardContains(name)
+            },
+            sortBy: [SortDescriptor(\Artist.id, order: .forward)]
+        )
+        candidates.propertiesToFetch = [\Artist.id, \Artist.name]
+        return try modelContext.fetch(candidates).first { normalizedArtistKey($0.name) == key }
+    }
+
+    /// The stored album whose title and album artist fold to `key`; see
+    /// `existingArtist(named:key:)`.
+    private func existingAlbum(title: String, albumArtist: String, key: String) throws -> Album? {
+        var exact = FetchDescriptor<Album>(
+            predicate: #Predicate<Album> { album in
+                album.title == title && album.albumArtist == albumArtist
+            },
+            sortBy: [SortDescriptor(\Album.id, order: .forward)]
+        )
+        exact.fetchLimit = 1
+        if let match = try modelContext.fetch(exact).first {
+            return match
+        }
+
+        var candidates = FetchDescriptor<Album>(
+            predicate: #Predicate<Album> { album in
+                album.title.localizedStandardContains(title) &&
+                    album.albumArtist.localizedStandardContains(albumArtist)
+            },
+            sortBy: [SortDescriptor(\Album.id, order: .forward)]
+        )
+        candidates.propertiesToFetch = [\Album.id, \Album.title, \Album.albumArtist]
+        return try modelContext.fetch(candidates).first {
+            normalizedAlbumKey(title: $0.title, albumArtist: $0.albumArtist) == key
+        }
     }
 
     private func linkAlbumArtistRelationships(
@@ -402,14 +440,16 @@ public actor TrackDataActor {
 
         var artistCache: [String: Artist] = [:]
         var albumCache: [String: Album] = [:]
-        let track = try insertTrackWithoutSaving(
-            from: metadata,
-            artistCache: &artistCache,
-            albumCache: &albumCache
-        )
+        let track = try modelContext.rollingBackOnError {
+            try insertTrackWithoutSaving(
+                from: metadata,
+                artistCache: &artistCache,
+                albumCache: &albumCache
+            )
+        }
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.info("Successfully created track: \(track.id, privacy: .private(mask: .hash))")
             return track.persistentModelID
         } catch {
@@ -430,14 +470,16 @@ public actor TrackDataActor {
 
         var artistCache: [String: Artist] = [:]
         var albumCache: [String: Album] = [:]
-        let track = try insertTrackWithoutSaving(
-            from: metadata,
-            artistCache: &artistCache,
-            albumCache: &albumCache
-        )
+        let track = try modelContext.rollingBackOnError {
+            try insertTrackWithoutSaving(
+                from: metadata,
+                artistCache: &artistCache,
+                albumCache: &albumCache
+            )
+        }
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.info("Successfully claimed imported track: \(track.id, privacy: .private(mask: .hash))")
             return .created(track.persistentModelID)
         } catch {
@@ -446,206 +488,60 @@ public actor TrackDataActor {
         }
     }
 
-    /// Create multiple tracks from metadata array
-    /// - Parameter metadataArray: Array of TrackMetadata
-    /// - Returns: Array of PersistentIdentifiers for created tracks
-    /// - Throws: TrackDataError if any creation fails
-    public func createTracks(from metadataArray: [TrackMetadata]) throws -> [PersistentIdentifier] {
-        try requireMutationAllowed()
-        logger.info("Creating \(metadataArray.count, privacy: .public) tracks")
-
-        var identifiers: [PersistentIdentifier] = []
-        var artistCache: [String: Artist] = [:]
-        var albumCache: [String: Album] = [:]
-
-        for metadata in metadataArray {
-            let track = try insertTrackWithoutSaving(
-                from: metadata,
-                artistCache: &artistCache,
-                albumCache: &albumCache
-            )
-            identifiers.append(track.persistentModelID)
-        }
-
+    /// IDs of the tracks whose album artist has not been populated, oldest
+    /// first. The repair pages through this snapshot instead of rescanning the
+    /// table for every batch; only the scanned columns load, on a throwaway
+    /// context.
+    public func albumArtistRepairCandidateIDs() throws -> [UUID] {
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(sortBy: [SortDescriptor(\Track.dateAdded, order: .forward)])
+        descriptor.propertiesToFetch = [\Track.id, \Track.albumArtist, \Track.dateAdded]
+        var ids: [UUID] = []
         do {
-            try modelContext.save()
-            logger.info("Successfully created \(identifiers.count, privacy: .public) tracks")
-            return identifiers
-        } catch {
-            logger.error("Failed to save tracks: \(error.localizedDescription, privacy: .private)")
-            throw TrackDataError.batchSaveFailed(error)
-        }
-    }
-
-    /// Backfill Album/Artist relationships for existing tracks missing relational links.
-    /// - Parameter batchSize: Number of updated tracks to save per transaction.
-    /// - Returns: Summary of backfill work performed.
-    public func backfillAlbumArtistRelationships(batchSize: Int = 200) throws -> AlbumArtistBackfillResult {
-        try requireMutationAllowed()
-        let effectiveBatchSize = max(1, batchSize)
-        logger.info("Starting relationship backfill (batch size: \(effectiveBatchSize, privacy: .public))")
-
-        let descriptor = FetchDescriptor<Track>(
-            predicate: #Predicate<Track> { track in
-                track.albumRelation == nil || track.artistRelation == nil
+            // SwiftData predicates cannot express trimmed or whitespace-only
+            // values portably, so the same normalization repairAlbumArtists
+            // uses runs here.
+            try context.enumerate(descriptor, batchSize: 500) { track in
+                try Task.checkCancellation()
+                if normalizedMetadataValue(track.albumArtist) == nil {
+                    ids.append(track.id)
+                }
             }
-        )
-
-        let tracks: [Track]
-        do {
-            tracks = try modelContext.fetch(descriptor)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            logger.error(
-                "Failed to fetch tracks for relationship backfill: \(error.localizedDescription, privacy: .private)"
-            )
             throw TrackDataError.fetchFailed(error)
         }
-
-        guard !tracks.isEmpty else {
-            return AlbumArtistBackfillResult(
-                scannedTracks: 0,
-                updatedTracks: 0,
-                createdAlbums: 0,
-                createdArtists: 0
-            )
-        }
-
-        var artistCache: [String: Artist] = [:]
-        var albumCache: [String: Album] = [:]
-        var updatedTracks = 0
-        var createdAlbums = 0
-        var createdArtists = 0
-        var pendingUpdatedTracks = 0
-
-        for track in tracks {
-            let resolvedArtist = resolvedArtistName(track.artist)
-            let resolvedAlbum = resolvedAlbumTitle(track.album)
-            let resolvedAlbumArtist = resolvedAlbumArtistName(
-                albumArtist: track.albumArtist,
-                artist: track.artist
-            )
-
-            let linkResult = try linkAlbumArtistRelationships(
-                track: track,
-                albumTitle: resolvedAlbum,
-                artistName: resolvedArtist,
-                albumArtistName: resolvedAlbumArtist,
-                genre: track.genre,
-                year: track.year,
-                artwork: track.artwork,
-                overwriteTrackRelations: false,
-                artistCache: &artistCache,
-                albumCache: &albumCache
-            )
-
-            if linkResult.trackUpdated {
-                updatedTracks += 1
-                pendingUpdatedTracks += 1
-            }
-            createdArtists += linkResult.createdArtists
-            if linkResult.createdAlbum {
-                createdAlbums += 1
-            }
-
-            if pendingUpdatedTracks >= effectiveBatchSize {
-                do {
-                    try modelContext.save()
-                    pendingUpdatedTracks = 0
-                } catch {
-                    logger.error(
-                        "Failed to save relationship backfill batch: \(error.localizedDescription, privacy: .private)"
-                    )
-                    throw TrackDataError.saveFailed(error)
-                }
-            }
-        }
-
-        if modelContext.hasChanges {
-            do {
-                try modelContext.save()
-            } catch {
-                logger.error(
-                    "Failed to save final relationship backfill batch: \(error.localizedDescription, privacy: .private)"
-                )
-                throw TrackDataError.saveFailed(error)
-            }
-        }
-
-        logger.info(
-            """
-            Relationship backfill complete - \
-            scanned: \(tracks.count, privacy: .public), \
-            updated: \(updatedTracks, privacy: .public), \
-            created albums: \(createdAlbums, privacy: .public), \
-            created artists: \(createdArtists, privacy: .public)
-            """
-        )
-
-        return AlbumArtistBackfillResult(
-            scannedTracks: tracks.count,
-            updatedTracks: updatedTracks,
-            createdAlbums: createdAlbums,
-            createdArtists: createdArtists
-        )
+        return ids
     }
 
-    /// Return managed tracks whose album artist has not yet been populated.
-    /// The URL is resolved against the current container before crossing the
-    /// actor boundary so callers never need to mutate the track record merely
-    /// to repair a relocated file.
-    public func albumArtistRepairCandidates(
-        limit: Int = 100,
-        offset: Int = 0,
-        excluding excludedTrackIDs: Set<UUID> = []
-    ) throws -> [AlbumArtistRepairCandidate] {
-        let effectiveLimit = max(1, limit)
-        let effectiveOffset = max(0, offset)
-        let pageSize = max(100, effectiveLimit)
-        var sourceOffset = 0
-        var matchingOffset = 0
-        var candidates: [AlbumArtistRepairCandidate] = []
+    /// Repair candidates for one page of IDs, in the given order. Each URL is
+    /// resolved against the current container before crossing the actor
+    /// boundary, so callers never mutate the record merely to find a
+    /// relocated file. Tracks removed since the snapshot are skipped.
+    public func albumArtistRepairCandidates(for trackIDs: [UUID]) throws -> [AlbumArtistRepairCandidate] {
+        try repairCandidateLocations(for: trackIDs).map { AlbumArtistRepairCandidate(trackID: $0.id, url: $0.url) }
+    }
 
-        // SwiftData predicates cannot express trimmed/whitespace-only values
-        // portably. Page through the sorted records and apply the same
-        // normalization used by repairAlbumArtists in Swift, keeping each
-        // fetch bounded while preserving candidate-offset semantics.
-        while candidates.count < effectiveLimit {
-            var descriptor = FetchDescriptor<Track>(
-                sortBy: [SortDescriptor(\Track.dateAdded, order: .forward)]
+    func repairCandidateLocations(for trackIDs: [UUID]) throws -> [(id: UUID, url: URL)] {
+        guard !trackIDs.isEmpty else { return [] }
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(predicate: #Predicate { trackIDs.contains($0.id) })
+        descriptor.propertiesToFetch = [\Track.id, \Track.url]
+        let urls: [UUID: URL]
+        do {
+            urls = Dictionary(
+                try context.fetch(descriptor).map { ($0.id, $0.url) },
+                uniquingKeysWith: { first, _ in first }
             )
-            descriptor.fetchLimit = pageSize
-            descriptor.fetchOffset = sourceOffset
-
-            let page: [Track]
-            do {
-                page = try modelContext.fetch(descriptor)
-            } catch {
-                throw TrackDataError.fetchFailed(error)
-            }
-
-            guard !page.isEmpty else { break }
-
-            for track in page where normalizedMetadataValue(track.albumArtist) == nil {
-                guard !excludedTrackIDs.contains(track.id) else { continue }
-                guard matchingOffset >= effectiveOffset else {
-                    matchingOffset += 1
-                    continue
-                }
-
-                candidates.append(
-                    AlbumArtistRepairCandidate(
-                        trackID: track.id,
-                        url: ManagedMediaURLResolver.resolveAvailableURL(track.url) ?? track.url
-                    )
-                )
-                if candidates.count == effectiveLimit { break }
-            }
-
-            sourceOffset += page.count
-            if page.count < pageSize { break }
+        } catch {
+            throw TrackDataError.fetchFailed(error)
         }
-
-        return candidates
+        return trackIDs.compactMap { id in
+            urls[id].map { (id, ManagedMediaURLResolver.resolveAvailableURL($0) ?? $0) }
+        }
     }
 
     /// Apply only album-artist metadata and the derived album relationships.
@@ -662,68 +558,74 @@ public actor TrackDataActor {
         var createdAlbums = 0
         var createdArtists = 0
         var pendingChanges = 0
+        var vacated = EmptyCollectionCandidates()
 
-        for update in updates {
-            try Task.checkCancellation()
-            guard let track = try getTrack(by: update.trackID),
-                  let albumArtist = normalizedMetadataValue(update.albumArtist)
-            else {
-                continue
-            }
+        // A cancellation or failure after some relinks must not leave them
+        // pending for a later, unrelated save to commit without the prune.
+        try modelContext.rollingBackOnError {
+            for update in updates {
+                try Task.checkCancellation()
+                guard let track = try getTrack(by: update.trackID),
+                      let albumArtist = normalizedMetadataValue(update.albumArtist)
+                else {
+                    continue
+                }
+                vacated.insert(track)
 
-            let resolvedAlbum = resolvedAlbumTitle(update.album)
-            let resolvedArtist = resolvedArtistName(update.artist.isEmpty ? track.artist : update.artist)
-            let oldAlbumIdentity = track.albumRelation.map {
-                normalizedAlbumKey(title: $0.title, albumArtist: $0.albumArtist)
-            }
-            let newAlbumIdentity = normalizedAlbumKey(title: resolvedAlbum, albumArtist: albumArtist)
+                let resolvedAlbum = resolvedAlbumTitle(update.album)
+                let resolvedArtist = resolvedArtistName(update.artist.isEmpty ? track.artist : update.artist)
+                let oldAlbumIdentity = track.albumRelation.map {
+                    normalizedAlbumKey(title: $0.title, albumArtist: $0.albumArtist)
+                }
+                let newAlbumIdentity = normalizedAlbumKey(title: resolvedAlbum, albumArtist: albumArtist)
 
-            if normalizedMetadataValue(track.albumArtist) != albumArtist {
-                track.albumArtist = albumArtist
-                updatedTracks += 1
-            }
+                if normalizedMetadataValue(track.albumArtist) != albumArtist {
+                    track.albumArtist = albumArtist
+                    updatedTracks += 1
+                }
 
-            let linkResult = try linkAlbumArtistRelationships(
-                track: track,
-                albumTitle: resolvedAlbum,
-                artistName: resolvedArtist,
-                albumArtistName: albumArtist,
-                genre: update.genre ?? track.genre,
-                year: update.year ?? track.year,
-                artwork: update.artwork ?? track.artwork,
-                overwriteTrackRelations: false,
-                artistCache: &artistCache,
-                albumCache: &albumCache
-            )
-
-            if oldAlbumIdentity != newAlbumIdentity || track.albumRelation == nil {
-                let album = try findOrCreateAlbum(
-                    title: resolvedAlbum,
-                    albumArtist: albumArtist,
-                    year: update.year ?? track.year,
+                let linkResult = try linkAlbumArtistRelationships(
+                    track: track,
+                    albumTitle: resolvedAlbum,
+                    artistName: resolvedArtist,
+                    albumArtistName: albumArtist,
                     genre: update.genre ?? track.genre,
+                    year: update.year ?? track.year,
                     artwork: update.artwork ?? track.artwork,
-                    cache: &albumCache
-                ).album
-                track.albumRelation = album
-                album.isCompilation = normalizedLookupValue(albumArtist) != normalizedLookupValue(resolvedArtist)
+                    overwriteTrackRelations: false,
+                    artistCache: &artistCache,
+                    albumCache: &albumCache
+                )
+
+                if oldAlbumIdentity != newAlbumIdentity || track.albumRelation == nil {
+                    let album = try findOrCreateAlbum(
+                        title: resolvedAlbum,
+                        albumArtist: albumArtist,
+                        year: update.year ?? track.year,
+                        genre: update.genre ?? track.genre,
+                        artwork: update.artwork ?? track.artwork,
+                        cache: &albumCache
+                    ).album
+                    track.albumRelation = album
+                    album.isCompilation = normalizedLookupValue(albumArtist) != normalizedLookupValue(resolvedArtist)
+                }
+
+                createdArtists += linkResult.createdArtists
+                createdAlbums += linkResult.createdAlbum ? 1 : 0
+                if linkResult.trackUpdated {
+                    updatedTracks += 1
+                }
+                pendingChanges += 1
+
+                if pendingChanges >= effectiveBatchSize {
+                    try saveRepairBatch(pruning: &vacated)
+                    pendingChanges = 0
+                }
             }
 
-            createdArtists += linkResult.createdArtists
-            createdAlbums += linkResult.createdAlbum ? 1 : 0
-            if linkResult.trackUpdated {
-                updatedTracks += 1
+            if modelContext.hasChanges {
+                try saveRepairBatch(pruning: &vacated)
             }
-            pendingChanges += 1
-
-            if pendingChanges >= effectiveBatchSize {
-                try modelContext.save()
-                pendingChanges = 0
-            }
-        }
-
-        if modelContext.hasChanges {
-            try modelContext.save()
         }
 
         return AlbumArtistBackfillResult(
@@ -732,6 +634,19 @@ public actor TrackDataActor {
             createdAlbums: createdAlbums,
             createdArtists: createdArtists
         )
+    }
+
+    /// Saves a repair batch together with the deletion of the albums and
+    /// artists its moves left without tracks.
+    private func saveRepairBatch(pruning vacated: inout EmptyCollectionCandidates) throws {
+        do {
+            _ = try modelContext.pruneEmptyAlbumsAndArtists(albumIDs: vacated.albumIDs, artistIDs: vacated.artistIDs)
+            try modelContext.saveOrRollback()
+        } catch {
+            modelContext.rollback()
+            throw error
+        }
+        vacated = EmptyCollectionCandidates()
     }
 
     private func normalizedMetadataValue(_ value: String?) -> String? {
@@ -787,33 +702,22 @@ public actor TrackDataActor {
         var bookmarkHashes = Set<String>()
         var urlStrings = Set<String>()
 
-        // Fetch full Track models in batches (SwiftData doesn't support field projection)
-        let batchSize = 500
-        var offset = 0
-
-        while true {
-            var descriptor = FetchDescriptor<Track>()
-            descriptor.fetchOffset = offset
-            descriptor.fetchLimit = batchSize
-
-            let tracks = try modelContext.fetch(descriptor)
-            if tracks.isEmpty { break }
-
-            // Extract only the fields we need
-            for track in tracks {
-                if let hash = track.sourceURLHash {
-                    urlHashes.insert(hash)
-                }
-                if let hash = track.sourceBookmarkHash {
-                    bookmarkHashes.insert(hash)
-                }
-                if let str = track.sourceURLString {
-                    urlStrings.insert(str)
-                }
+        // Only the three source columns, enumerated on a throwaway context so
+        // the actor's long-lived context never holds every row and its artwork.
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>()
+        descriptor.propertiesToFetch = [\Track.sourceURLHash, \Track.sourceBookmarkHash, \Track.sourceURLString]
+        try context.enumerate(descriptor, batchSize: 500) { track in
+            if let hash = track.sourceURLHash {
+                urlHashes.insert(hash)
             }
-
-            if tracks.count < batchSize { break }
-            offset += tracks.count
+            if let hash = track.sourceBookmarkHash {
+                bookmarkHashes.insert(hash)
+            }
+            if let str = track.sourceURLString {
+                urlStrings.insert(str)
+            }
         }
 
         logger.info(
@@ -879,22 +783,14 @@ public actor TrackDataActor {
         }
     }
 
-    /// Delete a specific track by identifier
+    /// Remove a specific track by persistent identifier, with the same
+    /// clean-up as `removeTracksFromLibrary(trackIDs:documentsDirectory:)`.
     /// - Parameter id: PersistentIdentifier of the track to delete
     /// - Throws: TrackDataError if deletion fails
     public func deleteTrack(_ id: PersistentIdentifier) throws {
         try requireMutationAllowed()
         let track = try resolveTrack(with: id)
-
-        modelContext.delete(track)
-
-        do {
-            try modelContext.save()
-            logger.info("Successfully deleted track: \(track.id, privacy: .private(mask: .hash))")
-        } catch {
-            logger.error("Failed to delete track: \(error.localizedDescription, privacy: .private)")
-            throw TrackDataError.deleteFailed(error)
-        }
+        _ = try removeTracksFromLibrary(trackIDs: [track.id])
     }
 
     /// Quarantine temporarily unavailable tracks and remove only records that exceed the policy.
@@ -907,28 +803,44 @@ public actor TrackDataActor {
         now: Date = Date(),
         documentsDirectory: URL? = nil
     ) async throws -> Int {
+        try await checkMissingFiles(
+            checker: checker,
+            policy: policy,
+            now: now,
+            documentsDirectory: documentsDirectory
+        ).removedCount
+    }
+
+    /// The same check as `cleanupMissingFiles`, reporting how many records it
+    /// changed, so callers refresh library consumers only when something did.
+    public func checkMissingFiles(
+        checker: TrackFileAvailabilityChecker = .live,
+        policy: MissingFileQuarantinePolicy = .default,
+        now: Date = Date(),
+        documentsDirectory: URL? = nil
+    ) async throws -> MissingFileCheckSummary {
         try requireMutationAllowed()
         try Task.checkCancellation()
         // Duplicate lifecycle triggers must not count the same transient miss twice.
-        guard !isCheckingMissingFiles else { return 0 }
+        guard !isCheckingMissingFiles else { return MissingFileCheckSummary() }
         isCheckingMissingFiles = true
         defer { isCheckingMissingFiles = false }
 
         do {
             // Snapshot IDs so deleting a batch cannot shift the next fetch offset.
             let ids = try missingFileCheckIDs()
-            var removedCount = 0
+            var summary = MissingFileCheckSummary()
             for offset in stride(from: 0, to: ids.count, by: 100) {
                 await Task.yield()
                 try Task.checkCancellation()
-                removedCount += try checkMissingFileBatch(
+                summary.add(try checkMissingFileBatch(
                     ids: Array(ids[offset ..< min(offset + 100, ids.count)]),
                     checker: checker, policy: policy, now: now,
                     documentsDirectory: documentsDirectory
-                )
+                ))
             }
             try Task.checkCancellation()
-            return removedCount
+            return summary
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -956,7 +868,7 @@ public actor TrackDataActor {
         policy: MissingFileQuarantinePolicy,
         now: Date,
         documentsDirectory: URL?
-    ) throws -> Int {
+    ) throws -> MissingFileCheckSummary {
         // A batch owns its context, including rollback if saving fails.
         let context = ModelContext(modelContainer)
         context.autosaveEnabled = false
@@ -970,37 +882,52 @@ public actor TrackDataActor {
         }
         // Finish checking before mutating, so cancellation never leaves half a batch.
         try Task.checkCancellation()
-        var removedCount = 0
+        var expiredTracks: [Track] = []
+        var changedCount = 0
         for (track, availableURL) in observations {
             if let availableURL {
-                if availableURL.standardizedFileURL != track.url.standardizedFileURL { track.url = availableURL }
+                var changed = false
+                if availableURL.standardizedFileURL != track.url.standardizedFileURL {
+                    track.url = availableURL
+                    changed = true
+                }
                 if track.unavailableCheckCount > 0 || track.unavailableSince != nil || track.availabilityLastCheckedAt != nil {
                     track.unavailableCheckCount = 0
                     track.unavailableSince = nil
                     track.availabilityLastCheckedAt = nil
+                    changed = true
                 }
+                changedCount += changed ? 1 : 0
                 continue
             }
+            // Only the transition to unavailable, or the removal, changes what
+            // library consumers show; another miss of an already quarantined
+            // file only advances its counters.
+            let wasAvailable = track.fileAvailability.isAvailable
             let unavailableSince = track.unavailableSince ?? now
             track.unavailableSince = unavailableSince
             track.unavailableCheckCount += 1
             track.availabilityLastCheckedAt = now
-            if policy.permitsRemoval(consecutiveMisses: track.unavailableCheckCount, unavailableSince: unavailableSince, now: now) {
-                for playlist in track.playlists {
-                    playlist.trackIds.removeAll { $0 == track.id }
-                    playlist.dateModified = now
-                }
-                context.delete(track)
-                removedCount += 1
+            let expired = policy.permitsRemoval(
+                consecutiveMisses: track.unavailableCheckCount,
+                unavailableSince: unavailableSince,
+                now: now
+            )
+            if expired {
+                expiredTracks.append(track)
             }
+            changedCount += wasAvailable || expired ? 1 : 0
         }
         do {
-            if context.hasChanges { try context.save() }
+            // Same transaction: playlist entries, analyses and albums or
+            // artists left empty go with the expired records.
+            _ = try context.deleteTrackRecords(expiredTracks, now: now)
+            if context.hasChanges { try context.saveOrRollback() }
         } catch {
             context.rollback()
             throw error
         }
-        return removedCount
+        return MissingFileCheckSummary(removedCount: expiredTracks.count, changedCount: changedCount)
     }
 
     // MARK: - Track Updates
@@ -1023,11 +950,30 @@ public actor TrackDataActor {
         return try toggleFavorite(try resolveTrack(withUUID: trackUUID))
     }
 
+    /// Sets the favorite state explicitly, so a repeated or delayed request
+    /// cannot flip it back the way a second toggle would.
+    /// - Returns: The persisted favorite status.
+    @discardableResult
+    public func setFavorite(trackUUID: UUID, isFavorite: Bool) throws -> Bool {
+        try requireMutationAllowed()
+        let track = try resolveTrack(withUUID: trackUUID)
+        guard track.isFavorite != isFavorite else { return track.isFavorite }
+        track.isFavorite = isFavorite
+
+        do {
+            try modelContext.saveOrRollback()
+            return track.isFavorite
+        } catch {
+            logger.error("Failed to set favorite: \(error.localizedDescription, privacy: .private)")
+            throw TrackDataError.updateFailed(error)
+        }
+    }
+
     private func toggleFavorite(_ track: Track) throws -> Bool {
         track.isFavorite.toggle()
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             Log.logger(.data).info("Toggled favorite for track")
             return track.isFavorite
         } catch {
@@ -1063,7 +1009,7 @@ public actor TrackDataActor {
         modelContext.insert(session)
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             try enforceListeningSessionRetentionPolicy()
             logger.debug("Recorded listening session")
         } catch {
@@ -1084,7 +1030,7 @@ public actor TrackDataActor {
         for session in expiredSessions {
             modelContext.delete(session)
         }
-        try modelContext.save()
+        try modelContext.saveOrRollback()
     }
 
     /// Get recent listening sessions
@@ -1103,22 +1049,6 @@ public actor TrackDataActor {
 
         let sessions = try modelContext.fetch(descriptor)
         return sessions.map { ListeningSessionData(from: $0) }
-    }
-
-    /// Get the most recent session for a specific track
-    /// - Parameter trackId: UUID of the track
-    /// - Returns: Most recent session data or nil
-    public func getLastSession(for trackId: UUID) throws -> ListeningSessionData? {
-        var descriptor = FetchDescriptor<ListeningSession>(
-            predicate: #Predicate<ListeningSession> { session in
-                session.trackId == trackId
-            },
-            sortBy: [SortDescriptor(\ListeningSession.startedAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = 1
-
-        let sessions = try modelContext.fetch(descriptor)
-        return sessions.first.map { ListeningSessionData(from: $0) }
     }
 
     /// Get tracks that haven't been played recently (for Rediscover section)
@@ -1175,7 +1105,7 @@ public actor TrackDataActor {
         track.lastPlayed = Date()
 
         do {
-            try modelContext.save()
+            try modelContext.saveOrRollback()
             logger.debug("Incremented track play count to \(track.playCount, privacy: .public)")
         } catch {
             logger.error("Failed to increment play count: \(error.localizedDescription, privacy: .private)")
@@ -1195,42 +1125,6 @@ public actor TrackDataActor {
     }
 
     // MARK: - AI Recommendations Support
-
-    /// Get listening sessions filtered by hour range
-    /// - Parameters:
-    ///   - startHour: Start hour (inclusive, 0-23)
-    ///   - endHour: End hour (exclusive, 0-24)
-    ///   - limit: Maximum number of sessions to return
-    /// - Returns: Sessions that occurred during the specified hours
-    public func getSessionsByHourRange(
-        startHour: Int,
-        endHour: Int,
-        limit: Int
-    ) throws -> [ListeningSessionData] {
-        var descriptor = FetchDescriptor<ListeningSession>(
-            predicate: #Predicate<ListeningSession> { session in
-                session.hourOfDay >= startHour && session.hourOfDay < endHour
-            },
-            sortBy: [SortDescriptor(\ListeningSession.startedAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
-
-        let sessions = try modelContext.fetch(descriptor)
-        return sessions.map { ListeningSessionData(from: $0) }
-    }
-
-    /// Get all track IDs in the library
-    /// - Parameter limit: Maximum number of IDs to return
-    /// - Returns: Array of track UUIDs
-    public func getAllTrackIDs(limit: Int) throws -> [UUID] {
-        var descriptor = FetchDescriptor<Track>(
-            sortBy: [SortDescriptor(\Track.dateAdded, order: .reverse)]
-        )
-        descriptor.fetchLimit = limit
-
-        let tracks = try modelContext.fetch(descriptor)
-        return tracks.map { $0.id }
-    }
 
     /// Return a bounded, relevance-oriented set of available tracks for local recommendations.
     public func getRecommendationCandidates(limit: Int) throws -> [RecommendationCandidateData] {
@@ -1328,6 +1222,24 @@ public actor TrackDataActor {
 // MARK: - Protocol Conformances
 
 extension TrackDataActor: ListeningSessionRecording {}
+
+/// What one missing-file check changed.
+public struct MissingFileCheckSummary: Equatable, Sendable {
+    /// Records removed after exceeding the quarantine policy.
+    public private(set) var removedCount = 0
+    /// Records whose availability, location or existence changed.
+    public private(set) var changedCount = 0
+
+    public init(removedCount: Int = 0, changedCount: Int = 0) {
+        self.removedCount = removedCount
+        self.changedCount = changedCount
+    }
+
+    mutating func add(_ other: MissingFileCheckSummary) {
+        removedCount += other.removedCount
+        changedCount += other.changedCount
+    }
+}
 
 private struct RelationshipLinkResult {
     let trackUpdated: Bool
@@ -1619,7 +1531,6 @@ public enum TrackDataError: Error, LocalizedError {
     case trackNotFound(PersistentIdentifier)
     case trackUUIDNotFound(UUID)
     case saveFailed(Error)
-    case batchSaveFailed(Error)
     case fetchFailed(Error)
     case updateFailed(Error)
     case cleanupFailed(Error)
@@ -1634,8 +1545,6 @@ public enum TrackDataError: Error, LocalizedError {
             "Track not found with UUID: \(id)"
         case let .saveFailed(error):
             "Failed to save track: \(error.localizedDescription)"
-        case let .batchSaveFailed(error):
-            "Failed to save multiple tracks: \(error.localizedDescription)"
         case let .fetchFailed(error):
             "Failed to fetch tracks: \(error.localizedDescription)"
         case let .updateFailed(error):

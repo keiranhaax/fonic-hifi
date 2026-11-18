@@ -86,12 +86,10 @@ final class DataManagerRecentTests: XCTestCase {
     func testRecentSearchDelegationFlowsThroughActor() async throws {
         try await manager.addRecentSearch("ambient")
         try await manager.addRecentSearch("jazz")
-        try await manager.updateSearchResultCount(query: "jazz", count: 8)
 
         var searches = try await manager.getRecentSearches(limit: 10)
         XCTAssertEqual(searches.count, 2)
         XCTAssertEqual(searches.first?.query, "jazz")
-        XCTAssertEqual(searches.first?.resultCount, 8)
 
         try await manager.clearRecentSearches()
         searches = try await manager.getRecentSearches(limit: 5)

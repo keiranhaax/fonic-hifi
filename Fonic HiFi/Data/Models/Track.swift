@@ -340,60 +340,6 @@ extension Track: Hashable {
     }
 }
 
-// MARK: - Search and Filtering
-
-public extension Track {
-    /// Check if track matches search query (searches multiple fields)
-    func matches(searchQuery: String) -> Bool {
-        let query = searchQuery.lowercased()
-        return title.lowercased().contains(query) ||
-            artist.lowercased().contains(query) ||
-            album.lowercased().contains(query) ||
-            (albumArtist?.lowercased().contains(query) ?? false) ||
-            (genre?.lowercased().contains(query) ?? false) ||
-            (composer?.lowercased().contains(query) ?? false)
-    }
-
-    /// Check if track matches specific filter criteria
-    func matches(filter: TrackFilter) -> Bool {
-        switch filter {
-        case .lossless:
-            return isLossless
-        case .hiRes:
-            return isLossless && (sampleRate > 48000 || bitDepth > 16)
-        case .favorites:
-            return isFavorite
-        case let .recentlyAdded(days):
-            return dateAdded > Date().addingTimeInterval(-TimeInterval(days * 24 * 60 * 60))
-        case let .recentlyPlayed(days):
-            guard let lastPlayed else { return false }
-            return lastPlayed > Date().addingTimeInterval(-TimeInterval(days * 24 * 60 * 60))
-        case let .genre(genreName):
-            return genre?.lowercased() == genreName.lowercased()
-        case let .year(yearValue):
-            return year == yearValue
-        case let .artist(artistName):
-            return artist.lowercased() == artistName.lowercased()
-        case let .album(albumName):
-            return album.lowercased() == albumName.lowercased()
-        }
-    }
-}
-
-// MARK: - Filter Types
-
-public enum TrackFilter {
-    case lossless
-    case hiRes
-    case favorites
-    case recentlyAdded(days: Int)
-    case recentlyPlayed(days: Int)
-    case genre(String)
-    case year(Int)
-    case artist(String)
-    case album(String)
-}
-
 // MARK: - AudioTrack Conversion
 
 public extension Track {

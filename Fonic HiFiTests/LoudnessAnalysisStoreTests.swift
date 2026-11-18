@@ -104,6 +104,30 @@ final class LoudnessAnalysisStoreTests: XCTestCase {
         XCTAssertEqual(analyzed, 0)
     }
 
+    func testPendingCandidatesSkipExcludedTracksAndResumeFromTheCursor() async throws {
+        let container = try makeContainer()
+        let store = LoudnessAnalysisStore(modelContainer: container, mutationPolicy: .normal)
+        var tracks: [Track] = []
+        for index in 0 ..< 5 {
+            let track = try insertTrack(named: "ordered-\(index)", fileSize: 10, into: container)
+            track.dateAdded = Date(timeIntervalSince1970: 1_700_000_000 + Double(index))
+            tracks.append(track)
+        }
+        try container.mainContext.save()
+        try await store.save(makeProfile(trackID: tracks[1].id, fileSize: 10, dateModified: tracks[1].dateModified))
+
+        let first = try await store.pendingCandidates(limit: 2, excluding: [tracks[0].id])
+        XCTAssertEqual(first.map(\.trackID), [tracks[2].id, tracks[3].id], "excluded and analyzed tracks never fill a batch")
+        XCTAssertEqual(first.last?.dateAdded, tracks[3].dateAdded)
+
+        let next = try await store.pendingCandidates(
+            limit: 2,
+            excluding: Set(first.map(\.trackID)),
+            addedOnOrAfter: first.last?.dateAdded
+        )
+        XCTAssertEqual(next.map(\.trackID), [tracks[4].id], "the next batch resumes after the cursor")
+    }
+
     func testRampPackingIsStableLittleEndianPairs() {
         let points = [
             LoudnessRampPoint(seconds: 0, loudnessLUFS: -105),

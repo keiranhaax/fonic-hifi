@@ -9,12 +9,137 @@ final class DataManagerMaintenanceTests: XCTestCase {
 
     override func setUp() async throws {
         try await super.setUp()
-        UserDefaults.standard.removeObject(forKey: completionKey)
+        clearRepairDefaults()
     }
 
     override func tearDown() async throws {
-        UserDefaults.standard.removeObject(forKey: completionKey)
+        clearRepairDefaults()
         try await super.tearDown()
+    }
+
+    private func clearRepairDefaults() {
+        for key in [
+            completionKey,
+            DataManager.albumArtistBackfillAttemptsKey,
+            DataManager.emptyCollectionSweepDefaultsKey,
+            DataManager.emptyCollectionSweepAttemptsKey,
+        ] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    func testLaunchCleanupBumpsTheLibraryRevisionOnlyWhenARecordChanged() async throws {
+        let manager = try makeManager()
+        let presentURL = try makeTemporaryFile(testCase: self)
+        manager.mainContext.insert(Track(url: presentURL, title: "Present", artist: "Artist", album: "Album", audioFormat: "FLAC"))
+        try manager.mainContext.save()
+        let initialRevision = manager.libraryRevision
+
+        let unchangedRemovals = try await manager.cleanupMissingFiles()
+
+        XCTAssertEqual(unchangedRemovals, 0)
+        XCTAssertEqual(manager.libraryRevision, initialRevision, "a check that changed nothing must not reload every list")
+
+        manager.mainContext.insert(
+            Track(url: URL(filePath: "/nonexistent/\(UUID().uuidString).flac"), title: "Missing", artist: "Artist", album: "Album", audioFormat: "FLAC")
+        )
+        try manager.mainContext.save()
+
+        _ = try await manager.cleanupMissingFiles()
+
+        XCTAssertGreaterThan(manager.libraryRevision, initialRevision, "a newly quarantined track changes availability")
+        let quarantinedRevision = manager.libraryRevision
+
+        _ = try await manager.cleanupMissingFiles()
+
+        XCTAssertEqual(
+            manager.libraryRevision,
+            quarantinedRevision,
+            "a track that stays missing must not bump the revision on every launch"
+        )
+    }
+
+    func testRecoveryLaunchWithAnEmptyStoreDoesNotMarkTheRepairComplete() async throws {
+        let manager = try makeManager(mutationPolicy: .readOnly)
+        let extractor = RepairMetadataExtractor(outcomes: [:])
+
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertFalse(
+            UserDefaults.standard.bool(forKey: completionKey),
+            "the real library opened on a later launch still needs the repair"
+        )
+    }
+
+    func testUnreadableFileStopsTheRepairAfterThreeIncompleteScans() async throws {
+        let manager = try makeManager()
+        let trackURL = try makeTemporaryFile(testCase: self)
+        manager.mainContext.insert(
+            Track(url: trackURL, title: "Unreadable", artist: "Artist", album: "Album", audioFormat: "FLAC")
+        )
+        try manager.mainContext.save()
+        let extractor = RepairMetadataExtractor(outcomes: [trackURL: .failure])
+
+        for attempt in 1 ..< OneTimeRepairLedger.maximumIncompleteAttempts {
+            await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+            XCTAssertFalse(UserDefaults.standard.bool(forKey: completionKey), "attempt \(attempt) stays pending")
+        }
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertTrue(
+            UserDefaults.standard.bool(forKey: completionKey),
+            "the last allowed attempt ends the repair instead of rescanning on every launch"
+        )
+    }
+
+    func testRepairPagesThroughEveryCandidateOnce() async throws {
+        let manager = try makeManager()
+        var outcomes: [URL: RepairMetadataExtractor.Outcome] = [:]
+        for index in 0 ..< 205 {
+            let url = URL(filePath: "/tmp/repair-page-\(index).flac")
+            let track = Track(url: url, title: "Track \(index)", artist: "Artist", album: "Album", audioFormat: "FLAC")
+            track.dateAdded = Date(timeIntervalSince1970: 1_700_000_000 + Double(index))
+            manager.mainContext.insert(track)
+            // Every other track has no album-artist tag and stays a candidate.
+            outcomes[url] = .success(makeMetadata(url: url, albumArtist: index.isMultiple(of: 2) ? "Various Artists" : ""))
+        }
+        try manager.mainContext.save()
+        let extractor = RepairMetadataExtractor(outcomes: outcomes)
+
+        await manager.backfillAlbumArtistRelationshipsIfNeeded(metadataExtractor: extractor)
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: completionKey))
+        let extractions = await extractor.extractionCount
+        XCTAssertEqual(extractions, 205, "each candidate is read exactly once")
+        let repaired = try ModelContext(manager.container).fetch(FetchDescriptor<Track>())
+            .filter { $0.albumArtist == "Various Artists" }
+        XCTAssertEqual(repaired.count, 103)
+    }
+
+    func testEmptyCollectionSweepRunsOnceAndNeverInReadOnlyMode() async throws {
+        let readOnly = try makeManager(mutationPolicy: .readOnly)
+        readOnly.mainContext.insert(Album(title: "Empty", albumArtist: "Nobody"))
+        try readOnly.mainContext.save()
+        await readOnly.sweepEmptyAlbumsAndArtistsIfNeeded()
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: DataManager.emptyCollectionSweepDefaultsKey))
+        XCTAssertEqual(try readOnly.mainContext.fetchCount(FetchDescriptor<Album>()), 1)
+
+        let manager = try makeManager()
+        manager.mainContext.insert(Album(title: "Empty", albumArtist: "Nobody"))
+        try manager.mainContext.save()
+        await manager.sweepEmptyAlbumsAndArtistsIfNeeded()
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: DataManager.emptyCollectionSweepDefaultsKey))
+        XCTAssertEqual(try ModelContext(manager.container).fetchCount(FetchDescriptor<Album>()), 0)
+
+        let later = Album(title: "Later", albumArtist: "Nobody")
+        manager.mainContext.insert(later)
+        try manager.mainContext.save()
+        await manager.sweepEmptyAlbumsAndArtistsIfNeeded()
+        XCTAssertEqual(
+            try ModelContext(manager.container).fetchCount(FetchDescriptor<Album>()),
+            1,
+            "the sweep is one-time; later removals prune in their own transaction"
+        )
     }
 
     func testCancellationLeavesBackfillPendingForLaterRetry() async throws {
@@ -114,7 +239,9 @@ final class DataManagerMaintenanceTests: XCTestCase {
     }
 
     private func makeManager(mutationPolicy: DataMutationPolicy = .normal) throws -> DataManager {
-        let schema = Schema([Track.self, Album.self, Artist.self, Playlist.self, RecentSearch.self, ListeningSession.self])
+        // The full production schema: the repair also prunes albums and
+        // artists it leaves empty, with their enrichment state.
+        let schema = Schema(versionedSchema: SchemaV5.self)
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
         let container = try ModelContainer(for: schema, configurations: [configuration])
         return DataManager(container: container, isFallback: false, mutationPolicy: mutationPolicy)
@@ -156,12 +283,14 @@ private actor RepairMetadataExtractor: MetadataExtracting {
     }
 
     private let outcomes: [URL: Outcome]
+    private(set) var extractionCount = 0
 
     init(outcomes: [URL: Outcome]) {
         self.outcomes = outcomes
     }
 
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
+        extractionCount += 1
         guard let outcome = outcomes[url] else { throw RepairExtractorError.missing }
         switch outcome {
         case let .success(metadata):
