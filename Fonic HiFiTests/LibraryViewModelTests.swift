@@ -606,6 +606,35 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.error(for: .tracks))
     }
 
+    // MARK: - Sort persistence (L10)
+
+    func testLibrarySortChoiceSurvivesANewViewModel() async throws {
+        let suite = "LibrarySortPreferencesTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = LibrarySortPreferences(defaults: defaults)
+        let repository = MockLibraryRepository()
+
+        let first = LibraryViewModel(repository: repository, sortPreferences: preferences)
+        await first.setSort(.mostPlayed, for: .tracks)
+
+        let relaunched = LibraryViewModel(repository: repository, sortPreferences: preferences)
+        XCTAssertEqual(relaunched.currentSort(for: .tracks), .mostPlayed)
+        XCTAssertEqual(relaunched.currentSort(for: .albums), .titleAscending)
+        XCTAssertEqual(
+            LibraryViewModel(repository: repository).currentSort(for: .tracks),
+            .recentlyAdded,
+            "A screen without the Library's preferences keeps the default sort"
+        )
+
+        // A saved sort the section no longer offers falls back to the default.
+        defaults.set(LibrarySortOption.mostPlayed.rawValue, forKey: LibraryLayoutPreferenceKey.sortKey(for: .artists))
+        XCTAssertEqual(
+            LibraryViewModel(repository: repository, sortPreferences: preferences).currentSort(for: .artists),
+            .titleAscending
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeTrackEntity(index: Int) -> TrackEntity {

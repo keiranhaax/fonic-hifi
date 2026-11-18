@@ -95,11 +95,25 @@ final class LibraryViewModel: ObservableObject {
 
     private let configuration: LibraryPaginationConfiguration
     private let repository: LibraryRepository
+    private let sortPreferences: LibrarySortPreferences?
     private let logger = Log.logger(.library)
 
-    init(repository: LibraryRepository, configuration: LibraryPaginationConfiguration = .init()) {
+    /// - Parameter sortPreferences: Where the Library keeps each section's
+    ///   sort across launches; `nil` for a screen, such as Search, whose sort
+    ///   is not the listener's Library choice.
+    init(
+        repository: LibraryRepository,
+        configuration: LibraryPaginationConfiguration = .init(),
+        sortPreferences: LibrarySortPreferences? = nil
+    ) {
         self.configuration = configuration
         self.repository = repository
+        self.sortPreferences = sortPreferences
+        for section in Section.allCases {
+            if let saved = sortPreferences?.sort(for: section) {
+                sortOptions[section] = saved
+            }
+        }
     }
 
     // MARK: - Public API
@@ -201,6 +215,7 @@ final class LibraryViewModel: ObservableObject {
         guard currentSort(for: section) != option else { return }
 
         sortOptions[section] = option
+        sortPreferences?.setSort(option, for: section)
         let query = pendingTargets[section]?.query ?? state(for: section).loaded?.query
         await loadFirstPage(section: section, target: target(for: section, query: query))
     }

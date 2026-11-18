@@ -29,6 +29,20 @@ enum LibraryLayoutPreferenceKey {
     static let gridColumnsArtists = "library.gridColumns.artists"
     static let gridColumnsPlaylists = "library.gridColumns.playlists"
 
+    static let sortTracks = "library.sort.tracks"
+    static let sortAlbums = "library.sort.albums"
+    static let sortArtists = "library.sort.artists"
+    static let sortPlaylists = "library.sort.playlists"
+
+    static func sortKey(for section: LibraryViewModel.Section) -> String {
+        switch section {
+        case .tracks: sortTracks
+        case .albums: sortAlbums
+        case .artists: sortArtists
+        case .playlists: sortPlaylists
+        }
+    }
+
     static func viewModeKey(for section: LibraryViewModel.Section) -> String {
         switch section {
         case .tracks:
@@ -53,5 +67,24 @@ enum LibraryLayoutPreferenceKey {
         case .playlists:
             gridColumnsPlaylists
         }
+    }
+}
+
+/// The Library's sort choice per section, kept across launches like the view
+/// mode and column count. Search keeps its own title sort and does not use it.
+struct LibrarySortPreferences {
+    let defaults: UserDefaults
+
+    /// The saved sort, when it is still offered for the section.
+    func sort(for section: LibraryViewModel.Section) -> LibrarySortOption? {
+        guard let raw = defaults.string(forKey: LibraryLayoutPreferenceKey.sortKey(for: section)),
+              let option = LibrarySortOption(rawValue: raw),
+              LibrarySortOption.options(for: section.librarySection).contains(option)
+        else { return nil }
+        return option
+    }
+
+    func setSort(_ option: LibrarySortOption, for section: LibraryViewModel.Section) {
+        defaults.set(option.rawValue, forKey: LibraryLayoutPreferenceKey.sortKey(for: section))
     }
 }

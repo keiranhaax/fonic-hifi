@@ -105,7 +105,12 @@ struct LibraryView: View {
     /// evaluates its autoclosure only the first time, so the root view's
     /// passes do not allocate and discard view models.
     init(repository: LibraryRepository) {
-        _viewModel = StateObject(wrappedValue: LibraryViewModel(repository: repository))
+        _viewModel = StateObject(
+            wrappedValue: LibraryViewModel(
+                repository: repository,
+                sortPreferences: LibrarySortPreferences(defaults: .standard)
+            )
+        )
     }
 
     /// The blocking loading card shows only while a section has nothing to
