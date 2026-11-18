@@ -161,7 +161,7 @@ struct PlaylistDetailView: View {
                 }
             }
         }
-        .addToPlaylistSheetHost()
+        .trackActionsHost()
         .task(id: smartPlaylistLoadKey) {
             await loadSmartPlaylistTracks()
         }

@@ -21,7 +21,6 @@ struct ArtistDetailView: View {
     @Query private var albums: [Album]
     @Query private var tracks: [Track]
     @State private var selectedAlbum: Album?
-    @State private var playlistRequest: AddToPlaylistRequest?
 
     init(
         artist: Artist, onTrackTap: ((Track) -> Void)? = nil,
@@ -61,12 +60,7 @@ struct ArtistDetailView: View {
                             isCurrent: audioEngine.currentTrack?.id == track.id, isPlaying: audioEngine.isPlaying,
                             play: { playTrack(track) }
                         ) {
-                            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track) }
-                            Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track]) }
-                            Button("Add to Playlist…", systemImage: "music.note.list") {
-                                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
-                            }
-                            .disabled(dataManager?.mutationPolicy != .normal)
+                            TrackActionsMenu(track: TrackActionTarget(track))
                         }
                         if index < tracks.count - 1 { Divider().padding(.leading, 50) }
                     }
@@ -78,9 +72,7 @@ struct ArtistDetailView: View {
             .sheet(item: $selectedAlbum) { album in
                 AlbumSheetView(album: album, onTrackTap: playTrack, onPlay: onPlay, onShuffle: onShuffle)
             }
-            .sheet(item: $playlistRequest) { request in
-                AddToPlaylistSheet(trackIDs: request.trackIDs)
-            }
+            .trackActionsHost()
         }
         .presentationDragIndicator(.visible)
     }

@@ -96,7 +96,6 @@ struct LibraryView: View {
     @State private var selectedAlbum: AlbumEntity?
     @State private var selectedArtist: ArtistEntity?
     @State private var selectedPlaylist: PlaylistEntity?
-    @State private var playlistRequest: AddToPlaylistRequest?
     @State private var renamingPlaylist: PlaylistManagementTarget?
     @State private var deletingPlaylist: PlaylistManagementTarget?
     @State private var searchTask: Task<Void, Never>?
@@ -194,9 +193,9 @@ struct LibraryView: View {
         .sheet(item: $selectedTrack) { track in
             TrackDetailView(track: track)
         }
-        .sheet(item: $playlistRequest) { request in
-            AddToPlaylistSheet(trackIDs: request.trackIDs)
-        }
+        // Track menus here and in pushed album and artist pages present
+        // Add to Playlist and Track Info from this host.
+        .trackActionsHost()
         // The data manager bumps the library revision after each change, which
         // refreshes the list in place.
         .playlistManagement(renaming: $renamingPlaylist, deleting: $deletingPlaylist)
@@ -447,22 +446,7 @@ struct LibraryView: View {
         Button("Play", systemImage: "play.fill") {
             playLibraryTracks(startingAt: track.id)
         }
-        Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
-            playNext(track)
-        }
-        Button("Add to Queue", systemImage: "text.badge.plus") {
-            addToQueue(track)
-        }
-
-        Divider()
-
-        Button("Add to Playlist…", systemImage: "music.note.list") {
-            playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
-        }
-        .disabled(dataManager?.mutationPolicy != .normal)
-        Button("Track Info", systemImage: "info.circle") {
-            selectedTrack = track
-        }
+        TrackActionsMenu(track: TrackActionTarget(track))
     }
 
     private var albumsSection: some View {

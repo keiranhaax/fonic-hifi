@@ -104,7 +104,7 @@ struct TrackListView: View {
         .sheet(item: $selectedTrack) { track in
             TrackDetailView(track: track)
         }
-        .addToPlaylistSheetHost()
+        .trackActionsHost()
     }
 
     private var sortBar: some View {
@@ -215,6 +215,10 @@ struct TrackDetailView: View {
 
     init(track: TrackEntity) {
         details = TrackDetailPresentation(track: track)
+    }
+
+    init(details: TrackDetailPresentation) {
+        self.details = details
     }
 
     var body: some View {

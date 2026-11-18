@@ -40,7 +40,6 @@ struct TrackRowView: View {
     @Environment(\.themePalette) private var theme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.addToPlaylist) private var addToPlaylist
 
     private let logger = Log.logger(.library)
 
@@ -127,16 +126,7 @@ struct TrackRowView: View {
         .buttonStyle(.plain)
         .disabled(!availabilityPresentation.isPlaybackEnabled)
         .contextMenu {
-            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
-                queue(playNext: true)
-            }
-            Button("Add to Queue", systemImage: "text.badge.plus") {
-                queue(playNext: false)
-            }
-            Button("Add to Playlist…", systemImage: "music.note.list") {
-                addToPlaylist?([track.id])
-            }
-            .disabled(addToPlaylist == nil || dataManager?.mutationPolicy != .normal)
+            TrackActionsMenu(track: actionTarget)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(availabilityPresentation.accessibilityLabel(
@@ -180,17 +170,10 @@ struct TrackRowView: View {
         return selected
     }
 
-    private func queue(playNext: Bool) {
-        do {
-            let track = try resolvedTrack()
-            if playNext {
-                audioService.enqueueNext(track)
-            } else {
-                audioService.enqueue([track])
-            }
-        } catch {
-            logger.error("Selected track could not be queued: \(error.localizedDescription, privacy: .private)")
-            audioService.reportPlaybackControlError(error)
+    private var actionTarget: TrackActionTarget {
+        switch source {
+        case let .model(track): TrackActionTarget(track)
+        case let .snapshot(track): TrackActionTarget(track)
         }
     }
 

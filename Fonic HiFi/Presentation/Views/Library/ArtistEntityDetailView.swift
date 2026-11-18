@@ -20,7 +20,6 @@ struct ArtistEntityDetailView: View {
     @State private var loadError: String?
     @State private var retryGeneration = 0
     @State private var selectedAlbum: AlbumEntity?
-    @State private var playlistRequest: AddToPlaylistRequest?
     @State private var libraryChanges = 0
 
     var body: some View {
@@ -54,9 +53,6 @@ struct ArtistEntityDetailView: View {
         .navigationDestination(item: $selectedAlbum) { album in
             AlbumDetailView(album: album, viewModel: viewModel, onPlayTracks: onPlayTracks, onPlayAlbum: onPlayAlbum)
         }
-        .sheet(item: $playlistRequest) { request in
-            AddToPlaylistSheet(trackIDs: request.trackIDs)
-        }
         .task(id: "\(retryGeneration):\(artworkRevision):\(libraryChanges)") { await load() }
         .countingLibraryChanges($libraryChanges)
     }
@@ -70,12 +66,7 @@ struct ArtistEntityDetailView: View {
                     isCurrent: audioEngine.currentTrack?.id == track.id, isPlaying: audioEngine.isPlaying,
                     play: { onPlayTracks(tracks, track.id) }
                 ) {
-                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track.asTrackRepresentation()) }
-                    Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track.asTrackRepresentation()]) }
-                    Button("Add to Playlist…", systemImage: "music.note.list") {
-                        playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
-                    }
-                    .disabled(dataManager?.mutationPolicy != .normal)
+                    TrackActionsMenu(track: TrackActionTarget(track))
                 }
                 if index < tracks.count - 1 { Divider().padding(.leading, 50) }
             }

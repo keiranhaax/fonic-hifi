@@ -90,6 +90,16 @@ final class LibraryTrackPresentationTests: XCTestCase {
         XCTAssertEqual(TrackRowPlaybackState(isCurrent: false, isPlaying: true), .notCurrent)
     }
 
+    func testTrackActionTargetFromASnapshotQueuesAndDescribesThatTrack() {
+        let entity = makeEntity(channels: 2, bitrate: 320)
+        let target = TrackActionTarget(entity)
+
+        XCTAssertEqual(target.id, entity.id)
+        XCTAssertEqual(target.title, "Signal")
+        XCTAssertEqual(target.queueTrack().id, entity.id)
+        XCTAssertEqual(target.details(), TrackDetailPresentation(track: entity))
+    }
+
     private func makeEntity(channels: Int, bitrate: Int?) -> TrackEntity {
         TrackEntity(
             id: UUID(),
