@@ -390,7 +390,7 @@ public final class WidgetDataCoordinator: ObservableObject {
             duration: state.duration ?? 0,
             shuffleEnabled: queueState.shuffleMode.isActive,
             repeatMode: repeatModeString,
-            hasNext: queueState.hasNext,
+            hasNext: queueState.hasManualNext,
             hasPrevious: queueState.hasPrevious,
             timestamp: Date(),
             playbackRate: state.isPlaying ? Float(playbackRateProvider()) : 0.0
