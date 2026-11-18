@@ -305,6 +305,7 @@ public final class AudioEngineFacade: ObservableObject {
                         return
                     }
                     await self.startSessionForCurrentQueueTrack()
+                    self.clearPlaybackErrorAfterSuccessfulStart()
                 }
             } catch is CancellationError {
                 // A newer playback command owns the transport.
@@ -674,6 +675,12 @@ public final class AudioEngineFacade: ObservableObject {
         playbackError = nil
     }
 
+    /// A later start that succeeded makes an earlier failure stale.
+    private func clearPlaybackErrorAfterSuccessfulStart() {
+        guard playbackError != nil else { return }
+        playbackError = nil
+    }
+
     private func playbackErrorDescription(for error: Error) -> String {
         if let localizedError = error as? LocalizedError,
            let description = localizedError.errorDescription,
@@ -845,6 +852,7 @@ public final class AudioEngineFacade: ObservableObject {
                 sessionService?.recordSeek()
             }
         }
+        clearPlaybackErrorAfterSuccessfulStart()
     }
 
     public func resume() async throws {
@@ -867,6 +875,7 @@ public final class AudioEngineFacade: ObservableObject {
 
             try await self.playbackController.resume()
             self.sessionService?.resumeSession()
+            self.clearPlaybackErrorAfterSuccessfulStart()
         }
     }
 
@@ -904,6 +913,7 @@ public final class AudioEngineFacade: ObservableObject {
         queueCoordinator.markTrackPlayable(track.id)
         try await startOrContinueSession(for: track.id, appliedRestoredPosition: appliedPosition)
         queueManager.commitRestoredFallbackIfNeeded()
+        clearPlaybackErrorAfterSuccessfulStart()
     }
 
     public func pause() async {
@@ -1130,6 +1140,7 @@ public final class AudioEngineFacade: ObservableObject {
         // request was cancelled meanwhile.
         if didStartTrack {
             await startSessionForCurrentQueueTrack()
+            clearPlaybackErrorAfterSuccessfulStart()
         }
         return didStartTrack
     }

@@ -247,6 +247,33 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("The playback error banner clears after the next successful start")
+    @MainActor
+    func playbackErrorClearsAfterSuccessfulStart() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3, missing: [1])
+        try await harness.facade.play(track: harness.tracks[0])
+
+        do {
+            try await harness.facade.playNext()
+            Issue.record("The next file is missing")
+        } catch {
+            harness.facade.reportPlaybackControlError(error)
+        }
+        #expect(harness.facade.playbackError != nil)
+
+        // The next press steps over the missing file and starts.
+        try await harness.facade.playNext()
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[2].id)
+        #expect(harness.facade.playbackError == nil)
+
+        harness.facade.reportPlaybackControlError(AudioError.playbackFailed(reason: "Earlier failure"))
+        await harness.facade.pause()
+        #expect(harness.facade.playbackError != nil, "a pause is not a start")
+        try await harness.facade.resume()
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")
