@@ -178,12 +178,6 @@ struct SearchView: View {
         .onChange(of: searchText) { _, newValue in
             scheduleSearch(newValue)
         }
-        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
-        // Recents hold what the listener searched for, not every typing pause.
-        // The submit action has to wrap the searchable modifier to receive it.
-        .onSubmit(of: .search) {
-            recordRecentSearchWhenFinished(searchText)
-        }
         .onReceive(libraryRevisionPublisher) { revision in
             guard isVisible, observedLibraryRevision != revision else { return }
             observedLibraryRevision = revision
@@ -221,6 +215,14 @@ struct SearchView: View {
             searchTask = nil
             cancelPageTasks()
             for section in LibraryViewModel.Section.allCases { viewModel.cancelRequest(for: section) }
+        }
+        // Outermost, as when the root view applied it, so the sheets above stay
+        // inside the searchable content.
+        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
+        // Recents hold what the listener searched for, not every typing pause.
+        // The submit action has to wrap the searchable modifier to receive it.
+        .onSubmit(of: .search) {
+            recordRecentSearchWhenFinished(searchText)
         }
     }
 

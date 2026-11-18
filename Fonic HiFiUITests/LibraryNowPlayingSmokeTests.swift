@@ -1162,8 +1162,9 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let searchField = app.searchFields.firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 5))
         searchField.tap()
-        searchField.typeText("Semantic")
-        app.keyboards.buttons["search"].tap()
+        // Return submits the search whether or not the software keyboard is on
+        // screen (it is hidden while a hardware keyboard is connected).
+        searchField.typeText("Semantic\n")
 
         XCTAssertTrue(app.buttons["Play Semantic Track by Semantic Artist"].waitForExistence(timeout: 5))
         let album = app.buttons["Open album Semantic Album by Semantic Artist"]
@@ -1173,17 +1174,22 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertTrue(artist.exists)
         XCTAssertTrue(playlist.exists)
 
+        // Each sheet finishes closing before the next result opens; a tap
+        // during the dismissal is dropped.
         album.tap()
         XCTAssertTrue(app.navigationBars["Semantic Album"].waitForExistence(timeout: 3))
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Semantic Album"].waitForNonExistence(timeout: 3))
 
         artist.tap()
         XCTAssertTrue(app.navigationBars["Artist"].waitForExistence(timeout: 3))
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Artist"].waitForNonExistence(timeout: 3))
 
         playlist.tap()
         XCTAssertTrue(app.navigationBars["Semantic Playlist"].waitForExistence(timeout: 3))
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Semantic Playlist"].waitForNonExistence(timeout: 3))
 
         let play = app.buttons["Play Semantic Track by Semantic Artist"]
         for _ in 0..<4 where !play.isHittable {
