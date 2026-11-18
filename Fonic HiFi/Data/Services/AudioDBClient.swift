@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import Synchronization
 
 /// TheAudioDB returns optional strings (and occasionally numbers) in its v1 records.
 struct AudioDBRecord: Decodable, Sendable {
@@ -41,6 +42,134 @@ struct AudioDBRecord: Decodable, Sendable {
     func description(_ key: String) -> String? {
         (self[key] ?? self[key + "EN"])?
             .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+    }
+}
+
+/// The one HTTP path the enrichment clients share: an ephemeral session that
+/// skips Low Data Mode connections, and a body reader that takes the chunks
+/// URLSession delivers and stops as soon as a response passes its size cap.
+enum MetadataHTTP {
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        configuration.allowsConstrainedNetworkAccess = false
+        return URLSession(configuration: configuration)
+    }()
+
+    /// Returns at most `limit` body bytes. Statuses in `throttleStatuses`
+    /// throw `throttled` with the server's Retry-After; any other non-2xx
+    /// status throws `http`. Error bodies are not downloaded.
+    static func data(
+        for request: URLRequest,
+        limit: Int,
+        throttleStatuses: Set<Int>,
+        session: URLSession = session
+    ) async throws -> Data {
+        let (data, response) = try await CappedResponseReader.read(request, limit: limit, session: session)
+        guard let http = response as? HTTPURLResponse else { throw AudioDBClient.Failure.invalidResponse }
+        if throttleStatuses.contains(http.statusCode) {
+            throw AudioDBClient.Failure.throttled(AudioDBClient.retryDelay(http.value(forHTTPHeaderField: "Retry-After")))
+        }
+        guard (200 ..< 300).contains(http.statusCode) else { throw AudioDBClient.Failure.http(http.statusCode) }
+        try Task.checkCancellation()
+        return data
+    }
+}
+
+/// Collects one data task's body as URLSession delivers it and cancels the
+/// transfer once the body passes the limit, so an oversized response is never
+/// read to the end.
+private final class CappedResponseReader: NSObject, URLSessionDataDelegate, Sendable {
+    private struct State {
+        var body = Data()
+        var response: URLResponse?
+        var continuation: CheckedContinuation<(Data, URLResponse), any Error>?
+        var isFinished = false
+    }
+
+    private let limit: Int
+    private let state = Mutex(State())
+
+    private init(limit: Int) {
+        self.limit = limit
+    }
+
+    static func read(_ request: URLRequest, limit: Int, session: URLSession) async throws -> (Data, URLResponse) {
+        let reader = CappedResponseReader(limit: limit)
+        let task = session.dataTask(with: request)
+        task.delegate = reader
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    reader.state.withLock { $0.continuation = continuation }
+                    task.resume()
+                }
+            } onCancel: {
+                task.cancel()
+            }
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200 ..< 300).contains(status) else {
+            // The status is the answer; the error body is not needed.
+            finish(.success((Data(), response)))
+            completionHandler(.cancel)
+            return
+        }
+        guard response.expectedContentLength <= Int64(limit) else {
+            finish(.failure(AudioDBClient.Failure.responseTooLarge))
+            completionHandler(.cancel)
+            return
+        }
+        state.withLock { $0.response = response }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceedsLimit = state.withLock { state -> Bool in
+            guard !state.isFinished else { return false }
+            state.body.append(data)
+            return state.body.count > limit
+        }
+        guard exceedsLimit else { return }
+        finish(.failure(AudioDBClient.Failure.responseTooLarge))
+        dataTask.cancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            finish(.failure(error))
+            return
+        }
+        let (body, response) = state.withLock { ($0.body, $0.response) }
+        guard let response else {
+            finish(.failure(AudioDBClient.Failure.invalidResponse))
+            return
+        }
+        finish(.success((body, response)))
+    }
+
+    /// Resumes the caller once; later callbacks, such as the completion that
+    /// follows a cancelled transfer, are ignored.
+    private func finish(_ result: Result<(Data, URLResponse), any Error>) {
+        let continuation = state.withLock { state -> CheckedContinuation<(Data, URLResponse), any Error>? in
+            guard !state.isFinished else { return nil }
+            state.isFinished = true
+            let continuation = state.continuation
+            state.continuation = nil
+            return continuation
+        }
+        continuation?.resume(with: result)
     }
 }
 
@@ -148,25 +277,8 @@ actor AudioDBClient {
     ) {
         self.interval = interval
         self.checkpointURL = checkpointURL
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 60
-        let session = URLSession(configuration: configuration)
         self.transport = transport ?? { request, limit in
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
-            if http.statusCode == 429 {
-                throw Failure.throttled(Self.retryDelay(http.value(forHTTPHeaderField: "Retry-After")))
-            }
-            guard (200..<300).contains(http.statusCode) else { throw Failure.http(http.statusCode) }
-            guard response.expectedContentLength <= limit else { throw Failure.responseTooLarge }
-            var data = Data()
-            for try await byte in bytes {
-                guard data.count < limit else { throw Failure.responseTooLarge }
-                data.append(byte)
-            }
-            try Task.checkCancellation()
-            return data
+            try await MetadataHTTP.data(for: request, limit: limit, throttleStatuses: [429])
         }
     }
 
