@@ -244,12 +244,31 @@ final class PlaybackController {
         guard isApplicationActive != isActive else { return }
         isApplicationActive = isActive
         progressTimer.updatePollInterval(progressPollInterval)
+        updateProgressContinuityThreshold()
     }
 
     func setLoopMonitoringActive(_ isActive: Bool) {
         guard isLoopMonitoringActive != isActive else { return }
         isLoopMonitoringActive = isActive
         progressTimer.updatePollInterval(progressPollInterval)
+        updateProgressContinuityThreshold()
+    }
+
+    /// A progress tick advances about `playbackRate * pollInterval`; twice
+    /// that (and never less than the 1x default) still counts as continuous,
+    /// so a background tick at 2x is not treated as a seek that rewrites and
+    /// reloads the widget every second.
+    static func progressContinuityThreshold(playbackRate: Double, pollInterval: TimeInterval) -> TimeInterval {
+        let rate = playbackRate.isFinite && playbackRate > 0 ? playbackRate : 1
+        let interval = pollInterval.isFinite && pollInterval > 0 ? pollInterval : foregroundProgressPollInterval
+        return max(PlaybackStateChange.defaultContinuityThreshold, 2 * rate * interval)
+    }
+
+    private func updateProgressContinuityThreshold() {
+        stateManager.continuousProgressThreshold = Self.progressContinuityThreshold(
+            playbackRate: engineManager.configuration.playbackRate,
+            pollInterval: progressPollInterval
+        )
     }
 
     // MARK: - Playback Commands
@@ -964,6 +983,7 @@ final class PlaybackController {
 
     private func applyPlaybackParameters(engine: AudioEngineService, gainStage: GainStagePlan) async {
         await engine.setPlaybackRate(engineManager.configuration.playbackRate)
+        updateProgressContinuityThreshold()
         await engine.applyGainStage(gainStage)
     }
 
@@ -1291,6 +1311,7 @@ final class PlaybackController {
     }
 
     private func startProgressTracking(engine: AudioEngineService) {
+        updateProgressContinuityThreshold()
         progressTimer.start(pollInterval: progressPollInterval) { [weak self] in
             guard let self else { return }
             await refreshPlaybackProgress(engine: engine)

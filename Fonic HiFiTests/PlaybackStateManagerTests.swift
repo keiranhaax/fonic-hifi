@@ -111,4 +111,37 @@ final class PlaybackStateManagerTests: XCTestCase {
             XCTAssertEqual(change.isContinuousProgressUpdate, expected, "\(from) -> \(to)")
         }
     }
+
+    @MainActor
+    func testBackgroundTicksAtDoubleSpeedStayContinuous() {
+        let threshold = PlaybackController.progressContinuityThreshold(
+            playbackRate: 2,
+            pollInterval: PlaybackController.backgroundProgressPollInterval
+        )
+        XCTAssertEqual(threshold, 4)
+        XCTAssertEqual(
+            PlaybackController.progressContinuityThreshold(
+                playbackRate: 1,
+                pollInterval: PlaybackController.foregroundProgressPollInterval
+            ),
+            PlaybackStateChange.defaultContinuityThreshold
+        )
+
+        let manager = PlaybackStateManager(
+            initialState: .playing(currentTime: 10, duration: 180),
+            enableTransitionValidation: false
+        )
+        manager.continuousProgressThreshold = threshold
+        var changes: [PlaybackStateChange] = []
+        let cancellable = manager.statePublisher.sink { changes.append($0) }
+        defer { cancellable.cancel() }
+
+        // One-second ticks at 2x advance a little over two seconds each.
+        manager.updateTime(12.05, duration: 180)
+        manager.updateTime(14.1, duration: 180)
+        // A real jump is still structural.
+        manager.updateTime(40, duration: 180)
+
+        XCTAssertEqual(changes.map(\.isContinuousProgressUpdate), [true, true, false])
+    }
 }
