@@ -82,7 +82,7 @@ public final class AppGroupManager: ObservableObject {
         lastPlaybackState = state
         recordSyncDate(in: defaults)
 
-        logger.debug("Playback state synced: playing=\(state.isPlaying, privacy: .public), progress=\(state.progress, privacy: .private)")
+        logger.debug("Playback state synced: playing=\(state.isPlaying, privacy: .public), position=\(state.currentTime, privacy: .private)")
         return true
     }
 

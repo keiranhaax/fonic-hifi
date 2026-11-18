@@ -34,7 +34,8 @@ public struct WidgetPlaybackState: Codable, Sendable, Hashable {
     /// Timestamp when this state was captured
     public let timestamp: Date
 
-    /// Playback rate for Live Activity interpolation (1.0 = normal speed)
+    /// Playback rate the widget projects the position with (1.0 = normal speed);
+    /// zero while not playing. `WidgetPlaybackProgress` reads the snapshot.
     public let playbackRate: Float
 
     // MARK: - Initialization
@@ -59,48 +60,6 @@ public struct WidgetPlaybackState: Codable, Sendable, Hashable {
         self.hasPrevious = hasPrevious
         self.timestamp = timestamp
         self.playbackRate = playbackRate
-    }
-
-    // MARK: - Computed Properties
-
-    /// Progress as a value from 0.0 to 1.0
-    public var progress: Double {
-        guard duration > 0 else { return 0 }
-        return min(max(projectedCurrentTime / duration, 0), 1)
-    }
-
-    /// Remaining time in seconds
-    public var remainingTime: TimeInterval {
-        max(duration - projectedCurrentTime, 0)
-    }
-
-    /// Current position projected from the last app update while playing.
-    /// A stale snapshot never advances after the app has been force-quit.
-    public var projectedCurrentTime: TimeInterval {
-        guard duration > 0 else { return currentTime }
-        guard isPlaying, !isStale else { return min(max(currentTime, 0), duration) }
-        let elapsed = max(Date().timeIntervalSince(timestamp), 0) * TimeInterval(playbackRate)
-        return min(max(currentTime + elapsed, 0), duration)
-    }
-
-    /// Whether the track is at the beginning
-    public var isAtBeginning: Bool {
-        currentTime < 1.0
-    }
-
-    /// Whether the track is near the end
-    public var isNearEnd: Bool {
-        remainingTime < 5.0
-    }
-
-    /// Age of this state snapshot
-    public var age: TimeInterval {
-        Date().timeIntervalSince(timestamp)
-    }
-
-    /// Whether this state is stale (older than 5 minutes)
-    public var isStale: Bool {
-        age > 300
     }
 
     // MARK: - Static
@@ -174,8 +133,9 @@ public extension WidgetPlaybackState {
 /// time is track time. Other states draw the static position projected to the
 /// entry date.
 struct WidgetPlaybackProgress: Equatable {
-    /// Mirrors `WidgetPlaybackState.isStale`: a snapshot the app has not refreshed
+    /// The one staleness rule for widget snapshots: one the app has not refreshed
     /// for five minutes never counts as playing (the app may have been terminated).
+    /// The app refreshes a playing snapshot every 60 seconds.
     static let staleSnapshotAge: TimeInterval = 300
     /// How long after the projected track end a playing snapshot still counts as
     /// playing. The app publishes the next track, a loop, or the end of the queue
