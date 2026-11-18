@@ -915,14 +915,16 @@ public final class AudioEngineFacade: ObservableObject {
             return
         }
 
-        // Save current position before pausing
+        // Silence first: the queue save validates and encodes the whole
+        // queue, which must not delay the pause.
+        sessionService?.pauseSession()
+        await playbackController.pause()
+
+        // Persist the position the pause settled on.
         if let engine = engineManager.currentEngine {
             let position = await engine.currentTime
             await queueManager.saveState(playbackPosition: position)
         }
-
-        sessionService?.pauseSession()
-        await playbackController.pause()
     }
 
     public func stop() async {
@@ -935,10 +937,11 @@ public final class AudioEngineFacade: ObservableObject {
             wasCompleted: false
         )
 
-        // Save position as 0 when stopping (user intended to stop)
-        await queueManager.saveState(playbackPosition: 0)
-
         await playbackController.stop()
+
+        // Persist after the audio has stopped; an explicit stop resumes from
+        // the start.
+        await queueManager.saveState(playbackPosition: 0)
         await playbackController.releaseOutputNegotiation()
 
         do {

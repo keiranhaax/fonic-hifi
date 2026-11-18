@@ -195,6 +195,31 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("Pause and stop silence the engine before the queue is persisted")
+    @MainActor
+    func pauseAndStopSilenceBeforePersisting() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.engine.currentTimeValue = 0.2
+        var savedPositionWhenSilenced: TimeInterval?
+        harness.engine.onSilence = {
+            savedPositionWhenSilenced = harness.queueManager.queueState.lastPlaybackPosition
+        }
+
+        await harness.facade.pause()
+
+        #expect(savedPositionWhenSilenced == 0, "the pause did not wait for the save")
+        #expect(harness.queueManager.queueState.lastPlaybackPosition == 0.2)
+
+        try await harness.facade.resume()
+        savedPositionWhenSilenced = nil
+        await harness.facade.stop()
+
+        #expect(savedPositionWhenSilenced == 0.2, "the stop did not wait for the save")
+        #expect(harness.queueManager.queueState.lastPlaybackPosition == 0)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")
@@ -638,6 +663,8 @@ private final class TransportEngineStub: AudioEngineService {
     }
 
     var events: [Event] = []
+    /// Runs when the engine is paused or stopped, before the call returns.
+    var onSilence: (() -> Void)?
     var currentTimeValue: TimeInterval = 0
     /// Matches the generated files so progress ticks never change the state.
     var durationValue: TimeInterval = 0.25
@@ -737,12 +764,14 @@ private final class TransportEngineStub: AudioEngineService {
         events.append(.pause)
         isPlayingValue = false
         armedURL = nil
+        onSilence?()
     }
 
     func stop() async {
         events.append(.stop)
         isPlayingValue = false
         armedURL = nil
+        onSilence?()
     }
 
     func seek(to time: TimeInterval) async throws {
