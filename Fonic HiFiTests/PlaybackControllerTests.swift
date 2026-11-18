@@ -323,6 +323,56 @@ struct PlaybackControllerTests {
         #expect(harness.stateManager.currentState == .stopped)
     }
 
+    @Test("a rerouted crossfade whose queue commit fails stops the started track, as a direct start does")
+    @MainActor
+    func reroutedCrossfadeStopsWhenTheCommitFails() async throws {
+        let first = makeAudioTrack(name: "reroute-first", duration: 180)
+        let second = makeAudioTrack(name: "reroute-second", duration: 200)
+        let third = makeAudioTrack(name: "reroute-third", duration: 220)
+        func info(_ track: AudioTrack, rate: Double) -> AudioFileInfo {
+            AudioFileInfo(
+                url: track.url, format: .flac, duration: track.duration,
+                bitDepth: 24, sampleRate: rate, channels: 2, fileSize: 1_024
+            )
+        }
+        let formats = PlaybackControllerFormatTableStub(infos: [
+            first.url: info(first, rate: 44_100),
+            second.url: info(second, rate: 96_000),
+            third.url: info(third, rate: 44_100),
+        ])
+        let harness = makeHarness(
+            configuration: AudioEngineConfiguration.default.with(crossfadeDuration: 3),
+            sessionManager: PlaybackControllerSessionServiceStub(),
+            formatDetectionManager: formats
+        )
+        harness.queueManager.enqueue(tracks: [first, second, third])
+        _ = harness.queueManager.setCurrentTrack(first)
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        let stopsBefore = harness.engine.stopCallCount
+
+        // Across a rate change the crossfade starts through play; the queue
+        // then rejects the commit.
+        await #expect(throws: AudioError.self) {
+            try await harness.controller.crossfade(to: second, displayTrack: makeDisplayTrack(from: second)) {
+                throw AudioError.playbackFailed(reason: "Queue changed during playback")
+            }
+        }
+        #expect(harness.engine.stopCallCount == stopsBefore + 1)
+        #expect(harness.stateManager.currentState == .stopped)
+        #expect(harness.uiState.currentTrack == nil)
+
+        // A superseded commit leaves the started track to the newer request.
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        let stopsBeforeSupersession = harness.engine.stopCallCount
+        await #expect(throws: CancellationError.self) {
+            try await harness.controller.crossfade(to: second, displayTrack: makeDisplayTrack(from: second)) {
+                throw CancellationError()
+            }
+        }
+        #expect(harness.engine.stopCallCount == stopsBeforeSupersession)
+        #expect(harness.stateManager.currentState.isPlaying)
+    }
+
     @Test("seek routes to engine and updates playing state on success")
     @MainActor
     func seekRoutesToEngineOnSuccess() async throws {

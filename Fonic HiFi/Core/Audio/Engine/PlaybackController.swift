@@ -818,8 +818,7 @@ final class PlaybackController {
         // Without an engine, or with a switch deferred to the next load, the
         // target starts through `play`, which creates the engine it needs.
         guard let engine = engineManager.currentEngine, !engineManager.hasPendingEngineSwitch else {
-            try await play(snapshot: snapshot, queueEntry: audioTrack)
-            try commit()
+            try await startInsteadOfCrossfade(snapshot: snapshot, queueEntry: audioTrack, commit: commit)
             return
         }
 
@@ -832,8 +831,7 @@ final class PlaybackController {
         if let activeOutputRequest, Self.needsOutputNegotiation(from: activeOutputRequest, to: targetRequest) {
             // A crossfade keeps the session as it is; another rate or channel
             // count needs the output negotiation only a start runs.
-            try await play(snapshot: snapshot, queueEntry: audioTrack)
-            try commit()
+            try await startInsteadOfCrossfade(snapshot: snapshot, queueEntry: audioTrack, commit: commit)
             return
         }
 
@@ -927,6 +925,26 @@ final class PlaybackController {
             stateManager.forceUpdateState(
                 .error(playbackError, lastKnownTime: previousState.currentTime)
             )
+            throw error
+        }
+    }
+
+    /// Starts a crossfade's target through `play` when it cannot fade, then
+    /// commits it. If the queue rejects the commit, the started track is
+    /// stopped, as a direct start's is, so it never plays uncommitted; a
+    /// superseded commit leaves transport to the newer request.
+    private func startInsteadOfCrossfade(
+        snapshot: PlayableTrackSnapshot,
+        queueEntry: AudioTrack,
+        commit: @MainActor () throws -> Void
+    ) async throws {
+        try await play(snapshot: snapshot, queueEntry: queueEntry)
+        do {
+            try commit()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            await stop()
             throw error
         }
     }
