@@ -387,8 +387,9 @@ public final class AudioEngineFacade: ObservableObject {
         let updated = engineManager.configuration.with(crossfadeDuration: duration)
         await engineManager.updateConfiguration(updated)
         await playbackSettingsStore.setCrossfadeDuration(duration)
-        // Crossfade and an armed gapless successor are mutually exclusive.
-        await playbackController.refreshPreparedTransition()
+        // The duration is the armed overlap in crossfade mode and decides
+        // between a boundary and a completion crossfade otherwise.
+        await playbackController.refreshPreparedTransitionAfterTransitionChange()
         objectWillChange.send()
     }
 
@@ -398,7 +399,7 @@ public final class AudioEngineFacade: ObservableObject {
         await playbackSettingsStore.setTransitionMode(mode)
         // The mode decides whether completion is armed in the engine or
         // crossfaded; re-plan the successor under the new rule.
-        await playbackController.refreshPreparedTransition()
+        await playbackController.refreshPreparedTransitionAfterTransitionChange()
         objectWillChange.send()
     }
 

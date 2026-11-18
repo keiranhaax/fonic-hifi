@@ -153,7 +153,9 @@ struct PlaybackControllerTests {
         #expect(harness.stateManager.currentState == .error(expectedError, lastKnownTime: 20))
     }
 
-    @Test("crossfade uses engine configuration without arming a gapless transition")
+    // A committed crossfade used to leave the target's successor unarmed, so
+    // the next automatic advance had no overlap; it now arms it as a start does.
+    @Test("crossfade uses engine configuration, then arms the target's successor with the crossfade overlap")
     @MainActor
     func crossfadeUsesConfigurationAndPreparesNextTrack() async throws {
         let configuration = AudioEngineConfiguration.default
@@ -194,7 +196,8 @@ struct PlaybackControllerTests {
         #expect(call.duration == 3.0)
         #expect(call.playbackRate == 1.25)
         #expect(call.gainDB == -4)
-        #expect(harness.engine.preparedURLs.isEmpty)
+        #expect(harness.engine.scheduledTransitions.map(\.url) == [third.url])
+        #expect(harness.engine.scheduledTransitions.map(\.overlap) == [3])
         #expect(harness.stateManager.currentState == .playing(currentTime: 0, duration: second.duration))
     }
 
@@ -918,17 +921,75 @@ struct PlaybackControllerTests {
         #expect(harness.controller.shouldCrossfadeAtCompletion == false)
     }
 
-    @Test("crossfade mode with a duration leaves the engine unarmed and crossfades at completion")
+    // Crossfade mode used to arm nothing and start the fade from the
+    // completion callback, after the outgoing track had already ended. It now
+    // arms the configured duration as an overlap on the native engine.
+    @Test("crossfade mode arms the configured duration as an overlap and never crossfades at completion")
     @MainActor
-    func crossfadeModeLeavesEngineUnarmed() async throws {
+    func crossfadeModeArmsTheOverlap() async throws {
         let first = makeAudioTrack(name: "xf-first", duration: 180)
         let second = makeAudioTrack(name: "xf-second", duration: 200)
         let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
 
         try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
 
+        let scheduled = try #require(harness.engine.scheduledTransitions.last)
+        #expect(scheduled.url == second.url)
+        #expect(scheduled.overlap == 3)
+        #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("crossfade mode on AudioKit arms nothing and crossfades at completion")
+    @MainActor
+    func crossfadeModeOnAudioKitCrossfadesAtCompletion() async throws {
+        let first = makeAudioTrack(name: "xf-ak-first", duration: 180)
+        let second = makeAudioTrack(name: "xf-ak-second", duration: 200)
+        let harness = makeSmartHarness(
+            tracks: [first, second], crossfadeDuration: 3, mode: .crossfade, engineType: .audioKitEngine
+        )
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
         #expect(harness.engine.scheduledTransitions.isEmpty)
         #expect(harness.controller.shouldCrossfadeAtCompletion == true)
+    }
+
+    @Test("crossfade mode with gapless off arms nothing and crossfades at completion")
+    @MainActor
+    func crossfadeModeWithGaplessOffCrossfadesAtCompletion() async throws {
+        let first = makeAudioTrack(name: "xf-nogapless-first", duration: 180)
+        let second = makeAudioTrack(name: "xf-nogapless-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(enableGapless: false))
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        #expect(harness.engine.scheduledTransitions.isEmpty)
+        #expect(harness.controller.shouldCrossfadeAtCompletion == true)
+    }
+
+    @Test("a crossfade duration change re-arms the overlap while it is silent and never while it may sound")
+    @MainActor
+    func crossfadeDurationChangeRearmsTheOverlap() async throws {
+        let states: [(name: String, position: TimeInterval, rearms: Bool)] = [
+            ("before the window", 100, true),
+            ("inside the window", 176, false),
+        ]
+        for state in states {
+            let label = Comment(rawValue: state.name)
+            let first = makeAudioTrack(name: "xf-duration-first", duration: 180)
+            let second = makeAudioTrack(name: "xf-duration-second", duration: 200)
+            let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
+            harness.engine.durationValue = 180
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+            #expect(harness.engine.scheduledTransitions.map(\.overlap) == [3], label)
+
+            harness.engine.currentTimeValue = state.position
+            await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(crossfadeDuration: 6))
+            await harness.controller.refreshPreparedTransitionAfterTransitionChange()
+
+            #expect(harness.engine.scheduledTransitions.map(\.overlap) == (state.rearms ? [3, 6] : [3]), label)
+        }
     }
 
     @Test("queue entries carry album position and still decode older payloads")
@@ -1603,14 +1664,16 @@ struct PlaybackControllerTests {
         replacementEngine: AudioEngineService? = nil,
         artworkDataProvider: PlaybackArtworkDataProvider? = nil,
         validator: (any BitPerfectValidatorService)? = nil,
-        negotiator: (any OutputNegotiating)? = nil
+        negotiator: (any OutputNegotiating)? = nil,
+        engineType: AudioEngineType = .avAudioEngine
     ) -> PlaybackControllerHarness {
         let stateManager = PlaybackStateManager(enableTransitionValidation: false)
         let queueManager = AudioQueueManager()
         let uiState = AudioUIState()
         let engine = PlaybackControllerEngineStub()
         let factory = PlaybackControllerEngineFactoryStub(
-            engine: replacementEngine ?? engine
+            engine: replacementEngine ?? engine,
+            engineType: engineType
         )
         let monitor = PlaybackControllerMonitorStub()
         let manager = AudioEngineManager(
@@ -1618,7 +1681,7 @@ struct PlaybackControllerTests {
             engineFactory: factory,
             monitor: monitor
         )
-        manager.overrideCurrentEngine(engine, type: .avAudioEngine, format: .flac)
+        manager.overrideCurrentEngine(engine, type: engineType, format: .flac)
 
         let resolvedSessionManager = sessionManager ?? AudioSessionManager()
         let controller = PlaybackController(
@@ -1710,7 +1773,8 @@ struct PlaybackControllerTests {
         crossfadeDuration: TimeInterval,
         mode: TransitionMode = .smart,
         replayGainMode: ReplayGainMode = .off,
-        positiveGainEnabled: Bool = false
+        positiveGainEnabled: Bool = false,
+        engineType: AudioEngineType = .avAudioEngine
     ) -> PlaybackControllerHarness {
         let info = AudioFileInfo(
             url: tracks[0].url, format: .flac, duration: tracks[0].duration,
@@ -1723,7 +1787,8 @@ struct PlaybackControllerTests {
                 .with(replayGainMode: replayGainMode)
                 .with(positiveGainEnabled: positiveGainEnabled),
             sessionManager: PlaybackControllerSessionServiceStub(),
-            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info)
+            formatDetectionManager: PlaybackControllerFormatDetectionServiceStub(info: info),
+            engineType: engineType
         )
         harness.queueManager.enqueue(tracks: tracks)
         _ = harness.queueManager.setCurrentTrack(tracks[0])
@@ -2067,13 +2132,15 @@ private final class PlaybackControllerMonitorStub: AudioPerformanceMonitoring {
 @MainActor
 private final class PlaybackControllerEngineFactoryStub: AudioEngineFactoring {
     private let engine: AudioEngineService
+    private let engineType: AudioEngineType
 
-    init(engine: AudioEngineService) {
+    init(engine: AudioEngineService, engineType: AudioEngineType = .avAudioEngine) {
         self.engine = engine
+        self.engineType = engineType
     }
 
     func selectEngineType(for _: AudioFormat, configuration _: AudioEngineConfiguration) -> AudioEngineType {
-        .avAudioEngine
+        engineType
     }
 
     func makeEngine(for _: AudioFormat, configuration _: AudioEngineConfiguration) async throws -> AudioEngineService {

@@ -21,6 +21,12 @@ public final class AudioEngineManager {
 
     private(set) var currentEngine: AudioEngineService?
     private(set) var currentEngineType: AudioEngineType?
+
+    /// Whether the current engine renders an armed overlap. AudioKit renders
+    /// none: its scheduled transition is a stop/start fallback.
+    var currentEngineRendersOverlap: Bool {
+        currentEngineType == .avAudioEngine
+    }
     private(set) var currentFormat: AudioFormat?
     private var pendingEngineSwitch: Bool = false
     private(set) var equalizerConfiguration: EqualizerConfiguration = .default

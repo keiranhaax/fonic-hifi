@@ -55,6 +55,53 @@ final class CrossfadeIntegrationTests: XCTestCase {
         }
     }
 
+    /// Crossfade mode used to start the fade from the completion callback,
+    /// after the outgoing track had ended. On the native engine the outgoing
+    /// end and the incoming start now sound together before the boundary.
+    func testNativeCrossfadeModeOverlapsTheOutgoingEndOnAutomaticAdvance() async throws {
+        let harness = try await makeHarness(.avAudioEngine, sourceDuration: 2.5)
+        let adapter = try XCTUnwrap(harness.engine as? AVAudioEngineAdapter)
+        // Arm against a rendering source: a duration change re-plans the
+        // armed handover while it is still silent.
+        let clock = ContinuousClock()
+        let renderDeadline = clock.now + .seconds(2)
+        var rendered: TimeInterval = 0
+        while rendered < 0.05, clock.now < renderDeadline {
+            rendered = await harness.engine.currentTime
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await harness.facade.updateCrossfadeDuration(0.3)
+        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.3, accuracy: 0.001)
+
+        // Place both starts on one clock from the engine's own positions: the
+        // outgoing end from its last position while it still played, the
+        // incoming start from its position once it owns the engine. A
+        // completion-time crossfade would start the incoming track after the
+        // outgoing end. (The gain ramp is main-actor paced; the adapter tests
+        // cover its weights.)
+        let sourceDuration = harness.tracks[0].duration
+        var sourceEnd: ContinuousClock.Instant?
+        var incomingStart: ContinuousClock.Instant?
+        let advanceDeadline = clock.now + .seconds(5)
+        while incomingStart == nil, clock.now < advanceDeadline {
+            let now = clock.now
+            let position = await harness.engine.currentTime
+            if adapter.currentFileURLForTesting == harness.tracks[0].url, position < sourceDuration - 0.05 {
+                sourceEnd = now + .milliseconds(Int(((sourceDuration - position) * 1_000).rounded()))
+            } else if adapter.currentFileURLForTesting == harness.tracks[1].url {
+                incomingStart = now - .milliseconds(Int((position * 1_000).rounded()))
+            }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let end = try XCTUnwrap(sourceEnd)
+        let start = try XCTUnwrap(incomingStart)
+        XCTAssertLessThan(start, end - .milliseconds(150), "the incoming track started before the outgoing one ended")
+        await waitUntil { harness.facade.queueManager.currentTrack?.id == harness.tracks[1].id }
+        XCTAssertEqual(harness.facade.queueManager.history.filter { $0.id == harness.tracks[0].id }.count, 1)
+        await assertCoherent(harness, track: harness.tracks[1], playing: true)
+        await harness.facade.shutdown()
+    }
+
     func testMixedRatesInBothDirectionsKeepEngineQueueAndMetadataCoherent() async throws {
         for type in AudioEngineType.allCases {
             for rates in [(44_100.0, 48_000.0), (48_000.0, 44_100.0)] {
@@ -166,6 +213,7 @@ final class CrossfadeIntegrationTests: XCTestCase {
 
     private func makeHarness(
         _ engineType: AudioEngineType, rates: [Double] = [44_100, 44_100, 44_100],
+        sourceDuration: TimeInterval = 20,
         targetDuration: TimeInterval = 20,
         artworkDataProvider: PlaybackArtworkDataProvider? = nil
     ) async throws -> Harness {
@@ -192,7 +240,11 @@ final class CrossfadeIntegrationTests: XCTestCase {
         await facade.updateCrossfadeDuration(0.2)
         facade.setCurrentEngine(engine, type: engineType, format: .wav)
         let tracks = try rates.enumerated().map { index, rate in
-            let duration = index == 1 ? targetDuration : 20
+            let duration = switch index {
+            case 0: sourceDuration
+            case 1: targetDuration
+            default: TimeInterval(20)
+            }
             let url = try makePCMTestAudioFile(
                 duration: duration, sampleRate: rate, fileExtension: "wav", testCase: self
             )
@@ -210,7 +262,9 @@ final class CrossfadeIntegrationTests: XCTestCase {
     private func assertCoherent(_ harness: Harness, track: Track, playing: Bool) async {
         await waitUntil { harness.facade.currentTrack?.id == track.id }
         XCTAssertEqual(harness.activeURL, track.url)
-        XCTAssertEqual(harness.playerCount, playing ? 1 : 0)
+        // Crossfade mode arms the successor on the native engine; its chain is
+        // scheduled to play at the overlap and counts as a playing node.
+        XCTAssertEqual(harness.playerCount, playing ? 1 + harness.armedChainCount : 0)
         XCTAssertEqual(harness.facade.currentTrack?.id, track.id)
         XCTAssertEqual(harness.facade.queueManager.currentTrack?.id, track.id)
         XCTAssertEqual(harness.facade.currentState.isPlaying, playing)
@@ -242,6 +296,10 @@ final class CrossfadeIntegrationTests: XCTestCase {
         var playerCount: Int {
             (engine as? AVAudioEngineAdapter)?.activePlayerCountForTesting
                 ?? (engine as? AudioKitEngineAdapter)?.activePlayerCountForTesting ?? -1
+        }
+        /// Native successor chains armed at a render boundary.
+        var armedChainCount: Int {
+            (engine as? AVAudioEngineAdapter)?.preparedOverlapForTesting == nil ? 0 : 1
         }
         func setSleeper(_ sleep: @escaping @MainActor (Duration) async throws -> Void) {
             (engine as? AVAudioEngineAdapter)?.setCrossfadeSleeperForTesting(sleep)

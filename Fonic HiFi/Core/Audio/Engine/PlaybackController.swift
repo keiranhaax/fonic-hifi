@@ -392,6 +392,7 @@ final class PlaybackController {
             }
 
             let startingTime: TimeInterval
+            var appliedInitialPosition: TimeInterval?
             if let initialPosition,
                initialPosition.isFinite,
                info.duration.isFinite,
@@ -401,6 +402,12 @@ final class PlaybackController {
                 try await engine.seek(to: initialPosition)
                 try Task.checkCancellation()
                 startingTime = initialPosition
+                appliedInitialPosition = initialPosition
+            } else if adoptedPreparedTransition {
+                // An armed overlap started the track before the boundary; it
+                // is already that far in when it is adopted.
+                let enginePosition = await engine.currentTime
+                startingTime = enginePosition.isFinite ? max(0, enginePosition) : 0
             } else {
                 startingTime = 0
             }
@@ -422,7 +429,7 @@ final class PlaybackController {
             try Task.checkCancellation()
             await prepareUpcomingTrack(engine: engine, after: audioTrack.id)
             try Task.checkCancellation()
-            return startingTime > 0 ? startingTime : nil
+            return appliedInitialPosition
         } catch {
             guard engineTouched else {
                 await keepPriorTransportAfterUntouchedFailure(
@@ -714,6 +721,7 @@ final class PlaybackController {
         let generation = UUID()
         crossfadeGeneration = generation
         pendingCrossfadeCompletion = false
+        let hadArmedSuccessor = preparedSuccessor != nil
         preparedSuccessor = nil
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
@@ -723,6 +731,12 @@ final class PlaybackController {
             let channelCount = snapshot.channels > 0 ? snapshot.channels : nil
             let gainStage = resolveGainStage(for: audioTrack, profile: profile, engine: engine, channelCount: channelCount)
             activeLoudnessProfile = profile
+            if hadArmedSuccessor {
+                // The crossfade takes the inactive chain; an armed handover and
+                // its overlap ramp must not keep writing to it.
+                await engine.invalidatePreparedTransition()
+                guard crossfadeGeneration == generation else { throw CancellationError() }
+            }
             try await engine.crossfade(
                 to: audioTrack.url,
                 duration: engineManager.configuration.crossfadeDuration,
@@ -770,6 +784,9 @@ final class PlaybackController {
                           self.stateManager.currentState.isPlaying else { return }
                     await self.handleTrackCompletion()
                 }
+            } else {
+                // The target owns transport now; arm its successor as a start does.
+                await prepareUpcomingTrack(engine: engine, after: audioTrack.id)
             }
         } catch {
             guard crossfadeGeneration == generation else { throw error }
@@ -946,27 +963,29 @@ final class PlaybackController {
         return await loudnessProfileProvider.loudnessProfile(forTrack: trackID)
     }
 
-    /// Preparation arms the engine for the successor whenever gapless is on
-    /// and a crossfade will not own the inactive player at completion: with
-    /// transitions off, with the crossfade slider at zero, or under smart
-    /// transitions, where the plan decides per pair.
+    /// Preparation arms the engine for the successor whenever gapless is on:
+    /// a render boundary with transitions off or the crossfade slider at
+    /// zero, the configured crossfade as an overlap in crossfade mode, and
+    /// the per-pair plan under smart transitions. Crossfade mode arms only an
+    /// engine that renders overlaps; on AudioKit, whose scheduled transition
+    /// is a stop/start fallback, completion starts the crossfade instead.
     private var isGaplessPreparationEligible: Bool {
         let configuration = engineManager.configuration
-        return configuration.enableGapless
-            && (configuration.transitionMode != .crossfade || configuration.crossfadeDuration == 0)
+        guard configuration.enableGapless else { return false }
+        guard configuration.transitionMode == .crossfade, configuration.crossfadeDuration > 0 else { return true }
+        return engineManager.currentEngineRendersOverlap
     }
 
     /// Natural completion crossfades only when nothing is armed for it: the
-    /// crossfade mode with a duration, or a smart plan that fell back to the
-    /// configured crossfade because an analysis was missing.
+    /// crossfade mode on an engine that renders no overlap or with gapless
+    /// off, or a smart plan that fell back to the configured crossfade
+    /// because an analysis was missing.
     var shouldCrossfadeAtCompletion: Bool {
         let configuration = engineManager.configuration
         switch configuration.transitionMode {
         case .off:
             return false
-        case .crossfade:
-            return configuration.crossfadeDuration > 0
-        case .smart:
+        case .crossfade, .smart:
             return preparedSuccessor == nil && configuration.crossfadeDuration > 0
         }
     }
@@ -986,8 +1005,13 @@ final class PlaybackController {
         let transition = await transitionPlan(from: ownerID, to: nextTrack, engine: engine)
         let overlap: TimeInterval
         switch transition.plan {
+        case let .crossfade(duration) where engineManager.configuration.transitionMode == .crossfade:
+            // Crossfade mode overlaps the pair across the configured duration
+            // before the boundary, so the fade-out and fade-in sound together.
+            overlap = duration
         case .crossfade:
-            // Completion starts the configured crossfade; nothing is armed.
+            // A smart plan without analyses: completion starts the configured
+            // crossfade; nothing is armed.
             preparedSuccessor = nil
             return
         case .gapless:
@@ -1129,6 +1153,15 @@ final class PlaybackController {
             return
         }
         await prepareUpcomingTrack(engine: currentEngine, after: desired.ownerID)
+    }
+
+    /// Reconciles the armed successor after the transition mode or the
+    /// crossfade duration changed: a stale or ineligible preparation is
+    /// dropped, and a kept one is re-armed when its handover changed and it
+    /// is certainly still silent.
+    func refreshPreparedTransitionAfterTransitionChange() async {
+        await refreshPreparedTransition()
+        await rearmPreparedSuccessorIfReplanned()
     }
 
     private func startProgressTracking(engine: AudioEngineService) {
