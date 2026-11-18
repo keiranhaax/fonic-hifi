@@ -298,6 +298,58 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertEqual(queue.currentTrack?.id, tracks[2].id)
     }
 
+    func testRemovingLibraryTracksDropsTheirEntriesButKeepsThePlayingOne() {
+        let queue = AudioQueueManager()
+        let tracks = ["A", "B", "C", "D"].map { makeTrack(title: $0) }
+        queue.enqueue(tracks: tracks)
+        XCTAssertTrue(queue.setCurrentIndex(0))
+        XCTAssertNotNil(advanceAfterCompletion(queue))
+        XCTAssertNotNil(advanceAfterCompletion(queue))
+        XCTAssertEqual(queue.currentTrack?.id, tracks[2].id)
+        XCTAssertEqual(Set(queue.history.map(\.id)), [tracks[0].id, tracks[1].id])
+
+        // A was played, D is still to come; C plays on.
+        let currentRemoved = queue.removeEntries(forTrackIDs: [tracks[0].id, tracks[3].id])
+
+        XCTAssertFalse(currentRemoved)
+        XCTAssertEqual(queue.tracks.map(\.id), [tracks[1].id, tracks[2].id])
+        XCTAssertEqual(queue.currentTrack?.id, tracks[2].id)
+        XCTAssertEqual(queue.history.map(\.id), [tracks[1].id])
+        XCTAssertFalse(queue.hasNext)
+    }
+
+    func testRemovingThePlayingTrackReportsItAndRemovesItOncePlaybackMoves() {
+        let queue = AudioQueueManager()
+        let tracks = ["A", "B", "C"].map { makeTrack(title: $0) }
+        queue.enqueue(tracks: tracks)
+        XCTAssertTrue(queue.setCurrentIndex(1))
+
+        XCTAssertTrue(queue.removeEntries(forTrackIDs: [tracks[1].id]))
+        XCTAssertEqual(queue.tracks.map(\.id), tracks.map(\.id), "The playing entry stays until playback moves off it")
+
+        XCTAssertTrue(queue.setCurrentIndex(2))
+        XCTAssertFalse(queue.removeEntries(forTrackIDs: [tracks[1].id]))
+        XCTAssertEqual(queue.tracks.map(\.id), [tracks[0].id, tracks[2].id])
+        XCTAssertEqual(queue.currentTrack?.id, tracks[2].id)
+    }
+
+    func testRemovingLibraryTracksWhileShuffledKeepsTraversalAndCanonicalOrder() throws {
+        let queue = AudioQueueManager()
+        let tracks = ["A", "B", "C", "D", "E"].map { makeTrack(title: $0) }
+        queue.enqueue(tracks: tracks)
+        XCTAssertTrue(queue.setCurrentIndex(0))
+        queue.shuffleMode = .random
+        let traversal = queue.tracks.map(\.id)
+        let removed = try XCTUnwrap(traversal.first { $0 != queue.currentTrack?.id })
+
+        queue.removeEntries(forTrackIDs: [removed])
+
+        XCTAssertEqual(queue.tracks.map(\.id), traversal.filter { $0 != removed })
+        queue.shuffleMode = .off
+        XCTAssertEqual(queue.tracks.map(\.id), tracks.map(\.id).filter { $0 != removed })
+        XCTAssertEqual(queue.currentTrack?.id, tracks[0].id)
+    }
+
     func testClearHistoryRemovesRecordedTracks() {
         let queue = AudioQueueManager()
         let tracks = [makeTrack(title: "Intro"), makeTrack(title: "Outro")]

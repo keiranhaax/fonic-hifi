@@ -1295,6 +1295,41 @@ public final class AudioEngineFacade: ObservableObject {
         queueCoordinator.removeItem(at: offsets)
     }
 
+    /// Takes tracks the library just removed out of the queue and history.
+    /// When the current track is one of them, a track that was playing moves
+    /// to the next entry; otherwise playback stops and the surface shows the
+    /// entry that followed it, paused, or nothing when none is left.
+    public func removeLibraryTracks(_ trackIDs: Set<UUID>) async {
+        assertMainThread()
+        guard !trackIDs.isEmpty else { return }
+        let currentWasRemoved = queueManager.removeEntries(forTrackIDs: trackIDs)
+            || uiStateStore.currentTrack.map { trackIDs.contains($0.id) } == true
+        guard currentWasRemoved else { return }
+
+        if isPlaying, let next = queueManager.peekNextManually(), !trackIDs.contains(next.id) {
+            do {
+                try await playNext()
+                queueManager.removeEntries(forTrackIDs: trackIDs)
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                reportPlaybackControlError(error)
+            }
+        }
+
+        await stop()
+        let following = queueManager.peekNextManually().flatMap { trackIDs.contains($0.id) ? nil : $0 }
+        if let following {
+            queueManager.setCurrentTrack(following)
+        } else {
+            queueManager.setCurrentIndex(nil)
+        }
+        queueManager.removeEntries(forTrackIDs: trackIDs)
+        setCurrentTrack(nil)
+        presentQueuedSelectionIfSurfaceIsEmpty()
+    }
+
     /// Starts a queued item. Runs as the latest playback request, so a row
     /// tap during an in-flight skip supersedes it instead of racing it on the
     /// same engine.

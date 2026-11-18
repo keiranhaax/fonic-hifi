@@ -7,14 +7,7 @@ import SwiftUI
 /// `LibraryView` while this view owns only layout, pagination hooks, and
 /// density interaction.
 @MainActor
-struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
-    private struct IndexedItem: Identifiable {
-        let item: Item
-        let originalIndex: Int
-
-        var id: Int { originalIndex }
-    }
-
+struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: View>: View {
     private let items: [Item]
     private let playCount: (Item) -> Int
     private let tileLabel: (Item) -> String
@@ -27,6 +20,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var magnification: CGFloat = 1
+    @State private var layoutCache = MosaicLayoutCache<Item>()
 
     init(
         items: [Item],
@@ -109,17 +103,9 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
             }
     }
 
-    private func makeLayout() -> (columns: Int, bands: [MosaicBand<IndexedItem>]) {
-        let indexedItems = items.enumerated().map {
-            IndexedItem(item: $0.element, originalIndex: $0.offset)
-        }
-        let tiers = LibraryMosaicLayout.percentileTiers(items: items, playCount: playCount)
-        let bands = LibraryMosaicLayout.bands(
-            items: indexedItems,
-            tier: { tiers[$0.originalIndex] },
-            columns: effectiveColumns
-        )
-        return (effectiveColumns, bands)
+    private func makeLayout() -> (columns: Int, bands: [MosaicBand<Item>]) {
+        let columns = effectiveColumns
+        return (columns, layoutCache.bands(for: items, columns: columns, playCount: playCount))
     }
 
     private func cellLength(for width: CGFloat, columns: Int) -> CGFloat {
@@ -129,7 +115,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
 
     @ViewBuilder
     private func bandView(
-        _ band: MosaicBand<IndexedItem>,
+        _ band: MosaicBand<Item>,
         cellLength: CGFloat
     ) -> some View {
         if let featuredTile = band.featuredTile {
@@ -167,7 +153,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
 
     @ViewBuilder
     private func sideTiles(
-        _ tiles: [MosaicTile<IndexedItem>],
+        _ tiles: [MosaicTile<Item>],
         columns: Int,
         rows expectedRows: Int,
         cellLength: CGFloat
@@ -193,15 +179,15 @@ struct LibraryArtworkMosaicView<Item: Identifiable, TileContent: View>: View {
     }
 
     private func tileView(
-        _ tile: MosaicTile<IndexedItem>,
+        _ tile: MosaicTile<Item>,
         size: CGSize
     ) -> some View {
-        tileContent(tile.item.item, size)
+        tileContent(tile.item, size)
             .frame(width: size.width, height: size.height)
             .clipped()
             .contentShape(Rectangle())
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(tileLabel(tile.item.item))
+            .accessibilityLabel(tileLabel(tile.item))
             .onAppear {
                 onLoadNextPage(tile.originalIndex)
             }

@@ -13,7 +13,10 @@ struct PlaylistEditorView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
     @Environment(\.libraryPlaylistsDidChange) private var playlistsDidChange
+    @Environment(\.dismiss) private var dismiss
     @State private var showingTrackPicker = false
+    @State private var renaming: PlaylistManagementTarget?
+    @State private var deleting: PlaylistManagementTarget?
     private let fallbackTitle: String
 
     private let logger = Log.logger(.library)
@@ -30,8 +33,8 @@ struct PlaylistEditorView: View {
 
     var body: some View {
         Group {
-            if let state = viewModel.state {
-                playlistContent(state.playlist)
+            if let playlist = viewModel.playlist {
+                playlistContent(playlist)
             } else if viewModel.isLoading {
                 ProgressView("Loading playlist…")
             } else {
@@ -42,10 +45,10 @@ struct PlaylistEditorView: View {
                 )
             }
         }
-        .navigationTitle(viewModel.state?.playlist.name ?? fallbackTitle)
+        .navigationTitle(viewModel.playlist?.name ?? fallbackTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let playlist = viewModel.state?.playlist, !playlist.isSmart {
+            if let playlist = viewModel.playlist, !playlist.isSmart {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !playlist.tracks.isEmpty {
                         EditButton()
@@ -57,16 +60,42 @@ struct PlaylistEditorView: View {
                         Label("Add Tracks", systemImage: "plus")
                     }
                     .disabled(viewModel.isSaving)
+
+                    Menu {
+                        PlaylistManagementMenuItems(
+                            target: PlaylistManagementTarget(id: playlist.id, name: playlist.name),
+                            isEnabled: dataManager?.mutationPolicy == .normal && !viewModel.isSaving,
+                            renaming: $renaming,
+                            deleting: $deleting
+                        )
+                    } label: {
+                        Label("Playlist Options", systemImage: "ellipsis")
+                    }
+                    .accessibilityIdentifier("PlaylistOptionsMenu")
                 }
             }
         }
+        .playlistManagement(
+            renaming: $renaming,
+            deleting: $deleting,
+            onRenamed: { _ in
+                Task { await viewModel.reload() }
+            },
+            onDeleted: { _ in
+                dismiss()
+            }
+        )
         .sheet(isPresented: $showingTrackPicker) {
             PlaylistTrackPickerView(
                 tracks: viewModel.availableTracks,
+                isLoading: viewModel.candidates == nil,
                 isSaving: viewModel.isSaving,
                 failure: $viewModel.alert
             ) { trackIDs in
                 await viewModel.addTracks(trackIDs)
+            }
+            .task {
+                await viewModel.loadCandidates()
             }
         }
         // The picker shows its own failures while it is up.
@@ -313,6 +342,8 @@ private struct PlaylistEditorTrackRow: View {
 /// Add confirmation, which adds every selected track in one change.
 private struct PlaylistTrackPickerView: View {
     let tracks: [PlaylistTrackSnapshot]
+    /// The library list is still loading; nothing is known to be missing yet.
+    let isLoading: Bool
     let isSaving: Bool
     @Binding var failure: PlaylistEditorAlert?
     let onAdd: ([UUID]) async -> Bool
@@ -321,15 +352,28 @@ private struct PlaylistTrackPickerView: View {
     @Environment(\.locale) private var locale
     @State private var searchText = ""
     @State private var selection = Set<UUID>()
+    @State private var filterCache = DerivedValueCache<FilterKey, [PlaylistTrackSnapshot]>()
 
+    private struct FilterKey: Equatable {
+        let query: String
+        let tracks: [PlaylistTrackSnapshot]
+    }
+
+    /// Filtered once per query or track change; selecting rows re-runs the
+    /// body but not the library-wide filter.
     private var visibleTracks: [PlaylistTrackSnapshot] {
-        PlaylistTrackPickerPresentation.tracks(tracks, matching: searchText)
+        filterCache.value(for: FilterKey(query: searchText, tracks: tracks)) {
+            PlaylistTrackPickerPresentation.tracks(tracks, matching: searchText)
+        }
     }
 
     var body: some View {
-        NavigationStack {
+        let visibleTracks = visibleTracks
+        return NavigationStack {
             Group {
-                if tracks.isEmpty {
+                if isLoading {
+                    ProgressView("Loading tracks…")
+                } else if tracks.isEmpty {
                     ContentUnavailableView(
                         "No Tracks to Add",
                         systemImage: "checkmark.circle",

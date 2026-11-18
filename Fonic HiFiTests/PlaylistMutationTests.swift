@@ -256,7 +256,7 @@ final class PlaylistMutationTests: XCTestCase {
         let didAdd = await viewModel.addTracks([secondTrack.id])
 
         XCTAssertTrue(didAdd)
-        XCTAssertEqual(viewModel.state, updatedState)
+        XCTAssertEqual(viewModel.playlist, updatedState.playlist)
         let counts = await store.callCounts()
         XCTAssertEqual(counts.loads, 1)
         XCTAssertEqual(counts.adds, 1)
