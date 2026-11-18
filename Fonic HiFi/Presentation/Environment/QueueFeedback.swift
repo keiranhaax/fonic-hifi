@@ -79,7 +79,8 @@ enum QueueCommands {
 
 /// The root view's queue confirmation: a haptic gated by the Haptic
 /// Feedback setting, a VoiceOver announcement, and a brief message at the
-/// top that never takes taps and leaves after two seconds.
+/// top that never takes taps and leaves after three seconds, long enough to
+/// read a track title.
 struct QueueFeedbackPresenter: ViewModifier {
     @ObservedObject var center: QueueFeedbackCenter
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -91,7 +92,7 @@ struct QueueFeedbackPresenter: ViewModifier {
                     QueueFeedbackBanner(message: message)
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                         .task(id: message.id) {
-                            guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
+                            guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
                             center.dismiss(message.id)
                         }
                 }
