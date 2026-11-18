@@ -140,6 +140,356 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A natural completion while a selected track loads waits for it and does not cancel it")
+    @MainActor
+    func completionDuringSelectionKeepsTheSelection() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.suspendLoad(of: tracks[2].url)
+        let selection = Task { @MainActor in try await harness.facade.play(track: tracks[2]) }
+        await harness.engine.waitUntilLoadSuspended()
+
+        // The playing track ends while the selection is still loading.
+        harness.engine.finishCurrentTrack()
+        for _ in 0 ..< 50 {
+            await Task.yield()
+        }
+        #expect(harness.engine.loadedURLs == [tracks[0].url, tracks[2].url], "auto-advance did not start")
+        harness.engine.releaseHeldLoad()
+        try await selection.value
+
+        let settled = await pollUntil { harness.facade.currentTrack?.id == tracks[2].id }
+        #expect(settled)
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        #expect(harness.stateManager.currentState.isPlaying)
+        // The obsolete completion never advanced past the selection.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(harness.engine.loadedURLs == [tracks[0].url, tracks[2].url])
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        await harness.tearDown()
+    }
+
+    @Test("A failed engine recovery leaves playing for a surfaced, resumable error at the position")
+    @MainActor
+    func failedEngineRecoveryIsSurfacedAndResumable() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.currentTimeValue = 0.1
+        // The rebuild failed: the engine stopped rendering under "playing".
+        harness.engine.simulateRenderStop()
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState.isError)
+        #expect(harness.stateManager.currentState.currentTime == 0.1)
+        #expect(harness.facade.playbackError != nil)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        let loadsBefore = harness.engine.loadedURLs.count
+
+        try await harness.facade.resume()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.count == loadsBefore + 1)
+        #expect(harness.engine.loadedURLs.last == tracks[0].url)
+        #expect(harness.engine.seekPositions.last == 0.1)
+        await harness.tearDown()
+    }
+
+    @Test("A failed engine recovery keeps the position read before the engine is silenced")
+    @MainActor
+    func failedEngineRecoveryReadsThePositionBeforePausing() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.engine.currentTimeValue = 0.12
+        harness.engine.simulateRenderStop()
+        harness.engine.pauseLosesPosition = true
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState.isError)
+        #expect(harness.stateManager.currentState.currentTime == 0.12)
+        await harness.tearDown()
+    }
+
+    @Test("A resume during the recovery handler's pause fade reloads and keeps playing")
+    @MainActor
+    func resumeDuringRecoveryPauseFadeOwnsTransport() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.engine.currentTimeValue = 0.1
+        harness.engine.simulateRenderStop()
+        harness.engine.pauseFade = .milliseconds(50)
+        let loadsBefore = harness.engine.loadedURLs.count
+        var resume: Task<Void, any Error>?
+        harness.engine.onPauseBegan = {
+            harness.engine.onPauseBegan = nil
+            // The listener presses Play while the engine is being silenced.
+            resume = Task { @MainActor in try await harness.facade.resume() }
+        }
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+        try await resume?.value
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.engine.loadedURLs.count == loadsBefore + 1, "the resume reloaded with a fresh start")
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
+    @Test("A Play in flight while a recovery failure is handled is not cancelled")
+    @MainActor
+    func recoveryFailureDoesNotCancelAPlayInFlight() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        await harness.facade.stopFromRemoteCommand()
+        let gate = TransportLoudnessGate()
+        harness.facade.setLoudnessProfileProvider(gate)
+        gate.heldTrackID = tracks[0].id
+        let play = Task { @MainActor in try await harness.facade.resume() }
+        await gate.waitUntilHeld()
+
+        let failure = Task { @MainActor in await harness.facade.handleEngineConfigurationRecoveryFailure() }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        gate.release()
+        _ = await play.result
+        await failure.value
+
+        #expect(harness.stateManager.currentState.isPlaying, "the tap was not lost")
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
+    @Test("A pause waiting on a cancelled request also waits for an advance installed meanwhile")
+    @MainActor
+    func pauseWaitsForAnAdvanceInstalledWhileItWaited() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        let gate = TransportLoudnessGate()
+        harness.facade.setLoudnessProfileProvider(gate)
+        let jumpTarget = try #require(harness.queueManager.tracks.first { $0.id == tracks[2].id })
+        gate.heldTrackID = tracks[2].id
+        let jump = Task { @MainActor in try await harness.facade.jumpToTrack(jumpTarget) }
+        await gate.waitUntilHeld()
+
+        // The pause cancels the held jump and waits for it; meanwhile the
+        // playing track ends and its advance is installed.
+        let pause = Task { @MainActor in await harness.facade.pause() }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        harness.engine.finishCurrentTrack()
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        gate.release()
+        _ = await jump.result
+        await pause.value
+
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPaused, "the pause applied to the advanced track")
+        #expect(harness.engine.isPlayingValue == false)
+        await harness.tearDown()
+    }
+
+    @Test("A failed engine recovery while paused changes nothing the listener can see")
+    @MainActor
+    func failedEngineRecoveryWhilePausedIsSilent() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.engine.currentTimeValue = 0.1
+        await harness.facade.pause()
+        let pausedState = harness.stateManager.currentState
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState == pausedState)
+        #expect(harness.facade.playbackError == nil, "no banner for a stop the listener did not hear")
+        await harness.tearDown()
+    }
+
+    @Test("A failed engine recovery that a later command already overcame is ignored")
+    @MainActor
+    func staleEngineRecoveryFailureIsIgnored() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        // The engine plays: a resume restarted it after the failure was reported.
+        #expect(harness.engine.isPlayingValue)
+
+        await harness.facade.handleEngineConfigurationRecoveryFailure()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.facade.playbackError == nil)
+        #expect(harness.engine.isPlayingValue)
+        await harness.tearDown()
+    }
+
+    @Test("Pause and stop silence the engine before the queue is persisted")
+    @MainActor
+    func pauseAndStopSilenceBeforePersisting() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        harness.engine.currentTimeValue = 0.2
+        var savedPositionWhenSilenced: TimeInterval?
+        harness.engine.onSilence = {
+            savedPositionWhenSilenced = harness.queueManager.queueState.lastPlaybackPosition
+        }
+
+        await harness.facade.pause()
+
+        #expect(savedPositionWhenSilenced == 0, "the pause did not wait for the save")
+        #expect(harness.queueManager.queueState.lastPlaybackPosition == 0.2)
+
+        try await harness.facade.resume()
+        savedPositionWhenSilenced = nil
+        await harness.facade.stop()
+
+        #expect(savedPositionWhenSilenced == 0.2, "the stop did not wait for the save")
+        #expect(harness.queueManager.queueState.lastPlaybackPosition == 0)
+        await harness.tearDown()
+    }
+
+    @Test("A remote Stop keeps the track and its position, releases focus, and Play resumes there")
+    @MainActor
+    func remoteStopKeepsTrackAndPosition() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.currentTimeValue = 0.15
+        let deactivationsBefore = harness.sessionManager.deactivationTransitionCount
+
+        await harness.facade.audioSessionDidReceiveCommand(.stop)
+
+        #expect(harness.stateManager.currentState == .stopped)
+        #expect(harness.engine.isPlayingValue == false)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        #expect(harness.facade.showMiniPlayer)
+        #expect(harness.queueManager.currentTrack?.id == tracks[0].id)
+        #expect(harness.queueManager.queueState.lastPlaybackPosition == 0.15)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBefore + 1)
+
+        try await harness.facade.resume()
+
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.last == tracks[0].url)
+        #expect(harness.engine.seekPositions.last == 0.15)
+        await harness.tearDown()
+    }
+
+    @Test("The playback error banner clears after the next successful start")
+    @MainActor
+    func playbackErrorClearsAfterSuccessfulStart() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3, missing: [1])
+        try await harness.facade.play(track: harness.tracks[0])
+
+        do {
+            try await harness.facade.playNext()
+            Issue.record("The next file is missing")
+        } catch {
+            harness.facade.reportPlaybackControlError(error)
+        }
+        #expect(harness.facade.playbackError != nil)
+
+        // The next press steps over the missing file and starts.
+        try await harness.facade.playNext()
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[2].id)
+        #expect(harness.facade.playbackError == nil)
+
+        harness.facade.reportPlaybackControlError(AudioError.playbackFailed(reason: "Earlier failure"))
+        await harness.facade.pause()
+        #expect(harness.facade.playbackError != nil, "a pause is not a start")
+        try await harness.facade.resume()
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
+    @Test("A media-services reset cancels a start in flight before recovering, so the start cannot publish over it")
+    @MainActor
+    func mediaServicesResetCancelsTheRequestInFlight() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.suspendLoad(of: tracks[1].url)
+        let selection = Task { @MainActor in try await harness.facade.play(track: tracks[1]) }
+        await harness.engine.waitUntilLoadSuspended()
+
+        await harness.facade.audioSessionMediaServicesWereReset()
+        // Had the start survived the reset, letting its load finish would
+        // publish it as playing on the discarded engine.
+        harness.engine.releaseHeldLoad()
+        _ = await selection.result
+
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(harness.facade.currentTrack?.id == tracks[0].id)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(harness.stateManager.currentState.isPaused, "no late start replaced the recovered state")
+        await harness.tearDown()
+    }
+
+    @Test("Pause during the advance after a track ends waits for it, then pauses the next track")
+    @MainActor
+    func pauseDuringNaturalAdvancePausesTheNextTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        let gate = TransportLoudnessGate()
+        harness.facade.setLoudnessProfileProvider(gate)
+        // The advance stops inside its cancellable prefix (before the engine
+        // loads the next track), where the engine may already render it.
+        gate.heldTrackID = tracks[1].id
+        harness.engine.finishCurrentTrack()
+        await gate.waitUntilHeld()
+
+        let pause = Task { @MainActor in await harness.facade.pause() }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        gate.release()
+        await pause.value
+
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.isPlayingValue == false)
+        await harness.tearDown()
+    }
+
+    @Test("Seek during the advance after a track ends waits for it, then seeks the next track")
+    @MainActor
+    func seekDuringNaturalAdvanceSeeksTheNextTrack() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        let gate = TransportLoudnessGate()
+        harness.facade.setLoudnessProfileProvider(gate)
+        gate.heldTrackID = tracks[1].id
+        harness.engine.finishCurrentTrack()
+        await gate.waitUntilHeld()
+
+        let seek = Task { @MainActor in try await harness.facade.seek(to: 0.1) }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        gate.release()
+        try await seek.value
+
+        #expect(harness.facade.currentTrack?.id == tracks[1].id)
+        #expect(harness.queueManager.currentTrack?.id == tracks[1].id)
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.engine.loadedURLs.last == tracks[1].url)
+        #expect(harness.engine.seekPositions.last == 0.1)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")
@@ -399,19 +749,26 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
-    @Test("Manual Next on the last track stops on the same surface without releasing focus")
+    @Test("Manual Next on the last track stops on the same surface and releases focus")
     @MainActor
     func manualNextAtEndOfQueueKeepsSurface() async throws {
-        let harness = try await TransportHarness.make(trackCount: 1)
+        let harness = try await TransportHarness.make(trackCount: 2)
         try await harness.facade.play(track: harness.tracks[0])
         let deactivationsBeforeNext = harness.sessionManager.deactivationTransitionCount
 
+        // Moving between queued tracks keeps audio focus.
+        try await harness.facade.playNext()
+        #expect(harness.queueManager.currentTrack?.id == harness.tracks[1].id)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext)
+
+        // Next on the last track ends playback, which releases focus as
+        // natural completion at the end of the queue does.
         try await harness.facade.playNext()
 
         #expect(harness.stateManager.currentState == .stopped)
-        #expect(harness.facade.currentTrack?.id == harness.tracks[0].id)
+        #expect(harness.facade.currentTrack?.id == harness.tracks[1].id)
         #expect(harness.facade.showMiniPlayer)
-        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivationsBeforeNext + 1)
         await harness.tearDown()
     }
 }
@@ -546,6 +903,38 @@ private final class TransportHarness {
     }
 }
 
+/// Answers no analysis; the lookup for `heldTrackID` waits until
+/// `release()`, holding a start inside its cancellable prefix.
+@MainActor
+private final class TransportLoudnessGate: LoudnessProfileProviding {
+    var heldTrackID: UUID?
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func loudnessProfile(forTrack id: UUID) async -> TrackLoudnessProfile? {
+        guard id == heldTrackID else { return nil }
+        heldTrackID = nil
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let waiting = waiters
+            waiters.removeAll()
+            waiting.forEach { $0.resume() }
+        }
+        return nil
+    }
+
+    func waitUntilHeld() async {
+        guard continuation == nil else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        let held = continuation
+        continuation = nil
+        held?.resume()
+    }
+}
+
 private actor SessionRecorderStub: ListeningSessionRecording {
     struct Record: Sendable {
         let trackID: UUID
@@ -583,6 +972,16 @@ private final class TransportEngineStub: AudioEngineService {
     }
 
     var events: [Event] = []
+    /// Runs when the engine is paused or stopped, before the call returns.
+    var onSilence: (() -> Void)?
+    /// Runs as a pause begins, before its fade.
+    var onPauseBegan: (() -> Void)?
+    /// A pause fade that takes time, as the native engine's does.
+    var pauseFade: Duration?
+    /// A pause that does not keep the frame, as an adapter may not.
+    var pauseLosesPosition = false
+    private var pauseFadeInProgress = false
+    private var pauseSupersededByPlay = false
     var currentTimeValue: TimeInterval = 0
     /// Matches the generated files so progress ticks never change the state.
     var durationValue: TimeInterval = 0.25
@@ -628,6 +1027,11 @@ private final class TransportEngineStub: AudioEngineService {
         }
     }
 
+    /// The engine stops rendering on its own, as after a failed rebuild.
+    func simulateRenderStop() {
+        isPlayingValue = false
+    }
+
     /// Simulates the engine's natural end-of-track callback.
     func finishCurrentTrack() {
         isPlayingValue = false
@@ -660,6 +1064,13 @@ private final class TransportEngineStub: AudioEngineService {
         currentTimeValue = 0
     }
 
+    /// Lets a load suspended by `suspendLoad(of:)` finish normally.
+    func releaseHeldLoad() {
+        let continuation = suspendedLoadContinuation
+        suspendedLoadContinuation = nil
+        continuation?.resume()
+    }
+
     private func cancelSuspendedLoad() {
         let continuation = suspendedLoadContinuation
         suspendedLoadContinuation = nil
@@ -668,19 +1079,39 @@ private final class TransportEngineStub: AudioEngineService {
 
     func play() async throws {
         events.append(.play)
+        if pauseFadeInProgress {
+            pauseSupersededByPlay = true
+        }
         isPlayingValue = true
     }
 
     func pause() async {
         events.append(.pause)
+        onPauseBegan?()
+        if let pauseFade {
+            pauseFadeInProgress = true
+            try? await Task.sleep(for: pauseFade)
+            pauseFadeInProgress = false
+            // As the native engine does, a play during the fade supersedes it.
+            if pauseSupersededByPlay {
+                pauseSupersededByPlay = false
+                onSilence?()
+                return
+            }
+        }
         isPlayingValue = false
         armedURL = nil
+        if pauseLosesPosition {
+            currentTimeValue = 0
+        }
+        onSilence?()
     }
 
     func stop() async {
         events.append(.stop)
         isPlayingValue = false
         armedURL = nil
+        onSilence?()
     }
 
     func seek(to time: TimeInterval) async throws {

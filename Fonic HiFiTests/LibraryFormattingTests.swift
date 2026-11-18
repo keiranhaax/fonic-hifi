@@ -16,29 +16,6 @@ final class LibraryFormattingTests: XCTestCase {
     }
 
     func testAggregateFormattingUsesHumanReadableFileSizeValues() {
-        let albumStatistics = Album.Statistics(
-            trackCount: 2,
-            totalDuration: 300,
-            averageTrackLength: 150,
-            totalFileSize: 2_000_000_000,
-            audioFormats: ["FLAC"],
-            sampleRates: [96_000],
-            bitDepths: [24],
-            channels: [2],
-            losslessTrackCount: 2,
-            hiResTrackCount: 2
-        )
-        let artistStatistics = Artist.Statistics(
-            trackCount: 2,
-            albumCount: 1,
-            totalDuration: 300,
-            averageTrackLength: 150,
-            totalFileSize: 2_000_000_000,
-            genres: ["Rock"],
-            yearRange: 2020...2021,
-            audioFormats: ["FLAC"],
-            qualityDistribution: ["Lossless": 2]
-        )
         let libraryStatistics = LibraryStatistics(
             trackCount: 2,
             albumCount: 1,
@@ -50,8 +27,6 @@ final class LibraryFormattingTests: XCTestCase {
             hiResTrackCount: 2
         )
 
-        assertHumanReadable(albumStatistics.formattedTotalFileSize)
-        assertHumanReadable(artistStatistics.formattedTotalFileSize)
         assertHumanReadable(libraryStatistics.formattedTotalFileSize)
     }
 

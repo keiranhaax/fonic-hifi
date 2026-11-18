@@ -54,6 +54,86 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testLoadReportsAnEngineStartFailureAsAnEngineFailure() async throws {
+        struct StartFailure: Error {}
+        let url = try makePCMTestAudioFile(testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        adapter.setEngineStarterForTesting { _ in
+            throw StartFailure()
+        }
+
+        do {
+            try await adapter.load(url: url)
+            XCTFail("Expected the engine start failure to surface")
+        } catch let error as AudioError {
+            guard case .engineInitializationFailed = error else {
+                return XCTFail("Expected engineInitializationFailed, got \(error)")
+            }
+            XCTAssertFalse(
+                QueueCoordinator.isTrackSpecificStartFailure(error),
+                "An engine failure must not mark a healthy track unplayable"
+            )
+        }
+    }
+
+    func testLoadReportsAFormatTheGraphRejectsAsTheTracksFault() async throws {
+        let acceptedURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
+        let rejectedURL = try makePCMTestAudioFile(sampleRate: 48_000, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: acceptedURL)
+        adapter.setChainFormatRejectionForTesting { $0.sampleRate == 48_000 }
+
+        do {
+            try await adapter.load(url: rejectedURL)
+            XCTFail("Expected the rejected format to surface")
+        } catch let error as AudioError {
+            guard case .unsupportedFormat = error else {
+                return XCTFail("Expected unsupportedFormat, got \(error)")
+            }
+            XCTAssertTrue(
+                QueueCoordinator.isTrackSpecificStartFailure(error),
+                "a format the graph cannot carry is the track's fault"
+            )
+        }
+        let chainRate = try XCTUnwrap(adapter.activeChainFormatForTesting?.sampleRate)
+        XCTAssertEqual(chainRate, 44_100, accuracy: 0.1, "the graph keeps carrying the previous format")
+    }
+
+    func testLoadReportsAGraphThatCannotBeRebuiltAsAnEngineFailure() async throws {
+        let acceptedURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
+        let nextURL = try makePCMTestAudioFile(sampleRate: 48_000, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: acceptedURL)
+        adapter.setChainFormatRejectionForTesting { _ in true }
+
+        do {
+            try await adapter.load(url: nextURL)
+            XCTFail("Expected the graph failure to surface")
+        } catch let error as AudioError {
+            guard case .engineInitializationFailed = error else {
+                return XCTFail("Expected engineInitializationFailed, got \(error)")
+            }
+            XCTAssertFalse(QueueCoordinator.isTrackSpecificStartFailure(error))
+        }
+    }
+
+    func testLoadReportsAnUnreadableFileAsDecodingFailed() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("wav")
+
+        do {
+            try await adapter.load(url: missingURL)
+            XCTFail("Expected an unreadable file to fail")
+        } catch let error as AudioError {
+            guard case .decodingFailed = error else {
+                return XCTFail("Expected decodingFailed, got \(error)")
+            }
+            XCTAssertTrue(QueueCoordinator.isTrackSpecificStartFailure(error))
+        }
+    }
+
     func testLoadHandlesMixedSampleRateFilesSequentially() async throws {
         let highRateURL = try makePCMTestAudioFile(sampleRate: 96_000, testCase: self)
         let standardRateURL = try makePCMTestAudioFile(sampleRate: 44_100, testCase: self)
@@ -203,6 +283,290 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let players = try playerNodes(from: adapter)
         XCTAssertFalse(players.primary.isPlaying)
         XCTAssertFalse(players.secondary.isPlaying)
+        await adapter.stop()
+    }
+
+    func testConfigurationRecoveryAfterEngineStopResumesFromLastRenderedPosition() async throws {
+        var reportedFailures: [PlaybackHealthEvent.Kind] = []
+        let adapter = try AVAudioEngineAdapter(configurationRecoveryFailureHandler: { kind, _ in
+            reportedFailures.append(kind)
+        })
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        let observedTime = await adapter.currentTime
+
+        // AVAudioEngine stops before it posts the configuration change.
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let isPlaying = await adapter.isPlaying
+        XCTAssertTrue(isPlaying)
+        let recoveredTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(
+            recoveredTime,
+            observedTime - 1.0 / 44_100,
+            "Recovery must resume at the last rendered position, not the track start"
+        )
+        XCTAssertTrue(reportedFailures.isEmpty)
+        await adapter.stop()
+    }
+
+    func testRouteLossPauseAfterEngineStopKeepsTheLastRenderedPosition() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        let observedTime = await adapter.currentTime
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        // Route loss pauses playback inside the debounce window, and the burst
+        // can post another notification after that pause.
+        await adapter.pause()
+        adapter.captureConfigurationChangeTransport()
+        let pausedTime = await adapter.currentTime
+        XCTAssertEqual(pausedTime, observedTime, accuracy: 1.0 / 44_100, "The pause stores the rendered position")
+
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0, "The rebuild must not undo the pause")
+        let recoveredTime = await adapter.currentTime
+        XCTAssertEqual(recoveredTime, observedTime, accuracy: 1.0 / 44_100)
+
+        try await adapter.play()
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(resumedTime, observedTime - 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testEngineStopDoesNotDeliverCompletionAndRecoveryCompletesOnce() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let spuriousCompletion = expectation(description: "Engine stop is not a natural finish")
+        spuriousCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            spuriousCompletion.fulfill()
+        }
+        let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+
+        adapter.stopEngineForTesting()
+        await fulfillment(of: [spuriousCompletion], timeout: 0.6)
+        XCTAssertEqual(completionCount, 0)
+
+        let naturalCompletion = expectation(description: "Recovered playback completes once")
+        let duplicateCompletion = expectation(description: "Recovered playback does not complete twice")
+        duplicateCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            if completionCount == 1 {
+                naturalCompletion.fulfill()
+            } else {
+                duplicateCompletion.fulfill()
+            }
+        }
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        await fulfillment(of: [naturalCompletion], timeout: 1.5)
+        await fulfillment(of: [duplicateCompletion], timeout: 0.1)
+        XCTAssertEqual(completionCount, 1)
+        await adapter.stop()
+    }
+
+    func testPlayBeforeDebouncedRecoveryRebuildsFromCapturedPosition() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        await adapter.pause()
+        let pausedTime = await adapter.currentTime
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        try await adapter.play()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(resumedTime, pausedTime - 1.0 / 44_100)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "the rebuilt chain fades back to its gain")
+
+        // The rebuild already ran; a late debounced call must not disturb it.
+        adapter.recoverAfterConfigurationChange()
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let isPlaying = await adapter.isPlaying
+        XCTAssertTrue(isPlaying)
+        await adapter.stop()
+    }
+
+    func testPlayAfterEngineStopWhilePausedReschedulesFromThePausedPosition() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let spuriousCompletion = expectation(description: "An engine stop while paused is not a finish")
+        spuriousCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            spuriousCompletion.fulfill()
+        }
+        let duration: TimeInterval = 0.8
+        let url = try makePCMTestAudioFile(duration: duration, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.2)
+        await adapter.pause()
+        let pausedTime = await adapter.currentTime
+
+        // An interruption stops the engine without a configuration change.
+        adapter.stopEngineForTesting()
+        await fulfillment(of: [spuriousCompletion], timeout: 0.3)
+        XCTAssertEqual(completionCount, 0)
+
+        let completion = expectation(description: "Rebuilt schedule completes")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            completion.fulfill()
+        }
+        let resumeStart = ContinuousClock.now
+        try await adapter.play()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(resumedTime, pausedTime - 1.0 / 44_100)
+        await fulfillment(of: [completion], timeout: 2)
+        XCTAssertEqual(completionCount, 1)
+        let remaining = duration - pausedTime
+        XCTAssertGreaterThanOrEqual(
+            ContinuousClock.now - resumeStart,
+            .milliseconds(Int(remaining * 500)),
+            "The rest of the track rendered before it completed"
+        )
+        await adapter.stop()
+    }
+
+    func testFailedRecoveryKeepsThePositionThroughAPauseAndResumesThere() async throws {
+        struct StartFailure: Error {}
+        var reportedFailures: [PlaybackHealthEvent.Kind] = []
+        let adapter = try AVAudioEngineAdapter(configurationRecoveryFailureHandler: { kind, _ in
+            reportedFailures.append(kind)
+        })
+        let url = try makePCMTestAudioFile(duration: 3, testCase: self)
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.3)
+        let observedTime = await adapter.currentTime
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.setEngineStarterForTesting { _ in
+            throw StartFailure()
+        }
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertEqual(reportedFailures, [.audioEngineConfigurationRecoveryFailed])
+        XCTAssertFalse(adapter.isEngineRunningForTesting)
+        let failedTime = await adapter.currentTime
+        XCTAssertEqual(failedTime, observedTime, accuracy: 1.0 / 44_100, "the failed rebuild keeps the captured position")
+
+        // The controller moves a failed recovery into a paused state.
+        await adapter.pause()
+        let pausedTime = await adapter.currentTime
+        XCTAssertEqual(pausedTime, observedTime, accuracy: 1.0 / 44_100, "the pause keeps the recorded position")
+
+        adapter.setEngineStarterForTesting { try $0.start() }
+        try await adapter.play()
+
+        XCTAssertTrue(adapter.isEngineRunningForTesting)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        let resumedTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(
+            resumedTime,
+            observedTime - 1.0 / 44_100,
+            "play rebuilds from the recorded position, not the track start"
+        )
+        await adapter.stop()
+    }
+
+    func testConfigurationRecoveryDuringCrossfadeCancelsItAndKeepsTheSource() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.2)
+        let observedTime = await adapter.currentTime
+        let clock = ControlledTestClock()
+        adapter.setCrossfadeSleeperForTesting { duration in
+            try await clock.sleep(for: duration)
+        }
+        let transition = Task {
+            try await adapter.crossfade(
+                to: targetURL, duration: 1, playbackRate: 1, gainStage: .defaultSettings(requestedDB: 0)
+            )
+        }
+        try await clock.waitUntilSleeperCount()
+        let cancelled = expectation(description: "The interrupted crossfade reports cancellation")
+        Task {
+            if case let .failure(error) = await transition.result, error is CancellationError {
+                cancelled.fulfill()
+            }
+        }
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        await fulfillment(of: [cancelled], timeout: 1)
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL, "the source keeps ownership")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.001)
+        let recoveredTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(recoveredTime, observedTime - 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testConfigurationRecoveryDuringArmedOverlapRestoresTheSourceGain() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        let clock = ControlledTestClock()
+        adapter.setOverlapSleeperForTesting { duration in
+            try await clock.sleep(for: duration)
+        }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.1)
+        await adapter.scheduleTransition(to: targetURL, overlap: 1, gainStage: .defaultSettings(requestedDB: 0))
+        XCTAssertTrue(adapter.hasNextPrepared)
+        // Open the overlap window and let the ramp take its first step.
+        try await clock.waitUntilSleeperCount()
+        clock.advance(by: .seconds(10))
+        try await clock.waitUntilSleeperCount()
+        XCTAssertLessThan(adapter.chainVolumesForTesting.primary, 1, "the source chain is ramping down")
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertFalse(adapter.hasNextPrepared)
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "the source returns to its gain")
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.001)
         await adapter.stop()
     }
 
@@ -539,6 +903,150 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 1, accuracy: 0.001, "the incoming track plays at its own gain")
         XCTAssertEqual(adapter.chainVolumesForTesting.primary, 0, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testArmedOverlapIsCappedToHalfTheIncomingTrack() async throws {
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: 6, sourceRemaining: 30, incomingDuration: 200), 6)
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: 6, sourceRemaining: 4, incomingDuration: 200), 4)
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: 6, sourceRemaining: 30, incomingDuration: 5), 2.5)
+        XCTAssertEqual(AVAudioEngineAdapter.armedOverlap(requested: -1, sourceRemaining: 30, incomingDuration: 5), 0)
+
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.2, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.1, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testNextTrackShorterThanTheRequestedOverlapStillCompletes() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.3, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let boundary = expectation(description: "The source boundary commits the armed track")
+        let incomingFinish = expectation(description: "The adopted track completes")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            if completionCount == 1 {
+                boundary.fulfill()
+            } else {
+                incomingFinish.fulfill()
+            }
+        }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.6, gainStage: .defaultSettings(requestedDB: 0))
+
+        await fulfillment(of: [boundary], timeout: 2)
+        XCTAssertEqual(adapter.currentFileURLForTesting, targetURL)
+        let adoption = await adapter.consumePreparedTransition(to: targetURL)
+        XCTAssertEqual(adoption, .renderBoundary)
+        await fulfillment(of: [incomingFinish], timeout: 2)
+        XCTAssertEqual(completionCount, 2)
+        await adapter.stop()
+    }
+
+    func testArmedIncomingChainThatFinishesBeforeTheBoundaryIsNotAdopted() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let completion = expectation(description: "The source finishes as a plain completion")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            completion.fulfill()
+        }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainStage: .defaultSettings(requestedDB: 0))
+        XCTAssertTrue(adapter.hasNextPrepared)
+
+        adapter.completeArmedIncomingChainForTesting()
+        XCTAssertEqual(completionCount, 0, "An incoming chain's finish is held for the boundary")
+
+        await fulfillment(of: [completion], timeout: 2)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL, "A finished chain is not handed over")
+        XCTAssertFalse(adapter.hasNextPrepared)
+        let adoption = await adapter.consumePreparedTransition(to: targetURL)
+        XCTAssertEqual(adoption, .none, "The next track starts through a normal load")
+        let players = try playerNodes(from: adapter)
+        XCTAssertFalse(players.secondary.isPlaying, "The disarmed chain stops")
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testArmRightAfterPlayArmsTheOverlap() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+
+        // The controller arms straight after starting a track.
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        let armed = await adapter.armedTransitionOverlap
+        XCTAssertEqual(armed ?? -1, 0.5, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testArmedTransitionOverlapReportsWhatTheArmRendered() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let shortURL = try makePCMTestAudioFile(duration: 0.4, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        let engine: any AudioEngineService = adapter
+        try await adapter.load(url: sourceURL)
+
+        // Loaded but not started: there is nothing to place the boundary against.
+        await engine.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+        let beforePlay = await engine.armedTransitionOverlap
+        XCTAssertNil(beforePlay, "an arm that falls back says so")
+        XCTAssertTrue(adapter.hasNextPrepared, "the next file is still prepared for the fallback")
+
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        await engine.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+        let overlap = await engine.armedTransitionOverlap
+        XCTAssertEqual(overlap ?? -1, 0.5, accuracy: 0.001)
+
+        await engine.scheduleTransition(to: shortURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+        let capped = await engine.armedTransitionOverlap
+        XCTAssertEqual(capped ?? -1, 0.2, accuracy: 0.001, "the overlap actually rendered, capped by the incoming track")
+
+        await engine.prepareNext(url: targetURL)
+        let gapless = await engine.armedTransitionOverlap
+        XCTAssertEqual(gapless ?? -1, 0, accuracy: 0.001, "a gapless boundary reads 0, not nil")
+
+        await adapter.pause()
+        let afterPause = await engine.armedTransitionOverlap
+        XCTAssertNil(afterPause, "a pause disarms the handover")
+        await adapter.stop()
+    }
+
+    func testArmedTransitionOverlapIsNilAcrossAProcessingFormatChange() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, sampleRate: 44_100, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, sampleRate: 48_000, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: .defaultSettings(requestedDB: 0))
+
+        let armed = await adapter.armedTransitionOverlap
+        XCTAssertNil(armed, "a format change cannot be armed at the render boundary")
         await adapter.stop()
     }
 
@@ -955,20 +1463,141 @@ final class AVAudioEngineAdapterTests: XCTestCase {
 
         try await adapter.load(url: url)
 
-        do {
-            try await adapter.seek(to: -1.0)
-            XCTFail("Expected negative seek to throw")
-        } catch {
-            // Expected
+        for position in [-1.0, -TimeInterval.infinity, TimeInterval.nan] {
+            do {
+                try await adapter.seek(to: position)
+                XCTFail("Expected a seek to \(position) to throw")
+            } catch {
+                // Expected
+            }
         }
+    }
 
-        let duration = await adapter.duration
-        do {
-            try await adapter.seek(to: duration + 5.0)
-            XCTFail("Expected seek beyond duration to throw")
-        } catch {
-            // Expected
+    func testSeekToTheEndWhilePlayingCompletesTheTrackOnce() async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let completion = expectation(description: "A seek to the end completes the track")
+        let duplicateCompletion = expectation(description: "The track completes only once")
+        duplicateCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            if completionCount == 1 {
+                completion.fulfill()
+            } else {
+                duplicateCompletion.fulfill()
+            }
         }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: duration)
+
+        await fulfillment(of: [completion], timeout: 0.5)
+        await fulfillment(of: [duplicateCompletion], timeout: 0.3)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testSeekPastTheEndIsTreatedAsTheEnd() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.5, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: duration + 5)
+
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testSeekToInfinityIsTreatedAsTheEnd() async throws {
+        let url = try makePCMTestAudioFile(duration: 0.5, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: .infinity)
+
+        XCTAssertEqual(completionCount, 1, "+infinity finishes the track, as on the AudioKit engine")
+        let time = await adapter.currentTime
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testSeekToTheEndWhilePausedStaysAtTheEndAndResumeCompletes() async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        let prematureCompletion = expectation(description: "A paused seek does not finish the track")
+        prematureCompletion.isInverted = true
+        adapter.setCompletionHandler {
+            completionCount += 1
+            prematureCompletion.fulfill()
+        }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.05)
+        await adapter.pause()
+        let duration = await adapter.duration
+
+        try await adapter.seek(to: duration)
+
+        await fulfillment(of: [prematureCompletion], timeout: 0.3)
+        XCTAssertEqual(completionCount, 0)
+        let pausedTime = await adapter.currentTime
+        XCTAssertEqual(pausedTime, duration, accuracy: 1.0 / 44_100)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+
+        let completion = expectation(description: "Resuming at the end finishes the track")
+        adapter.setCompletionHandler {
+            completionCount += 1
+            completion.fulfill()
+        }
+        try await adapter.play()
+
+        await fulfillment(of: [completion], timeout: 0.5)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0, "Resuming at the end does not replay the track")
+        await adapter.stop()
+    }
+
+    func testPlayAfterEngineStopWhilePausedAtTheEndCompletesTheTrack() async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completionCount = 0
+        adapter.setCompletionHandler {
+            completionCount += 1
+        }
+        try await adapter.load(url: url)
+        let duration = await adapter.duration
+        try await adapter.seek(to: duration)
+        XCTAssertEqual(completionCount, 0)
+
+        adapter.stopEngineForTesting()
+        try await adapter.play()
+
+        XCTAssertEqual(completionCount, 1, "The rebuild has nothing to render and finishes the track")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        await adapter.stop()
     }
 
     func testRepeatedPausedSeeksReportAbsolutePositions() async throws {
@@ -1110,8 +1739,26 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         // When - prepareNext without loading a current track first
         await adapter.prepareNext(url: url)
 
-        // Then - should still prepare (engine starts on demand)
+        // Then - the file is prepared, but arming does not start the idle engine
         XCTAssertTrue(adapter.hasNextPrepared)
+        XCTAssertFalse(adapter.isEngineRunningForTesting)
+    }
+
+    func testStaleArmAfterStopDoesNotRestartTheEngine() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        await adapter.stop()
+        XCTAssertFalse(adapter.isEngineRunningForTesting)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainStage: .defaultSettings(requestedDB: 0))
+
+        XCTAssertFalse(adapter.isEngineRunningForTesting, "A stale arm must not restart an idle engine")
+        XCTAssertNil(adapter.preparedOverlapForTesting, "Nothing is scheduled without a rendering source")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
     }
 
     // MARK: - EQ Tests

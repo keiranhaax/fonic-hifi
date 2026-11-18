@@ -30,7 +30,7 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         XCTAssertEqual(recorder.takeEvents().count, 1)
         let shuffledCurrentTrackID = queue.currentTrack?.id
 
-        queue.restoreOrder()
+        queue.shuffleMode = .off
 
         events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
@@ -56,18 +56,12 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         queue.insert(tracks: [tracks[4]], at: queue.tracks.count)
         XCTAssertEqual(recorder.takeEvents().count, 1)
 
-        queue.move(from: 4, to: 1)
+        queue.moveRemaining(fromOffsets: IndexSet(integer: 3), toOffset: 0)
         var events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
         XCTAssertEqual(events.first?.tracks.map(\.id), [tracks[0].id, tracks[4].id, tracks[1].id, tracks[2].id, tracks[3].id])
 
-        XCTAssertNotNil(queue.remove(at: 1))
-        XCTAssertEqual(recorder.takeEvents().count, 1)
-
-        XCTAssertTrue(queue.remove(track: tracks[3]))
-        XCTAssertEqual(recorder.takeEvents().count, 1)
-
-        queue.enqueue(tracks: [tracks[3], tracks[4], tracks[5]])
+        queue.enqueue(tracks: [tracks[5]])
         XCTAssertEqual(recorder.takeEvents().count, 1)
 
         queue.removeRemaining(at: IndexSet(integer: 1))
@@ -83,7 +77,7 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         XCTAssertEqual(events.first?.tracks.map(\.id), replacement.map(\.id))
         XCTAssertEqual(events.first?.currentIndex, 1)
 
-        queue.clear()
+        queue.replaceQueue(with: [], startIndex: nil)
         events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
         XCTAssertTrue(events.first?.isEmpty == true)
@@ -112,7 +106,7 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         XCTAssertEqual(events.count, 1)
         XCTAssertEqual(events.first?.tracks.first?.title, "A updated")
 
-        queue.move(from: 0, to: 2)
+        queue.moveRemaining(fromOffsets: IndexSet(integer: 0), toOffset: 3)
 
         events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
@@ -148,14 +142,14 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         XCTAssertTrue(queue.setCurrentIndex(0))
         _ = recorder.takeEvents()
 
-        XCTAssertEqual(queue.next()?.id, tracks[1].id)
+        XCTAssertTrue(queue.commitNext(tracks[1], expectedCurrentEntryID: tracks[0].entryID))
 
         var events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
         XCTAssertEqual(events.first?.currentTrack?.id, tracks[1].id)
         XCTAssertEqual(events.first?.history.map(\.id), [tracks[0].id])
 
-        XCTAssertEqual(queue.previous()?.id, tracks[0].id)
+        XCTAssertTrue(queue.commitPrevious(tracks[0], expectedCurrentEntryID: tracks[1].entryID))
         events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
         XCTAssertEqual(events.first?.currentTrack?.id, tracks[0].id)
@@ -163,10 +157,12 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         queue.repeatMode = .one
         _ = recorder.takeEvents()
 
-        XCTAssertEqual(queue.nextManually()?.id, tracks[1].id)
+        XCTAssertEqual(queue.peekNextManually()?.id, tracks[1].id)
+        XCTAssertTrue(queue.commitNext(tracks[1], expectedCurrentEntryID: tracks[0].entryID))
         XCTAssertEqual(recorder.takeEvents().count, 1)
 
-        XCTAssertEqual(queue.previousManually()?.id, tracks[0].id)
+        XCTAssertEqual(queue.peekPreviousManually()?.id, tracks[0].id)
+        XCTAssertTrue(queue.commitPrevious(tracks[0], expectedCurrentEntryID: tracks[1].entryID))
         XCTAssertEqual(recorder.takeEvents().count, 1)
 
         XCTAssertTrue(queue.setCurrentTrack(tracks[2]))
@@ -237,7 +233,7 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         queue.shuffleMode = .random
         XCTAssertEqual(persister.takeRequestedStates().count, 1)
 
-        queue.restoreOrder()
+        queue.shuffleMode = .off
         let states = persister.takeRequestedStates()
         XCTAssertEqual(states.count, 1)
         // Play Next keeps its place after the current track once shuffle is off.
@@ -252,18 +248,13 @@ final class AudioQueueStatePublisherTests: XCTestCase {
         queue.enqueue(tracks: [])
         queue.enqueueNext(tracks: [])
         queue.insert(tracks: [], at: 0)
-        XCTAssertNil(queue.remove(at: 0))
-        XCTAssertFalse(queue.remove(track: makeTrack(title: "Missing")))
         queue.removeRemaining(at: IndexSet(integer: 0))
-        queue.move(from: 0, to: 0)
         queue.moveRemaining(fromOffsets: IndexSet(integer: 0), toOffset: 0)
         XCTAssertTrue(queue.setCurrentIndex(nil))
         queue.repeatMode = .none
         queue.shuffleMode = .off
         queue.shuffleMode = .off
-        queue.restoreOrder()
         queue.clearHistory()
-        queue.clear()
 
         XCTAssertTrue(recorder.takeEvents().isEmpty)
 

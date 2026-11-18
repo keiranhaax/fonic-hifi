@@ -83,8 +83,13 @@ typealias WidgetArtworkProcessing = @Sendable (
 ) async throws -> WidgetArtworkProcessingResult?
 
 protocol WidgetArtworkCaching: Sendable {
+    /// Keys of the requested tracks that have a thumbnail. Counts as a use of
+    /// those thumbnails for eviction.
     func existingArtworkKeys(for trackIds: [UUID]) async -> Set<String>
     func storeArtworkData(_ data: Data, forTrackId trackId: UUID) async throws -> String?
+    /// Every track ID with a cached thumbnail.
+    func cachedTrackIds() async -> [UUID]
+    func removeArtwork(forTrackIds trackIds: Set<UUID>) async
 }
 
 /// File-based artwork cache for widget consumption.
@@ -96,6 +101,12 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
     // MARK: - Singleton
 
     public static let shared = WidgetArtworkCache()
+
+    /// How stored thumbnails are encoded. When the cache opens a directory
+    /// written in another format (earlier releases wrote 200-pixel thumbnails
+    /// and no marker), it discards those files so they are written again.
+    static let thumbnailFormat = "jpeg-\(Int(WidgetConstants.ArtworkCache.thumbnailSize))px"
+        + "-q\(Int((WidgetConstants.ArtworkCache.compressionQuality * 100).rounded()))"
 
     // MARK: - Private Properties
 
@@ -178,11 +189,8 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
         }
     }
 
-    /// Load artwork data for the widget or a smaller Live Activity payload.
-    public func loadArtworkData(
-        forKey key: String,
-        forLiveActivity: Bool = false
-    ) async throws -> Data? {
+    /// Load the stored thumbnail for a cache key.
+    public func loadArtworkData(forKey key: String) async throws -> Data? {
         try Task.checkCancellation()
         guard let cacheURL = resolveCacheURL() else { return nil }
 
@@ -193,102 +201,71 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
             return nil
         }
 
-        if forLiveActivity {
-            let result = try await processor(
-                data,
-                WidgetConstants.ArtworkCache.liveActivityThumbnailSize,
-                WidgetConstants.ArtworkCache.liveActivityCompressionQuality
-            )
-            try Task.checkCancellation()
-            return result?.data
-        }
-
         accessDates[key] = Date()
         saveAccessDates()
         return data
     }
 
     /// Return the subset of requested track IDs whose cache files exist.
+    ///
+    /// The app calls this for what it is about to show in the widget, which
+    /// reads the files directly, so it records the access that eviction uses.
+    /// Without it eviction would remove the oldest written thumbnails, however
+    /// recently they were shown.
     public func existingArtworkKeys(for trackIds: [UUID]) async -> Set<String> {
         guard !Task.isCancelled, let cacheURL = resolveCacheURL() else { return [] }
 
-        return Set(trackIds.compactMap { trackId in
+        let keys = Set(trackIds.compactMap { trackId in
             let key = trackId.uuidString
             let fileURL = cacheURL.appendingPathComponent("\(key).jpg")
             return FileManager.default.fileExists(atPath: fileURL.path) ? key : nil
         })
+        guard !keys.isEmpty else { return keys }
+
+        let now = Date()
+        for key in keys {
+            accessDates[key] = now
+        }
+        saveAccessDates()
+        return keys
     }
 
-    /// Check if artwork exists for a key.
-    public func hasArtwork(forKey key: String) -> Bool {
-        guard let cacheURL = resolveCacheURL() else { return false }
-        let fileURL = cacheURL.appendingPathComponent("\(key).jpg")
-        return FileManager.default.fileExists(atPath: fileURL.path)
-    }
+    /// Track IDs that have a cached thumbnail.
+    public func cachedTrackIds() -> [UUID] {
+        guard let cacheURL = resolveCacheURL(),
+              let contents = try? FileManager.default.contentsOfDirectory(
+                  at: cacheURL,
+                  includingPropertiesForKeys: nil
+              )
+        else {
+            return []
+        }
 
-    /// Remove artwork for a track.
-    public func removeArtwork(forKey key: String) {
-        guard let cacheURL = resolveCacheURL() else { return }
-
-        do {
-            try removeArtworkFile(forKey: key, cacheURL: cacheURL)
-            saveAccessDates()
-            logger.debug("Removed artwork for key: \(key, privacy: .private(mask: .hash))")
-        } catch {
-            logger.error("Failed to remove artwork: \(error.localizedDescription, privacy: .private)")
+        return contents.compactMap { fileURL in
+            guard fileURL.pathExtension == "jpg" else { return nil }
+            return UUID(uuidString: fileURL.deletingPathExtension().lastPathComponent)
         }
     }
 
-    /// Remove artwork for tracks that no longer exist.
-    public func removeOrphanedArtwork(validTrackIds: Set<UUID>) {
-        guard let cacheURL = resolveCacheURL() else { return }
+    /// Remove the thumbnails of the given tracks.
+    public func removeArtwork(forTrackIds trackIds: Set<UUID>) {
+        guard !trackIds.isEmpty, let cacheURL = resolveCacheURL() else { return }
 
-        do {
-            let contents = try FileManager.default.contentsOfDirectory(
-                at: cacheURL,
-                includingPropertiesForKeys: nil
-            )
-
-            for fileURL in contents where fileURL.pathExtension == "jpg" {
-                let key = fileURL.deletingPathExtension().lastPathComponent
-
-                if let uuid = UUID(uuidString: key), !validTrackIds.contains(uuid) {
-                    try? removeArtworkFile(forKey: key, cacheURL: cacheURL)
-                    logger.debug("Removed orphaned artwork: \(key, privacy: .private(mask: .hash))")
-                }
+        var failureCount = 0
+        for trackId in trackIds {
+            do {
+                try removeArtworkFile(forKey: trackId.uuidString, cacheURL: cacheURL)
+            } catch {
+                failureCount += 1
             }
-
-            saveAccessDates()
-        } catch {
-            logger.error("Failed to clean orphaned artwork: \(error.localizedDescription, privacy: .private)")
         }
-    }
+        saveAccessDates()
 
-    /// Clear all cached artwork.
-    public func clearCache() {
-        guard let cacheURL = resolveCacheURL() else { return }
-
-        do {
-            let contents = try FileManager.default.contentsOfDirectory(
-                at: cacheURL,
-                includingPropertiesForKeys: nil
-            )
-
-            for fileURL in contents {
-                try? FileManager.default.removeItem(at: fileURL)
-            }
-
-            accessDates.removeAll()
-            logger.info("Artwork cache cleared")
-        } catch {
-            logger.error("Failed to clear cache: \(error.localizedDescription, privacy: .private)")
+        if failureCount > 0 {
+            logger.error("Failed to remove \(failureCount, privacy: .public) widget thumbnails")
+        } else {
+            logger.debug("Removed \(trackIds.count, privacy: .public) widget thumbnails")
         }
-    }
-
-    /// Get current cache size in bytes.
-    public func cacheSize() -> Int64 {
-        guard let cacheURL = resolveCacheURL() else { return 0 }
-        return cacheSize(at: cacheURL)
     }
 
     // MARK: - Cache Management
@@ -307,12 +284,40 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
             cacheURL = url
+            discardThumbnailsInOtherFormats(at: url)
             loadAccessDates()
             logger.info("Widget artwork cache initialized")
             return url
         } catch {
             logger.error("Failed to create artwork cache directory: \(error.localizedDescription, privacy: .private)")
             return nil
+        }
+    }
+
+    private func discardThumbnailsInOtherFormats(at cacheURL: URL) {
+        let markerURL = cacheURL.appendingPathComponent(".format")
+        let storedFormat = try? String(contentsOf: markerURL, encoding: .utf8)
+        guard storedFormat != Self.thumbnailFormat else { return }
+
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: cacheURL,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        var removedCount = 0
+        for fileURL in contents where fileURL.pathExtension == "jpg" {
+            if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                removedCount += 1
+            }
+        }
+        try? FileManager.default.removeItem(at: cacheURL.appendingPathComponent(".access_dates.plist"))
+
+        do {
+            try Data(Self.thumbnailFormat.utf8).write(to: markerURL, options: .atomic)
+        } catch {
+            logger.error("Failed to record widget artwork format: \(error.localizedDescription, privacy: .private)")
+        }
+        if removedCount > 0 {
+            logger.info("Discarded \(removedCount, privacy: .public) widget thumbnails from an earlier format")
         }
     }
 
@@ -342,7 +347,11 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
             "Cache size (\(currentSize, privacy: .public)) exceeds limit (\(self.maxCacheSize, privacy: .public)), evicting..."
         )
 
-        let sortedKeys = accessDates.sorted { $0.value < $1.value }.map(\.key)
+        // Least recently shown first; a file without a recorded access (for
+        // example after the metadata file was lost) goes before any dated one.
+        let sortedKeys = cachedTrackIds()
+            .map(\.uuidString)
+            .sorted { (accessDates[$0] ?? .distantPast) < (accessDates[$1] ?? .distantPast) }
         var freedSize: Int64 = 0
         let targetSize = maxCacheSize * 3 / 4
 

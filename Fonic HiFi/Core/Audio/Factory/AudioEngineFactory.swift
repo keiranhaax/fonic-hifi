@@ -29,9 +29,6 @@ public final class AudioEngineFactory {
     /// Logger for diagnostics
     private static let logger = Log.logger(.audioEngineFactory)
 
-    /// Format detection service
-    private let formatDetector: any FormatDetectionService
-
     /// Persisted user preference source
     private let preferences: UserDefaults
 
@@ -47,11 +44,9 @@ public final class AudioEngineFactory {
     // MARK: - Initialization
 
     public init(
-        formatDetector: any FormatDetectionService = AudioFormatDetectionManager.shared,
         preferences: UserDefaults = .standard,
         configurationRecoveryFailureHandler: ConfigurationRecoveryFailureHandler? = nil,
     ) {
-        self.formatDetector = formatDetector
         self.preferences = preferences
         self.configurationRecoveryFailureHandler = configurationRecoveryFailureHandler
     }
@@ -80,23 +75,6 @@ public final class AudioEngineFactory {
         try await engine.configure(with: configuration)
 
         return engine
-    }
-
-    /// Create an engine for a file URL by detecting its format first
-    /// - Parameters:
-    ///   - url: File URL to analyze
-    ///   - configuration: Engine configuration
-    /// - Returns: Appropriate AudioEngineService implementation
-    /// - Throws: AudioError if format detection fails or no engine available
-    public func makeEngine(
-        for url: URL,
-        configuration: AudioEngineConfiguration,
-    ) async throws -> AudioEngineService {
-        // Detect format
-        let fileInfo = try await formatDetector.detectFormat(at: url)
-
-        // Create engine for detected format
-        return try await makeEngine(for: fileInfo.format, configuration: configuration)
     }
 
     // MARK: - Engine Selection Logic
@@ -259,60 +237,6 @@ public final class AudioEngineFactory {
     public func isEngineAvailable(_ type: AudioEngineType) -> Bool {
         availableEngines[type] ?? false
     }
-
-    /// Get all available engine types
-    /// - Returns: Array of available engine types
-    public func availableEngineTypes() -> [AudioEngineType] {
-        availableEngines.compactMap { $0.value ? $0.key : nil }
-    }
-
-    // MARK: - Diagnostics
-
-    /// Get diagnostic information about engine selection for a format
-    /// - Parameter format: Audio format to analyze
-    /// - Returns: Diagnostic information
-    public func diagnostics(for format: AudioFormat) -> EngineDiagnostics {
-        let preferredEngine = selectEngineType(
-            for: format,
-            configuration: AudioEngineConfiguration(),
-        )
-
-        let alternativeEngines = AudioEngineType.allCases
-            .filter { $0 != preferredEngine && $0.canHandle(format) }
-            .filter { availableEngines[$0] == true }
-
-        return EngineDiagnostics(
-            format: format,
-            preferredEngine: preferredEngine,
-            alternativeEngines: alternativeEngines,
-            isPreferredAvailable: availableEngines[preferredEngine] ?? false,
-        )
-    }
 }
 
 extension AudioEngineFactory: AudioEngineFactoring {}
-
-// MARK: - Diagnostics
-
-/// Diagnostic information about engine selection
-public struct EngineDiagnostics: Sendable {
-    public let format: AudioFormat
-    public let preferredEngine: AudioEngineType
-    public let alternativeEngines: [AudioEngineType]
-    public let isPreferredAvailable: Bool
-
-    public var summary: String {
-        var result = "Format: \(format.displayName)\n"
-        result += "Preferred Engine: \(preferredEngine.displayName)"
-
-        if !isPreferredAvailable {
-            result += " (NOT AVAILABLE)"
-        }
-
-        if !alternativeEngines.isEmpty {
-            result += "\nAlternatives: \(alternativeEngines.map(\.displayName).joined(separator: ", "))"
-        }
-
-        return result
-    }
-}

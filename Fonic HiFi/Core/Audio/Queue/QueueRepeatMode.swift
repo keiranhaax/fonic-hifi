@@ -117,12 +117,10 @@ public enum QueueRepeatMode: String, CaseIterable, Sendable {
     /// - Parameters:
     ///   - currentIndex: Current track index
     ///   - queueCount: Total number of tracks in queue
-    ///   - shuffleSequence: Shuffle sequence if shuffled (nil if not shuffled)
     /// - Returns: Next index to play, nil if no next track
     public func nextIndex(
         from currentIndex: Int?,
         queueCount: Int,
-        shuffleSequence _: [Int]? = nil,
     ) -> Int? {
         guard queueCount > 0 else { return nil }
 
@@ -146,12 +144,10 @@ public enum QueueRepeatMode: String, CaseIterable, Sendable {
     /// - Parameters:
     ///   - currentIndex: Current track index
     ///   - queueCount: Total number of tracks in queue
-    ///   - shuffleSequence: Shuffle sequence if shuffled (nil if not shuffled)
     /// - Returns: Previous index to play, nil if no previous track
     public func previousIndex(
         from currentIndex: Int?,
         queueCount: Int,
-        shuffleSequence _: [Int]? = nil,
     ) -> Int? {
         guard queueCount > 0 else { return nil }
         guard let currentIndex else { return nil }

@@ -105,9 +105,9 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(sessionManager.deactivationTransitionCount == 1)
     }
 
-    @Test("Pause and queue navigation do not release audio focus")
+    @Test("Pause keeps audio focus; Next with nothing after it ends playback and releases it")
     @MainActor
-    func pauseAndNavigationKeepSessionActive() async throws {
+    func pauseKeepsSessionActiveAndQueueEndReleasesIt() async throws {
         let sessionManager = AudioSessionManager(notificationCenter: NotificationCenter())
         let facade = AudioEngineFacade(
             sessionManager: sessionManager,
@@ -118,9 +118,13 @@ struct AudioEngineFacadeOrchestratorTests {
         try await facade.initialize()
         try await sessionManager.activateAudioSession()
         await facade.pause()
+        #expect(sessionManager.deactivationTransitionCount == 0)
+
+        // Navigation between queued tracks keeping focus is covered by
+        // PlaybackTransportRecoveryTests.manualNextAtEndOfQueueKeepsSurface.
         try? await facade.playNext()
 
-        #expect(sessionManager.deactivationTransitionCount == 0)
+        #expect(sessionManager.deactivationTransitionCount == 1)
         await facade.shutdown()
     }
 
@@ -184,6 +188,8 @@ struct AudioEngineFacadeOrchestratorTests {
             codec: "FLAC"
         )
 
+        // Only the current track's measurement publishes.
+        facade.setCurrentTrack(track)
         await facade.refreshDiagnostics(for: track, formatInfo: sourceFormat)
 
         #expect(uiState.diagnosticsStatus.signalPath?.source.codec == "FLAC")
@@ -242,6 +248,192 @@ struct AudioEngineFacadeOrchestratorTests {
             uiState.diagnosticsStatus.signalPath?.outputOvers?.sampleCount != 9,
             "Another track's diagnostics are never re-measured for the new one"
         )
+    }
+
+    @Test("EQ and rate changes re-measure the current track's signal path once they settle")
+    @MainActor
+    func settingChangesRemeasureTheSignalPath() async throws {
+        let uiState = AudioUIState()
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            monitor: FacadeMonitorStub(),
+            playbackSettingsStore: AudioPlaybackSettingsStore(defaults: makeFacadeDefaults("diagnostics-refresh")),
+            uiStateStore: uiState
+        )
+        facade.diagnosticsRefreshSleeper = { _ in }
+        func evidence(processing: Bool) -> AudioEngineFormatEvidence {
+            AudioEngineFormatEvidence(
+                isTrackLoaded: true,
+                loadedSampleRate: 44_100,
+                loadedChannelCount: 2,
+                engineOutputSampleRate: 44_100,
+                engineOutputChannelCount: 2,
+                hasEngineProcessing: processing
+            )
+        }
+        let engine = FacadeEngineStub(formatEvidence: evidence(processing: false))
+        facade.setCurrentEngine(engine, type: .avAudioEngine, format: .wav)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiagnosticsRefresh-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let track = try makeToneTrack(in: directory)
+        facade.setCurrentTrack(track)
+        await facade.refreshDiagnostics(for: track)
+        #expect(uiState.diagnosticsStatus.signalPath?.processing.engineProcessingActive == false)
+
+        // The engine now processes (a rate other than 1x); the published
+        // verdict follows without a track change or the sheet opening.
+        engine.formatEvidence = evidence(processing: true)
+        await facade.updatePlaybackRate(1.5)
+        await facade.settleDiagnosticsRefresh()
+        #expect(uiState.diagnosticsStatus.signalPath?.processing.engineProcessingActive == true)
+
+        engine.formatEvidence = evidence(processing: false)
+        await facade.updatePlaybackRate(1.0)
+        await facade.settleDiagnosticsRefresh()
+        #expect(uiState.diagnosticsStatus.signalPath?.processing.engineProcessingActive == false)
+
+        engine.formatEvidence = evidence(processing: true)
+        await facade.applyEQ(EqualizerConfiguration.default)
+        await facade.settleDiagnosticsRefresh()
+        #expect(uiState.diagnosticsStatus.signalPath?.processing.engineProcessingActive == true)
+        #expect(facade.diagnosticsStatus == uiState.diagnosticsStatus)
+    }
+
+    @Test("An Add to Queue that lands before initialization restores the saved queue follows the restored entries")
+    @MainActor
+    func queueAdditionBeforeRestoreMergesWithTheSavedQueue() async throws {
+        let suiteName = "QueueAdditionBeforeRestore.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueAdditionBeforeRestore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var tracks: [Track] = []
+        for index in 0 ..< 3 {
+            let directory = root.appendingPathComponent("\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            tracks.append(try makeToneTrack(in: directory))
+        }
+        // The previous session saved [0, 1] with 0 selected.
+        let previousSession = AudioQueueManager(queueStateSuiteName: suiteName)
+        previousSession.replaceQueue(with: tracks[0 ... 1].map { $0.toAudioTrack() }, startIndex: 0)
+        await previousSession.saveState(playbackPosition: 0)
+        await previousSession.flushPendingPersistence()
+
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(notificationCenter: NotificationCenter()),
+            queueManager: AudioQueueManager(queueStateSuiteName: suiteName),
+            monitor: FacadeMonitorStub(),
+            playbackSettingsStore: AudioPlaybackSettingsStore(defaults: makeFacadeDefaults("queue-before-restore")),
+            runtimeMonitoringEnabled: false
+        )
+        let initialization = Task { @MainActor in try await facade.initialize() }
+        for _ in 0 ..< 5 {
+            await Task.yield()
+        }
+        // Add to Queue before initialization reaches the restore.
+        facade.enqueue([tracks[2]])
+        try await initialization.value
+
+        #expect(facade.queueManager.tracks.map(\.id) == tracks.map(\.id))
+        #expect(facade.queueManager.currentTrack?.id == tracks[0].id, "the saved selection stands")
+        await facade.shutdown()
+    }
+
+    @Test("The suspension save completes even when the scene task that asked for it is cancelled")
+    @MainActor
+    func suspensionSaveSurvivesCallerCancellation() async throws {
+        let suiteName = "SuspensionSave.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let queueManager = AudioQueueManager(queueStateSuiteName: suiteName)
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: queueManager,
+            monitor: FacadeMonitorStub()
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SuspensionSave-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let track = try makeToneTrack(in: directory)
+        queueManager.replaceQueue(with: [track.toAudioTrack()], startIndex: 0)
+        facade.setCurrentEngine(FacadeEngineStub(currentTimeValue: 42), type: .avAudioEngine, format: .wav)
+
+        // The scene returns to the foreground before the save task runs.
+        let suspension = Task { @MainActor in await facade.persistQueueStateForSuspension() }
+        suspension.cancel()
+        await suspension.value
+
+        let restored = AudioQueueManager(queueStateSuiteName: suiteName)
+        #expect(await restored.restoreState())
+        #expect(restored.queueState.lastPlaybackPosition == 42)
+    }
+
+    @Test("A-B loop points are taken at the engine's position, not the debounced published time")
+    @MainActor
+    func loopPointsUseTheEnginePosition() async {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let facade = AudioEngineFacade(
+            stateManager: stateManager,
+            queueManager: AudioQueueManager(),
+            monitor: FacadeMonitorStub()
+        )
+        let engine = FacadeEngineStub(currentTimeValue: 12.34, durationValue: 120, isPlayingValue: true)
+        facade.setCurrentEngine(engine, type: .avAudioEngine, format: .flac)
+        // The published time trails the engine.
+        stateManager.forceUpdateState(.playing(currentTime: 12.1, duration: 120))
+
+        await facade.setLoopPointA()
+        engine.currentTimeValue = 20.5
+        await facade.setLoopPointB()
+
+        #expect(facade.abLoopState.pointA == 12.34)
+        #expect(facade.abLoopState.pointB == 20.5)
+        #expect(facade.abLoopState.isEnabled)
+    }
+
+    @Test("A diagnostics snapshot for a track that is no longer current is not published")
+    @MainActor
+    func staleDiagnosticsSnapshotIsDropped() async throws {
+        let uiState = AudioUIState()
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            monitor: FacadeMonitorStub(),
+            uiStateStore: uiState
+        )
+        func evidence(overs: Int) -> AudioEngineFormatEvidence {
+            AudioEngineFormatEvidence(
+                isTrackLoaded: true,
+                loadedSampleRate: 44_100,
+                loadedChannelCount: 2,
+                engineOutputSampleRate: 44_100,
+                engineOutputChannelCount: 2,
+                hasEngineProcessing: true,
+                outputOvers: OutputOverSummary(sampleCount: overs, peakDBFS: -6, isCounting: true)
+            )
+        }
+        let engine = FacadeEngineStub(formatEvidence: evidence(overs: 0))
+        facade.setCurrentEngine(engine, type: .avAudioEngine, format: .wav)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StaleDiagnostics-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let previous = try makeToneTrack(in: directory)
+        facade.setCurrentTrack(previous)
+        await facade.refreshDiagnostics(for: previous)
+        #expect(uiState.diagnosticsStatus.track?.id == previous.id)
+
+        let current = makeTrack(name: "now-current")
+        facade.setCurrentTrack(current)
+        engine.formatEvidence = evidence(overs: 7)
+        // A measurement started for the previous track finishes late.
+        await facade.refreshDiagnostics(for: previous)
+
+        #expect(uiState.diagnosticsStatus.signalPath?.outputOvers?.sampleCount == 0)
+        #expect(facade.diagnosticsStatus == uiState.diagnosticsStatus)
     }
 
     @Test("Playback health events invalidate the facade for live UI updates")

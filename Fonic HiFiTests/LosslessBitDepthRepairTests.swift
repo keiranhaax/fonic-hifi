@@ -8,11 +8,38 @@ final class LosslessBitDepthRepairTests: XCTestCase {
     override func setUp() async throws {
         try await super.setUp()
         UserDefaults.standard.removeObject(forKey: DataManager.losslessBitDepthRepairDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: DataManager.losslessBitDepthRepairAttemptsKey)
     }
 
     override func tearDown() async throws {
         UserDefaults.standard.removeObject(forKey: DataManager.losslessBitDepthRepairDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: DataManager.losslessBitDepthRepairAttemptsKey)
         try await super.tearDown()
+    }
+
+    func testUnreadableFileStopsTheRepairAfterThreeIncompleteScans() async throws {
+        let manager = try makeManager()
+        let url = URL(filePath: "/lossless-repair/unreadable.flac")
+        manager.mainContext.insert(
+            Track(url: url, title: "Unreadable", artist: "Artist", album: "Album", audioFormat: "FLAC", bitDepth: 32)
+        )
+        try manager.mainContext.save()
+        let detector = LosslessRepairFormatDetector(outcomes: [url: .failure])
+
+        for attempt in 1 ... OneTimeRepairLedger.maximumIncompleteAttempts {
+            XCTAssertFalse(
+                UserDefaults.standard.bool(forKey: DataManager.losslessBitDepthRepairDefaultsKey),
+                "attempt \(attempt) still runs"
+            )
+            await manager.repairLosslessSourceBitDepthsIfNeeded(formatDetector: detector)
+        }
+
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: DataManager.losslessBitDepthRepairDefaultsKey))
+        let attemptsBeforeExtraLaunch = await detector.detectionCount
+        await manager.repairLosslessSourceBitDepthsIfNeeded(formatDetector: detector)
+        let attemptsAfterExtraLaunch = await detector.detectionCount
+        XCTAssertEqual(attemptsBeforeExtraLaunch, OneTimeRepairLedger.maximumIncompleteAttempts)
+        XCTAssertEqual(attemptsAfterExtraLaunch, attemptsBeforeExtraLaunch, "a finished repair no longer rescans")
     }
 
     func testRepairUpdatesSourceDepthWithoutChangingIdentityOrUserState() async throws {
@@ -83,7 +110,8 @@ final class LosslessBitDepthRepairTests: XCTestCase {
         [flac, alac, aac].forEach(manager.mainContext.insert)
         try manager.mainContext.save()
 
-        let candidates = try await manager.trackDataActor.losslessBitDepthRepairCandidates(limit: 10)
+        let candidateIDs = try await manager.trackDataActor.losslessBitDepthRepairCandidateIDs()
+        let candidates = try await manager.trackDataActor.losslessBitDepthRepairCandidates(for: candidateIDs)
 
         XCTAssertEqual(Set(candidates.map(\.trackID)), Set([flac.id, alac.id]))
     }

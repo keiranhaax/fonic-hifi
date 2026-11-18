@@ -117,12 +117,13 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
         pauseCallCount += 1
     }
 
-    func stop() async {}
+    func stopFromRemoteCommand() async {}
     func playNext() async throws {}
     func playPrevious() async throws {}
     func seek(to _: TimeInterval) async throws {}
     func renegotiateOutput() async {}
     func reportPlaybackControlError(_: Error) {}
+    func scheduleDiagnosticsRefresh() {}
 }
 
 @MainActor

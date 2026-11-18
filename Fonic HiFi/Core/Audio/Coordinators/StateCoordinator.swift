@@ -17,12 +17,15 @@ protocol AudioStateCoordinatorOwner: AnyObject {
 
     func resume() async throws
     func pause() async
-    func stop() async
+    /// Remote Stop: ends playback but keeps the track and its position.
+    func stopFromRemoteCommand() async
     func playNext() async throws
     func playPrevious() async throws
     func seek(to time: TimeInterval) async throws
     func renegotiateOutput() async
     func reportPlaybackControlError(_ error: Error)
+    /// Re-measure the signal path once output changes settle.
+    func scheduleDiagnosticsRefresh()
 }
 
 /// Handles state synchronization and notifications across the audio system
@@ -194,7 +197,8 @@ public final class StateCoordinator {
     public func handleSessionInterruption(_ interruption: AudioInterruptionType) async {
         switch interruption {
         case .began:
-            shouldResumeAfterInterruption = stateManager.currentState.isPlaying
+            // A track that is loading or seeking is about to play: pause it too.
+            shouldResumeAfterInterruption = stateManager.currentState.isPlayingOrStarting
             guard shouldResumeAfterInterruption else {
                 logger.info("Audio session interrupted while playback was not active")
                 return
@@ -241,8 +245,9 @@ public final class StateCoordinator {
             // when playback is no longer running; otherwise an interruption
             // .ended(shouldResume:) would resume onto the new route.
             shouldResumeAfterInterruption = false
-            guard stateManager.currentState.isPlaying, let facade else { return }
-            await facade.pause()
+            if stateManager.currentState.isPlayingOrStarting, let facade {
+                await facade.pause()
+            }
         case .newDeviceAvailable:
             // New device connected
             logger.info("New output device available")
@@ -255,6 +260,9 @@ public final class StateCoordinator {
         default:
             break
         }
+        // Any route change can move the output the eligibility verdict was
+        // graded against (Bluetooth, AirPlay, a DAC unplugged).
+        facade?.scheduleDiagnosticsRefresh()
     }
 
     // MARK: - Remote Commands
@@ -285,7 +293,7 @@ public final class StateCoordinator {
                 }
             }
         case .stop:
-            await facade.stop()
+            await facade.stopFromRemoteCommand()
         case .nextTrack:
             do {
                 try await facade.playNext()
