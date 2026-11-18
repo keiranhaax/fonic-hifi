@@ -242,69 +242,6 @@ public final class AudioQueueManager: AudioQueue {
         enqueue(tracks: newTracks)
     }
 
-    @discardableResult
-    public func remove(at index: Int) -> AudioTrack? {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        guard index >= 0, index < tracks.count else { return nil }
-        let previousCurrentEntryID = currentTrack?.entryID
-
-        let removedTrack = tracks.remove(at: index)
-
-        // Update original order
-        if shuffleMode.isActive {
-            if let originalIndex = originalOrder.firstIndex(where: { $0.entryID == removedTrack.entryID }) {
-                originalOrder.remove(at: originalIndex)
-            }
-        } else {
-            originalOrder = tracks
-        }
-
-        // Adjust current index if needed
-        if let current = currentIndex {
-            if index == current {
-                // Removed current track, keep same index but track will change
-                if tracks.isEmpty {
-                    currentIndex = nil
-                } else if current >= tracks.count {
-                    currentIndex = tracks.count - 1
-                }
-            } else if index < current {
-                // Removed track before current, shift index down
-                currentIndex = current - 1
-            }
-        }
-
-        if previousCurrentEntryID != currentTrack?.entryID {
-            lastPlaybackPosition = 0
-        }
-
-        // Removal keeps the remaining traversal order; it never reshuffles.
-        if shuffleMode.isActive {
-            shuffleSequence = Array(tracks.indices)
-        }
-
-        markNavigationStateDirty()
-
-        recordQueueMutation("remove", extra: [
-            "index": "\(index)"
-        ])
-        markQueueStateEmissionPending()
-
-        return removedTrack
-    }
-
-    @discardableResult
-    public func remove(track: AudioTrack) -> Bool {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        guard let index = tracks.firstIndex(where: { $0.entryID == track.entryID }) else { return false }
-        remove(at: index)
-        return true
-    }
-
     public func removeRemaining(at offsets: IndexSet) {
         beginQueueStateMutation()
         defer { endQueueStateMutation() }
@@ -328,45 +265,6 @@ public final class AudioQueueManager: AudioQueue {
         } else {
             replaceQueue(with: Array(tracks.prefix(baseIndex)) + remaining, startIndex: currentIndex)
         }
-    }
-
-    public func move(from fromIndex: Int, to toIndex: Int) {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        guard fromIndex >= 0, fromIndex < tracks.count,
-              toIndex >= 0, toIndex < tracks.count,
-              fromIndex != toIndex else { return }
-
-        let track = tracks.remove(at: fromIndex)
-        tracks.insert(track, at: toIndex)
-
-        // Update current index if needed
-        if let current = currentIndex {
-            if fromIndex == current {
-                currentIndex = toIndex
-            } else if fromIndex < current, toIndex >= current {
-                currentIndex = current - 1
-            } else if fromIndex > current, toIndex <= current {
-                currentIndex = current + 1
-            }
-        }
-
-        // While shuffled a move edits the traversal only (canonical order is
-        // unchanged); otherwise the canonical order mirrors the new play order.
-        if shuffleMode.isActive {
-            shuffleSequence = Array(tracks.indices)
-        } else {
-            originalOrder = tracks
-        }
-
-        markNavigationStateDirty()
-
-        recordQueueMutation("move", extra: [
-            "from": "\(fromIndex)",
-            "to": "\(toIndex)"
-        ])
-        markQueueStateEmissionPending()
     }
 
     public func moveRemaining(fromOffsets source: IndexSet, toOffset destination: Int) {
@@ -397,29 +295,6 @@ public final class AudioQueueManager: AudioQueue {
             finishShuffledRemainingEdit()
         } else {
             replaceQueue(with: reorderedTracks, startIndex: currentIndex)
-        }
-    }
-
-    public func clear() {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        let hadVisibleQueueState = !tracks.isEmpty ||
-            !originalOrder.isEmpty ||
-            !shuffleSequence.isEmpty ||
-            currentIndex != nil
-
-        tracks.removeAll()
-        originalOrder.removeAll()
-        shuffleSequence.removeAll()
-        currentIndex = nil
-        lastPlaybackPosition = 0
-
-        markNavigationStateDirty()
-
-        recordQueueMutation("clear")
-        if hadVisibleQueueState {
-            markQueueStateEmissionPending()
         }
     }
 
@@ -550,35 +425,6 @@ public final class AudioQueueManager: AudioQueue {
         pendingNavigationEntryID = nil
     }
 
-    public func next() -> AudioTrack? {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        return advanceToNext(using: repeatMode)
-    }
-
-    /// Advances for an explicit user skip, which escapes repeat-one.
-    public func nextManually() -> AudioTrack? {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        return advanceToNext(using: repeatMode.manualNavigationMode)
-    }
-
-    private func advanceToNext(using navigationRepeatMode: QueueRepeatMode) -> AudioTrack? {
-        let nextIndex = calculateNextIndex(using: navigationRepeatMode)
-        guard let index = nextIndex else { return nil }
-
-        // Add current track to history before moving
-        if let currentTrack {
-            addToHistory(track: currentTrack)
-        }
-
-        setCurrentIndex(index)
-        recordQueueMutation("next")
-        return currentTrack
-    }
-
     private func peekNext(using navigationRepeatMode: QueueRepeatMode) -> AudioTrack? {
         guard let index = calculateNextIndex(using: navigationRepeatMode),
               tracks.indices.contains(index)
@@ -614,30 +460,6 @@ public final class AudioQueueManager: AudioQueue {
         recordQueueMutation(action)
         markQueueStateEmissionPending()
         return true
-    }
-
-    public func previous() -> AudioTrack? {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        return moveToPrevious(using: repeatMode)
-    }
-
-    /// Moves backward for an explicit user skip, which escapes repeat-one.
-    public func previousManually() -> AudioTrack? {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        return moveToPrevious(using: repeatMode.manualNavigationMode)
-    }
-
-    private func moveToPrevious(using navigationRepeatMode: QueueRepeatMode) -> AudioTrack? {
-        let previousIndex = calculatePreviousIndex(using: navigationRepeatMode)
-        guard let index = previousIndex else { return nil }
-
-        setCurrentIndex(index)
-        recordQueueMutation("previous")
-        return currentTrack
     }
 
     @discardableResult
@@ -776,46 +598,6 @@ public final class AudioQueueManager: AudioQueue {
         markQueueStateEmissionPending()
     }
 
-    public func shuffle() {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        let previousEntryIDs = tracks.map(\.entryID)
-        let previousSequence = shuffleSequence
-        shuffleMode = shuffleMode.isActive ? shuffleMode : .random
-        updateShuffleSequence()
-        recordQueueMutation("shuffle", extra: [
-            "mode": shuffleMode.description
-        ])
-        if tracks.map(\.entryID) != previousEntryIDs || shuffleSequence != previousSequence {
-            markQueueStateEmissionPending()
-        }
-    }
-
-    public func restoreOrder() {
-        beginQueueStateMutation()
-        defer { endQueueStateMutation() }
-
-        guard shuffleMode.isActive else { return }
-
-        // Preserve current track
-        let preservedTrack = currentTrack
-
-        // Restoring shuffle mode to off will invoke restoreOriginalOrder()
-        shuffleMode = .off
-
-        // Re-select the preserved track once original ordering is restored
-        if let track = preservedTrack {
-            currentIndex = tracks.firstIndex { $0.entryID == track.entryID }
-        } else {
-            currentIndex = nil
-        }
-
-        markNavigationStateDirty()
-
-        recordQueueMutation("restoreOrder")
-    }
-
     /// Runs `body` as one logical mutation, so observers and persistence
     /// see one final snapshot for a compound queue edit.
     func performAsOneMutation(_ body: () -> Void) {
@@ -891,9 +673,9 @@ public final class AudioQueueManager: AudioQueue {
     }
 
     /// Draws a fresh permutation of the canonical order with the current track
-    /// first. Used when shuffle is turned on, its type changes, the queue is
-    /// replaced, or a reshuffle is requested; incremental edits (enqueue,
-    /// insert, remove, move) keep the existing traversal instead.
+    /// first. Used when shuffle is turned on, its type changes, or the queue
+    /// is replaced; incremental edits (enqueue, insert, and the Up Next
+    /// removals and moves) keep the existing traversal instead.
     private func updateShuffleSequence() {
         guard shuffleMode.isActive else {
             shuffleSequence.removeAll()
@@ -1204,21 +986,5 @@ public extension AudioQueueManager {
         }
 
         return issues
-    }
-
-    // MARK: - Navigation Methods
-
-    /// Move to the next track in the queue
-    /// - Returns: True if moved successfully, false otherwise
-    func moveToNext() -> Bool {
-        guard hasNext else { return false }
-        return next() != nil
-    }
-
-    /// Move to the previous track in the queue
-    /// - Returns: True if moved successfully, false otherwise
-    func moveToPrevious() -> Bool {
-        guard hasPrevious else { return false }
-        return previous() != nil
     }
 }

@@ -62,39 +62,10 @@ public protocol AudioQueue: AnyObject, Sendable {
     /// - Parameter tracks: Tracks to play later
     func enqueueLater(tracks: [AudioTrack])
 
-    /// Remove track at specified index
-    /// - Parameter index: Index to remove
-    /// - Returns: The removed track, if any
-    @discardableResult
-    func remove(at index: Int) -> AudioTrack?
-
-    /// Remove specific track from queue
-    /// - Parameter track: Track to remove
-    /// - Returns: Whether track was found and removed
-    @discardableResult
-    func remove(track: AudioTrack) -> Bool
-
-    /// Move track from one position to another
-    /// - Parameters:
-    ///   - fromIndex: Source index
-    ///   - toIndex: Destination index
-    func move(from fromIndex: Int, to toIndex: Int)
-
-    /// Clear all tracks from queue
-    func clear()
-
     /// Clear history
     func clearHistory()
 
     // MARK: - Navigation
-
-    /// Get the next track to play
-    /// - Returns: Next track, respecting shuffle and repeat modes
-    func next() -> AudioTrack?
-
-    /// Get the previous track to play
-    /// - Returns: Previous track, respecting shuffle and repeat modes
-    func previous() -> AudioTrack?
 
     /// Set current track by index
     /// - Parameter index: Index to set as current
@@ -121,12 +92,6 @@ public protocol AudioQueue: AnyObject, Sendable {
     ///   - tracks: Tracks to insert
     ///   - index: Position to insert at
     func insert(tracks: [AudioTrack], at index: Int)
-
-    /// Shuffle the queue while preserving current track
-    func shuffle()
-
-    /// Restore original order (undo shuffle)
-    func restoreOrder()
 
     // MARK: - Queue State
 

@@ -60,7 +60,7 @@ final class AudioQueueManagerTests: XCTestCase {
         }
 
         XCTAssertTrue(queue.setCurrentIndex(0))
-        _ = queue.next()
+        XCTAssertNotNil(advanceAfterCompletion(queue))
         events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
         if let event = events.first {
@@ -70,23 +70,15 @@ final class AudioQueueManagerTests: XCTestCase {
             XCTAssertFalse(event.metadata.values.contains(longTitle))
         }
 
-        XCTAssertNotNil(queue.remove(at: 1))
+        XCTAssertTrue(queue.setCurrentIndex(0))
+        queue.removeRemaining(at: IndexSet(integer: 0))
         events = recorder.takeEvents()
         XCTAssertEqual(events.count, 1)
         if let event = events.first {
-            XCTAssertEqual(event.metadata["action"], "remove")
-            XCTAssertEqual(event.metadata["index"], "1")
+            XCTAssertEqual(event.metadata["action"], "replace")
             XCTAssertEqual(event.metadata["size"], "1")
             XCTAssertNil(event.metadata["track"])
             XCTAssertFalse(event.metadata.values.contains(longTitle))
-        }
-
-        queue.clear()
-        events = recorder.takeEvents()
-        XCTAssertEqual(events.count, 1)
-        if let event = events.first {
-            XCTAssertEqual(event.metadata["action"], "clear")
-            XCTAssertEqual(event.metadata["size"], "0")
         }
     }
 
@@ -99,17 +91,17 @@ final class AudioQueueManagerTests: XCTestCase {
         queue.repeatMode = .all
 
         // First advance should move to track index 1 and record history
-        let firstAdvance = queue.next()
+        let firstAdvance = advanceAfterCompletion(queue)
         XCTAssertEqual(firstAdvance?.id, tracks[1].id)
         XCTAssertEqual(queue.history.map(\._id), [tracks[0].id])
         XCTAssertTrue(queue.hasPrevious)
 
         // Advance to last element then wrap due to repeat-all
-        let secondAdvance = queue.next()
+        let secondAdvance = advanceAfterCompletion(queue)
         XCTAssertEqual(secondAdvance?.id, tracks[2].id)
         XCTAssertEqual(queue.history.map(\._id), [tracks[1].id, tracks[0].id])
 
-        let wrappedAdvance = queue.next()
+        let wrappedAdvance = advanceAfterCompletion(queue)
         XCTAssertEqual(wrappedAdvance?.id, tracks[0].id)
         XCTAssertEqual(queue.history.map(\._id), [tracks[2].id, tracks[1].id, tracks[0].id])
     }
@@ -122,8 +114,8 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertTrue(queue.setCurrentIndex(1))
         queue.repeatMode = .one
 
-        XCTAssertEqual(queue.nextManually()?.id, tracks[2].id)
-        XCTAssertEqual(queue.previousManually()?.id, tracks[1].id)
+        XCTAssertEqual(advanceManually(queue)?.id, tracks[2].id)
+        XCTAssertEqual(retreatManually(queue)?.id, tracks[1].id)
     }
 
     func testNaturalNextStillRepeatsUnderRepeatOne() {
@@ -134,7 +126,7 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertTrue(queue.setCurrentIndex(1))
         queue.repeatMode = .one
 
-        XCTAssertEqual(queue.next()?.id, tracks[1].id)
+        XCTAssertEqual(advanceAfterCompletion(queue)?.id, tracks[1].id)
         XCTAssertEqual(queue.currentIndex, 1)
     }
 
@@ -147,11 +139,10 @@ final class AudioQueueManagerTests: XCTestCase {
 
         // Enabling shuffle should notify and produce a sequence
         queue.shuffleMode = .random
-        queue.shuffle()
         XCTAssertTrue(queue.shuffleMode.isActive)
         XCTAssertEqual(queue.queueState.shuffleSequence?.count, tracks.count)
 
-        queue.restoreOrder()
+        queue.shuffleMode = .off
 
         XCTAssertEqual(queue.tracks.map(\._id), tracks.map(\._id))
         let restoredIDs = queue.tracks.map(\._id)
@@ -176,7 +167,7 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertTrue(queue.setCurrentIndex(0))
 
         queue.repeatMode = .none
-        XCTAssertNil(queue.previous())
+        XCTAssertNil(queue.peekPreviousManually())
     }
 
     func testEnqueueLaterAppendsAfterCurrentQueue() {
@@ -188,18 +179,6 @@ final class AudioQueueManagerTests: XCTestCase {
         queue.enqueueLater(tracks: [trackB])
 
         XCTAssertEqual(queue.tracks.map(\._id), [trackA.id, trackB.id])
-    }
-
-    func testMoveReordersTracksAndAdjustsCurrentIndex() {
-        let queue = AudioQueueManager()
-        let tracks = ["One", "Two", "Three"].map { makeTrack(title: $0) }
-        queue.enqueue(tracks: tracks)
-        XCTAssertTrue(queue.setCurrentIndex(2))
-
-        queue.move(from: 2, to: 0)
-
-        XCTAssertEqual(queue.tracks.map(\._id), [tracks[2].id, tracks[0].id, tracks[1].id])
-        XCTAssertEqual(queue.currentIndex, 0)
     }
 
     func testRemoveRemainingUsesCurrentPositionAndStableOffsets() {
@@ -278,7 +257,7 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertEqual(queue.tracks.map(\._id), [shuffledIDs[0]] + Array(shuffledIDs.dropFirst(2)))
         XCTAssertEqual(queue.currentTrack?.id, currentID)
 
-        queue.restoreOrder()
+        queue.shuffleMode = .off
 
         XCTAssertEqual(queue.tracks.map(\._id), tracks.map(\._id).filter { $0 != removedID })
         XCTAssertEqual(queue.currentTrack?.id, currentID)
@@ -302,7 +281,7 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertEqual(queue.tracks.map(\._id), [shuffledIDs[0]] + Array(remaining.dropFirst()) + [remaining[0]])
         XCTAssertEqual(queue.currentTrack?.id, currentID)
 
-        queue.restoreOrder()
+        queue.shuffleMode = .off
 
         XCTAssertEqual(queue.tracks.map(\._id), tracks.map(\._id))
         XCTAssertEqual(queue.currentTrack?.id, currentID)
@@ -327,7 +306,7 @@ final class AudioQueueManagerTests: XCTestCase {
         queue.enqueue(tracks: tracks)
         XCTAssertTrue(queue.setCurrentIndex(0))
 
-        _ = queue.next()
+        XCTAssertNotNil(advanceAfterCompletion(queue))
         XCTAssertFalse(queue.history.isEmpty)
 
         queue.clearHistory()
@@ -398,23 +377,6 @@ final class AudioQueueManagerTests: XCTestCase {
 
         XCTAssertNil(queue.currentIndex)
         XCTAssertNil(queue.currentTrack)
-    }
-
-    func testMoveToNextAndPreviousRespectAvailability() {
-        let queue = AudioQueueManager()
-        let tracks = [makeTrack(title: "First"), makeTrack(title: "Second")]
-        queue.enqueue(tracks: tracks)
-
-        XCTAssertTrue(queue.setCurrentIndex(0))
-        XCTAssertTrue(queue.moveToNext())
-        XCTAssertEqual(queue.currentIndex, 1)
-
-        XCTAssertFalse(queue.moveToNext())
-        XCTAssertTrue(queue.moveToPrevious())
-        XCTAssertEqual(queue.currentIndex, 0)
-
-        queue.repeatMode = .none
-        XCTAssertFalse(queue.moveToPrevious())
     }
 
     func testSaveRestoreAndClearState() async {
@@ -499,7 +461,7 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertEqual(restored.tracks.map(\._id), traversalIDs)
         XCTAssertEqual(restored.currentTrack?.id, currentID)
 
-        restored.restoreOrder()
+        restored.shuffleMode = .off
 
         XCTAssertEqual(restored.tracks.map(\._id), tracks.map(\._id))
         XCTAssertEqual(restored.currentTrack?.id, currentID)
@@ -577,6 +539,40 @@ private final class QueueMetricsRecorder: Sendable {
             return snapshot
         }
     }
+}
+
+/// Natural completion: the repeat-aware successor, committed.
+@MainActor
+@discardableResult
+private func advanceAfterCompletion(_ queue: AudioQueueManager) -> AudioTrack? {
+    guard let next = queue.peekNextAfterCompletion(),
+          queue.commitNext(next, expectedCurrentEntryID: queue.currentTrack?.entryID)
+    else {
+        return nil
+    }
+    return queue.currentTrack
+}
+
+/// An explicit Next, which escapes repeat-one.
+@MainActor
+private func advanceManually(_ queue: AudioQueueManager) -> AudioTrack? {
+    guard let next = queue.peekNextManually(),
+          queue.commitNext(next, expectedCurrentEntryID: queue.currentTrack?.entryID)
+    else {
+        return nil
+    }
+    return queue.currentTrack
+}
+
+/// An explicit Previous, which escapes repeat-one.
+@MainActor
+private func retreatManually(_ queue: AudioQueueManager) -> AudioTrack? {
+    guard let previous = queue.peekPreviousManually(),
+          queue.commitPrevious(previous, expectedCurrentEntryID: queue.currentTrack?.entryID)
+    else {
+        return nil
+    }
+    return queue.currentTrack
 }
 
 @MainActor
