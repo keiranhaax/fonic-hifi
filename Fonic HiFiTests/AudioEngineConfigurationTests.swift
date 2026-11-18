@@ -46,13 +46,10 @@ final class AudioEngineConfigurationTests: XCTestCase {
         }
     }
 
-    func testConfigurationHoldsOnlySettingsThatAreRead() {
-        let names = Set(Mirror(reflecting: AudioEngineConfiguration()).children.compactMap(\.label))
-        XCTAssertEqual(names, [
-            "enableGapless", "performanceMode", "crossfadeDuration", "replayGainMode", "playbackRate",
-            "equalizerEnabled", "transitionMode", "outputSampleRatePolicy", "fixedOutputSampleRate",
-            "positiveGainEnabled", "headroomEnabled",
-        ])
+    func testBitPerfectPresetDiffersFromTheDefaultOnlyInPerformanceMode() {
+        let preset = settings(.bitPerfect)
+        let changed = settings(.default).filter { preset[$0.key] != $0.value }.map(\.key)
+        XCTAssertEqual(changed, ["performanceMode"])
         XCTAssertEqual(AudioEngineConfiguration.bitPerfect.performanceMode, .quality)
     }
 
