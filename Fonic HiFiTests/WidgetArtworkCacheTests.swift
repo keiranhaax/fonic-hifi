@@ -14,14 +14,12 @@ final class WidgetArtworkCacheTests: XCTestCase {
         )
 
         let key = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
-        let exists = await cache.hasArtwork(forKey: trackId.uuidString)
+        let cachedTrackIds = await cache.cachedTrackIds()
         let loadedData = try await cache.loadArtworkData(forKey: trackId.uuidString)
-        let size = await cache.cacheSize()
 
         XCTAssertEqual(key, trackId.uuidString)
-        XCTAssertTrue(exists)
+        XCTAssertEqual(cachedTrackIds, [trackId])
         XCTAssertNotNil(loadedData.flatMap(UIImage.init(data:)))
-        XCTAssertGreaterThan(size, 0)
     }
 
     func testStoredThumbnailsAreSizedForThreeTimesTheLargestCover() async throws {
@@ -68,26 +66,6 @@ final class WidgetArtworkCacheTests: XCTestCase {
         XCTAssertNil(key)
     }
 
-    func testLoadArtworkDataForLiveActivityUsesSmallerPayload() async throws {
-        let cache = makeCache()
-        let trackId = UUID()
-        let sourceData = try makeImageData(
-            color: .systemRed,
-            size: CGSize(width: 1200, height: 1200)
-        )
-        _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
-
-        let normal = try await cache.loadArtworkData(forKey: trackId.uuidString)
-        let live = try await cache.loadArtworkData(
-            forKey: trackId.uuidString,
-            forLiveActivity: true
-        )
-
-        XCTAssertNotNil(normal)
-        XCTAssertNotNil(live)
-        XCTAssertLessThanOrEqual(live?.count ?? .max, normal?.count ?? .max)
-    }
-
     func testRemoveArtworkDeletesEntry() async throws {
         let cache = makeCache()
         let trackId = UUID()
@@ -97,13 +75,13 @@ final class WidgetArtworkCacheTests: XCTestCase {
         )
         _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
 
-        let existedBeforeRemoval = await cache.hasArtwork(forKey: trackId.uuidString)
+        let cachedBeforeRemoval = await cache.cachedTrackIds()
         await cache.removeArtwork(forTrackIds: [trackId])
-        let existsAfterRemoval = await cache.hasArtwork(forKey: trackId.uuidString)
+        let cachedAfterRemoval = await cache.cachedTrackIds()
         let loadedAfterRemoval = try await cache.loadArtworkData(forKey: trackId.uuidString)
 
-        XCTAssertTrue(existedBeforeRemoval)
-        XCTAssertFalse(existsAfterRemoval)
+        XCTAssertEqual(cachedBeforeRemoval, [trackId])
+        XCTAssertTrue(cachedAfterRemoval.isEmpty)
         XCTAssertNil(loadedAfterRemoval)
     }
 
@@ -155,30 +133,6 @@ final class WidgetArtworkCacheTests: XCTestCase {
         XCTAssertEqual(Set(remaining), [shownAgain, newest])
     }
 
-    func testClearCacheRemovesAllFiles() async throws {
-        let cache = makeCache()
-        let first = UUID()
-        let second = UUID()
-        let sourceData = try makeImageData(
-            color: .purple,
-            size: CGSize(width: 800, height: 800)
-        )
-
-        _ = try await cache.storeArtworkData(sourceData, forTrackId: first)
-        _ = try await cache.storeArtworkData(sourceData, forTrackId: second)
-        let sizeBeforeClear = await cache.cacheSize()
-
-        await cache.clearCache()
-
-        let firstExists = await cache.hasArtwork(forKey: first.uuidString)
-        let secondExists = await cache.hasArtwork(forKey: second.uuidString)
-        let sizeAfterClear = await cache.cacheSize()
-        XCTAssertGreaterThan(sizeBeforeClear, 0)
-        XCTAssertFalse(firstExists)
-        XCTAssertFalse(secondExists)
-        XCTAssertEqual(sizeAfterClear, 0)
-    }
-
     func testCacheFilesSurviveActorRelaunch() async throws {
         let directory = makeCacheDirectory()
         let trackId = UUID()
@@ -191,10 +145,10 @@ final class WidgetArtworkCacheTests: XCTestCase {
         _ = try await firstInstance.storeArtworkData(sourceData, forTrackId: trackId)
 
         let relaunchedInstance = WidgetArtworkCache(cacheDirectory: directory)
-        let exists = await relaunchedInstance.hasArtwork(forKey: trackId.uuidString)
+        let cachedTrackIds = await relaunchedInstance.cachedTrackIds()
         let loaded = try await relaunchedInstance.loadArtworkData(forKey: trackId.uuidString)
 
-        XCTAssertTrue(exists)
+        XCTAssertEqual(cachedTrackIds, [trackId])
         XCTAssertNotNil(loaded)
     }
 

@@ -189,11 +189,8 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
         }
     }
 
-    /// Load artwork data for the widget or a smaller Live Activity payload.
-    public func loadArtworkData(
-        forKey key: String,
-        forLiveActivity: Bool = false
-    ) async throws -> Data? {
+    /// Load the stored thumbnail for a cache key.
+    public func loadArtworkData(forKey key: String) async throws -> Data? {
         try Task.checkCancellation()
         guard let cacheURL = resolveCacheURL() else { return nil }
 
@@ -202,16 +199,6 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
               let data = try? Data(contentsOf: fileURL)
         else {
             return nil
-        }
-
-        if forLiveActivity {
-            let result = try await processor(
-                data,
-                WidgetConstants.ArtworkCache.liveActivityThumbnailSize,
-                WidgetConstants.ArtworkCache.liveActivityCompressionQuality
-            )
-            try Task.checkCancellation()
-            return result?.data
         }
 
         accessDates[key] = Date()
@@ -279,40 +266,6 @@ public actor WidgetArtworkCache: WidgetArtworkCaching {
         } else {
             logger.debug("Removed \(trackIds.count, privacy: .public) widget thumbnails")
         }
-    }
-
-    /// Check if artwork exists for a key.
-    public func hasArtwork(forKey key: String) -> Bool {
-        guard let cacheURL = resolveCacheURL() else { return false }
-        let fileURL = cacheURL.appendingPathComponent("\(key).jpg")
-        return FileManager.default.fileExists(atPath: fileURL.path)
-    }
-
-    /// Clear all cached artwork.
-    public func clearCache() {
-        guard let cacheURL = resolveCacheURL() else { return }
-
-        do {
-            let contents = try FileManager.default.contentsOfDirectory(
-                at: cacheURL,
-                includingPropertiesForKeys: nil
-            )
-
-            for fileURL in contents {
-                try? FileManager.default.removeItem(at: fileURL)
-            }
-
-            accessDates.removeAll()
-            logger.info("Artwork cache cleared")
-        } catch {
-            logger.error("Failed to clear cache: \(error.localizedDescription, privacy: .private)")
-        }
-    }
-
-    /// Get current cache size in bytes.
-    public func cacheSize() -> Int64 {
-        guard let cacheURL = resolveCacheURL() else { return 0 }
-        return cacheSize(at: cacheURL)
     }
 
     // MARK: - Cache Management

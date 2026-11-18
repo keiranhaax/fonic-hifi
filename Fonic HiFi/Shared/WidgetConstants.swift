@@ -39,12 +39,6 @@ public enum WidgetConstants {
 
         /// JPEG compression quality for thumbnails
         public static let compressionQuality: CGFloat = 0.7
-
-        /// Live Activity thumbnail size (must be tiny for 4KB limit)
-        public static let liveActivityThumbnailSize: CGFloat = 100
-
-        /// Live Activity compression quality
-        public static let liveActivityCompressionQuality: CGFloat = 0.6
     }
 
     /// Timeline refresh configuration
