@@ -1393,6 +1393,86 @@ struct PlaybackControllerTests {
         #expect(album.engine.scheduledTransitions.isEmpty, "no gapless boundary with Gapless off")
     }
 
+    @Test("with gapless off a smart gapless pair starts normally at completion, never through the crossfade")
+    @MainActor
+    func smartGaplessPairWithGaplessOffStartsNormally() async throws {
+        var first = makeAudioTrack(name: "normal-album-3", duration: 180)
+        first.trackNumber = 3
+        first.discNumber = 1
+        var second = makeAudioTrack(name: "normal-album-4", duration: 200)
+        second.trackNumber = 4
+        second.discNumber = 1
+        for engineType in [AudioEngineType.avAudioEngine, .audioKitEngine] {
+            let label = Comment(rawValue: engineType.rawValue)
+            let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2, engineType: engineType)
+            await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(enableGapless: false))
+
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+            #expect(harness.engine.scheduledTransitions.isEmpty, label)
+            #expect(harness.controller.shouldCrossfadeAtCompletion == false, label)
+            // A refresh keeps that decision instead of churning it.
+            await harness.controller.refreshPreparedTransition()
+            #expect(harness.engine.invalidateCallCount == 0, label)
+            // Turning Gapless back on arms the boundary.
+            await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(enableGapless: true))
+            await harness.controller.refreshPreparedTransition()
+            #expect(harness.engine.scheduledTransitions.map(\.overlap) == [0], label)
+        }
+    }
+
+    @Test("an overlap the engine did not arm falls back to the completion crossfade")
+    @MainActor
+    func declinedOverlapFallsBackToTheCompletionCrossfade() async throws {
+        let first = makeAudioTrack(name: "declined-first", duration: 180)
+        let second = makeAudioTrack(name: "declined-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
+        harness.engine.declinesArming = true
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        #expect(harness.engine.scheduledTransitions.map(\.overlap) == [3], "the arm was asked for")
+        #expect(harness.controller.shouldCrossfadeAtCompletion == true, "nothing armed: completion crossfades")
+    }
+
+    @Test("a gapless boundary the engine did not arm still starts normally, not through a crossfade")
+    @MainActor
+    func declinedBoundaryStillStartsNormally() async throws {
+        var first = makeAudioTrack(name: "declined-album-3", duration: 180)
+        first.trackNumber = 3
+        first.discNumber = 1
+        var second = makeAudioTrack(name: "declined-album-4", duration: 200)
+        second.trackNumber = 4
+        second.discNumber = 1
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        harness.engine.declinesArming = true
+
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        #expect(harness.engine.scheduledTransitions.map(\.overlap) == [0])
+        #expect(harness.controller.shouldCrossfadeAtCompletion == false)
+    }
+
+    @Test("the recorded overlap is the one the engine armed, which places the may-be-sounding window")
+    @MainActor
+    func recordedOverlapIsTheArmedOne() async throws {
+        let first = makeAudioTrack(name: "capped-first", duration: 180)
+        let second = makeAudioTrack(name: "capped-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 3, mode: .crossfade)
+        harness.engine.durationValue = 180
+        // The engine shortens the overlap to 1.5 s.
+        harness.engine.armedOverlapCap = 1.5
+        try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+
+        // 3.5 s remain: inside the requested window (3 + 1 s margin), outside
+        // the armed one (1.5 + 1 s), so the handover is certainly silent.
+        harness.engine.currentTimeValue = 176.5
+        await harness.engineManager.updateConfiguration(harness.engineManager.configuration.with(crossfadeDuration: 4))
+        await harness.controller.refreshPreparedTransitionAfterTransitionChange()
+
+        #expect(harness.engine.scheduledTransitions.count == 2)
+    }
+
     @Test("turning gapless off drops an armed boundary but keeps an armed overlap")
     @MainActor
     func gaplessOffDropsOnlyBoundaries() async throws {
@@ -2757,10 +2837,21 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
     /// Runs once inside the next `scheduleTransition`, as a change that
     /// lands while the engine schedules.
     var onScheduleTransition: (@MainActor () async -> Void)?
+    /// Models the native engine's report of what it armed: by default the
+    /// requested overlap; `declinesArming` is a fallback (nothing armed),
+    /// `armedOverlapCap` a shortened overlap.
+    var declinesArming = false
+    var armedOverlapCap: TimeInterval?
+    private var armedOverlap: TimeInterval?
+
+    var armedTransitionOverlap: TimeInterval? {
+        get async { armedOverlap }
+    }
 
     func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
         preparedURLs.append(url)
         scheduledTransitions.append(ScheduledTransition(url: url, overlap: overlap, gainStage: gainStage))
+        armedOverlap = declinesArming ? nil : min(overlap, armedOverlapCap ?? overlap)
         if let hook = onScheduleTransition {
             onScheduleTransition = nil
             await hook()
@@ -2774,6 +2865,7 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
 
     func invalidatePreparedTransition() async {
         invalidateCallCount += 1
+        armedOverlap = nil
     }
 
     /// The handler the controller installed last.

@@ -93,6 +93,10 @@ final class PlaybackController {
         let ownerPosition: TimeInterval
         let armedAt: Date
         let playbackRate: Double
+        /// Whether the engine was asked to arm the handover. With Gapless off
+        /// a boundary with no overlap is recorded unscheduled: the next track
+        /// starts normally at completion, never through a crossfade.
+        let scheduled: Bool
     }
 
     /// A plan with the inputs it was resolved from, so an EQ change can
@@ -841,7 +845,7 @@ final class PlaybackController {
         let generation = UUID()
         crossfadeGeneration = generation
         pendingCrossfadeCompletion = false
-        let hadArmedSuccessor = preparedSuccessor != nil
+        let hadArmedSuccessor = preparedSuccessor?.scheduled == true
         dropPreparedSuccessor()
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
@@ -1154,7 +1158,10 @@ final class PlaybackController {
         case .crossfade:
             return configuration.crossfadeDuration > 0 ? rendersOverlap : configuration.enableGapless
         case .smart:
-            return configuration.enableGapless || rendersOverlap
+            // Every pair is planned: an overlap arms when the engine renders
+            // it (or Gapless allows AudioKit's preload), and a gapless pair
+            // with Gapless off is recorded as a normal start.
+            return true
         }
     }
 
@@ -1218,8 +1225,11 @@ final class PlaybackController {
         case let .overlap(seconds):
             overlap = seconds
         }
-        guard mayArm(overlap: overlap) else {
-            // Gapless off: a boundary with no overlap is left to a normal start.
+        // Gapless off leaves a boundary with no overlap to a normal start,
+        // recorded unscheduled so completion does not crossfade. An overlap the
+        // engine does not render then falls back to the completion crossfade.
+        let schedules = mayArm(overlap: overlap)
+        guard schedules || overlap == 0 else {
             preparedSuccessor = nil
             return
         }
@@ -1229,18 +1239,39 @@ final class PlaybackController {
         // The clock and the rate the engine schedules against, read together.
         let armedAt = nowProvider()
         let armedRate = engineManager.configuration.playbackRate
-        await engine.scheduleTransition(to: nextTrack.url, overlap: overlap, gainStage: transition.nextGainStage.plan)
+        var armedOverlap = overlap
+        if schedules {
+            await engine.scheduleTransition(to: nextTrack.url, overlap: overlap, gainStage: transition.nextGainStage.plan)
+            if engineManager.currentEngineRendersOverlap {
+                // Record what the engine really armed. It declines, for example,
+                // before the source has rendered or across a format change.
+                if let armed = await engine.armedTransitionOverlap {
+                    armedOverlap = armed
+                } else if overlap > 0 {
+                    guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else {
+                        return
+                    }
+                    // Not armed: completion runs the configured crossfade
+                    // instead of cutting to the next track.
+                    logger.info("The engine did not arm the overlap; completion will crossfade")
+                    preparedSuccessor = nil
+                    return
+                }
+                // A declined gapless boundary starts normally at completion.
+            }
+        }
         guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
         preparedSuccessor = PreparedSuccessor(
             ownerID: ownerID,
             nextID: nextTrack.id,
             transition: transition.plan,
             gainStage: transition.nextGainStage,
-            overlap: overlap,
+            overlap: armedOverlap,
             ownerDuration: ownerDuration,
             ownerPosition: ownerPosition,
             armedAt: armedAt,
-            playbackRate: armedRate
+            playbackRate: armedRate,
+            scheduled: schedules
         )
     }
 
@@ -1372,7 +1403,7 @@ final class PlaybackController {
            let preparedSuccessor,
            desired.ownerID == preparedSuccessor.ownerID,
            desired.nextID == preparedSuccessor.nextID,
-           mayArm(overlap: preparedSuccessor.overlap) {
+           mayArm(overlap: preparedSuccessor.overlap) == preparedSuccessor.scheduled {
             return
         }
 
