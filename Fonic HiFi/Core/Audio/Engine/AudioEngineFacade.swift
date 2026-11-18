@@ -986,6 +986,10 @@ public final class AudioEngineFacade: ObservableObject {
                     wasSkipped: true,
                     wasCompleted: false
                 )
+                // A command that superseded this one while the session was
+                // recorded owns the audio session now; releasing it would
+                // deactivate what that command is starting.
+                try Task.checkCancellation()
                 await self.releaseAudioSessionAfterPlaybackEnded()
             }
         }
