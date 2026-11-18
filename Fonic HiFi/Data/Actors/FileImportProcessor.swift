@@ -1022,9 +1022,11 @@ actor FileImportProcessor {
 
             try Task.checkCancellation()
             // The staged copy has a generated name; untagged titles come from the source.
+            // The validated format is passed on, so the file is not detected twice.
             let trackMetadata = try await metadataExtractor.extractTrackMetadata(
                 from: currentStagingURL,
                 source: ImportedFileSource(url: resolvedURL, folderNames: file.folderNames),
+                detectedFormat: formatInfo,
             )
             guard Self.isFinite(trackMetadata) else {
                 throw ImportValidationError.invalidMetadata

@@ -422,6 +422,30 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(FileImportProcessor.importFailureReason(for: URLError(.badURL)), ImportFailureText.generic)
     }
 
+    @MainActor
+    func testEachImportedFileIsFormatDetectedOnce() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let detector = CountingFormatDetector()
+        let schema = Schema([Track.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let processor = FileImportProcessor(
+            trackDataActor: TrackDataActor(modelContainer: container),
+            metadataExtractor: MetadataExtractionService(formatDetectionService: detector),
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: managedDirectory,
+            formatValidator: { url in try await detector.detectFormat(at: url) },
+        )
+        let files = try makeTemporaryFiles(count: 3, testCase: self).map {
+            FileImportProcessor.DiscoveredAudioFile(originalURL: $0, securityScopedBookmark: nil)
+        }
+
+        let results = await processor.processFiles(files, maxConcurrentTasks: 2)
+
+        XCTAssertEqual(results.filter(\.succeeded).count, 3)
+        let detections = await detector.detectionCount
+        XCTAssertEqual(detections, 3, "Validation's result is reused by metadata extraction")
+    }
+
     func testChunkedCopyCopiesEveryByte() throws {
         let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
         let source = directory.appendingPathComponent("source.bin")
@@ -580,6 +604,29 @@ private struct StubMetadataExtractor: MetadataExtracting {
             results.append(try await extractTrackMetadata(from: url))
         }
         return results
+    }
+}
+
+/// Real detection that counts how often it runs.
+private actor CountingFormatDetector: FormatDetectionService {
+    private let detector = AudioFormatDetectionManager()
+    private(set) var detectionCount = 0
+
+    func detectFormat(at url: URL) async throws -> AudioFileInfo {
+        detectionCount += 1
+        return try await detector.detectFormat(at: url)
+    }
+
+    func validateFile(at url: URL) async -> Bool {
+        await detector.validateFile(at: url)
+    }
+
+    func isFormatSupported(_: AudioFormat) -> Bool {
+        true
+    }
+
+    func getFormatCapabilities(_: AudioFormat) -> FormatCapabilities? {
+        nil
     }
 }
 

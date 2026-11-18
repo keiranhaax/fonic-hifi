@@ -14,7 +14,13 @@ public protocol MetadataExtracting: Sendable {
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata
     /// Reads tags from `url`, usually a staged copy, and takes any value that
     /// falls back to the file system (such as an untagged title) from `source`.
-    func extractTrackMetadata(from url: URL, source: ImportedFileSource) async throws -> TrackMetadata
+    /// A `detectedFormat` the caller already validated is used instead of
+    /// detecting the format again.
+    func extractTrackMetadata(
+        from url: URL,
+        source: ImportedFileSource,
+        detectedFormat: AudioFileInfo?
+    ) async throws -> TrackMetadata
     func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata]
 }
 
@@ -212,8 +218,16 @@ private struct AVAssetMetadataLoader: MetadataAssetLoading {
 
 extension MetadataExtracting {
     /// Extractors without file-name fallbacks read the file they are given.
-    func extractTrackMetadata(from url: URL, source _: ImportedFileSource) async throws -> TrackMetadata {
+    func extractTrackMetadata(
+        from url: URL,
+        source _: ImportedFileSource,
+        detectedFormat _: AudioFileInfo?
+    ) async throws -> TrackMetadata {
         try await extractTrackMetadata(from: url)
+    }
+
+    func extractTrackMetadata(from url: URL, source: ImportedFileSource) async throws -> TrackMetadata {
+        try await extractTrackMetadata(from: url, source: source, detectedFormat: nil)
     }
 
     /// Extract metadata with default concurrency based on CPU cores
@@ -256,11 +270,15 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
     /// - Returns: TrackMetadata with extracted information
     /// - Throws: MetadataExtractionError if extraction fails
     public func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
-        try await extractTrackMetadata(from: url, source: ImportedFileSource(url: url))
+        try await extractTrackMetadata(from: url, source: ImportedFileSource(url: url), detectedFormat: nil)
     }
 
     /// Extract metadata from `url`, taking file-name fallbacks from `source`.
-    public func extractTrackMetadata(from url: URL, source: ImportedFileSource) async throws -> TrackMetadata {
+    public func extractTrackMetadata(
+        from url: URL,
+        source: ImportedFileSource,
+        detectedFormat: AudioFileInfo?
+    ) async throws -> TrackMetadata {
         // Start security-scoped access if needed (returns false for app container files)
         let startedAccessing = url.startAccessingSecurityScopedResource()
         defer {
@@ -284,7 +302,7 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
         }
 
         // Extract audio format information
-        let audioFormat = try await extractAudioFormat(from: asset, url: url)
+        let audioFormat = try await extractAudioFormat(from: asset, url: url, detectedFormat: detectedFormat)
 
         // Parse metadata items
         let allMetadata = metadataSnapshot.commonMetadata + metadataSnapshot.metadata
@@ -400,10 +418,14 @@ public final class MetadataExtractionService: ObservableObject, Sendable {
 
     // MARK: - Private Methods
 
-    private func extractAudioFormat(from asset: AVAsset, url: URL) async throws -> AudioFormatInfo {
-        // Try to get format from our format detection service first
+    private func extractAudioFormat(
+        from asset: AVAsset,
+        url: URL,
+        detectedFormat known: AudioFileInfo?
+    ) async throws -> AudioFormatInfo {
+        // Use the caller's validated result, then our format detection service.
         do {
-            let detectedFormat = try await formatDetectionService.detectFormat(at: url)
+            let detectedFormat = if let known { known } else { try await formatDetectionService.detectFormat(at: url) }
             return AudioFormatInfo(
                 format: detectedFormat.format.rawValue,
                 sampleRate: Double(detectedFormat.sampleRate),
