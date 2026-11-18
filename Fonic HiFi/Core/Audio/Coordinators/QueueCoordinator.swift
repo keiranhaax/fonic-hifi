@@ -272,19 +272,38 @@ public final class QueueCoordinator {
 
     // MARK: - Queue Management
 
-    /// Add tracks to the queue
+    /// Add tracks to the end of the queue. With nothing selected, the first
+    /// entry in play order becomes the current, paused selection (see
+    /// `selectFirstEntryIfNothingIsSelected()`).
     /// - Parameter tracks: Tracks to add
     public func enqueue(_ tracks: [Track]) {
         let audioTracks = tracks.map { $0.toAudioTrack() }
-        queueManager.enqueue(tracks: audioTracks)
+        queueManager.performAsOneMutation {
+            queueManager.enqueue(tracks: audioTracks)
+            selectFirstEntryIfNothingIsSelected()
+        }
         logger.info("Enqueued \(tracks.count, privacy: .public) tracks")
     }
 
-    /// Add a track to play next
+    /// Add a track to play next. With nothing selected it is inserted first
+    /// and becomes the current, paused selection.
     /// - Parameter track: Track to play next
     public func enqueueNext(_ track: Track) {
-        queueManager.enqueueNext(tracks: [track.toAudioTrack()])
+        queueManager.performAsOneMutation {
+            queueManager.enqueueNext(tracks: [track.toAudioTrack()])
+            selectFirstEntryIfNothingIsSelected()
+        }
         logger.info("Enqueued selected track to play next")
+    }
+
+    /// A queue built while nothing is selected would otherwise wait behind
+    /// the next track the listener picks, which is appended after it. The
+    /// first entry in play order (for an empty queue, the first track just
+    /// queued) becomes the current selection instead. Selecting starts no
+    /// audio; playback stays paused until the listener presses Play.
+    private func selectFirstEntryIfNothingIsSelected() {
+        guard queueManager.currentIndex == nil, !queueManager.tracks.isEmpty else { return }
+        queueManager.setCurrentIndex(0)
     }
 
     /// Replace the queue and optionally select the starting item.

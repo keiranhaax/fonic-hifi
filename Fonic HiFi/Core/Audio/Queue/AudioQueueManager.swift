@@ -815,6 +815,14 @@ public final class AudioQueueManager: AudioQueue {
         recordQueueMutation("restoreOrder")
     }
 
+    /// Runs `body` as one logical mutation, so observers and persistence
+    /// see one final snapshot for a compound queue edit.
+    func performAsOneMutation(_ body: () -> Void) {
+        beginQueueStateMutation()
+        defer { endQueueStateMutation() }
+        body()
+    }
+
     // MARK: - Private Methods
 
     private func beginQueueStateMutation() {

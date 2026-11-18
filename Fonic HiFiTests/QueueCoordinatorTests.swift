@@ -1,3 +1,4 @@
+import Combine
 @testable import Fonic_HiFi
 import XCTest
 
@@ -444,6 +445,68 @@ final class QueueCoordinatorTests: XCTestCase {
         XCTAssertTrue(displayed.isFavorite)
     }
 
+    func testAddToQueueWithNothingSelectedSelectsTheFirstEntryWithoutPlaying() {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let snapshots = QueueCoordinatorSnapshotCounter(queueManager.queueStatePublisher)
+        let first = makeLibraryTrack(title: "First")
+        let second = makeLibraryTrack(title: "Second")
+
+        coordination.coordinator.enqueue([first, second])
+
+        XCTAssertEqual(queueManager.currentIndex, 0)
+        XCTAssertEqual(queueManager.currentTrack?.id, first.id)
+        XCTAssertEqual(queueManager.queueState.remainingTracks.map(\.id), [second.id])
+        XCTAssertEqual(snapshots.count, 1)
+        XCTAssertTrue(coordination.playback.playCalls.isEmpty)
+        XCTAssertTrue(coordination.playback.crossfadeCalls.isEmpty)
+
+        coordination.coordinator.enqueue([makeLibraryTrack(title: "Third")])
+        XCTAssertEqual(queueManager.currentTrack?.id, first.id)
+    }
+
+    func testPlayNextWithNothingSelectedQueuesFirstAndSelectsIt() {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let waiting = makeQueue(count: 1)
+        queueManager.enqueue(tracks: waiting)
+        XCTAssertNil(queueManager.currentIndex)
+        let next = makeLibraryTrack(title: "Next")
+
+        coordination.coordinator.enqueueNext(next)
+
+        XCTAssertEqual(queueManager.tracks.map(\.id), [next.id, waiting[0].id])
+        XCTAssertEqual(queueManager.currentTrack?.id, next.id)
+        XCTAssertTrue(coordination.playback.playCalls.isEmpty)
+    }
+
+    func testQueueingKeepsAnExistingSelection() {
+        let queueManager = AudioQueueManager()
+        let coordination = makeCoordinator(
+            queueManager: queueManager,
+            stateManager: PlaybackStateManager(),
+            crossfadeDuration: 0,
+        )
+        let tracks = makeQueue(count: 2)
+        queueManager.enqueue(tracks: tracks)
+        XCTAssertTrue(queueManager.setCurrentIndex(1))
+
+        coordination.coordinator.enqueue([makeLibraryTrack(title: "Later")])
+        coordination.coordinator.enqueueNext(makeLibraryTrack(title: "Sooner"))
+
+        XCTAssertEqual(queueManager.currentIndex, 1)
+        XCTAssertEqual(queueManager.currentTrack?.id, tracks[1].id)
+        XCTAssertEqual(queueManager.tracks.map(\.title), ["Track 0", "Track 1", "Sooner", "Later"])
+    }
+
     func testPlayPreviousReportsNoMoveAtQueueStart() async throws {
         let queueManager = AudioQueueManager()
         let coordination = makeCoordinator(
@@ -516,6 +579,19 @@ final class QueueCoordinatorTests: XCTestCase {
         return (coordinator, playback)
     }
 
+    private func makeLibraryTrack(title: String) -> Track {
+        Track(
+            url: URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("flac"),
+            title: title,
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC",
+            duration: 180
+        )
+    }
+
     private func makeQueue(count: Int) -> [AudioTrack] {
         let baseURL = URL(fileURLWithPath: NSTemporaryDirectory())
         return (0 ..< count).map { index in
@@ -553,6 +629,17 @@ final class QueueCoordinatorTests: XCTestCase {
 }
 
 // MARK: - Test Doubles
+
+private final class QueueCoordinatorSnapshotCounter {
+    private(set) var count = 0
+    private var cancellable: AnyCancellable?
+
+    init(_ publisher: AnyPublisher<QueueState, Never>) {
+        cancellable = publisher.sink { [weak self] _ in
+            self?.count += 1
+        }
+    }
+}
 
 @MainActor
 private final class MockPlaybackQueueHandler: PlaybackQueueHandling {
