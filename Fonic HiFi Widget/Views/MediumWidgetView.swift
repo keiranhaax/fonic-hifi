@@ -100,14 +100,14 @@ struct MediumWidgetView: View {
 
     private var controlsSection: some View {
         HStack(spacing: isStandByMode ? 28 : 20) {
-            // Previous
+            // Previous: restarts the track when there is no previous item, as the
+            // app and Lock Screen controls do, so it stays enabled.
             Button(intent: SkipPreviousIntent()) {
                 Image(systemName: "backward.fill")
                     .font(.system(size: sizes.controlIcon))
-                    .foregroundStyle(entry.playbackState.hasPrevious ? colors.primary : colors.tertiary)
+                    .foregroundStyle(colors.primary)
             }
             .buttonStyle(.plain)
-            .disabled(!entry.playbackState.hasPrevious)
 
             // Play/Pause
             Button(intent: PlayPauseIntent()) {
