@@ -1207,7 +1207,8 @@ actor FileImportProcessor {
         guard let state = copyfile_state_alloc() else { throw CocoaError(.fileWriteUnknown) }
         defer { copyfile_state_free(state) }
 
-        var blockSize = max(1, chunkSize)
+        // copyfile reads this state value as a uint32_t.
+        var blockSize = UInt32(clamping: max(1, chunkSize))
         copyfile_state_set(state, UInt32(COPYFILE_STATE_BSIZE), &blockSize)
         let progressCallback: copyfile_callback_t = { what, stage, state, _, _, context in
             let progress = context.map { Unmanaged<CopyProgressContext>.fromOpaque($0).takeUnretainedValue() }
