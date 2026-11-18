@@ -174,6 +174,10 @@ final class PlaybackController {
     private var pendingCrossfadeCompletion = false
     private var preparedSuccessor: PreparedSuccessor?
     private var preparationRefreshGeneration: UInt64 = 0
+    /// Advances whenever transport changes owner: a start or crossfade the
+    /// engine committed to, a stop, or a recovery. A natural completion
+    /// belongs to the value it saw; a later one means it is obsolete.
+    private(set) var transportGeneration: UInt64 = 0
     private var isApplicationActive = true
     private var isLoopMonitoringActive = false
 
@@ -337,11 +341,13 @@ final class PlaybackController {
                 }
                 // The engine already renders the adopted track.
                 transportCommitted = true
+                transportGeneration &+= 1
             } else {
                 engine = try await engineManager.ensureEngine(for: info)
                 if !Self.isSameEngine(engine, preparedEngine) {
                     // A replacement engine: the prior one no longer renders.
                     transportCommitted = true
+                    transportGeneration &+= 1
                 }
             }
             activeEngine = engine
@@ -389,7 +395,10 @@ final class PlaybackController {
             }
 
             // Loading replaces what the engine renders: the start commits here.
-            transportCommitted = true
+            if !transportCommitted {
+                transportCommitted = true
+                transportGeneration &+= 1
+            }
             stateManager.forceUpdateState(.loading())
 
             if !adoptedPreparedTransition {
@@ -566,6 +575,7 @@ final class PlaybackController {
         pendingCrossfadeCompletion = false
         preparedSuccessor = nil
         activeGainStage = nil
+        transportGeneration &+= 1
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -593,6 +603,7 @@ final class PlaybackController {
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
         preparedSuccessor = nil
+        transportGeneration &+= 1
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -762,6 +773,7 @@ final class PlaybackController {
                 gainStage: gainStage.plan,
             )
             guard crossfadeGeneration == generation else { throw CancellationError() }
+            transportGeneration &+= 1
             activeChannelCount = channelCount
             activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
             // The adapter has committed. Queue identity must commit before any
@@ -838,6 +850,7 @@ final class PlaybackController {
     ) async throws {
         progressTimer.stop()
         preparedSuccessor = nil
+        transportGeneration &+= 1
 
         let request = outputRequest(for: info)
         await negotiator.prepare(request)

@@ -140,6 +140,36 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A natural completion while a selected track loads waits for it and does not cancel it")
+    @MainActor
+    func completionDuringSelectionKeepsTheSelection() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        let tracks = harness.tracks
+        try await harness.facade.play(track: tracks[0])
+        harness.engine.suspendLoad(of: tracks[2].url)
+        let selection = Task { @MainActor in try await harness.facade.play(track: tracks[2]) }
+        await harness.engine.waitUntilLoadSuspended()
+
+        // The playing track ends while the selection is still loading.
+        harness.engine.finishCurrentTrack()
+        for _ in 0 ..< 50 {
+            await Task.yield()
+        }
+        #expect(harness.engine.loadedURLs == [tracks[0].url, tracks[2].url], "auto-advance did not start")
+        harness.engine.releaseHeldLoad()
+        try await selection.value
+
+        let settled = await pollUntil { harness.facade.currentTrack?.id == tracks[2].id }
+        #expect(settled)
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        #expect(harness.stateManager.currentState.isPlaying)
+        // The obsolete completion never advanced past the selection.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(harness.engine.loadedURLs == [tracks[0].url, tracks[2].url])
+        #expect(harness.queueManager.currentTrack?.id == tracks[2].id)
+        await harness.tearDown()
+    }
+
     // MARK: - A-B loop
 
     @Test("An A-B loop clears when queue navigation changes the track")
@@ -658,6 +688,13 @@ private final class TransportEngineStub: AudioEngineService {
         isPlayingValue = false
         armedURL = nil
         currentTimeValue = 0
+    }
+
+    /// Lets a load suspended by `suspendLoad(of:)` finish normally.
+    func releaseHeldLoad() {
+        let continuation = suspendedLoadContinuation
+        suspendedLoadContinuation = nil
+        continuation?.resume()
     }
 
     private func cancelSuspendedLoad() {

@@ -264,9 +264,18 @@ public final class AudioEngineFacade: ObservableObject {
         // Wire up auto-advance when tracks complete
         playbackController.onTrackComplete = { [weak self] in
             guard let self else { return }
+            // The transport this completion ended. A user request still in
+            // flight (a selection that was loading) is not superseded: the
+            // completion waits for it and advances only if no start committed
+            // since this track ended.
+            let completedTransport = self.playbackController.transportGeneration
 
             do {
-                try await self.performLatestPlaybackRequest {
+                try await self.performLatestPlaybackRequest(supersedingPending: false) {
+                    guard self.playbackController.transportGeneration == completedTransport else {
+                        self.logger.info("Dropped a completion: a newer start owns the transport")
+                        return
+                    }
                     _ = self.sessionService?.endSessionInBackground(
                         wasSkipped: false,
                         wasCompleted: true
@@ -1497,16 +1506,27 @@ public final class AudioEngineFacade: ObservableObject {
         }
     }
 
+    /// Runs `operation` as the newest playback request. By default the
+    /// request in flight is superseded (cancelled) and awaited first; with
+    /// `supersedingPending` false it is only awaited, and cancelling this
+    /// request still cancels it.
     func performLatestPlaybackRequest(
+        supersedingPending: Bool = true,
         _ operation: @escaping @MainActor () async throws -> Void
     ) async throws {
         let supersededTask = playbackRequestTask
-        supersededTask?.cancel()
+        if supersedingPending {
+            supersededTask?.cancel()
+        }
 
         let requestID = UUID()
         let task = Task { @MainActor in
             if let supersededTask {
-                _ = await supersededTask.result
+                await withTaskCancellationHandler {
+                    _ = await supersededTask.result
+                } onCancel: {
+                    supersededTask.cancel()
+                }
             }
             try Task.checkCancellation()
             try await operation()
