@@ -42,32 +42,6 @@ enum LibraryLayoutPreferenceKey {
         case .playlists: sortPlaylists
         }
     }
-
-    static func viewModeKey(for section: LibraryViewModel.Section) -> String {
-        switch section {
-        case .tracks:
-            viewModeTracks
-        case .albums:
-            viewModeAlbums
-        case .artists:
-            viewModeArtists
-        case .playlists:
-            viewModePlaylists
-        }
-    }
-
-    static func gridColumnsKey(for section: LibraryViewModel.Section) -> String {
-        switch section {
-        case .tracks:
-            gridColumnsTracks
-        case .albums:
-            gridColumnsAlbums
-        case .artists:
-            gridColumnsArtists
-        case .playlists:
-            gridColumnsPlaylists
-        }
-    }
 }
 
 /// The Library's sort choice per section, kept across launches like the view

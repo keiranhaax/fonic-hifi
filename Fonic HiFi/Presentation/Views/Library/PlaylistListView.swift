@@ -59,7 +59,7 @@ struct PlaylistDetailView: View {
             return orderCache.value(for: key) {
                 let lookup = Dictionary(members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let ordered = playlist.trackIds.compactMap { lookup[$0] }
-                return sortTracks(ordered, preserveManualOrder: true)
+                return sortTracks(ordered)
             }
         }
     }
@@ -293,10 +293,10 @@ struct PlaylistDetailView: View {
         .padding(.horizontal)
     }
 
-    private func sortTracks(_ tracks: [Track], preserveManualOrder: Bool) -> [Track] {
+    private func sortTracks(_ tracks: [Track]) -> [Track] {
         switch playlist.sortOrder {
         case .manual:
-            preserveManualOrder ? tracks : tracks
+            tracks
         case .dateAdded:
             tracks.sorted { $0.dateAdded > $1.dateAdded }
         case .dateModified:

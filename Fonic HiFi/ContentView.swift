@@ -77,7 +77,6 @@ struct ContentView: View {
         TabView(selection: $selectedTab) {
             Tab(value: RootTab.home) {
                 HomeView(recommendationService: recommendationService)
-                    .environment(\.showingNowPlaying, $showingNowPlaying)
                     .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Home", systemImage: "house.fill")
@@ -87,7 +86,6 @@ struct ContentView: View {
                 Group {
                     if let repository = libraryRepository {
                         LibraryView(repository: repository)
-                            .environment(\.showingNowPlaying, $showingNowPlaying)
                     } else {
                         LibraryUnavailableView()
                     }
@@ -101,7 +99,6 @@ struct ContentView: View {
                 NavigationStack {
                     if let repository = libraryRepository {
                         SearchTab(repository: repository)
-                            .environment(\.showingNowPlaying, $showingNowPlaying)
                             .audioEngine(audioService)
                     } else {
                         ContentUnavailableView(
