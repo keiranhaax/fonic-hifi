@@ -1293,6 +1293,18 @@ public final class AudioEngineFacade: ObservableObject {
         return true
     }
 
+    /// The saved position the displayed launch-restored track resumes from on
+    /// the next play, or `nil` once it started or another track was chosen.
+    /// Read-only, so Now Playing can show it instead of 0:00.
+    public var pendingResumePosition: TimeInterval? {
+        guard let pendingRestoredPosition,
+              pendingRestoredPosition.trackID == currentTrack?.id,
+              pendingRestoredPosition.position.isFinite,
+              pendingRestoredPosition.position > 0
+        else { return nil }
+        return pendingRestoredPosition.position
+    }
+
     // MARK: - Private Helpers
 
     private func pendingRestoredPosition(for trackID: UUID) -> TimeInterval? {
