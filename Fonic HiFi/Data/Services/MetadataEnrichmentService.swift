@@ -7,6 +7,9 @@ import SwiftUI
 /// schedule it found, instead of making every album due again.
 @MainActor
 protocol EnrichmentCheckpointCarrying: AnyObject {
+    /// Whether any schedule could be affected: lookups are on and at least
+    /// one checkpoint exists. When false, a repair skips the carry entirely.
+    func needsCheckpointCarry() async -> Bool
     func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to current: [MetadataEnrichmentTarget]) async
 }
 
@@ -349,6 +352,11 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
             Log.logger(.dataMetadataExtraction).notice("Automatic metadata update paused")
         }
         await refreshReviewItems()
+    }
+
+    func needsCheckpointCarry() async -> Bool {
+        guard enabled else { return false }
+        return await client.hasCheckpoints()
     }
 
     func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to current: [MetadataEnrichmentTarget]) async {

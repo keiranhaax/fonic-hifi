@@ -337,6 +337,11 @@ actor AudioDBClient {
         return candidates
     }
 
+    func hasCheckpoints() -> Bool {
+        if checkpoints == nil { checkpoints = loadCheckpoints() }
+        return checkpoints?.isEmpty == false
+    }
+
     /// Re-signs checkpoints for targets that change only because a local
     /// backfill fills song numbers, so that change alone does not make every
     /// album due for another lookup. The backfill calls this before it writes,

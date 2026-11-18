@@ -298,6 +298,7 @@ final class ImportedMetadataRepairTests: XCTestCase {
                 throw URLError(.notConnectedToInternet)
             })
             let service = MetadataEnrichmentService(dataActor: actor, client: client)
+            service.setEnabled(true)
             let targetsBefore = try await actor.metadataEnrichmentTargets()
             _ = await client.pendingTargets(targetsBefore)
             await client.recordAttempts(targetsBefore.map { LookupCheckpoint(target: $0, retryIn: 7 * 24 * 60 * 60) })
@@ -352,6 +353,7 @@ final class ImportedMetadataRepairTests: XCTestCase {
             throw URLError(.notConnectedToInternet)
         })
         let service = MetadataEnrichmentService(dataActor: actor, client: client)
+        service.setEnabled(true)
         let targetsBefore = try await actor.metadataEnrichmentTargets()
         _ = await client.pendingTargets(targetsBefore)
         await client.recordAttempts(targetsBefore.map { LookupCheckpoint(target: $0, retryIn: 7 * 24 * 60 * 60) })
@@ -377,6 +379,42 @@ final class ImportedMetadataRepairTests: XCTestCase {
         XCTAssertTrue(dueAfterPass.isEmpty)
     }
 
+    func testCarryTouchesOnlyTheBatchAlbumsAndSkipsWhenNothingIsScheduled() async throws {
+        let library = try makeAlbumLibrary(["Album A", "Album B"])
+        let busy = RecordingCarrier(needsCarry: true)
+        _ = await ImportedMetadataRepair(
+            trackDataActor: library.actor, tagReader: ScriptedTagReader(trackNumber: 3),
+            checkpointCarrier: busy, defaults: defaults, batchSize: 1
+        ).runIfNeeded()
+        XCTAssertEqual(busy.carriedAlbums, [["Album A"], ["Album B"]], "Each batch carries only its own album")
+
+        defaults.removeObject(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey)
+        let idle = RecordingCarrier(needsCarry: false)
+        _ = await ImportedMetadataRepair(
+            trackDataActor: library.actor, tagReader: ScriptedTagReader(includesLyrics: false, discNumber: 2),
+            checkpointCarrier: idle, defaults: defaults, batchSize: 1
+        ).runIfNeeded()
+        XCTAssertTrue(idle.carriedAlbums.isEmpty, "With lookups off or nothing scheduled, nothing is carried")
+
+        let directory = try makeTemporaryTestDirectory(named: "NoCheckpoints", testCase: self)
+        let client = AudioDBClient(interval: .zero, checkpointURL: directory.appendingPathComponent("lookups.json"), transport: { _, _ in
+            throw URLError(.notConnectedToInternet)
+        })
+        let service = MetadataEnrichmentService(dataActor: library.actor, client: client)
+        let offWithoutCheckpoints = await service.needsCheckpointCarry()
+        service.setEnabled(true)
+        let onWithoutCheckpoints = await service.needsCheckpointCarry()
+        let targets = try await library.actor.metadataEnrichmentTargets()
+        await client.recordAttempts(targets.map { LookupCheckpoint(target: $0, retryIn: 60) })
+        let onWithCheckpoints = await service.needsCheckpointCarry()
+        service.setEnabled(false)
+        let offWithCheckpoints = await service.needsCheckpointCarry()
+        XCTAssertEqual(
+            [offWithoutCheckpoints, onWithoutCheckpoints, onWithCheckpoints, offWithCheckpoints],
+            [false, false, true, false]
+        )
+    }
+
     func testStagedNameParsingRequiresTheExactGeneratedForm() {
         let identifier = UUID()
         XCTAssertEqual(
@@ -393,6 +431,37 @@ final class ImportedMetadataRepairTests: XCTestCase {
     private struct Store {
         let container: ModelContainer
         let actor: TrackDataActor
+    }
+
+    private struct AlbumLibrary {
+        let actor: TrackDataActor
+        let tracks: [Track]
+    }
+
+    /// One artist with one single-track album per title, imported in order.
+    private func makeAlbumLibrary(_ titles: [String]) throws -> AlbumLibrary {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let context = ModelContext(container)
+        let artist = Artist(name: "Library Artist")
+        let tracks = titles.enumerated().map { index, title in
+            let album = Album(title: title, albumArtist: artist.name)
+            album.artistRelation = artist
+            let track = makeTrack(title: "Song \(index)")
+            track.artist = artist.name
+            track.album = title
+            track.albumArtist = artist.name
+            track.artistRelation = artist
+            track.albumRelation = album
+            track.dateAdded = Date(timeIntervalSince1970: TimeInterval(index + 1))
+            context.insert(track)
+            return track
+        }
+        try context.save()
+        return AlbumLibrary(actor: TrackDataActor(modelContainer: container), tracks: tracks)
     }
 
     private func makeStore() throws -> Store {
@@ -440,19 +509,23 @@ private actor ScriptedTagReader: EmbeddedTagReading {
     private let blockingPath: String?
     private let returnsTags: Bool
     private let trackNumber: Int?
+    private let discNumber: Int?
+    private let includesLyrics: Bool
     private(set) var readPaths: [String] = []
     private var blocked: CheckedContinuation<Void, Never>?
     private var blockObservers: [CheckedContinuation<Void, Never>] = []
 
     init(
         cancellingAt path: String? = nil, failingAt failingPath: String? = nil, blockingAt blockingPath: String? = nil,
-        returnsTags: Bool = true, trackNumber: Int? = nil
+        returnsTags: Bool = true, trackNumber: Int? = nil, includesLyrics: Bool = true, discNumber: Int? = nil
     ) {
         cancellingPath = path
         self.failingPath = failingPath
         self.blockingPath = blockingPath
         self.returnsTags = returnsTags
         self.trackNumber = trackNumber
+        self.discNumber = discNumber
+        self.includesLyrics = includesLyrics
     }
 
     func waitUntilBlocked() async {
@@ -477,7 +550,11 @@ private actor ScriptedTagReader: EmbeddedTagReading {
         if url.path == cancellingPath { throw CancellationError() }
         if url.path == failingPath { throw CocoaError(.fileReadCorruptFile) }
         guard returnsTags else { return EmbeddedTagValues() }
-        return EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)", trackNumber: trackNumber)
+        return EmbeddedTagValues(
+            lyrics: includesLyrics ? "Lyrics for \(url.lastPathComponent)" : nil,
+            trackNumber: trackNumber,
+            discNumber: discNumber
+        )
     }
 }
 
@@ -505,5 +582,24 @@ private actor FailingWriteBackfillStore: ImportedTagBackfillStore {
 
     func metadataEnrichmentTargets() async throws -> [MetadataEnrichmentTarget] {
         try await actor.metadataEnrichmentTargets()
+    }
+}
+
+/// Records which albums each carry received, without touching any schedule.
+@MainActor
+private final class RecordingCarrier: EnrichmentCheckpointCarrying {
+    let needsCarry: Bool
+    private(set) var carriedAlbums: [[String]] = []
+
+    init(needsCarry: Bool) {
+        self.needsCarry = needsCarry
+    }
+
+    func needsCheckpointCarry() async -> Bool {
+        needsCarry
+    }
+
+    func carryCheckpoints(from previous: [MetadataEnrichmentTarget], to _: [MetadataEnrichmentTarget]) async {
+        carriedAlbums.append(previous.map(\.title))
     }
 }

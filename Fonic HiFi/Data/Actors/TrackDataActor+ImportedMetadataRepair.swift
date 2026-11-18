@@ -213,6 +213,24 @@ extension TrackDataActor {
     }
 }
 
+/// Album lookup targets and which album holds each song, built once per
+/// backfill pass so each batch touches only its own albums.
+struct AlbumLookupSchedules {
+    var albums: [MetadataEnrichmentTarget]
+    let albumIndexBySong: [UUID: Int]
+
+    init(targets: [MetadataEnrichmentTarget]) {
+        albums = targets.filter { $0.kind == .album }
+        var index: [UUID: Int] = [:]
+        for (albumIndex, album) in albums.enumerated() {
+            for song in album.songs {
+                index[song.id] = albumIndex
+            }
+        }
+        albumIndexBySong = index
+    }
+}
+
 /// One-time repairs for tracks imported before the pipeline read these values
 /// correctly. Started from the deferred startup list; each step records its own
 /// completion so a finished step never runs again. File reads and library
@@ -298,7 +316,7 @@ struct ImportedMetadataRepair {
         guard !defaults.bool(forKey: Self.embeddedTagsCompletedKey) else { return false }
         var changedCount = 0
         var scannedCount = 0
-        var lookupTargets: [MetadataEnrichmentTarget]?
+        var lookupSchedules: AlbumLookupSchedules?
 
         func process(_ ids: [UUID]) async throws {
             let candidates = try await backfillStore.importedTagBackfillCandidates(ids: ids)
@@ -318,7 +336,7 @@ struct ImportedMetadataRepair {
                 }
             }
             if !updates.isEmpty {
-                await carryLookupSchedules(for: updates, targets: &lookupTargets)
+                await carryLookupSchedules(for: updates, schedules: &lookupSchedules)
             }
             changedCount += try await backfillStore.applyImportedTagBackfill(updates)
             scannedCount += ids.count
@@ -326,8 +344,11 @@ struct ImportedMetadataRepair {
         }
 
         do {
-            if checkpointCarrier != nil {
-                lookupTargets = try? await backfillStore.metadataEnrichmentTargets()
+            // The carry only matters while lookups are on and something is
+            // scheduled; otherwise the pass never builds lookup targets.
+            if let checkpointCarrier, await checkpointCarrier.needsCheckpointCarry(),
+               let targets = try? await backfillStore.metadataEnrichmentTargets() {
+                lookupSchedules = AlbumLookupSchedules(targets: targets)
             }
             if let retryIDs = storedRetryTrackIDs() {
                 for start in stride(from: 0, to: retryIDs.count, by: batchSize) {
@@ -377,17 +398,24 @@ struct ImportedMetadataRepair {
     /// old signature stays accepted until the write lands, so neither a
     /// relaunch mid-pass nor an enrichment run started meanwhile finds those
     /// albums due.
+    /// Only the albums holding this batch's tracks are re-signed.
     private func carryLookupSchedules(
         for updates: [ImportedTagBackfillUpdate],
-        targets: inout [MetadataEnrichmentTarget]?
+        schedules: inout AlbumLookupSchedules?
     ) async {
-        guard let checkpointCarrier, let current = targets else { return }
+        guard let checkpointCarrier, var current = schedules else { return }
         let tags = Dictionary(updates.map { ($0.trackID, $0.tags) }, uniquingKeysWith: { first, _ in first })
-        let upcoming = current.map { $0.fillingSongNumbers(from: tags) }
-        if zip(current, upcoming).contains(where: { $0.signature != $1.signature }) {
-            await checkpointCarrier.carryCheckpoints(from: current, to: upcoming)
+        let affected = Array(Set(tags.keys.compactMap { current.albumIndexBySong[$0] })).sorted()
+        guard !affected.isEmpty else { return }
+        let previous = affected.map { current.albums[$0] }
+        let upcoming = previous.map { $0.fillingSongNumbers(from: tags) }
+        if zip(previous, upcoming).contains(where: { $0.signature != $1.signature }) {
+            await checkpointCarrier.carryCheckpoints(from: previous, to: upcoming)
         }
-        targets = upcoming
+        for (album, index) in zip(upcoming, affected) {
+            current.albums[index] = album
+        }
+        schedules = current
     }
 
     /// A clean pass completes the backfill. A pass with unreadable files is an
