@@ -1106,16 +1106,27 @@ struct PlaybackControllerTests {
         #expect(harness.engine.invalidateCallCount == 0)
     }
 
-    @Test("smart transitions fall back to the configured crossfade when an analysis is missing")
+    // The smart fallback used to arm nothing and start the configured
+    // crossfade from the completion callback, after the outgoing track had
+    // ended. On the native engine it is now armed as an overlap, as crossfade
+    // mode is; AudioKit, which renders no overlap, keeps the completion path.
+    @Test("smart transitions fall back to the configured crossfade as an overlap when an analysis is missing")
     @MainActor
     func smartTransitionsFallBackWithoutAnalyses() async throws {
         let first = makeAudioTrack(name: "fallback-first", duration: 180)
         let second = makeAudioTrack(name: "fallback-second", duration: 200)
 
-        let crossfading = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
-        try await crossfading.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
-        #expect(crossfading.engine.scheduledTransitions.isEmpty)
-        #expect(crossfading.controller.shouldCrossfadeAtCompletion == true)
+        let overlapping = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2)
+        try await overlapping.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        let armed = try #require(overlapping.engine.scheduledTransitions.last)
+        #expect(armed.url == second.url)
+        #expect(armed.overlap == 2)
+        #expect(overlapping.controller.shouldCrossfadeAtCompletion == false)
+
+        let onAudioKit = makeSmartHarness(tracks: [first, second], crossfadeDuration: 2, engineType: .audioKitEngine)
+        try await onAudioKit.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        #expect(onAudioKit.engine.scheduledTransitions.isEmpty)
+        #expect(onAudioKit.controller.shouldCrossfadeAtCompletion == true)
 
         let gapless = makeSmartHarness(tracks: [first, second], crossfadeDuration: 0)
         try await gapless.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)

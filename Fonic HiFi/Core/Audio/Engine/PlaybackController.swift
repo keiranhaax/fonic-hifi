@@ -1100,9 +1100,10 @@ final class PlaybackController {
     /// Preparation arms the engine for the successor whenever gapless is on:
     /// a render boundary with transitions off or the crossfade slider at
     /// zero, the configured crossfade as an overlap in crossfade mode, and
-    /// the per-pair plan under smart transitions. Crossfade mode arms only an
-    /// engine that renders overlaps; on AudioKit, whose scheduled transition
-    /// is a stop/start fallback, completion starts the crossfade instead.
+    /// the per-pair plan under smart transitions (the configured crossfade
+    /// as an overlap when an analysis is missing). A configured crossfade is
+    /// armed only on an engine that renders overlaps; on AudioKit, whose
+    /// scheduled transition is a stop/start fallback, completion starts it.
     private var isGaplessPreparationEligible: Bool {
         let configuration = engineManager.configuration
         // A deferred engine switch applies at the next load; an armed
@@ -1112,10 +1113,10 @@ final class PlaybackController {
         return engineManager.currentEngineRendersOverlap
     }
 
-    /// Natural completion crossfades only when nothing is armed for it: the
-    /// crossfade mode on an engine that renders no overlap or with gapless
-    /// off, or a smart plan that fell back to the configured crossfade
-    /// because an analysis was missing.
+    /// Natural completion crossfades only when nothing is armed for it: a
+    /// configured crossfade (crossfade mode, or a smart plan that fell back
+    /// to it because an analysis was missing) on an engine that renders no
+    /// overlap or with gapless off.
     var shouldCrossfadeAtCompletion: Bool {
         let configuration = engineManager.configuration
         switch configuration.transitionMode {
@@ -1150,12 +1151,14 @@ final class PlaybackController {
         let transition = await transitionPlan(from: ownerID, to: nextTrack, engine: engine)
         let overlap: TimeInterval
         switch transition.plan {
-        case let .crossfade(duration) where engineManager.configuration.transitionMode == .crossfade:
-            // Crossfade mode overlaps the pair across the configured duration
-            // before the boundary, so the fade-out and fade-in sound together.
+        case let .crossfade(duration) where engineManager.currentEngineRendersOverlap:
+            // Crossfade mode, or a smart plan that fell back to the configured
+            // crossfade for want of an analysis: the pair overlaps across the
+            // duration before the boundary, so the fade-out and fade-in sound
+            // together.
             overlap = duration
         case .crossfade:
-            // A smart plan without analyses: completion starts the configured
+            // AudioKit renders no overlap: completion starts the configured
             // crossfade; nothing is armed.
             preparedSuccessor = nil
             return
