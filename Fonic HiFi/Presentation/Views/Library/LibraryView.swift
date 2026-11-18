@@ -69,6 +69,7 @@ struct LibraryView: View {
     @Environment(\.dataManager) private var dataManager
     @Environment(\.artworkService) private var artworkService
     @Environment(\.quickActions) private var quickActions
+    @Environment(\.queueFeedback) private var queueFeedback
 
     @Namespace private var albumZoomNamespace
 
@@ -900,11 +901,11 @@ struct LibraryView: View {
     }
 
     private func playNext(_ track: TrackEntity) {
-        audioEngine.enqueueNext(track.asTrackRepresentation())
+        QueueCommands.playNext(track.asTrackRepresentation(), audioEngine: audioEngine, feedback: queueFeedback)
     }
 
     private func addToQueue(_ track: TrackEntity) {
-        audioEngine.enqueue([track.asTrackRepresentation()])
+        QueueCommands.addToQueue([track.asTrackRepresentation()], audioEngine: audioEngine, feedback: queueFeedback)
     }
 
     private func scheduleSearchRefresh(for text: String) {

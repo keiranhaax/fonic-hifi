@@ -186,6 +186,7 @@ struct TrackActionsMenu: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
     @Environment(\.trackActionsPresenter) private var presenter
+    @Environment(\.queueFeedback) private var queueFeedback
 
     init(track: TrackActionTarget) {
         self.track = track
@@ -215,10 +216,10 @@ struct TrackActionsMenu: View {
 
     var body: some View {
         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
-            audioEngine.enqueueNext(track.queueTrack())
+            QueueCommands.playNext(track.queueTrack(), audioEngine: audioEngine, feedback: queueFeedback)
         }
         Button("Add to Queue", systemImage: "text.badge.plus") {
-            audioEngine.enqueue([track.queueTrack()])
+            QueueCommands.addToQueue([track.queueTrack()], audioEngine: audioEngine, feedback: queueFeedback)
         }
 
         Divider()

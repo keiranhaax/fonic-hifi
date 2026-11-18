@@ -46,6 +46,21 @@ final class TrackRowMenuUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Add to Playlist"].waitForExistence(timeout: 5))
     }
 
+    func testAddToQueueConfirmsWithABriefMessage() {
+        let app = launch()
+        app.tabBars.buttons["Library"].tap()
+        let row = app.buttons["Play Semantic Track by Semantic Artist"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.press(forDuration: 1.2)
+        let add = app.buttons["Add to Queue"]
+        XCTAssertTrue(add.waitForExistence(timeout: 3))
+        add.tap()
+
+        let banner = app.descendants(matching: .any)["QueueFeedbackBanner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 3))
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 6), "The message leaves on its own")
+    }
+
     func testAlbumRowOffersTheSameMenuAndShowsTrackInfo() {
         let app = launch(["-UITestCollectionData"])
         app.tabBars.buttons["Library"].tap()

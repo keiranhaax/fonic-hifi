@@ -34,6 +34,9 @@ struct ContentView: View {
     /// Shared by every tab's import status surface so acknowledging a finished
     /// import in one tab dismisses it everywhere.
     @State private var importAcknowledgement = ImportOverlayAcknowledgement()
+    /// Held, not observed: the presenter below observes it, so a queue
+    /// confirmation does not re-run this body.
+    @State private var queueFeedback = QueueFeedbackCenter()
 
     // Quick Actions (navigation bar menu on Home and Library)
     @State private var recommendationService = RecommendationService()
@@ -121,6 +124,8 @@ struct ContentView: View {
         }
         .preferredColorScheme(appearance.colorScheme)
         .environment(\.quickActions, quickActionsContext)
+        .environment(\.queueFeedback, queueFeedback)
+        .modifier(QueueFeedbackPresenter(center: queueFeedback))
         .onReceive(importService.$isImporting.removeDuplicates()) { importing in
             isImporting = importing
         }
