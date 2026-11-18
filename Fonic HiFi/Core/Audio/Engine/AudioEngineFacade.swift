@@ -149,6 +149,12 @@ public final class AudioEngineFacade: ObservableObject {
     /// Whether the request in flight is a natural-completion advance, which
     /// pause, seek and remote Stop wait for instead of cancelling.
     private var playbackRequestIsNaturalAdvance = false
+    /// Queue additions that arrive after initialization started and before it
+    /// restored the saved queue; `nil` when none are being held. They are
+    /// applied after the restore, so they follow the restored entries as an
+    /// addition made while the queue loads does, instead of making the
+    /// restore skip and their save replace the stored queue.
+    private var queueAdditionsAwaitingRestore: [@MainActor () -> Void]?
     private var lastObservedQueueState: QueueState?
     private var lastObservedTrackID: UUID?
     /// Latest queue-driven gapless reconciliation. Each refresh waits for the
@@ -565,6 +571,10 @@ public final class AudioEngineFacade: ObservableObject {
 
         let attemptID = UUID()
         let initializationLifecycleID = lifecycleID
+        // Hold queue additions until this attempt has restored the saved queue.
+        if queueAdditionsAwaitingRestore == nil {
+            queueAdditionsAwaitingRestore = []
+        }
         let task = Task { @MainActor [weak self] in
             guard let self else { throw CancellationError() }
             try await performInitialization(lifecycleID: initializationLifecycleID)
@@ -576,10 +586,19 @@ public final class AudioEngineFacade: ObservableObject {
             if initializationAttemptID == attemptID {
                 initializationTask = nil
                 initializationAttemptID = nil
+                applyQueueAdditionsAwaitingRestore()
             }
         }
 
         try await task.value
+    }
+
+    /// Applies the queue additions held while the saved queue was restored
+    /// (or could not be), in the order they arrived.
+    private func applyQueueAdditionsAwaitingRestore() {
+        guard let additions = queueAdditionsAwaitingRestore else { return }
+        queueAdditionsAwaitingRestore = nil
+        additions.forEach { $0() }
     }
 
     private func performInitialization(lifecycleID initializationLifecycleID: UUID) async throws {
@@ -640,6 +659,7 @@ public final class AudioEngineFacade: ObservableObject {
                     }
                 }
             }
+            applyQueueAdditionsAwaitingRestore()
 
             isInitialized = true
             isReady = true
@@ -1227,11 +1247,19 @@ public final class AudioEngineFacade: ObservableObject {
     // MARK: - Queue Operations
 
     public func enqueue(_ tracks: [Track]) {
+        guard queueAdditionsAwaitingRestore == nil else {
+            queueAdditionsAwaitingRestore?.append { [weak self] in self?.enqueue(tracks) }
+            return
+        }
         queueCoordinator.enqueue(tracks)
         presentQueuedSelectionIfSurfaceIsEmpty()
     }
 
     public func enqueueNext(_ track: Track) {
+        guard queueAdditionsAwaitingRestore == nil else {
+            queueAdditionsAwaitingRestore?.append { [weak self] in self?.enqueueNext(track) }
+            return
+        }
         queueCoordinator.enqueueNext(track)
         presentQueuedSelectionIfSurfaceIsEmpty()
     }

@@ -302,6 +302,46 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(facade.diagnosticsStatus == uiState.diagnosticsStatus)
     }
 
+    @Test("An Add to Queue that lands before initialization restores the saved queue follows the restored entries")
+    @MainActor
+    func queueAdditionBeforeRestoreMergesWithTheSavedQueue() async throws {
+        let suiteName = "QueueAdditionBeforeRestore.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("QueueAdditionBeforeRestore-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var tracks: [Track] = []
+        for index in 0 ..< 3 {
+            let directory = root.appendingPathComponent("\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            tracks.append(try makeToneTrack(in: directory))
+        }
+        // The previous session saved [0, 1] with 0 selected.
+        let previousSession = AudioQueueManager(queueStateSuiteName: suiteName)
+        previousSession.replaceQueue(with: tracks[0 ... 1].map { $0.toAudioTrack() }, startIndex: 0)
+        await previousSession.saveState(playbackPosition: 0)
+        await previousSession.flushPendingPersistence()
+
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(notificationCenter: NotificationCenter()),
+            queueManager: AudioQueueManager(queueStateSuiteName: suiteName),
+            monitor: FacadeMonitorStub(),
+            playbackSettingsStore: AudioPlaybackSettingsStore(defaults: makeFacadeDefaults("queue-before-restore")),
+            runtimeMonitoringEnabled: false
+        )
+        let initialization = Task { @MainActor in try await facade.initialize() }
+        for _ in 0 ..< 5 {
+            await Task.yield()
+        }
+        // Add to Queue before initialization reaches the restore.
+        facade.enqueue([tracks[2]])
+        try await initialization.value
+
+        #expect(facade.queueManager.tracks.map(\.id) == tracks.map(\.id))
+        #expect(facade.queueManager.currentTrack?.id == tracks[0].id, "the saved selection stands")
+        await facade.shutdown()
+    }
+
     @Test("The suspension save completes even when the scene task that asked for it is cancelled")
     @MainActor
     func suspensionSaveSurvivesCallerCancellation() async throws {
