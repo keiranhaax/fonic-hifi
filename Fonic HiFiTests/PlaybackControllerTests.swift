@@ -132,8 +132,8 @@ struct PlaybackControllerTests {
         let harness = makeSmartHarness(tracks: [first, second, third], crossfadeDuration: 0, mode: .off)
         let profiles = PlaybackControllerSuspendingLoudnessProvider()
         harness.controller.setLoudnessProfileProvider(profiles)
+        harness.engine.durationValue = first.duration
         try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
-        let playingState = harness.stateManager.currentState
         #expect(harness.engine.scheduledTransitions.map(\.url) == [second.url])
 
         profiles.suspendedTrackID = second.id
@@ -145,7 +145,8 @@ struct PlaybackControllerTests {
         profiles.release()
 
         await #expect(throws: CancellationError.self) { try await start.value }
-        #expect(harness.stateManager.currentState == playingState, "no error state")
+        #expect(harness.stateManager.currentState.isPlaying, "no error state")
+        #expect(harness.stateManager.currentState.duration == first.duration, "still the prior track's transport")
         #expect(harness.uiState.currentTrack?.id == first.id)
         #expect(harness.engine.loadedURLs == [first.url])
         #expect(harness.engine.stopCallCount == 0)
