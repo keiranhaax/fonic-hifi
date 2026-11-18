@@ -524,6 +524,12 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertTrue(track.waitForExistence(timeout: 5))
         track.tap()
 
+        // The failure shows while the queue sheet is still open.
+        XCTAssertTrue(
+            app.otherElements["QueuePlaybackErrorBanner"].waitForExistence(timeout: 5),
+            "A failed queue-row tap must show its error inside the queue sheet"
+        )
+
         let done = queueNavigation.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 5))
         done.tap()
