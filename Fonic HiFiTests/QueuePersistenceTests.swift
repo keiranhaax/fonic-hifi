@@ -266,6 +266,22 @@ final class QueuePersistenceTests: XCTestCase {
         XCTAssertEqual(queue.currentTrack?.id, queued.id)
     }
 
+    func testAnExplicitSaveWaitsForTheRestoreLoad() async {
+        let stored = ["A", "B"].map { makeTrack(title: $0) }
+        let persister = GatedLoadPersister(stored: QueueState(tracks: stored, currentIndex: 0))
+        let queue = AudioQueueManager(queueStatePersister: persister)
+
+        let restore = Task { @MainActor in await queue.restoreState() }
+        await persister.waitUntilLoadStarts()
+        // For example a suspension save while the launch restore loads.
+        await queue.saveState(playbackPosition: 0)
+        XCTAssertTrue(persister.requestedStates.isEmpty)
+        persister.releaseLoad()
+        _ = await restore.value
+
+        XCTAssertEqual(persister.requestedStates.map { $0.tracks.map(\.id) }, [stored.map(\.id)])
+    }
+
     func testEditsMadeWhileLoadingAreSavedWhenNothingWasStored() async {
         let persister = GatedLoadPersister(stored: nil)
         let queue = AudioQueueManager(queueStatePersister: persister)

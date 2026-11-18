@@ -765,8 +765,9 @@ public final class AudioQueueManager: AudioQueue {
     }
 
     /// `tracks` is the traversal order in both shuffle modes, so navigation
-    /// is plain index stepping under the repeat mode. This keeps natural completion, repeat-one, and
-    /// `peekNextAfterCompletion(after:)` (the gapless successor) in agreement.
+    /// is plain index stepping under the repeat mode. This keeps natural
+    /// completion, repeat-one, and `peekNextAfterCompletion(after:)` (the
+    /// gapless successor) in agreement.
     private func calculateNextIndex(using navigationRepeatMode: QueueRepeatMode? = nil) -> Int? {
         (navigationRepeatMode ?? repeatMode).nextIndex(
             from: currentIndex,
@@ -839,6 +840,12 @@ public final class AudioQueueManager: AudioQueue {
     /// - Parameter playbackPosition: Current playback position in seconds (for resume)
     public func saveState(playbackPosition: TimeInterval = 0) async {
         lastPlaybackPosition = playbackPosition
+        guard restoreLoadsInFlight == 0 else {
+            // Nothing plays while the stored queue loads, and writing now could
+            // replace it before it is read. The restore saves once it returns.
+            saveDeferredByRestore = true
+            return
+        }
         let state = QueueState(
             tracks: tracks,
             originalTracks: originalOrder,
