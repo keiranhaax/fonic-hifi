@@ -321,13 +321,24 @@ private struct PlaylistTrackPickerView: View {
     @Environment(\.locale) private var locale
     @State private var searchText = ""
     @State private var selection = Set<UUID>()
+    @State private var filterCache = DerivedValueCache<FilterKey, [PlaylistTrackSnapshot]>()
 
+    private struct FilterKey: Equatable {
+        let query: String
+        let tracks: [PlaylistTrackSnapshot]
+    }
+
+    /// Filtered once per query or track change; selecting rows re-runs the
+    /// body but not the library-wide filter.
     private var visibleTracks: [PlaylistTrackSnapshot] {
-        PlaylistTrackPickerPresentation.tracks(tracks, matching: searchText)
+        filterCache.value(for: FilterKey(query: searchText, tracks: tracks)) {
+            PlaylistTrackPickerPresentation.tracks(tracks, matching: searchText)
+        }
     }
 
     var body: some View {
-        NavigationStack {
+        let visibleTracks = visibleTracks
+        return NavigationStack {
             Group {
                 if tracks.isEmpty {
                     ContentUnavailableView(
