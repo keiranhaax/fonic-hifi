@@ -126,6 +126,31 @@ private struct TrackActionsHost: ViewModifier {
     }
 }
 
+/// Favorite changes for a track, wherever they start.
+@MainActor
+enum TrackFavorites {
+    /// Sets the library flag with the explicit set operation, then the same
+    /// flag on every queued and history entry and on the track on the
+    /// playback surface, which carry the value from when they were queued.
+    /// The library revision bump refreshes lists that show favorites.
+    ///
+    /// The queue is updated through `queueManager.setFavorite` because the
+    /// facade has no passthrough for it yet.
+    static func set(
+        _ isFavorite: Bool,
+        trackID: UUID,
+        dataManager: DataManager,
+        audioEngine: AudioEngineFacade
+    ) async throws {
+        let stored = try await dataManager.trackDataActor.setFavorite(trackUUID: trackID, isFavorite: isFavorite)
+        audioEngine.queueManager.setFavorite(stored, forTrackID: trackID)
+        if let current = audioEngine.currentTrack, current.id == trackID {
+            current.isFavorite = stored
+        }
+        dataManager.invalidateLibrary()
+    }
+}
+
 /// What the removal confirmation tells the listener before anything is deleted.
 enum TrackRemovalCopy {
     static let message: LocalizedStringResource = """
@@ -145,7 +170,8 @@ extension View {
 }
 
 /// The same actions for a track everywhere it is listed: Play Next, Add to
-/// Queue, Add to Playlist, Track Info, Remove from Library. Use it as a
+/// Queue, Add to Playlist, Add to or Remove from Favorites, Track Info,
+/// Remove from Library. Use it as a
 /// context menu (or inside a row's More menu) and put `trackActionsHost()`
 /// above the rows.
 ///
@@ -169,6 +195,24 @@ struct TrackActionsMenu: View {
         dataManager?.mutationPolicy == .normal
     }
 
+    private func toggleFavorite() {
+        guard let dataManager else { return }
+        let target = track
+        Task { @MainActor in
+            do {
+                try await TrackFavorites.set(
+                    !target.isFavorite,
+                    trackID: target.id,
+                    dataManager: dataManager,
+                    audioEngine: audioEngine
+                )
+            } catch {
+                Log.logger(.library).error("Favorite change failed: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+            }
+        }
+    }
+
     var body: some View {
         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
             audioEngine.enqueueNext(track.queueTrack())
@@ -183,6 +227,13 @@ struct TrackActionsMenu: View {
             presenter?.addToPlaylist([track.id])
         }
         .disabled(presenter == nil || !canEditLibrary)
+        Button(
+            track.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+            systemImage: track.isFavorite ? "heart.slash" : "heart"
+        ) {
+            toggleFavorite()
+        }
+        .disabled(!canEditLibrary)
         Button("Track Info", systemImage: "info.circle") {
             presenter?.showInfo(track.details())
         }

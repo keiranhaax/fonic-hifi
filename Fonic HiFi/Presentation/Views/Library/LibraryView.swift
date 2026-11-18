@@ -96,6 +96,7 @@ struct LibraryView: View {
     @State private var selectedAlbum: AlbumEntity?
     @State private var selectedArtist: ArtistEntity?
     @State private var selectedPlaylist: PlaylistEntity?
+    @State private var showingFavorites = false
     @State private var renamingPlaylist: PlaylistManagementTarget?
     @State private var deletingPlaylist: PlaylistManagementTarget?
     @State private var searchTask: Task<Void, Never>?
@@ -187,6 +188,11 @@ struct LibraryView: View {
                 }
                 .navigationDestination(item: $selectedPlaylist) { playlist in
                     PlaylistEntityDetailView(playlist: playlist)
+                }
+                .navigationDestination(isPresented: $showingFavorites) {
+                    if let dataManager {
+                        FavoriteTracksView(dataManager: dataManager)
+                    }
                 }
         }
         .searchable(text: $searchText, prompt: Text("Search \(Text(selectedTab.title))"))
@@ -297,6 +303,13 @@ struct LibraryView: View {
     private var moreMenu: some View {
         Menu {
             sortAndViewOptions
+
+            // Reachable in every section and view mode, including an empty
+            // playlist list.
+            Button("Favorites", systemImage: "heart") {
+                showingFavorites = true
+            }
+            .accessibilityIdentifier("LibraryFavoritesMenuItem")
 
             if let quickActions {
                 Divider()
@@ -517,6 +530,16 @@ struct LibraryView: View {
 
     private var playlistsSection: some View {
         List {
+            if viewModel.query(for: .playlists) == nil, !viewModel.playlists.isEmpty {
+                Button {
+                    showingFavorites = true
+                } label: {
+                    FavoritesEntryRow()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Favorites")
+            }
+
             ForEach(Array(viewModel.playlists.enumerated()), id: \.element.id) { index, playlist in
                 Button {
                     selectedPlaylist = playlist
@@ -873,25 +896,7 @@ struct LibraryView: View {
     /// superseded request leaves the transport to the newer one. Playback
     /// starts in place; the mini player picks it up.
     private func playCollection(_ tracks: [TrackEntity], request: PlaylistPlaybackRequest) {
-        let startIndex: Int
-        do {
-            startIndex = try request.startIndex(in: tracks.map(\.id))
-        } catch {
-            audioEngine.reportPlaybackControlError(error)
-            return
-        }
-        Task {
-            let artwork = await artworkService?.artwork(for: tracks[startIndex].id)
-            let collection = LibraryCollectionPlayback.queue(for: tracks, startIndex: startIndex, artwork: artwork)
-            do {
-                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: request.shuffled)
-            } catch is CancellationError {
-                return
-            } catch {
-                logger.error("Failed to play collection: \(error.localizedDescription, privacy: .private)")
-                audioEngine.reportPlaybackControlError(error)
-            }
-        }
+        LibraryCollectionPlayback.play(tracks, request: request, audioEngine: audioEngine, artworkService: artworkService)
     }
 
     private func playNext(_ track: TrackEntity) {
@@ -940,6 +945,39 @@ enum LibraryCollectionPlayback {
             track.asTrackRepresentation(artwork: index == startIndex ? artwork : nil)
         }
     }
+
+    /// Plays `tracks` through the facade, which replaces the queue only once
+    /// the chosen track has started, so a failed start leaves the previous
+    /// queue matching the audible track. A superseded request leaves the
+    /// transport to the newer one. Playback starts in place; the mini player
+    /// picks it up.
+    @MainActor
+    static func play(
+        _ tracks: [TrackEntity],
+        request: PlaylistPlaybackRequest,
+        audioEngine: AudioEngineFacade,
+        artworkService: ArtworkService?
+    ) {
+        let startIndex: Int
+        do {
+            startIndex = try request.startIndex(in: tracks.map(\.id))
+        } catch {
+            audioEngine.reportPlaybackControlError(error)
+            return
+        }
+        Task {
+            let artwork = await artworkService?.artwork(for: tracks[startIndex].id)
+            let collection = queue(for: tracks, startIndex: startIndex, artwork: artwork)
+            do {
+                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: request.shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                Log.logger(.library).error("Failed to play collection: \(error.localizedDescription, privacy: .private)")
+                audioEngine.reportPlaybackControlError(error)
+            }
+        }
+    }
 }
 
 /// The compact quality badge on a track row; lossy files show none.
@@ -960,7 +998,7 @@ enum LibraryTrackQuality: Equatable {
     }
 }
 
-private struct TrackEntityRow: View {
+struct TrackEntityRow: View {
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
