@@ -569,6 +569,22 @@ final class TrackDataActorTests: XCTestCase {
         )
     }
 
+    func testPruneKeepsAnArtistThatRemainingTracksNameAsAlbumArtist() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let context = ModelContext(environment.container)
+        let unlinkedAlbumArtist = Artist(name: "Legacy Various Artists")
+        let track = Track(url: URL(filePath: "/tmp/legacy-compilation.flac"), title: "Guest Song", artist: "Guest", album: "Mix", audioFormat: "FLAC")
+        track.albumArtist = unlinkedAlbumArtist.name
+        context.insert(unlinkedAlbumArtist)
+        context.insert(track)
+        try context.save()
+
+        let pruned = try await environment.actor.sweepEmptyAlbumsAndArtists()
+
+        XCTAssertTrue(pruned.artistIDs.isEmpty, "a track still names this artist as its album artist")
+        XCTAssertEqual(try ModelContext(environment.container).fetchCount(FetchDescriptor<Artist>()), 1)
+    }
+
     func testSweepRemovesOnlyAlbumsAndArtistsWithoutTracks() async throws {
         let environment = try makeEnvironment(testCase: self)
         let fileURL = try makeTemporaryFile(named: "sweep-kept.flac", testCase: self)

@@ -272,7 +272,8 @@ extension ModelContext {
     /// the caller's transaction: pending deletes and relationship changes in
     /// this context count, and `excludedTrackIDs` are treated as gone. An
     /// album or artist still named by a track that predates relationship links
-    /// is kept for that track.
+    /// is kept for that track, as is an artist that a remaining track names as
+    /// its album artist.
     func pruneEmptyAlbumsAndArtists(
         albumIDs: Set<UUID>,
         artistIDs: Set<UUID>,
@@ -318,10 +319,11 @@ extension ModelContext {
             }))
             guard linkedAlbums == 0 else { continue }
             let name = artist.name
-            let unlinkedTracks = try fetchCount(FetchDescriptor<Track>(predicate: #Predicate { track in
-                track.artistRelation == nil && track.artist == name && !excludedTrackIDs.contains(track.id)
+            let namingTracks = try fetchCount(FetchDescriptor<Track>(predicate: #Predicate { track in
+                !excludedTrackIDs.contains(track.id) &&
+                    ((track.artistRelation == nil && track.artist == name) || track.albumArtist == name)
             }))
-            guard unlinkedTracks == 0 else { continue }
+            guard namingTracks == 0 else { continue }
 
             try deleteEnrichmentState(key: "artist:" + artistID.uuidString)
             delete(artist)
