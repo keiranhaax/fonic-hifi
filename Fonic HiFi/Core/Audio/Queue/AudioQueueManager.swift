@@ -35,7 +35,6 @@ public final class AudioQueueManager: AudioQueue {
             if shuffleMode != oldValue {
                 unsavedParts.insert(.body)
                 handleShuffleModeChange(from: oldValue, to: shuffleMode)
-                delegate?.audioQueue(self, didChangeShuffleMode: shuffleMode)
                 markQueueStateEmissionPending()
             }
         }
@@ -50,7 +49,6 @@ public final class AudioQueueManager: AudioQueue {
             if repeatMode != oldValue {
                 unsavedParts.insert(.body)
                 updateNavigationState()
-                delegate?.audioQueue(self, didChangeRepeatMode: repeatMode)
                 markQueueStateEmissionPending()
             }
         }
@@ -100,9 +98,6 @@ public final class AudioQueueManager: AudioQueue {
     /// Queue persistence owner. Automatic writes are coalesced and performed off MainActor.
     @ObservationIgnored
     private let queueStatePersister: any QueueStatePersisting
-
-    /// Queue delegate for change notifications
-    public weak var delegate: AudioQueueDelegate?
 
     /// Emits one immutable final snapshot for each logical queue-state mutation.
     @ObservationIgnored
@@ -186,22 +181,18 @@ public final class AudioQueueManager: AudioQueue {
 
     public init(
         maxHistorySize: Int = 50,
-        delegate: AudioQueueDelegate? = nil,
         queueStateSuiteName: String? = nil
     ) {
         self.maxHistorySize = maxHistorySize
-        self.delegate = delegate
         queueStatePersister = UserDefaultsQueueStatePersister(suiteName: queueStateSuiteName)
     }
 
     init(
         maxHistorySize: Int = 50,
-        delegate: AudioQueueDelegate? = nil,
         queueStatePersister: any QueueStatePersisting,
         randomNumberGenerator: any RandomNumberGenerator = SystemRandomNumberGenerator()
     ) {
         self.maxHistorySize = maxHistorySize
-        self.delegate = delegate
         self.queueStatePersister = queueStatePersister
         self.randomNumberGenerator = randomNumberGenerator
     }
@@ -224,7 +215,6 @@ public final class AudioQueueManager: AudioQueue {
         }
 
         markNavigationStateDirty()
-        notifyTracksChanged()
         recordQueueMutation("enqueue", extra: [
             "delta": "\(newTracks.count)"
         ])
@@ -280,11 +270,9 @@ public final class AudioQueueManager: AudioQueue {
                 } else if current >= tracks.count {
                     currentIndex = tracks.count - 1
                 }
-                notifyCurrentTrackChanged()
             } else if index < current {
                 // Removed track before current, shift index down
                 currentIndex = current - 1
-                notifyCurrentTrackChanged()
             }
         }
 
@@ -298,7 +286,6 @@ public final class AudioQueueManager: AudioQueue {
         }
 
         markNavigationStateDirty()
-        notifyTracksChanged()
 
         recordQueueMutation("remove", extra: [
             "index": "\(index)"
@@ -358,13 +345,10 @@ public final class AudioQueueManager: AudioQueue {
         if let current = currentIndex {
             if fromIndex == current {
                 currentIndex = toIndex
-                notifyCurrentTrackChanged()
             } else if fromIndex < current, toIndex >= current {
                 currentIndex = current - 1
-                notifyCurrentTrackChanged()
             } else if fromIndex > current, toIndex <= current {
                 currentIndex = current + 1
-                notifyCurrentTrackChanged()
             }
         }
 
@@ -377,7 +361,6 @@ public final class AudioQueueManager: AudioQueue {
         }
 
         markNavigationStateDirty()
-        notifyTracksChanged()
 
         recordQueueMutation("move", extra: [
             "from": "\(fromIndex)",
@@ -433,8 +416,6 @@ public final class AudioQueueManager: AudioQueue {
         lastPlaybackPosition = 0
 
         markNavigationStateDirty()
-        notifyTracksChanged()
-        notifyCurrentTrackChanged()
 
         recordQueueMutation("clear")
         if hadVisibleQueueState {
@@ -676,7 +657,6 @@ public final class AudioQueueManager: AudioQueue {
             lastPlaybackPosition = 0
         }
         markNavigationStateDirty()
-        notifyCurrentTrackChanged()
         markQueueStateEmissionPending()
         return true
     }
@@ -752,8 +732,6 @@ public final class AudioQueueManager: AudioQueue {
         }
 
         markNavigationStateDirty()
-        notifyTracksChanged()
-        notifyCurrentTrackChanged()
 
         recordQueueMutation("replace", extra: [
             "size": "\(newTracks.count)",
@@ -787,11 +765,9 @@ public final class AudioQueueManager: AudioQueue {
         // Adjust current index if needed
         if let current = currentIndex, index <= current {
             currentIndex = current + newTracks.count
-            notifyCurrentTrackChanged()
         }
 
         markNavigationStateDirty()
-        notifyTracksChanged()
 
         recordQueueMutation("insert", extra: [
             "delta": "\(newTracks.count)",
@@ -836,8 +812,6 @@ public final class AudioQueueManager: AudioQueue {
         }
 
         markNavigationStateDirty()
-        notifyTracksChanged()
-        notifyCurrentTrackChanged()
 
         recordQueueMutation("restoreOrder")
     }
@@ -971,7 +945,6 @@ public final class AudioQueueManager: AudioQueue {
     private func finishShuffledRemainingEdit() {
         shuffleSequence = Array(tracks.indices)
         markNavigationStateDirty()
-        notifyTracksChanged()
         markQueueStateEmissionPending()
     }
 
@@ -1090,7 +1063,6 @@ public final class AudioQueueManager: AudioQueue {
             history = Array(history.prefix(maxHistorySize))
         }
 
-        delegate?.audioQueue(self, didAddToHistory: track)
         markQueueStateEmissionPending()
     }
 
@@ -1170,9 +1142,6 @@ public final class AudioQueueManager: AudioQueue {
         // Update navigation state
         markNavigationStateDirty()
 
-        // Notify delegates
-        notifyTracksChanged()
-        notifyCurrentTrackChanged()
         markQueueStateEmissionPending()
 
         return true
@@ -1186,16 +1155,6 @@ public final class AudioQueueManager: AudioQueue {
     /// Waits for the current coalesced automatic write, primarily for lifecycle and test synchronization.
     public func flushPendingPersistence() async {
         await queueStatePersister.flush()
-    }
-
-    // MARK: - Notifications
-
-    private func notifyTracksChanged() {
-        delegate?.audioQueue(self, didUpdateTracks: tracks)
-    }
-
-    private func notifyCurrentTrackChanged() {
-        delegate?.audioQueue(self, didChangeCurrentTrack: currentTrack, at: currentIndex)
     }
 }
 

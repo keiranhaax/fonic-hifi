@@ -169,49 +169,6 @@ final class AudioQueueManagerTests: XCTestCase {
         XCTAssertNil(queue.queueState.shuffleSequence)
     }
 
-    func testDelegateReceivesNotificationsForQueueMutations() {
-        let delegate = QueueDelegateSpy()
-        let queue = AudioQueueManager(delegate: delegate)
-        let trackA = makeTrack(title: "First")
-        let trackB = makeTrack(title: "Second")
-
-        queue.enqueue(tracks: [trackA, trackB])
-        XCTAssertEqual(delegate.updatedTracksCount, 1)
-
-        XCTAssertTrue(queue.setCurrentIndex(0))
-        XCTAssertEqual(delegate.currentTrackChanges.count, 1)
-
-        queue.shuffleMode = .smart
-        XCTAssertEqual(delegate.shuffleModeChanges, [.smart])
-
-        queue.repeatMode = .all
-        XCTAssertEqual(delegate.repeatModeChanges, [.all])
-
-        _ = queue.next()
-        XCTAssertEqual(delegate.historyAdditions.map(\._id), [trackA.id])
-
-        _ = queue.remove(track: trackB)
-        XCTAssertEqual(delegate.updatedTracksCount, 2)
-
-        queue.clear()
-        XCTAssertEqual(delegate.updatedTracksCount, 3)
-        // Verify that the last track change was to nil (track cleared)
-        if let lastEntry = delegate.currentTrackChanges.last {
-            XCTAssertNil(lastEntry, "Expected cleared track to be nil")
-        } else {
-            XCTFail("Expected currentTrackChanges to have entries")
-        }
-
-        // Switch to passive delegate to execute default extension methods
-        let passiveDelegate = PassiveQueueDelegate()
-        queue.delegate = passiveDelegate
-        queue.enqueue(tracks: [trackA])
-        queue.shuffleMode = .random
-        queue.repeatMode = .one
-        XCTAssertTrue(queue.setCurrentIndex(0))
-        _ = queue.next()
-    }
-
     func testPreviousReturnsNilWhenAtBeginningWithoutRepeat() {
         let queue = AudioQueueManager()
         let tracks = [makeTrack(title: "Solo")]
@@ -653,45 +610,6 @@ private func makeTrack(
         duration: 180,
         audioFormat: "FLAC"
     )
-}
-
-@MainActor
-private final class QueueDelegateSpy: AudioQueueDelegate {
-    private(set) var updatedTracksCount = 0
-    private(set) var currentTrackChanges: [AudioTrack?] = []
-    private(set) var shuffleModeChanges: [QueueShuffleMode] = []
-    private(set) var repeatModeChanges: [QueueRepeatMode] = []
-    private(set) var historyAdditions: [AudioTrack] = []
-
-    func audioQueue(_ queue: AudioQueue, didUpdateTracks tracks: [AudioTrack]) {
-        updatedTracksCount += 1
-        XCTAssertEqual(queue.tracks.count, tracks.count)
-    }
-
-    func audioQueue(_ queue: AudioQueue, didChangeCurrentTrack track: AudioTrack?, at index: Int?) {
-        XCTAssertEqual(queue.currentIndex, index)
-        currentTrackChanges.append(track)
-    }
-
-    func audioQueue(_ queue: AudioQueue, didChangeShuffleMode shuffleMode: QueueShuffleMode) {
-        XCTAssertTrue(queue.shuffleMode == shuffleMode)
-        shuffleModeChanges.append(shuffleMode)
-    }
-
-    func audioQueue(_ queue: AudioQueue, didChangeRepeatMode repeatMode: QueueRepeatMode) {
-        XCTAssertTrue(queue.repeatMode == repeatMode)
-        repeatModeChanges.append(repeatMode)
-    }
-
-    func audioQueue(_ queue: AudioQueue, didAddToHistory track: AudioTrack) {
-        XCTAssertFalse(queue.history.isEmpty)
-        historyAdditions.append(track)
-    }
-}
-
-@MainActor
-private final class PassiveQueueDelegate: AudioQueueDelegate {
-    func audioQueue(_: AudioQueue, didUpdateTracks _: [AudioTrack]) {}
 }
 
 private extension AudioTrack {
