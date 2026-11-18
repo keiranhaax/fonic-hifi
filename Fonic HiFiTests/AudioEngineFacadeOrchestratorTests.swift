@@ -298,6 +298,29 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(facade.diagnosticsStatus == uiState.diagnosticsStatus)
     }
 
+    @Test("A-B loop points are taken at the engine's position, not the debounced published time")
+    @MainActor
+    func loopPointsUseTheEnginePosition() async {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let facade = AudioEngineFacade(
+            stateManager: stateManager,
+            queueManager: AudioQueueManager(),
+            monitor: FacadeMonitorStub()
+        )
+        let engine = FacadeEngineStub(currentTimeValue: 12.34, durationValue: 120, isPlayingValue: true)
+        facade.setCurrentEngine(engine, type: .avAudioEngine, format: .flac)
+        // The published time trails the engine.
+        stateManager.forceUpdateState(.playing(currentTime: 12.1, duration: 120))
+
+        await facade.setLoopPointA()
+        engine.currentTimeValue = 20.5
+        await facade.setLoopPointB()
+
+        #expect(facade.abLoopState.pointA == 12.34)
+        #expect(facade.abLoopState.pointB == 20.5)
+        #expect(facade.abLoopState.isEnabled)
+    }
+
     @Test("A diagnostics snapshot for a track that is no longer current is not published")
     @MainActor
     func staleDiagnosticsSnapshotIsDropped() async throws {

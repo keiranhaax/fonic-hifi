@@ -1179,16 +1179,20 @@ public final class AudioEngineFacade: ObservableObject {
 
     // MARK: - A-B Loop
 
-    public func setLoopPointA() {
-        abLoopState.pointA = currentTime
-        let time = currentTime
+    /// Sets point A at the engine's position. The published time trails the
+    /// engine by up to the progress debounce, so a point taken from it lands
+    /// early.
+    public func setLoopPointA() async {
+        let time = await currentElapsedTime()
+        abLoopState.pointA = time
         Log.logger(.playback).info("Set loop point A at \(time, privacy: .public)")
     }
 
-    public func setLoopPointB() {
-        abLoopState.pointB = currentTime
+    /// Sets point B at the engine's position and enables a valid loop.
+    public func setLoopPointB() async {
+        let time = await currentElapsedTime()
+        abLoopState.pointB = time
         abLoopState.isEnabled = abLoopState.isValid
-        let time = currentTime
         let enabled = abLoopState.isEnabled
         Log.logger(.playback).info("Set loop point B at \(time, privacy: .public), enabled: \(enabled, privacy: .public)")
     }
