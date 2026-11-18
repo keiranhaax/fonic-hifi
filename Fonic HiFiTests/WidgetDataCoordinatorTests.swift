@@ -254,12 +254,78 @@ final class WidgetDataCoordinatorTests: XCTestCase {
         XCTAssertEqual(manager.reloadCount, reloadCount + 3)
     }
 
+    func testTerminationPublishesPausedSnapshotAndReloadsImmediately() async throws {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let reloadGate = ReloadGate()
+        let termination = PassthroughSubject<Void, Never>()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            reloadDelay: { try await reloadGate.wait() },
+            terminationPublisher: termination.eraseToAnyPublisher()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        let track = makeTrack(title: "Playing")
+        source.playbackState = .playing(currentTime: 42, duration: 180)
+        source.sendQueue(QueueState(tracks: [track], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+        try await reloadGate.waitForTotalWaitCount(1)
+        XCTAssertTrue(manager.playbackState.isPlaying)
+        XCTAssertEqual(manager.reloadCount, 0)
+
+        termination.send(())
+
+        // The process exits right after the notification, so the write and the
+        // reload must both happen synchronously rather than after the debounce.
+        XCTAssertFalse(manager.playbackState.isPlaying)
+        XCTAssertEqual(manager.playbackState.currentTime, 42)
+        XCTAssertEqual(manager.playbackState.duration, 180)
+        XCTAssertEqual(manager.playbackState.playbackRate, 0)
+        XCTAssertEqual(manager.trackInfo?.id, track.id)
+        XCTAssertEqual(manager.reloadCount, 1)
+
+        await reloadGate.releaseAll()
+        await coordinator.waitForPendingReload()
+        let gateFailures = await reloadGate.failureMessages
+        XCTAssertEqual(manager.reloadCount, 1, "The cancelled debounced reload must not fire again")
+        XCTAssertTrue(gateFailures.isEmpty, gateFailures.joined(separator: "; "))
+    }
+
+    func testTerminationWhilePausedLeavesThePublishedStateAlone() async {
+        let source = WidgetCoordinatorSource()
+        let manager = RecordingWidgetSharedStateManager()
+        let termination = PassthroughSubject<Void, Never>()
+        let coordinator = makeCoordinator(
+            source: source,
+            manager: manager,
+            cache: RecordingWidgetArtworkCache(),
+            terminationPublisher: termination.eraseToAnyPublisher()
+        )
+        await coordinator.waitForPendingQueueUpdate()
+
+        source.playbackState = .paused(currentTime: 30, duration: 180)
+        source.sendQueue(QueueState(tracks: [makeTrack(title: "Paused")], currentIndex: 0))
+        await coordinator.waitForPendingQueueUpdate()
+        await coordinator.waitForPendingReload()
+        manager.resetPlaybackRecording()
+        let reloadCount = manager.reloadCount
+
+        termination.send(())
+
+        XCTAssertTrue(manager.persistedPlaybackStates.isEmpty)
+        XCTAssertEqual(manager.reloadCount, reloadCount)
+    }
+
     private func makeCoordinator(
         source: WidgetCoordinatorSource,
         manager: RecordingWidgetSharedStateManager,
         cache: RecordingWidgetArtworkCache,
         artworkDataProvider: (@MainActor @Sendable (UUID) async -> Data?)? = nil,
-        reloadDelay: @escaping @Sendable () async throws -> Void = {}
+        reloadDelay: @escaping @Sendable () async throws -> Void = {},
+        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher()
     ) -> WidgetDataCoordinator {
         WidgetDataCoordinator(
             playbackStateProvider: { source.playbackState },
@@ -271,7 +337,8 @@ final class WidgetDataCoordinatorTests: XCTestCase {
             artworkDataProvider: artworkDataProvider,
             appGroupManager: manager,
             artworkCache: cache,
-            reloadDelay: reloadDelay
+            reloadDelay: reloadDelay,
+            terminationPublisher: terminationPublisher
         )
     }
 

@@ -8,6 +8,7 @@
 import Combine
 import Foundation
 import OSLog
+import UIKit
 
 @MainActor
 protocol WidgetSharedStateManaging: AnyObject {
@@ -85,7 +86,11 @@ public final class WidgetDataCoordinator: ObservableObject {
             artworkCache: WidgetArtworkCache.shared,
             reloadDelay: {
                 try await Task.sleep(for: .milliseconds(500))
-            }
+            },
+            terminationPublisher: NotificationCenter.default
+                .publisher(for: UIApplication.willTerminateNotification)
+                .map { _ in }
+                .eraseToAnyPublisher()
         )
     }
 
@@ -99,7 +104,8 @@ public final class WidgetDataCoordinator: ObservableObject {
         artworkDataProvider: (@MainActor @Sendable (UUID) async -> Data?)?,
         appGroupManager: any WidgetSharedStateManaging,
         artworkCache: any WidgetArtworkCaching,
-        reloadDelay: @escaping @Sendable () async throws -> Void
+        reloadDelay: @escaping @Sendable () async throws -> Void,
+        terminationPublisher: AnyPublisher<Void, Never> = Empty().eraseToAnyPublisher()
     ) {
         self.playbackStateProvider = playbackStateProvider
         self.playbackRateProvider = playbackRateProvider
@@ -116,6 +122,7 @@ public final class WidgetDataCoordinator: ObservableObject {
             playbackStatePublisher: playbackStatePublisher,
             playbackRatePublisher: playbackRatePublisher,
             queueStatePublisher: queueStatePublisher,
+            terminationPublisher: terminationPublisher,
             initialQueueState: initialQueueState
         )
 
@@ -133,6 +140,7 @@ public final class WidgetDataCoordinator: ObservableObject {
         playbackStatePublisher: AnyPublisher<PlaybackStateChange, Never>,
         playbackRatePublisher: AnyPublisher<Double, Never>,
         queueStatePublisher: AnyPublisher<QueueState, Never>,
+        terminationPublisher: AnyPublisher<Void, Never>,
         initialQueueState: QueueState
     ) {
         playbackStatePublisher
@@ -155,6 +163,14 @@ public final class WidgetDataCoordinator: ObservableObject {
             .prepend(initialQueueState)
             .sink { [weak self] state in
                 self?.handleQueueStateChange(state)
+            }
+            .store(in: &cancellables)
+
+        // UIKit posts this on the main thread and the process exits soon after
+        // the handlers return, so the handler must not hop or defer its work.
+        terminationPublisher
+            .sink { [weak self] in
+                self?.handleTermination()
             }
             .store(in: &cancellables)
     }
@@ -196,6 +212,31 @@ public final class WidgetDataCoordinator: ObservableObject {
         guard appGroupManager.updatePlaybackState(playbackState) else { return }
         lastPlaybackCheckpointDate = Date()
         recordChange(true)
+    }
+
+    /// Nothing reports the end of playback once the process exits, and a playing
+    /// snapshot would keep the widget's pause control and moving progress until
+    /// the widget's own track-end entry. Publish the position as paused and request
+    /// the reload now: the debounced reload task would never run.
+    private func handleTermination() {
+        queuePayloadTask?.cancel()
+        reloadDebounceTask?.cancel()
+
+        let currentState = playbackStateProvider()
+        let pausedState: PlaybackState = if case let .playing(currentTime, duration) = currentState {
+            .paused(currentTime: currentTime, duration: duration)
+        } else {
+            currentState
+        }
+        let playbackState = createWidgetPlaybackState(
+            from: pausedState,
+            queueState: latestQueueState
+        )
+        guard appGroupManager.updatePlaybackState(playbackState) else { return }
+
+        lastSyncDate = Date()
+        appGroupManager.reloadWidgetTimelines()
+        logger.info("Published paused widget state before termination")
     }
 
     private func handleQueueStateChange(_ state: QueueState) {
