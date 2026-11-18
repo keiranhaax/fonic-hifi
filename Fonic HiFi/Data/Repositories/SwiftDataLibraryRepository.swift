@@ -244,6 +244,24 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         return result
     }
 
+    /// Every track matching `searchQuery` in `sort` order, loading only the
+    /// columns `TrackEntity` reads, so playing a whole Library list does not
+    /// read every cover.
+    public func allTracks(searchQuery: String?, sort: LibrarySortOption) async throws -> [TrackEntity] {
+        let context = try makeContext()
+        var descriptor = FetchDescriptor<Track>(sortBy: trackSortDescriptors(for: sort))
+        if let query = normalized(searchQuery) {
+            descriptor.predicate = Self.trackSearchPredicate(for: query)
+        }
+        descriptor.propertiesToFetch = Self.trackEntityProperties
+        var result: [TrackEntity] = []
+        try context.enumerate(descriptor, batchSize: 500) { track in
+            try Task.checkCancellation()
+            result.append(TrackEntity(track: track))
+        }
+        return result
+    }
+
     /// Hearted tracks as Sendable entities, for the Home Favorites card and a
     /// Favorites list. Only the columns `TrackEntity` reads are loaded.
     public func favoriteTracks(

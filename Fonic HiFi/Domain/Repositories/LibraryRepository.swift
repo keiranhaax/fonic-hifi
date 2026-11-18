@@ -115,6 +115,10 @@ public protocol LibraryRepository: Sendable {
     func recentAdditions(limit: Int) async throws -> [TrackEntity]
     func libraryStatistics() async throws -> LibraryStatisticsEntity
     func uniqueGenres() async throws -> [String]
+
+    /// Every track matching `searchQuery`, in `sort` order, for playing a
+    /// whole Library list rather than the pages loaded so far.
+    func allTracks(searchQuery: String?, sort: LibrarySortOption) async throws -> [TrackEntity]
 }
 
 public extension LibraryRepository {
@@ -132,6 +136,20 @@ public extension LibraryRepository {
 
     func playlists(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<PlaylistEntity> {
         try await playlists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: .titleAscending)
+    }
+
+    /// Pages through `tracks(page:pageSize:searchQuery:sort:)`. A store that
+    /// can load only the columns `TrackEntity` needs should override it.
+    func allTracks(searchQuery: String?, sort: LibrarySortOption) async throws -> [TrackEntity] {
+        var result: [TrackEntity] = []
+        var page = 0
+        while true {
+            try Task.checkCancellation()
+            let next = try await tracks(page: page, pageSize: 500, searchQuery: searchQuery, sort: sort)
+            result.append(contentsOf: next.items)
+            guard next.hasMore, !next.items.isEmpty else { return result }
+            page += 1
+        }
     }
 }
 
