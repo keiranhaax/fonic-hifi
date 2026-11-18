@@ -85,19 +85,29 @@ final class LoudnessAnalysisCoordinator: ObservableObject {
             }
         }
 
+        // Each batch resumes at the previous batch's last track and skips
+        // what this run already attempted, so the run moves through the
+        // library once and failed files can never fill a batch.
+        var cursor: Date?
+        var attemptedTrackIDs: Set<UUID> = []
         while !Task.isCancelled {
             let candidates: [LoudnessAnalysisCandidate]
             do {
-                candidates = try await store.pendingCandidates(limit: Self.batchSize)
+                candidates = try await store.pendingCandidates(
+                    limit: Self.batchSize,
+                    excluding: failedTrackIDs.union(attemptedTrackIDs),
+                    addedOnOrAfter: cursor
+                )
             } catch {
                 logger.error("Could not list tracks for loudness analysis: \(error.localizedDescription, privacy: .private)")
                 return
             }
-            let remaining = candidates.filter { !failedTrackIDs.contains($0.trackID) }
-            guard !remaining.isEmpty else { return }
+            guard let last = candidates.last else { return }
+            cursor = last.dateAdded
 
-            for candidate in remaining {
+            for candidate in candidates {
                 guard !Task.isCancelled else { return }
+                attemptedTrackIDs.insert(candidate.trackID)
                 do {
                     let profile = try await analyzer.analyze(
                         url: candidate.url,

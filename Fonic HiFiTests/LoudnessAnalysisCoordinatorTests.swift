@@ -65,6 +65,30 @@ final class LoudnessAnalysisCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.isRunning)
     }
 
+    func testABatchOfUnreadableFilesAtTheFrontDoesNotStopAnalysis() async throws {
+        let container = try makeContainer()
+        let store = LoudnessAnalysisStore(modelContainer: container, mutationPolicy: .normal)
+        for index in 0 ... LoudnessAnalysisCoordinator.batchSize {
+            let unreadable = try insertTrack(
+                url: URL(fileURLWithPath: "/nonexistent/\(UUID().uuidString).caf"),
+                into: container
+            )
+            unreadable.dateAdded = Date(timeIntervalSince1970: 1_700_000_000 + Double(index))
+        }
+        let playable = try insertTrack(url: makePCMTestAudioFile(duration: 1, testCase: self), into: container)
+        playable.dateAdded = Date(timeIntervalSince1970: 1_800_000_000)
+        try container.mainContext.save()
+        let coordinator = LoudnessAnalysisCoordinator(store: store)
+
+        coordinator.setEnabled(true)
+        coordinator.setActive(true)
+        try await waitUntil(timeout: .seconds(20)) { !coordinator.isRunning }
+
+        let analyzed = await store.loudnessProfile(forTrack: playable.id)
+        XCTAssertNotNil(analyzed, "the playable track behind a full batch of failures is still analyzed")
+        XCTAssertEqual(coordinator.analyzedCount, 1)
+    }
+
     func testReadOnlyLibraryNeverRuns() async throws {
         let container = try makeContainer()
         let store = LoudnessAnalysisStore(modelContainer: container, mutationPolicy: .readOnly)
