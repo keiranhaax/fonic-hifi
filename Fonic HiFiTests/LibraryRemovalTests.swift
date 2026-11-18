@@ -214,11 +214,6 @@ final class LibraryRemovalTests: XCTestCase {
         let container: ModelContainer
         let documentsDirectory: URL
 
-        struct ImportedTrack {
-            let id: UUID
-            let url: URL
-        }
-
         func importManagedTrack(
             title: String,
             artist: String = "Sample Artist",
@@ -253,6 +248,11 @@ final class LibraryRemovalTests: XCTestCase {
         }
         return Environment(actor: TrackDataActor(modelContainer: container), container: container, documentsDirectory: documents)
     }
+}
+
+private struct ImportedTrack {
+    let id: UUID
+    let url: URL
 }
 
 private func makeMetadata(
