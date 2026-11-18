@@ -335,7 +335,10 @@ struct FonicHiFiApp: App {
                     await dataManager.repairLosslessSourceBitDepthsIfNeeded()
                 },
                 DeferredStartupOperation(delay: .seconds(12)) {
-                    let repair = ImportedMetadataRepair(trackDataActor: dataManager.trackDataActor)
+                    let repair = ImportedMetadataRepair(
+                        trackDataActor: dataManager.trackDataActor,
+                        checkpointCarrier: dataManager.metadataEnrichmentService
+                    )
                     if await repair.runIfNeeded() {
                         dataManager.invalidateLibrary()
                     }
