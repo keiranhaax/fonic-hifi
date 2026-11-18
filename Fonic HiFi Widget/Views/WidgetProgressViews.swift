@@ -9,15 +9,15 @@
 import SwiftUI
 import WidgetKit
 
-/// Linear playback progress. Live entries use a timer interval the system
-/// animates; paused, stale, and non-normal-rate entries show the static position.
+/// Linear playback progress. Playing entries use a rate-scaled timer interval the
+/// system animates; paused, stale, and ended entries show the static position.
 struct WidgetProgressBar: View {
     let progress: WidgetPlaybackProgress
     let tint: Color
 
     var body: some View {
         Group {
-            if let interval = progress.liveInterval {
+            if let interval = progress.progressInterval {
                 ProgressView(timerInterval: interval, countsDown: false) {
                     EmptyView()
                 } currentValueLabel: {
@@ -40,7 +40,7 @@ struct WidgetProgressRing: View {
 
     var body: some View {
         Group {
-            if let interval = progress.liveInterval {
+            if let interval = progress.progressInterval {
                 ProgressView(timerInterval: interval, countsDown: false) {
                     EmptyView()
                 } currentValueLabel: {
@@ -66,8 +66,9 @@ struct WidgetProgressRing: View {
     }
 }
 
-/// Elapsed and remaining time. Live entries count on their own; other entries
-/// show the position at the entry date.
+/// Elapsed and remaining time. Entries playing at normal speed count on their
+/// own; other entries, including other playback rates, show the position at the
+/// entry date.
 struct WidgetPlaybackTimeLabels: View {
     let progress: WidgetPlaybackProgress
     let font: Font

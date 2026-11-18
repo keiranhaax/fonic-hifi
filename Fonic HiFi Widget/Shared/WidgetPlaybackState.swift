@@ -171,10 +171,12 @@ public extension WidgetPlaybackState {
 
 /// Playback position for one timeline entry, fixed at the entry's date.
 ///
-/// While playback runs at normal speed the widget hands the system a wall-clock
-/// interval (`liveInterval`) and `ProgressView`/`Text(timerInterval:)` advance on
-/// their own, so progress needs no timeline reloads. Other states draw the static
-/// position projected to the entry date.
+/// While playback advances the widget hands the system wall-clock intervals and
+/// `ProgressView(timerInterval:)` and `Text(timerInterval:)` advance on their own,
+/// so progress needs no timeline reloads. The bar's interval is scaled by the
+/// playback rate; the time labels count only at normal speed, where wall-clock
+/// time is track time. Other states draw the static position projected to the
+/// entry date.
 struct WidgetPlaybackProgress: Equatable {
     /// Mirrors `WidgetPlaybackState.isStale`: a snapshot the app has not refreshed
     /// for five minutes never counts as playing (the app may have been terminated).
@@ -201,9 +203,13 @@ struct WidgetPlaybackProgress: Equatable {
     let elapsed: TimeInterval
     /// Track duration, or zero when unknown.
     let duration: TimeInterval
-    /// Wall-clock span from the (projected) track start to its end. Set only while
-    /// playing at normal speed with a known duration.
+    /// Wall-clock span from the (projected) track start to its end, for the
+    /// elapsed and remaining time labels. Set only while playing at normal speed
+    /// with a known duration.
     let liveInterval: ClosedRange<Date>?
+    /// Wall-clock span over which the progress bar fills at the playback rate.
+    /// Set while playing at any positive rate with a known duration.
+    let progressInterval: ClosedRange<Date>?
     /// Wall-clock time the track is projected to end, while playing.
     let projectedEnd: Date?
     /// While playing, when a follow-up timeline entry should show playback as
@@ -251,13 +257,20 @@ struct WidgetPlaybackProgress: Equatable {
             playbackEndDate = nil
         }
 
-        if isPlaying, duration > 0, abs(rate - 1) < Self.normalRateTolerance,
-           remaining > Self.minimumLiveRemaining {
+        if isPlaying, advances, duration > 0, remaining > Self.minimumLiveRemaining {
+            // At rate r the track fills in duration / r of wall-clock time.
+            let start = date.addingTimeInterval(-elapsed / rate)
+            progressInterval = start ... start.addingTimeInterval(duration / rate)
+        } else {
+            progressInterval = nil
+        }
+
+        if progressInterval != nil, abs(rate - 1) < Self.normalRateTolerance {
             let start = date.addingTimeInterval(-elapsed)
             liveInterval = start ... start.addingTimeInterval(duration)
         } else {
-            // Timer views count wall-clock time, which would misstate the track
-            // position at any other rate; those states keep static progress.
+            // Timer text counts wall-clock time, which would misstate the track
+            // position at any other rate; those labels stay static.
             liveInterval = nil
         }
     }

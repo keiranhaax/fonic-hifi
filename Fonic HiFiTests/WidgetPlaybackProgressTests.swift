@@ -159,6 +159,69 @@ final class WidgetPlaybackProgressTests: XCTestCase {
         XCTAssertNotNil(progress.playbackEndDate)
     }
 
+    func testNormalSpeedBarAndLabelsShareOneInterval() {
+        let state = playingState(currentTime: 60, duration: 240)
+
+        let progress = WidgetPlaybackProgress(state: state, trackDuration: 240, at: snapshotDate)
+
+        XCTAssertNotNil(progress.liveInterval)
+        XCTAssertEqual(progress.progressInterval, progress.liveInterval)
+    }
+
+    func testHalfSpeedBarFillsAtThePlaybackRateWhileLabelsStayStatic() throws {
+        let state = playingState(currentTime: 60, duration: 240, rate: 0.5)
+        let entryDate = snapshotDate.addingTimeInterval(20)
+
+        let progress = WidgetPlaybackProgress(state: state, trackDuration: 240, at: entryDate)
+
+        XCTAssertTrue(progress.isPlaying)
+        XCTAssertEqual(progress.elapsed, 70, accuracy: 0.001)
+        XCTAssertNil(progress.liveInterval, "Timer text would count wall-clock seconds as track seconds")
+        let interval = try XCTUnwrap(progress.progressInterval)
+        let span = interval.upperBound.timeIntervalSince(interval.lowerBound)
+        XCTAssertEqual(span, 480, accuracy: 0.001)
+        // The system draws (now - start) / span, which must equal elapsed / duration.
+        XCTAssertEqual(entryDate.timeIntervalSince(interval.lowerBound) / span, 70.0 / 240.0, accuracy: 0.0001)
+        let projectedEnd = try XCTUnwrap(progress.projectedEnd)
+        XCTAssertEqual(interval.upperBound.timeIntervalSince(projectedEnd), 0, accuracy: 0.001)
+    }
+
+    func testDoubleSpeedBarReachesTheEndAtTheProjectedTrackEnd() throws {
+        let state = playingState(currentTime: 60, duration: 240, rate: 2)
+
+        let progress = WidgetPlaybackProgress(state: state, trackDuration: 240, at: snapshotDate)
+
+        let interval = try XCTUnwrap(progress.progressInterval)
+        XCTAssertEqual(interval.lowerBound.timeIntervalSince(snapshotDate), -30, accuracy: 0.001)
+        XCTAssertEqual(interval.upperBound.timeIntervalSince(snapshotDate), 90, accuracy: 0.001)
+        XCTAssertNil(progress.liveInterval)
+        let endDate = try XCTUnwrap(progress.playbackEndDate)
+        XCTAssertEqual(
+            endDate.timeIntervalSince(snapshotDate),
+            90 + WidgetPlaybackProgress.trackEndSettleDelay,
+            accuracy: 0.001
+        )
+    }
+
+    func testPausedSnapshotHasNoMovingBar() {
+        let state = WidgetPlaybackState(
+            isPlaying: false,
+            currentTime: 75,
+            duration: 240,
+            shuffleEnabled: false,
+            repeatMode: "none",
+            hasNext: true,
+            hasPrevious: true,
+            timestamp: snapshotDate,
+            playbackRate: 0
+        )
+
+        let progress = WidgetPlaybackProgress(state: state, trackDuration: 240, at: snapshotDate)
+
+        XCTAssertNil(progress.progressInterval)
+        XCTAssertNil(progress.liveInterval)
+    }
+
     // MARK: - Helpers
 
     private func playingState(
