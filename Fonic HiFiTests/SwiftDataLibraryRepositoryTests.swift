@@ -45,6 +45,33 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertTrue(representation.isFavorite)
     }
 
+    func testLibraryStatisticsSumProjectedColumns() async throws {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let hiRes = Track(
+            url: URL(fileURLWithPath: "/tmp/stats-hires.flac"), title: "Hi-Res", audioFormat: "FLAC",
+            duration: 100, sampleRate: 96_000, bitDepth: 24, isLossless: true
+        )
+        hiRes.fileSize = 1_000
+        let lossless = Track(
+            url: URL(fileURLWithPath: "/tmp/stats-cd.flac"), title: "CD", audioFormat: "FLAC",
+            duration: 50, sampleRate: 44_100, bitDepth: 16, isLossless: true
+        )
+        lossless.fileSize = 500
+        let lossy = Track(url: URL(fileURLWithPath: "/tmp/stats-lossy.mp3"), title: "Lossy", audioFormat: "MP3", duration: 25)
+        lossy.fileSize = 250
+        [hiRes, lossless, lossy].forEach(context.insert)
+        try context.save()
+
+        let statistics = try await SwiftDataLibraryRepository(container: container).libraryStatistics()
+
+        XCTAssertEqual(statistics.trackCount, 3)
+        XCTAssertEqual(statistics.totalDuration, 175, accuracy: 0.001)
+        XCTAssertEqual(statistics.totalFileSize, 1_750)
+        XCTAssertEqual(statistics.losslessTrackCount, 2)
+        XCTAssertEqual(statistics.hiResTrackCount, 1)
+    }
+
     func testFavoriteTracksListOnlyHeartedTracksAsEntities() async throws {
         let container = try makeInMemoryContainer()
         let context = container.mainContext

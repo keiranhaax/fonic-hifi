@@ -136,35 +136,29 @@ extension TrackDataActor: PlaylistMutationStore {
         let playlist = try resolvePlaylist(with: playlistID)
         guard playlist.isSmart else { return playlist.trackIds }
 
-        let pageSize = 500
         let now = Date()
-        var offset = 0
+        let rules = playlist.smartFilters
         var matches: [SmartPlaylistTrackMatch] = []
 
-        while true {
+        // Only the columns rules and sort orders read, on a throwaway context,
+        // so the scan never loads artwork or fills the actor's context.
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(
+            sortBy: [SortDescriptor(\Track.dateAdded, order: .reverse)]
+        )
+        descriptor.propertiesToFetch = [
+            \Track.id, \Track.dateAdded, \Track.dateModified, \Track.title, \Track.artist, \Track.album,
+            \Track.genre, \Track.year, \Track.duration, \Track.playCount, \Track.rating, \Track.lastPlayed,
+            \Track.audioFormat, \Track.sampleRate, \Track.bitDepth, \Track.isLossless, \Track.isFavorite,
+            \Track.fileSize,
+        ]
+        do {
             try Task.checkCancellation()
-            var descriptor = FetchDescriptor<Track>(
-                sortBy: [SortDescriptor(\Track.dateAdded, order: .reverse)]
-            )
-            descriptor.fetchLimit = pageSize
-            descriptor.fetchOffset = offset
-
-            let page: [Track]
-            do {
-                page = try modelContext.fetch(descriptor)
-            } catch {
-                throw PlaylistMutationError.persistenceFailure(
-                    operation: "load smart playlist",
-                    reason: error.localizedDescription
-                )
-            }
-            guard !page.isEmpty else { break }
-
-            matches.append(contentsOf: page.compactMap { track in
-                guard matchesSmartFilters(track: track, rules: playlist.smartFilters, now: now) else {
-                    return nil
-                }
-                return SmartPlaylistTrackMatch(
+            try context.enumerate(descriptor, batchSize: 500) { track in
+                try Task.checkCancellation()
+                guard matchesSmartFilters(track: track, rules: rules, now: now) else { return }
+                matches.append(SmartPlaylistTrackMatch(
                     id: track.id,
                     dateAdded: track.dateAdded,
                     dateModified: track.dateModified,
@@ -175,11 +169,15 @@ extension TrackDataActor: PlaylistMutationStore {
                     playCount: track.playCount,
                     rating: track.rating ?? 0,
                     sampleRate: track.sampleRate
-                )
-            })
-
-            offset += page.count
-            if page.count < pageSize { break }
+                ))
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw PlaylistMutationError.persistenceFailure(
+                operation: "load smart playlist",
+                reason: error.localizedDescription
+            )
         }
 
         let ordered = sortSmartPlaylistMatches(matches, order: playlist.sortOrder)

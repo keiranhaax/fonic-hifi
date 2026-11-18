@@ -840,33 +840,22 @@ public actor TrackDataActor {
         var bookmarkHashes = Set<String>()
         var urlStrings = Set<String>()
 
-        // Fetch full Track models in batches (SwiftData doesn't support field projection)
-        let batchSize = 500
-        var offset = 0
-
-        while true {
-            var descriptor = FetchDescriptor<Track>()
-            descriptor.fetchOffset = offset
-            descriptor.fetchLimit = batchSize
-
-            let tracks = try modelContext.fetch(descriptor)
-            if tracks.isEmpty { break }
-
-            // Extract only the fields we need
-            for track in tracks {
-                if let hash = track.sourceURLHash {
-                    urlHashes.insert(hash)
-                }
-                if let hash = track.sourceBookmarkHash {
-                    bookmarkHashes.insert(hash)
-                }
-                if let str = track.sourceURLString {
-                    urlStrings.insert(str)
-                }
+        // Only the three source columns, enumerated on a throwaway context so
+        // the actor's long-lived context never holds every row and its artwork.
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>()
+        descriptor.propertiesToFetch = [\Track.sourceURLHash, \Track.sourceBookmarkHash, \Track.sourceURLString]
+        try context.enumerate(descriptor, batchSize: 500) { track in
+            if let hash = track.sourceURLHash {
+                urlHashes.insert(hash)
             }
-
-            if tracks.count < batchSize { break }
-            offset += tracks.count
+            if let hash = track.sourceBookmarkHash {
+                bookmarkHashes.insert(hash)
+            }
+            if let str = track.sourceURLString {
+                urlStrings.insert(str)
+            }
         }
 
         logger.info(

@@ -789,6 +789,24 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(trackCount, 1)
     }
 
+    func testSourceHashCacheListsEveryStoredSource() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let first = try makeTemporaryFile(named: "hash-one.flac", testCase: self)
+        let second = try makeTemporaryFile(named: "hash-two.flac", testCase: self)
+        let bookmark = Data("bookmark".utf8)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: first))
+        _ = try await environment.actor.createTrack(
+            from: makeMetadata(url: second).withSourceInfo(sourceURL: second, sourceBookmark: bookmark)
+        )
+
+        let cache = try await environment.actor.loadSourceHashCache()
+
+        XCTAssertTrue(cache.contains(urlHash: first.librarySourceHash(), bookmarkHash: nil, urlString: nil))
+        XCTAssertTrue(cache.contains(urlHash: nil, bookmarkHash: nil, urlString: second.absoluteString))
+        XCTAssertTrue(cache.contains(urlHash: nil, bookmarkHash: bookmark.sha256Hex(), urlString: nil))
+        XCTAssertFalse(cache.contains(urlHash: "unknown", bookmarkHash: "unknown", urlString: "unknown"))
+    }
+
     func testWithSourceInfoPopulatesHashes() {
         let fileURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hash-source.flac")
         let bookmark = Data([0x01, 0x02, 0x03])
