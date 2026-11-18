@@ -274,9 +274,9 @@ struct LibraryView: View {
         case let .noSearchResults(query):
             ContentUnavailableView.search(text: query)
         case let .emptySection(tab):
-            LibrarySectionEmptyView(tab: tab, quickActions: quickActions)
+            LibrarySectionEmptyView(tab: tab, quickActions: quickActions, isLibraryReadOnly: isLibraryReadOnly)
         case .emptyLibrary:
-            EmptyLibraryView {
+            EmptyLibraryView(importUnavailableReason: isLibraryReadOnly ? RecoveryActionReason.importUnavailable : nil) {
                 quickActions?.select(.importMusic)
             }
             .disabled(quickActions?.availability.isImportDisabled ?? true)
@@ -645,6 +645,11 @@ struct LibraryView: View {
             .buttonStyle(.plain)
         }
         .id(viewModel.contentIdentity(for: .playlists))
+    }
+
+    /// Recovery mode opens an empty store that cannot be changed.
+    private var isLibraryReadOnly: Bool {
+        dataManager?.mutationPolicy == .readOnly
     }
 
     private func viewMode(for section: LibraryViewModel.Section) -> LibraryViewMode {
@@ -1145,6 +1150,7 @@ private struct LoadMoreFailureRow: View {
 private struct LibrarySectionEmptyView: View {
     let tab: LibraryView.LibraryTab
     let quickActions: QuickActionsContext?
+    let isLibraryReadOnly: Bool
 
     var body: some View {
         ContentUnavailableView {
@@ -1155,6 +1161,9 @@ private struct LibrarySectionEmptyView: View {
             }
         } description: {
             Text(description)
+            if isLibraryReadOnly, let reason = unavailableReason {
+                Text(reason)
+            }
         } actions: {
             switch tab {
             case .playlists:
@@ -1182,6 +1191,15 @@ private struct LibrarySectionEmptyView: View {
         case .albums: "No Albums"
         case .artists: "No Artists"
         case .playlists: "No Playlists"
+        }
+    }
+
+    /// Why the section's action is off in recovery mode.
+    private var unavailableReason: LocalizedStringResource? {
+        switch tab {
+        case .tracks: RecoveryActionReason.importUnavailable
+        case .playlists: RecoveryActionReason.playlistsUnavailable
+        case .albums, .artists: nil
         }
     }
 
@@ -1253,6 +1271,9 @@ private struct PlaylistEntityDetailView: View {
 
 /// Empty library state
 struct EmptyLibraryView: View {
+    /// Set in recovery mode: the library could not be opened, so the view
+    /// says so and why Import is off instead of inviting an import.
+    var importUnavailableReason: LocalizedStringResource?
     let onImport: () -> Void
 
     @Environment(\.themePalette) private var theme
@@ -1306,13 +1327,24 @@ struct EmptyLibraryView: View {
                 isBreathing = true
             }
 
-            Text("Your Library is Empty")
-                .font(.title2)
-                .fontWeight(.semibold)
+            if let importUnavailableReason {
+                Text("Library Unavailable")
+                    .font(.title2)
+                    .fontWeight(.semibold)
 
-            Text("Import music to get started")
-                .font(.body)
-                .foregroundStyle(.secondary)
+                Text(importUnavailableReason)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("LibraryImportUnavailableReason")
+            } else {
+                Text("Your Library is Empty")
+                    .font(.title2)
+                    .fontWeight(.semibold)
+
+                Text("Import music to get started")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
 
             // The contrast-safe accent keeps the fill visible against the page,
             // and the label takes whichever of black or white reads on it.
