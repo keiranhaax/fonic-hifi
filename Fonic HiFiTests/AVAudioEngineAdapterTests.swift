@@ -1572,8 +1572,26 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         // When - prepareNext without loading a current track first
         await adapter.prepareNext(url: url)
 
-        // Then - should still prepare (engine starts on demand)
+        // Then - the file is prepared, but arming does not start the idle engine
         XCTAssertTrue(adapter.hasNextPrepared)
+        XCTAssertFalse(adapter.isEngineRunningForTesting)
+    }
+
+    func testStaleArmAfterStopDoesNotRestartTheEngine() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+        await adapter.stop()
+        XCTAssertFalse(adapter.isEngineRunningForTesting)
+
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.3, gainStage: .defaultSettings(requestedDB: 0))
+
+        XCTAssertFalse(adapter.isEngineRunningForTesting, "A stale arm must not restart an idle engine")
+        XCTAssertNil(adapter.preparedOverlapForTesting, "Nothing is scheduled without a rendering source")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
     }
 
     // MARK: - EQ Tests

@@ -787,12 +787,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // Get the inactive player for gapless preparation
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
 
+        // Arming never starts the engine: a stale arm after stop(), or one
+        // that lands while a configuration change has stopped the graph, must
+        // not restart an idle engine. With no render time the next track is
+        // only prepared; load, play and recovery own the restart.
         do {
-            // Ensure engine is running
-            if !engine.isRunning {
-                try startEngine()
-            }
-
             // Load the next file
             preparedFile = try AVAudioFile(forReading: url)
             guard let file = preparedFile else { return }
