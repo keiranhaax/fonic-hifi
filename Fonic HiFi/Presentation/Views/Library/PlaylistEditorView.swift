@@ -30,8 +30,8 @@ struct PlaylistEditorView: View {
 
     var body: some View {
         Group {
-            if let state = viewModel.state {
-                playlistContent(state.playlist)
+            if let playlist = viewModel.playlist {
+                playlistContent(playlist)
             } else if viewModel.isLoading {
                 ProgressView("Loading playlist…")
             } else {
@@ -42,10 +42,10 @@ struct PlaylistEditorView: View {
                 )
             }
         }
-        .navigationTitle(viewModel.state?.playlist.name ?? fallbackTitle)
+        .navigationTitle(viewModel.playlist?.name ?? fallbackTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let playlist = viewModel.state?.playlist, !playlist.isSmart {
+            if let playlist = viewModel.playlist, !playlist.isSmart {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !playlist.tracks.isEmpty {
                         EditButton()
@@ -63,10 +63,14 @@ struct PlaylistEditorView: View {
         .sheet(isPresented: $showingTrackPicker) {
             PlaylistTrackPickerView(
                 tracks: viewModel.availableTracks,
+                isLoading: viewModel.candidates == nil,
                 isSaving: viewModel.isSaving,
                 failure: $viewModel.alert
             ) { trackIDs in
                 await viewModel.addTracks(trackIDs)
+            }
+            .task {
+                await viewModel.loadCandidates()
             }
         }
         // The picker shows its own failures while it is up.
@@ -313,6 +317,8 @@ private struct PlaylistEditorTrackRow: View {
 /// Add confirmation, which adds every selected track in one change.
 private struct PlaylistTrackPickerView: View {
     let tracks: [PlaylistTrackSnapshot]
+    /// The library list is still loading; nothing is known to be missing yet.
+    let isLoading: Bool
     let isSaving: Bool
     @Binding var failure: PlaylistEditorAlert?
     let onAdd: ([UUID]) async -> Bool
@@ -340,7 +346,9 @@ private struct PlaylistTrackPickerView: View {
         let visibleTracks = visibleTracks
         return NavigationStack {
             Group {
-                if tracks.isEmpty {
+                if isLoading {
+                    ProgressView("Loading tracks…")
+                } else if tracks.isEmpty {
                     ContentUnavailableView(
                         "No Tracks to Add",
                         systemImage: "checkmark.circle",

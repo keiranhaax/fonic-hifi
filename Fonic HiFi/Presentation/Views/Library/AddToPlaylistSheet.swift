@@ -97,7 +97,8 @@ final class AddToPlaylistModel: ObservableObject {
         pendingPlaylistID = playlistID
         defer { pendingPlaylistID = nil }
         do {
-            _ = try await store.addTracks(trackIDs: trackIDs, toPlaylist: playlistID)
+            // The snapshot call returns only the playlist, not the whole library.
+            _ = try await store.addTracks(trackIDs, toPlaylist: playlistID)
             addedPlaylistIDs.insert(playlistID)
             completedAdditions += 1
             return true
