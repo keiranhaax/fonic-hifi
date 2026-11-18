@@ -268,6 +268,60 @@ struct PlaybackControllerTests {
         #expect(negotiator.preparedRequests.last?.channelCount == 1)
     }
 
+    @Test("an arming overtaken by a queue edit neither schedules the stale successor nor publishes it")
+    @MainActor
+    func staleArmingIsDropped() async throws {
+        let first = makeAudioTrack(name: "stale-first", duration: 180)
+        let second = makeAudioTrack(name: "stale-second", duration: 200)
+        let third = makeAudioTrack(name: "stale-third", duration: 220)
+        let harness = makeSmartHarness(tracks: [first, second, third], crossfadeDuration: 0, mode: .off)
+        let profiles = PlaybackControllerSuspendingLoudnessProvider()
+        harness.controller.setLoudnessProfileProvider(profiles)
+        // The start's own arming plans the pair and waits on the successor's
+        // analysis.
+        profiles.suspendedTrackID = second.id
+        let start = Task { @MainActor in
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        }
+        await profiles.waitUntilSuspended()
+
+        // Up Next changes meanwhile, and the queue refresh arms the new successor.
+        harness.queueManager.removeRemaining(at: IndexSet(integer: 0))
+        await harness.controller.refreshPreparedTransition()
+        #expect(harness.engine.scheduledTransitions.map(\.url) == [third.url])
+
+        profiles.release()
+        try await start.value
+
+        #expect(harness.engine.scheduledTransitions.map(\.url) == [third.url], "the stale arming did not schedule")
+        // The published successor is the current one, so a refresh keeps it.
+        let invalidationsBefore = harness.engine.invalidateCallCount
+        await harness.controller.refreshPreparedTransition()
+        #expect(harness.engine.invalidateCallCount == invalidationsBefore)
+    }
+
+    @Test("an arming in flight when transport stops does not arm the stopped engine")
+    @MainActor
+    func armingAfterStopIsDropped() async throws {
+        let first = makeAudioTrack(name: "stopped-first", duration: 180)
+        let second = makeAudioTrack(name: "stopped-second", duration: 200)
+        let harness = makeSmartHarness(tracks: [first, second], crossfadeDuration: 0, mode: .off)
+        let profiles = PlaybackControllerSuspendingLoudnessProvider()
+        harness.controller.setLoudnessProfileProvider(profiles)
+        profiles.suspendedTrackID = second.id
+        let start = Task { @MainActor in
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+        }
+        await profiles.waitUntilSuspended()
+
+        await harness.controller.stop()
+        profiles.release()
+        _ = await start.result
+
+        #expect(harness.engine.scheduledTransitions.isEmpty)
+        #expect(harness.stateManager.currentState == .stopped)
+    }
+
     @Test("seek routes to engine and updates playing state on success")
     @MainActor
     func seekRoutesToEngineOnSuccess() async throws {

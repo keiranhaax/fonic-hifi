@@ -174,6 +174,11 @@ final class PlaybackController {
     private var pendingCrossfadeCompletion = false
     private var preparedSuccessor: PreparedSuccessor?
     private var preparationRefreshGeneration: UInt64 = 0
+    /// Orders successor arming, which runs from play, resume, seek, selection
+    /// and the queue refresh chain without being serialized with them. Each
+    /// arming takes the next value; a command that drops the successor
+    /// advances it, so an arming that resumes after either is stale.
+    private var armingGeneration: UInt64 = 0
     /// Advances whenever transport changes owner: a start or crossfade the
     /// engine committed to, a stop, or a recovery. A natural completion
     /// belongs to the value it saw; a later one means it is obsolete.
@@ -323,7 +328,7 @@ final class PlaybackController {
 
             engineTouched = true
             armedSuccessor = preparedSuccessor
-            preparedSuccessor = nil
+            dropPreparedSuccessor()
             let preparedEngine = engineManager.currentEngine
             // A deferred engine switch is applied by `ensureEngine`, so the
             // old engine's preparation is not adopted.
@@ -472,7 +477,7 @@ final class PlaybackController {
 
             progressTimer.stop()
             activeOutputRequest = nil
-            preparedSuccessor = nil
+            dropPreparedSuccessor()
             activeGainStage = nil
             if let engine = activeEngine ?? engineManager.currentEngine {
                 await engine.stop()
@@ -550,7 +555,7 @@ final class PlaybackController {
 
         progressTimer.stop()
         // Pausing drops the engine's armed successor; resume re-prepares it.
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         await engine.pause()
 
         // A resume, seek, or load that landed during the engine's pause fade
@@ -575,7 +580,7 @@ final class PlaybackController {
     func stop() async {
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         activeGainStage = nil
         transportGeneration &+= 1
         progressTimer.stop()
@@ -604,7 +609,7 @@ final class PlaybackController {
         let duration = stateManager.currentState.duration ?? track.duration
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         transportGeneration &+= 1
         progressTimer.stop()
 
@@ -672,7 +677,7 @@ final class PlaybackController {
         let duration = await engine.duration
         stateManager.updateState(.seeking(targetTime: time, currentTime: currentTime))
         // Engines drop an armed gapless successor when they reschedule.
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
 
         do {
             try await engine.seek(to: time)
@@ -763,7 +768,7 @@ final class PlaybackController {
         crossfadeGeneration = generation
         pendingCrossfadeCompletion = false
         let hadArmedSuccessor = preparedSuccessor != nil
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
         do {
@@ -855,7 +860,7 @@ final class PlaybackController {
         preservedPosition: TimeInterval
     ) async throws {
         progressTimer.stop()
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         transportGeneration &+= 1
 
         let request = outputRequest(for: info)
@@ -890,7 +895,8 @@ final class PlaybackController {
             currentTime: position,
             playbackRate: 0
         )
-        await prepareUpcomingTrack(engine: engine)
+        // The rebuilt engine stays paused; resume arms its successor, as after
+        // any pause.
     }
 
     // MARK: - Helpers
@@ -1041,11 +1047,20 @@ final class PlaybackController {
         }
     }
 
+    /// Arms the engine with the successor of `trackID` (by default the
+    /// queue's current track) while transport plays on `engine`. After its
+    /// awaits it re-checks that it is still the latest arming and that the
+    /// engine, transport and successor are unchanged; a stale arming neither
+    /// schedules nor publishes, and a paused or stopped engine is never armed.
     private func prepareUpcomingTrack(
         engine: AudioEngineService,
         after trackID: UUID? = nil
     ) async {
+        armingGeneration &+= 1
+        let generation = armingGeneration
         guard isGaplessPreparationEligible,
+              stateManager.currentState.isPlaying,
+              Self.isSameEngine(engine, engineManager.currentEngine),
               let ownerID = trackID ?? queueManager.currentTrack?.id,
               let nextTrack = queueManager.peekNextAfterCompletion(after: ownerID)
         else {
@@ -1072,8 +1087,10 @@ final class PlaybackController {
         }
         let ownerDuration = await engine.duration
         let ownerPosition = await engine.currentTime
+        guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
         let armedAt = nowProvider()
         await engine.scheduleTransition(to: nextTrack.url, overlap: overlap, gainStage: transition.nextGainStage.plan)
+        guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
         preparedSuccessor = PreparedSuccessor(
             ownerID: ownerID,
             nextID: nextTrack.id,
@@ -1085,6 +1102,25 @@ final class PlaybackController {
             armedAt: armedAt,
             playbackRate: engineManager.configuration.playbackRate
         )
+    }
+
+    private func isArmingCurrent(
+        _ generation: UInt64,
+        engine: AudioEngineService,
+        ownerID: UUID,
+        nextID: UUID
+    ) -> Bool {
+        generation == armingGeneration
+            && crossfadeGeneration == nil
+            && stateManager.currentState.isPlaying
+            && Self.isSameEngine(engine, engineManager.currentEngine)
+            && queueManager.peekNextAfterCompletion(after: ownerID)?.id == nextID
+    }
+
+    /// Forgets the armed successor and makes any arming in flight stale.
+    private func dropPreparedSuccessor() {
+        preparedSuccessor = nil
+        armingGeneration &+= 1
     }
 
     /// Plan the handover from the track owning transport to `next`, with the
@@ -1194,7 +1230,7 @@ final class PlaybackController {
             return
         }
 
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         await engine.invalidatePreparedTransition()
 
         guard generation == preparationRefreshGeneration,
@@ -1256,7 +1292,7 @@ final class PlaybackController {
                 try await engine.seek(to: seekTarget)
                 // The engine dropped its armed successor when it rescheduled;
                 // it is re-armed once the loop is cleared.
-                preparedSuccessor = nil
+                dropPreparedSuccessor()
                 stateManager.updateTime(seekTarget, duration: total)
                 elapsedTime = seekTarget
                 forceNowPlayingUpdate = true
