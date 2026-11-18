@@ -33,6 +33,25 @@ final class LibraryPlaybackContextUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed, element.debugDescription)
     }
 
+    func testLibraryTrackRowSpeaksPlaybackAndItsInfoButtonFillsItsTarget() {
+        let app = launch()
+        app.tabBars.buttons["Library"].tap()
+
+        // A tap near the corner of the 44-point frame, well outside the glyph.
+        let info = app.buttons["Track information for Mirrors"]
+        XCTAssertTrue(info.waitForExistence(timeout: 10))
+        info.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.08)).tap()
+        let details = app.navigationBars["Track Details"]
+        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        details.buttons["Done"].tap()
+
+        let row = app.buttons["Play Mirrors by Semantic Artist"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value BEGINSWITH %@", "Now playing"), object: row)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 10), .completed, row.debugDescription)
+    }
+
     func testAlbumRowTapPlaysOnThroughTheAlbum() {
         let app = launch()
         app.tabBars.buttons["Library"].tap()

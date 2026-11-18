@@ -63,6 +63,8 @@ struct TrackListView: View {
                 } label: {
                     Image(systemName: "info.circle")
                         .frame(width: 44, height: 44)
+                        // A plain button hit-tests only the glyph without this.
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Track information for \(track.title)")

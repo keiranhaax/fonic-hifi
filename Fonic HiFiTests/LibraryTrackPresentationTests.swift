@@ -76,6 +76,20 @@ final class LibraryTrackPresentationTests: XCTestCase {
         XCTAssertEqual(start, 2)
     }
 
+    func testRowValueSpeaksThePlayingStateBeforeDetailsAndDuration() {
+        let duration = Duration.seconds(245).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+
+        XCTAssertEqual(TrackRowPlaybackState.accessibilityValue(.notCurrent, duration: 245), duration)
+        XCTAssertEqual(TrackRowPlaybackState.accessibilityValue(.playing, duration: 245), "Now playing, \(duration)")
+        XCTAssertEqual(
+            TrackRowPlaybackState.accessibilityValue(.paused, details: ["Hi-Res"], duration: 245),
+            "Paused, Hi-Res, \(duration)",
+            "A paused current row is announced, not only tinted"
+        )
+        XCTAssertEqual(TrackRowPlaybackState(isCurrent: true, isPlaying: false), .paused)
+        XCTAssertEqual(TrackRowPlaybackState(isCurrent: false, isPlaying: true), .notCurrent)
+    }
+
     private func makeEntity(channels: Int, bitrate: Int?) -> TrackEntity {
         TrackEntity(
             id: UUID(),

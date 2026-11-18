@@ -396,6 +396,10 @@ struct LibraryView: View {
             ForEach(Array(viewModel.tracks.enumerated()), id: \.element.id) { index, track in
                 TrackEntityRow(
                     track: track,
+                    playback: TrackRowPlaybackState(
+                        isCurrent: audioEngine.currentTrack?.id == track.id,
+                        isPlaying: audioEngine.isPlaying
+                    ),
                     onPlay: { playTracks(viewModel.tracks, startingAt: track.id) },
                     onInfo: { selectedTrack = track }
                 )
@@ -899,7 +903,9 @@ enum LibraryTrackQuality: Equatable {
 private struct TrackEntityRow: View {
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let track: TrackEntity
+    let playback: TrackRowPlaybackState
     let onPlay: () -> Void
     let onInfo: () -> Void
 
@@ -933,6 +939,14 @@ private struct TrackEntityRow: View {
                             .lineLimit(isAccessibilitySize ? 3 : 1)
 
                         detailsLayout {
+                            // The current track's marker: it moves while
+                            // playing and rests when paused.
+                            if playback != .notCurrent {
+                                Image(systemName: "waveform")
+                                    .font(.caption)
+                                    .symbolEffect(.variableColor.iterative, isActive: playback == .playing && !reduceMotion)
+                                    .foregroundStyle(.tint)
+                            }
                             if let quality {
                                 TrackQualityBadge(title: quality.title)
                             }
@@ -960,6 +974,8 @@ private struct TrackEntityRow: View {
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .frame(width: 44, height: 44)
+                    // A plain button hit-tests only the glyph without this.
+                    .contentShape(.rect)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Track information for \(track.title)")
@@ -967,14 +983,14 @@ private struct TrackEntityRow: View {
         .padding(.vertical, 6)
     }
 
-    /// Quality and a spoken duration, so VoiceOver hears "3 minutes, 5
-    /// seconds" rather than the clock text.
+    /// The playing state, quality and a spoken duration, so VoiceOver hears
+    /// which row is current and "3 minutes, 5 seconds" rather than the clock text.
     private var accessibilityDetails: String {
-        let seconds = track.duration.isFinite ? max(0, track.duration) : 0
-        let duration = Duration.seconds(seconds)
-            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
-        guard let quality else { return duration }
-        return [String(localized: quality.title), duration].joined(separator: ", ")
+        TrackRowPlaybackState.accessibilityValue(
+            playback,
+            details: quality.map { [String(localized: $0.title)] } ?? [],
+            duration: track.duration
+        )
     }
 }
 
