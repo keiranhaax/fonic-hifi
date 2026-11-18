@@ -594,8 +594,7 @@ struct LibraryView: View {
                 selectedAlbum = album
             } label: {
                 LazyArtworkView(
-                    albumTitle: album.title,
-                    albumArtist: album.albumArtist,
+                    albumId: album.id,
                     size: mosaicArtworkSize(size),
                     cornerRadius: 0,
                     placeholderIcon: "square.stack"
@@ -1017,8 +1016,7 @@ private struct AlbumEntityTile: View {
         VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geometry in
                 LazyArtworkView(
-                    albumTitle: album.title,
-                    albumArtist: album.albumArtist,
+                    albumId: album.id,
                     size: geometry.size.width,
                     cornerRadius: 12,
                     placeholderIcon: "square.stack"
