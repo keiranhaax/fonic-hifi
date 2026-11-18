@@ -7,13 +7,12 @@
 
 @preconcurrency import AudioKit
 import AVFoundation
-import Combine
 import Foundation
 import OSLog
 
 /// AudioKit-based implementation of AudioEngineService with native scheduling
 @MainActor
-public final class AudioKitEngineAdapter: NSObject, AudioEngineService, ObservableObject {
+public final class AudioKitEngineAdapter: NSObject, AudioEngineService {
     // MARK: - AudioKit Components
 
     private let engine = AudioEngine()
@@ -44,10 +43,10 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     private var playbackGeneration: UUID?
     private var pendingCompletion: (generation: UUID, slot: PlayerSlot)?
 
-    @Published public private(set) var _isPlaying = false
-    @Published public private(set) var _currentTime: TimeInterval = 0
-    @Published public private(set) var _duration: TimeInterval = 0
-    @Published public private(set) var _volume: Float = 1.0
+    private var _isPlaying = false
+    private var _currentTime: TimeInterval = 0
+    private var _duration: TimeInterval = 0
+    private var _volume: Float = 1.0
 
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
