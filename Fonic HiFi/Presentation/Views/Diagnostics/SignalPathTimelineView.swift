@@ -533,14 +533,18 @@ struct SignalPathTimelineModel: Equatable {
 @MainActor
 struct SignalPathTimelineView: View {
     let snapshot: SignalPathSnapshot
+    /// Projected once per snapshot: body passes, including every expansion
+    /// toggle, reuse it instead of rebuilding it for each node.
+    private let model: SignalPathTimelineModel
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedNodes: Set<SignalPathTimelineNodeKind> = []
 
-    private var model: SignalPathTimelineModel {
-        SignalPathTimelineModel(snapshot: snapshot)
+    init(snapshot: SignalPathSnapshot) {
+        self.snapshot = snapshot
+        model = SignalPathTimelineModel(snapshot: snapshot)
     }
 
     var body: some View {
@@ -592,9 +596,10 @@ struct SignalPathTimelineView: View {
     }
 
     private var timelineNodes: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(model.nodes.enumerated()), id: \.element.id) { index, node in
-                timelineNode(node, isLast: index == model.nodes.count - 1)
+        let nodes = model.nodes
+        return VStack(spacing: 0) {
+            ForEach(Array(nodes.enumerated()), id: \.element.id) { index, node in
+                timelineNode(node, isLast: index == nodes.count - 1)
             }
         }
     }
