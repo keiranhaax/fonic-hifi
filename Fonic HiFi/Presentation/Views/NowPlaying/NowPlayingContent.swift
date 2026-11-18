@@ -1017,14 +1017,13 @@ struct NowPlayingContent: View {
         }
     }
 
-    /// Asks for the opposite of what the heart shows. The stored value is read
-    /// first, so a heart that went stale cannot remove a favorite by mistake.
+    /// Asks for the opposite of what the heart shows, as an explicit value, so
+    /// a heart that went stale cannot remove a favorite by toggling it.
     private func toggleFavorite() {
         guard let track = audioService.currentTrack,
               let trackDataActor = dataManager?.trackDataActor else { return }
         let trackID = track.id
         let requested = !isFavorite
-        let repository = libraryRepository ?? dataManager?.makeLibraryRepository()
 
         favoriteFeedbackTrigger += 1
 
@@ -1032,8 +1031,8 @@ struct NowPlayingContent: View {
             do {
                 let persistedValue = try await NowPlayingFavoriteUpdate.set(
                     requested,
-                    readPersisted: { try await repository?.track(id: trackID)?.isFavorite },
-                    toggle: { try await trackDataActor.toggleFavorite(trackUUID: trackID) }
+                    save: { try await trackDataActor.setFavorite(trackUUID: trackID, isFavorite: $0) },
+                    updateQueuedEntries: { audioService.updateQueuedFavorite($0, forTrackID: trackID) }
                 )
                 track.isFavorite = persistedValue
                 if trackDetails?.trackID == trackID {

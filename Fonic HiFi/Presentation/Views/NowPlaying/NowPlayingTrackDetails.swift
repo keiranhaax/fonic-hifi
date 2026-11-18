@@ -38,23 +38,21 @@ struct NowPlayingTrackDetails: Equatable {
     }
 }
 
-/// Sets the favorite through the data actor's toggle without trusting the
-/// heart's last-known state.
+/// Saves the favorite the listener asked for and brings the queue in step.
 @MainActor
 enum NowPlayingFavoriteUpdate {
-    /// Makes the stored favorite `isFavorite` and returns the persisted value.
-    /// The stored value is read first, so a heart that was stale (the track
-    /// was favorited elsewhere, or before it was queued) never toggles a
-    /// favorite away when the listener asked to keep it.
+    /// Stores `isFavorite` with the data layer's explicit set, so a heart that
+    /// was stale can never flip a saved favorite the wrong way, then updates
+    /// every queued entry of the track with the persisted value. The queue
+    /// update does not depend on what is playing afterwards, so a track
+    /// change during the save cannot skip it. Returns the persisted value.
     static func set(
         _ isFavorite: Bool,
-        readPersisted: () async throws -> Bool?,
-        toggle: () async throws -> Bool
+        save: (Bool) async throws -> Bool,
+        updateQueuedEntries: (Bool) -> Void
     ) async throws -> Bool {
-        if let persisted = try await readPersisted(), persisted == isFavorite {
-            return persisted
-        }
-        try Task.checkCancellation()
-        return try await toggle()
+        let persisted = try await save(isFavorite)
+        updateQueuedEntries(persisted)
+        return persisted
     }
 }
