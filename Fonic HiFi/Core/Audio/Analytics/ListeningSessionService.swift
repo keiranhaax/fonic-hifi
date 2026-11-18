@@ -201,11 +201,15 @@ public final class ListeningSessionService {
             : 0.0
 
         // Only record sessions that lasted at least the minimum duration. A
-        // track shorter than that which played to its end still counts.
-        let isCompletedShortTrack = wasCompleted
-            && session.trackDuration > 0
-            && session.trackDuration < minimumSessionDuration
-        guard durationListened >= minimumSessionDuration || isCompletedShortTrack else {
+        // track that played to its end needs only the play-count share of its
+        // length when that is shorter, so a track at or below the minimum
+        // still counts although measured time falls a little short of its
+        // length. A long track reached by seeking to its end still needs the
+        // minimum.
+        let requiredDuration = wasCompleted && session.trackDuration > 0
+            ? min(minimumSessionDuration, session.trackDuration * playCountThreshold)
+            : minimumSessionDuration
+        guard durationListened >= requiredDuration else {
             logger.debug("Session too short to record: \(durationListened, privacy: .private)s")
             return
         }
