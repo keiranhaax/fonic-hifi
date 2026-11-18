@@ -83,7 +83,7 @@ final class ImportPipelineContractTests: XCTestCase {
         let count = try await trackActor.getTracksCount()
         XCTAssertEqual(count, 0)
         XCTAssertEqual(service.importErrors.count, 1)
-        XCTAssertTrue(service.recentlyImported.isEmpty)
+        XCTAssertEqual(service.importedTrackCount, 0)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: music.path).isEmpty)
         XCTAssertEqual(try Data(contentsOf: source), data)
     }
@@ -276,7 +276,7 @@ final class ImportPipelineContractTests: XCTestCase {
         guard case .cancelled = service.importOutcome else { return XCTFail("Expected cancelled") }
         let count = try await trackActor.getTracksCount()
         XCTAssertEqual(count, 0)
-        XCTAssertTrue(service.recentlyImported.isEmpty)
+        XCTAssertEqual(service.importedTrackCount, 0)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: musicDirectory.path).isEmpty)
         XCTAssertEqual(try Data(contentsOf: files[0]), originalData)
 
@@ -292,7 +292,7 @@ final class ImportPipelineContractTests: XCTestCase {
         finishObservation.cancel()
         let finalCount = try await trackActor.getTracksCount()
         XCTAssertEqual(finalCount, 1)
-        XCTAssertEqual(service.recentlyImported.count, 1)
+        XCTAssertEqual(service.importedTrackCount, 1)
         XCTAssertEqual(try Data(contentsOf: files[0]), originalData)
     }
 

@@ -477,67 +477,55 @@ actor FileImportProcessor {
         var iterator = files.makeAsyncIterator()
         let concurrency = max(1, maxConcurrentTasks)
 
-        var hashCache = await loadSourceHashCache(from: trackDataActor, logger: logger)
+        // The cache is owned by this loop alone and consulted before a worker
+        // starts, so workers never hold a copy that the next success would
+        // have to duplicate.
+        let loadedCache = await loadSourceHashCache(from: trackDataActor, logger: logger)
+        var hashCache = loadedCache.cache
         guard !Task.isCancelled else { return }
         var stats = ImportQueueStats()
 
         await withTaskGroup(of: ProcessedFileResult?.self) { group in
-            for _ in 0 ..< concurrency {
-                guard !Task.isCancelled else { break }
-                guard let discoveredFile = await iterator.next() else { break }
+            var inFlight = 0
+            var isExhausted = false
+            var isStopped = false
 
-                let currentCache = hashCache
-                group.addTask {
-                    await Self.processDiscoveredFile(
-                        discoveredFile,
-                        hashCache: currentCache,
-                        baseDirectory: baseDirectory,
-                        metadataExtractor: metadataExtractor,
-                        trackDataActor: trackDataActor,
-                        securityAccessor: securityAccessor,
-                        logger: logger,
-                        formatValidator: formatValidator,
-                        materializer: materializer,
-                        coordinatedCopy: coordinatedCopy,
-                        fileMover: fileMover,
-                        fileRemover: fileRemover,
-                    )
-                }
-                stats.recordLaunch()
-            }
+            while !isStopped {
+                // Keep up to `concurrency` imports running.
+                while !isStopped, !isExhausted, inFlight < concurrency {
+                    if Task.isCancelled {
+                        isStopped = true
+                        break
+                    }
+                    guard let discoveredFile = await iterator.next() else {
+                        isExhausted = true
+                        break
+                    }
 
-            while let next = await group.next() {
-                guard let result = next else {
-                    group.cancelAll()
-                    break
-                }
+                    if hashCache.contains(
+                        urlHash: discoveredFile.originalURL.librarySourceHash(),
+                        bookmarkHash: discoveredFile.securityScopedBookmark?.sha256Hex(),
+                        urlString: discoveredFile.originalURL.absoluteString
+                    ) {
+                        logger.notice("Duplicate import skipped (cache hit): \(discoveredFile.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
+                        let result = ProcessedFileResult(file: discoveredFile, outcome: .duplicate, duration: 0)
+                        stats.recordLaunch()
+                        stats.recordCompletion(for: result)
+                        if !Self.consumerIsActive(after: continuation.yield(result)) {
+                            isStopped = true
+                        }
+                        continue
+                    }
 
-                stats.recordCompletion(for: result)
-
-                if result.succeeded {
-                    let urlHash = result.file.originalURL.librarySourceHash()
-                    let bookmarkHash = result.file.securityScopedBookmark?.sha256Hex()
-                    let urlString = result.file.originalURL.absoluteString
-                    hashCache.addEntry(urlHash: urlHash, bookmarkHash: bookmarkHash, urlString: urlString)
-                }
-
-                let yieldResult = continuation.yield(result)
-                guard Self.consumerIsActive(after: yieldResult) else {
-                    group.cancelAll()
-                    break
-                }
-
-                if Task.isCancelled {
-                    group.cancelAll()
-                    break
-                }
-
-                if let discoveredFile = await iterator.next() {
-                    let currentCache = hashCache
+                    // A loaded cache already answers the source checks, so the
+                    // per-file library query is needed only without it, or for a
+                    // source inside the managed folder (the cache has no managed URLs).
+                    let checksLibraryFirst = !loadedCache.isComplete ||
+                        Self.isInside(discoveredFile.originalURL, directory: baseDirectory)
                     group.addTask {
                         await Self.processDiscoveredFile(
                             discoveredFile,
-                            hashCache: currentCache,
+                            checksLibraryFirst: checksLibraryFirst,
                             baseDirectory: baseDirectory,
                             metadataExtractor: metadataExtractor,
                             trackDataActor: trackDataActor,
@@ -550,8 +538,25 @@ actor FileImportProcessor {
                             fileRemover: fileRemover,
                         )
                     }
+                    inFlight += 1
                     stats.recordLaunch()
                 }
+
+                guard !isStopped, inFlight > 0, let next = await group.next() else { break }
+                inFlight -= 1
+                guard let result = next else { break }
+
+                stats.recordCompletion(for: result)
+
+                if result.succeeded {
+                    let urlHash = result.file.originalURL.librarySourceHash()
+                    let bookmarkHash = result.file.securityScopedBookmark?.sha256Hex()
+                    let urlString = result.file.originalURL.absoluteString
+                    hashCache.addEntry(urlHash: urlHash, bookmarkHash: bookmarkHash, urlString: urlString)
+                }
+
+                let yieldResult = continuation.yield(result)
+                guard Self.consumerIsActive(after: yieldResult), !Task.isCancelled else { break }
 
                 logQueueProgressIfNeeded(stats: &stats, logger: logger)
             }
@@ -575,21 +580,29 @@ actor FileImportProcessor {
         }
     }
 
+    /// `isComplete` is false when loading failed and the cache is empty, so
+    /// each file must be checked against the library instead.
     private static func loadSourceHashCache(
         from trackDataActor: TrackDataActor,
         logger: Logger
-    ) async -> SourceHashCache {
+    ) async -> (cache: SourceHashCache, isComplete: Bool) {
         do {
-            return try await trackDataActor.loadSourceHashCache()
+            return (try await trackDataActor.loadSourceHashCache(), true)
         } catch {
             logger.warning("Failed to load hash cache, falling back to per-file checks: \(error.localizedDescription, privacy: .private)")
-            return SourceHashCache()
+            return (SourceHashCache(), false)
         }
+    }
+
+    private static func isInside(_ url: URL, directory: URL) -> Bool {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        return path.count > root.count && path.starts(with: root)
     }
 
     private static func processDiscoveredFile(
         _ file: DiscoveredAudioFile,
-        hashCache: SourceHashCache,
+        checksLibraryFirst: Bool,
         baseDirectory: URL,
         metadataExtractor: MetadataExtracting,
         trackDataActor: TrackDataActor,
@@ -603,24 +616,12 @@ actor FileImportProcessor {
     ) async -> ProcessedFileResult? {
         let taskStart = Date()
 
-        let urlHash = file.originalURL.librarySourceHash()
-        let bookmarkHash = file.securityScopedBookmark?.sha256Hex()
-        let urlString = file.originalURL.absoluteString
-
         do {
             try Task.checkCancellation()
 
-            if hashCache.contains(urlHash: urlHash, bookmarkHash: bookmarkHash, urlString: urlString) {
-                logger.notice("Duplicate import skipped (cache hit): \(file.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
-                return ProcessedFileResult(
-                    file: file,
-                    outcome: .duplicate,
-                    duration: Date().timeIntervalSince(taskStart),
-                )
-            }
-
             let importResult = try await Self.importFile(
                 file,
+                checksLibraryFirst: checksLibraryFirst,
                 baseDirectory: baseDirectory,
                 metadataExtractor: metadataExtractor,
                 trackDataActor: trackDataActor,
@@ -880,6 +881,7 @@ actor FileImportProcessor {
 
     private static func importFile(
         _ file: DiscoveredAudioFile,
+        checksLibraryFirst: Bool = true,
         baseDirectory: URL,
         metadataExtractor: MetadataExtracting,
         trackDataActor: TrackDataActor,
@@ -897,7 +899,9 @@ actor FileImportProcessor {
         )
         defer { stopAccess() }
 
-        if let existingTrackID = try await trackDataActor.trackExists(
+        // The claim below re-checks atomically; this early check only avoids
+        // copying a file the library already has.
+        if checksLibraryFirst, let existingTrackID = try await trackDataActor.trackExists(
             for: file.originalURL,
             bookmark: file.securityScopedBookmark
         ) {

@@ -323,6 +323,44 @@ final class FileImportProcessorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(track.replayGainTrack), -3, accuracy: 0.001)
     }
 
+    @MainActor
+    func testManagedSourceIsADuplicateWithoutAnotherCopy() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let schema = Schema([Track.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let trackActor = TrackDataActor(modelContainer: container)
+        let copiedSources = MaterializedURLRecorder()
+        let processor = FileImportProcessor(
+            trackDataActor: trackActor,
+            metadataExtractor: StubMetadataExtractor(),
+            securityAccessor: StubSecurityAccessor(),
+            musicContainerURL: managedDirectory,
+            coordinatedCopy: { source, destination in
+                copiedSources.record(source)
+                try FileImportProcessor.copyFileContents(from: source, to: destination)
+            },
+        )
+        let source = try XCTUnwrap(makeTemporaryFiles(count: 1, testCase: self).first)
+        let first = await processor.processFiles(
+            [FileImportProcessor.DiscoveredAudioFile(originalURL: source, securityScopedBookmark: nil)],
+            maxConcurrentTasks: 1
+        )
+        XCTAssertEqual(first.filter(\.succeeded).count, 1)
+        let managedURL = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<Track>()).first?.url)
+
+        // Picking the library's own copy, for example through the Files app.
+        let second = await processor.processFiles(
+            [FileImportProcessor.DiscoveredAudioFile(originalURL: managedURL, securityScopedBookmark: nil)],
+            maxConcurrentTasks: 1
+        )
+
+        XCTAssertTrue(second.first?.isDuplicate == true)
+        XCTAssertEqual(copiedSources.urls.count, 1, "The managed file is recognized before it is copied")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).count, 1)
+        let trackCount = try await trackActor.getTracksCount()
+        XCTAssertEqual(trackCount, 1)
+    }
+
     func testChunkedCopyCopiesEveryByte() throws {
         let directory = try makeTemporaryTestDirectory(named: "ChunkedCopy", testCase: self)
         let source = directory.appendingPathComponent("source.bin")

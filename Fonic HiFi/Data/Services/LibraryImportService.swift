@@ -66,9 +66,6 @@ public final class LibraryImportService: ObservableObject {
     /// Import errors encountered
     @Published public private(set) var importErrors: [ImportError] = []
 
-    /// Recently imported track identifiers
-    @Published public private(set) var recentlyImported: [PersistentIdentifier] = []
-
     /// Tracks the most recent import added. It is not published per file;
     /// read it when `importOutcome` changes.
     public private(set) var importedTrackCount: Int = 0
@@ -86,12 +83,18 @@ public final class LibraryImportService: ObservableObject {
     private let statisticsInvalidator: () -> Void
     private let fileProcessingConcurrency: Int
     private let mutationPolicy: DataMutationPolicy
+    private let progressPublishInterval: Duration
 
     // MARK: - Private Properties
 
     private var importTask: Task<Void, Never>?
     private var importGeneration: UUID?
     private var isCancellationRequested = false
+    /// Live counts; the published `filesProcessed` and `totalFiles` follow them
+    /// at most every `progressPublishInterval`.
+    private var processedFileCount = 0
+    private var discoveredFileCount = 0
+    private var lastProgressPublish: ContinuousClock.Instant?
 
     // MARK: - Initialization
 
@@ -109,19 +112,26 @@ public final class LibraryImportService: ObservableObject {
         self.statisticsInvalidator = statisticsInvalidator
         self.fileProcessingConcurrency = max(1, fileProcessingConcurrency)
         self.mutationPolicy = mutationPolicy
+        progressPublishInterval = Self.defaultProgressPublishInterval
     }
 
     init(
         fileProcessor: FileImportProcessor,
         fileProcessingConcurrency: Int = 4,
         mutationPolicy: DataMutationPolicy = .normal,
+        progressPublishInterval: Duration = LibraryImportService.defaultProgressPublishInterval,
         statisticsInvalidator: @escaping () -> Void = {},
     ) {
         self.fileProcessor = fileProcessor
         self.statisticsInvalidator = statisticsInvalidator
         self.fileProcessingConcurrency = max(1, fileProcessingConcurrency)
         self.mutationPolicy = mutationPolicy
+        self.progressPublishInterval = progressPublishInterval
     }
+
+    /// Progress changes reach observers at most this often; the final counts
+    /// are always published.
+    static let defaultProgressPublishInterval: Duration = .milliseconds(100)
 
     // MARK: - Public Methods
 
@@ -142,10 +152,12 @@ public final class LibraryImportService: ObservableObject {
         isImportComplete = false
         filesProcessed = 0
         totalFiles = 0
+        processedFileCount = 0
+        discoveredFileCount = 0
+        lastProgressPublish = nil
         isDiscoveringFiles = false
         isCancellationRequested = false
         importErrors.removeAll()
-        recentlyImported.removeAll()
         importedTrackCount = 0
         isImporting = true
         statusMessage = ImportStatus.scanning
@@ -219,7 +231,6 @@ public final class LibraryImportService: ObservableObject {
 
             let file = FileImportProcessor.DiscoveredAudioFile(originalURL: url, securityScopedBookmark: bookmark)
             let identifier = try await self.fileProcessor.processAudioFile(file)
-            self.recentlyImported.append(identifier)
             self.importedTrackCount += 1
             statisticsInvalidator()
             return identifier
@@ -248,10 +259,12 @@ public final class LibraryImportService: ObservableObject {
         isImportComplete = false
         filesProcessed = 0
         totalFiles = 0
+        processedFileCount = 0
+        discoveredFileCount = 0
+        lastProgressPublish = nil
         isDiscoveringFiles = false
         isCancellationRequested = false
         importErrors.removeAll()
-        recentlyImported.removeAll()
         importedTrackCount = 0
         isImporting = true
         statusMessage = ImportStatus.scanning
@@ -327,7 +340,7 @@ public final class LibraryImportService: ObservableObject {
             guard self.ownsImportState(generation) else { return }
             self.finishDiscovery()
             let discoveryElapsed = Date().timeIntervalSince(discoveryStarted)
-            self.logger.info("import.discovery.summary discovered=\(self.totalFiles, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
+            self.logger.info("import.discovery.summary discovered=\(self.discoveredFileCount, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
         }
 
         let discoveryTask = Task(priority: .userInitiated) {
@@ -381,8 +394,7 @@ public final class LibraryImportService: ObservableObject {
 
                 accumulatedDuration += result.duration
 
-                if let identifier = result.identifier {
-                    self.recentlyImported.append(identifier)
+                if result.identifier != nil {
                     self.importedTrackCount += 1
                     successes += 1
                     Metrics.increment(.importsCompleted, metadata: [
@@ -411,17 +423,17 @@ public final class LibraryImportService: ObservableObject {
 
                 self.updateProgress()
 
-                let processed = self.filesProcessed
-                if processed % 20 == 0 || processed == self.totalFiles {
+                let processed = self.processedFileCount
+                if processed % 20 == 0 || processed == self.discoveredFileCount {
                     let elapsed = Date().timeIntervalSince(processingStarted)
                     let throughput = elapsed > 0 ? Double(processed) / elapsed : Double(processed)
-                    let remaining = self.totalFiles - processed
+                    let remaining = self.discoveredFileCount - processed
                     let throughputLabel = String(format: "%.2f", throughput)
                     self.logger.info(
                         """
                         import.pipeline.progress processed=\(processed, privacy: .public) successes=\(successes, privacy: .public)
                         duplicates=\(duplicates, privacy: .public) failures=\(failures, privacy: .public) remaining=\(remaining, privacy: .public)
-                        discovered=\(self.totalFiles, privacy: .public) concurrency=\(concurrency, privacy: .public) throughput=\(throughputLabel, privacy: .public)
+                        discovered=\(self.discoveredFileCount, privacy: .public) concurrency=\(concurrency, privacy: .public) throughput=\(throughputLabel, privacy: .public)
                         """
                     )
                 }
@@ -439,7 +451,8 @@ public final class LibraryImportService: ObservableObject {
         }
 
         guard ownsImportState(generation) else { return }
-        let totalDiscovered = totalFiles
+        publishProgress(force: true)
+        let totalDiscovered = discoveredFileCount
         if successes > 0 {
             statisticsInvalidator()
         }
@@ -510,30 +523,41 @@ public final class LibraryImportService: ObservableObject {
 
     /// Update import progress
     private func updateProgress() {
-        self.filesProcessed += 1
+        processedFileCount += 1
         publishProgress()
     }
 
     private func recordDiscoveredFileCount(_ count: Int) {
-        guard count > totalFiles else { return }
-        totalFiles = count
+        guard count > discoveredFileCount else { return }
+        discoveredFileCount = count
         publishProgress()
     }
 
     private func finishDiscovery() {
         isDiscoveringFiles = false
-        publishProgress()
+        publishProgress(force: true)
     }
 
-    /// The progress fraction only means something once discovery has a final
-    /// total; until then the surface shows an indeterminate bar. A cancelled
-    /// session keeps its "Import cancelled" status.
-    private func publishProgress() {
-        importProgress = totalFiles > 0 ? Double(filesProcessed) / Double(totalFiles) : 0.0
+    /// Publishes the live counts at most every `progressPublishInterval`, and
+    /// only values that changed, so a large import does not redraw observers
+    /// for every file. The progress fraction only means something once
+    /// discovery has a final total; until then the surface shows an
+    /// indeterminate bar. A cancelled session keeps its "Import cancelled" status.
+    private func publishProgress(force: Bool = false) {
+        let now = ContinuousClock.now
+        if !force, let lastProgressPublish, lastProgressPublish.duration(to: now) < progressPublishInterval {
+            return
+        }
+        lastProgressPublish = now
+        if totalFiles != discoveredFileCount { totalFiles = discoveredFileCount }
+        if filesProcessed != processedFileCount { filesProcessed = processedFileCount }
+        let progress = totalFiles > 0 ? Double(filesProcessed) / Double(totalFiles) : 0.0
+        if importProgress != progress { importProgress = progress }
         guard !isCancellationRequested else { return }
-        statusMessage = isDiscoveringFiles
+        let message = isDiscoveringFiles
             ? ImportStatus.discovering(totalFiles)
             : ImportStatus.processed(filesProcessed, total: totalFiles)
+        if statusMessage != message { statusMessage = message }
     }
 
     private func ownsImportState(_ generation: UUID?) -> Bool {

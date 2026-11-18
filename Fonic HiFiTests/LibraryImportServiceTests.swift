@@ -83,7 +83,7 @@ final class LibraryImportServiceTests: XCTestCase {
         let firstImport = await service.importSingleFile(fileURL)
         let duplicateImport = await service.importSingleFile(fileURL)
 
-        XCTAssertEqual(service.recentlyImported.count, 1)
+        XCTAssertEqual(service.importedTrackCount, 1)
         XCTAssertEqual(service.importErrors.count, 1)
         XCTAssertNotNil(firstImport)
         XCTAssertNil(duplicateImport)
@@ -202,6 +202,24 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertFalse(service.isDiscoveringFiles)
     }
 
+    func testProgressIsPublishedInBatchesWithExactFinalCounts() async throws {
+        let environment = try makeImportTestEnvironment(progressPublishInterval: .seconds(60))
+        let service = environment.service
+        let files = try makeTemporaryAudioFiles(count: 12, testCase: self)
+        var processedUpdates: [Int] = []
+        let observation = service.$filesProcessed.dropFirst().sink { processedUpdates.append($0) }
+        defer { observation.cancel() }
+
+        await service.executeImportPipeline(urls: files)
+
+        XCTAssertEqual(service.filesProcessed, files.count)
+        XCTAssertEqual(service.totalFiles, files.count)
+        XCTAssertEqual(service.importedTrackCount, files.count)
+        XCTAssertEqual(service.importProgress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(processedUpdates.last, files.count)
+        XCTAssertLessThan(processedUpdates.count, files.count, "Progress is not published once per file")
+    }
+
     func testImportPipelineStreamsDiscoveryCounts() async throws {
         let environment = try makeImportTestEnvironment(metadataExtractor: SlowMetadataExtractor(delay: 0.01))
         let service = environment.service
@@ -276,7 +294,7 @@ final class LibraryImportServiceTests: XCTestCase {
 
         XCTAssertEqual(service.totalFiles, scenario.totalFiles)
         XCTAssertEqual(service.filesProcessed, scenario.totalFiles)
-        XCTAssertEqual(service.recentlyImported.count, scenario.totalFiles)
+        XCTAssertEqual(service.importedTrackCount, scenario.totalFiles)
         XCTAssertTrue(service.importErrors.isEmpty)
         XCTAssertEqual(environment.invalidationCount(), 1)
         XCTAssertEqual(service.importProgress, 1.0, accuracy: 0.0001)

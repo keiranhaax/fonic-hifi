@@ -16,7 +16,8 @@ func makeImportTestEnvironment(
     metadataExtractor: MetadataExtracting = TestMetadataExtractor(),
     fileProcessingConcurrency: Int = 2,
     isStoredInMemoryOnly: Bool = true,
-    musicContainerURL: URL? = nil
+    musicContainerURL: URL? = nil,
+    progressPublishInterval: Duration = LibraryImportService.defaultProgressPublishInterval
 ) throws -> ImportTestEnvironment {
     let schema = Schema([Track.self])
     let configuration = ModelConfiguration(isStoredInMemoryOnly: isStoredInMemoryOnly)
@@ -32,6 +33,7 @@ func makeImportTestEnvironment(
     let service = LibraryImportService(
         fileProcessor: fileProcessor,
         fileProcessingConcurrency: fileProcessingConcurrency,
+        progressPublishInterval: progressPublishInterval,
         statisticsInvalidator: { invalidations += 1 }
     )
 

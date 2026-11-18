@@ -165,7 +165,7 @@ final class ImportPipelineTests: XCTestCase {
 
         XCTAssertEqual(importService.totalFiles, urls.count)
         XCTAssertEqual(importService.filesProcessed, urls.count)
-        XCTAssertEqual(importService.recentlyImported.count, urls.count)
+        XCTAssertEqual(importService.importedTrackCount, urls.count)
         XCTAssertTrue(importService.importErrors.isEmpty)
         XCTAssertEqual(invalidationCount, 1)
         XCTAssertEqual(importService.importProgress, 1.0, accuracy: 0.0001)
