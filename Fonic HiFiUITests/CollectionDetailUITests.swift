@@ -143,9 +143,11 @@ final class CollectionDetailUITests: XCTestCase {
         app.buttons["Open artist Semantic Artist"].tap()
         let scroll = app.scrollViews["ArtistDetailScroll"]
         XCTAssertTrue(scroll.waitForExistence(timeout: 5))
-        // The artist lists its tracks by title: Here Again, Lost in Between, Mirrors, ...
-        let lost = app.buttons["Play Lost in Between"]
-        for _ in 0 ..< 6 where !lost.isHittable { scroll.swipeUp() }
+        // Track rows show under All Tracks, listed by title: Here Again, Lost in Between, Mirrors, ...
+        scroll.buttons["All Tracks"].tap()
+        let lost = scroll.buttons["Play Lost in Between"]
+        for _ in 0 ..< 4 where !lost.isHittable { scroll.swipeUp() }
+        XCTAssertTrue(lost.isHittable)
         lost.tap()
         let playing = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Playing"), object: lost)
         XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 5), .completed)
