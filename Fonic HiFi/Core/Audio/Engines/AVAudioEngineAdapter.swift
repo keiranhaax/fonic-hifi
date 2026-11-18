@@ -207,9 +207,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// Tracks which player is currently active (true = primary)
     private var isPrimaryActive = true
 
-    /// File prepared for gapless playback on secondary player
-    private var preparedFile: AVAudioFile?
-
     /// Whether a next track has been prepared for gapless playback
     public private(set) var hasNextPrepared = false
 
@@ -236,9 +233,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// interruption, after which the player has no render time; transport
     /// falls back to this observation rather than to the schedule's start.
     private var lastRenderedPlaybackFrame: AVAudioFramePosition?
-
-    /// Last render time for tracking playback position
-    private var lastRenderTime: AVAudioTime?
 
     private struct PreparedGaplessTransition {
         let url: URL
@@ -321,7 +315,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private var completionHandler: (() -> Void)?
 
     /// Performance metrics collector
-    private var metricsStartTime: Date?
     private let renderDiscontinuities = RenderDiscontinuityCounter(isRecording: false)
 
     /// Samples above full scale at the main mixer's output for the sounding
@@ -581,7 +574,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             try activePlayer.playAudio()
             isSuspendedWithPendingSchedule = false
             playbackState = await .playing(currentTime: currentTime, duration: duration)
-            metricsStartTime = Date()
             await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
             if transportFadeGeneration == fadeGeneration {
                 transportFadeGeneration = nil
@@ -613,8 +605,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         playbackState = await .playing(currentTime: currentTime, duration: duration)
 
         // Progress timer is managed by AudioEngineFacade
-        // Record metrics start time
-        metricsStartTime = Date()
         renderDiscontinuities.reset()
     }
 
@@ -668,7 +658,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         audioFile = nil
         totalFrames = 0
         scheduledStartFrame = 0
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         playbackGeneration = nil
@@ -714,7 +703,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activePlayer.stop()
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -793,8 +781,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // only prepared; load, play and recovery own the restart.
         do {
             // Load the next file
-            preparedFile = try AVAudioFile(forReading: url)
-            guard let file = preparedFile else { return }
+            let file = try AVAudioFile(forReading: url)
 
             inactivePlayer.stop()
             hasNextPrepared = true
@@ -877,7 +864,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             )
         } catch {
             logger.error("Failed to prepare next track: \(error.localizedDescription, privacy: .private)")
-            preparedFile = nil
             preparedTransition = nil
             hasNextPrepared = false
         }
@@ -1059,7 +1045,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if hadOverlap, transportFadeGeneration == nil {
             activeGainNode.outputVolume = linearGain(for: activeGainStage)
         }
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -1724,7 +1709,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activeGainStage = crossfadeTargetGainStage
         activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -2018,7 +2002,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         totalFrames = transition.file.length
         scheduledStartFrame = 0
         playbackGeneration = transition.nextGeneration
-        preparedFile = nil
         preparedTransition = nil
         hasNextPrepared = false
         unconsumedPreparedURL = transition.url
