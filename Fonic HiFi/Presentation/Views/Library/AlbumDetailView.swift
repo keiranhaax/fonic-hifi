@@ -5,7 +5,8 @@ import SwiftUI
 struct AlbumDetailView: View {
     let album: AlbumEntity
     @ObservedObject var viewModel: LibraryViewModel
-    let onPlayTrack: (TrackEntity) -> Void
+    /// Plays the given tracks in order from the track with the given ID.
+    let onPlayTracks: ([TrackEntity], UUID) -> Void
     let onPlayAlbum: ([TrackEntity], Bool) -> Void
 
     @Environment(\.locale) private var locale
@@ -102,7 +103,7 @@ struct AlbumDetailView: View {
         }
         .countingLibraryChanges($libraryChanges)
         .navigationDestination(item: $selectedAlbum) { album in
-            AlbumDetailView(album: album, viewModel: viewModel, onPlayTrack: onPlayTrack, onPlayAlbum: onPlayAlbum)
+            AlbumDetailView(album: album, viewModel: viewModel, onPlayTracks: onPlayTracks, onPlayAlbum: onPlayAlbum)
         }
     }
 
@@ -131,7 +132,7 @@ struct AlbumDetailView: View {
                     CollectionTrackRow(
                         number: track.trackNumber ?? index + 1, title: track.title, duration: track.formattedDuration,
                         isCurrent: audioEngine.currentTrack?.id == track.id, isPlaying: audioEngine.isPlaying,
-                        play: { onPlayTrack(track) }
+                        play: { onPlayTracks(tracks, track.id) }
                     ) {
                         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
                             audioEngine.enqueueNext(track.asTrackRepresentation())

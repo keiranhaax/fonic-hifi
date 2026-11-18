@@ -6,7 +6,8 @@ import SwiftUI
 struct ArtistEntityDetailView: View {
     let artist: ArtistEntity
     @ObservedObject var viewModel: LibraryViewModel
-    let onPlayTrack: (TrackEntity) -> Void
+    /// Plays the given tracks in order from the track with the given ID.
+    let onPlayTracks: ([TrackEntity], UUID) -> Void
     let onPlayAlbum: ([TrackEntity], Bool) -> Void
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
@@ -51,7 +52,7 @@ struct ArtistEntityDetailView: View {
         .navigationTitle("Artist")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $selectedAlbum) { album in
-            AlbumDetailView(album: album, viewModel: viewModel, onPlayTrack: onPlayTrack, onPlayAlbum: onPlayAlbum)
+            AlbumDetailView(album: album, viewModel: viewModel, onPlayTracks: onPlayTracks, onPlayAlbum: onPlayAlbum)
         }
         .sheet(item: $playlistRequest) { request in
             AddToPlaylistSheet(trackIDs: request.trackIDs)
@@ -67,7 +68,7 @@ struct ArtistEntityDetailView: View {
                 CollectionTrackRow(
                     number: index + 1, title: track.title, duration: track.formattedDuration,
                     isCurrent: audioEngine.currentTrack?.id == track.id, isPlaying: audioEngine.isPlaying,
-                    play: { onPlayTrack(track) }
+                    play: { onPlayTracks(tracks, track.id) }
                 ) {
                     Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track.asTrackRepresentation()) }
                     Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track.asTrackRepresentation()]) }

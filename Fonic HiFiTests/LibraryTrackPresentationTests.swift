@@ -62,6 +62,20 @@ final class LibraryTrackPresentationTests: XCTestCase {
         )
     }
 
+    func testRowTapQueueIsTheShownListWithArtworkOnTheChosenTrack() throws {
+        let tracks = (0 ..< 4).map { _ in makeEntity(channels: 2, bitrate: nil) }
+        let artwork = Data([0xFF, 0xD8, 0xFF])
+
+        let queue = LibraryCollectionPlayback.queue(for: tracks, startIndex: 2, artwork: artwork)
+
+        XCTAssertEqual(queue.map(\.id), tracks.map(\.id), "Playback continues through the rest of the shown list")
+        XCTAssertEqual(queue[2].artwork, artwork)
+        XCTAssertEqual(queue.enumerated().filter { $0.offset != 2 }.compactMap(\.element.artwork), [])
+        let start = try PlaylistPlaybackRequest(startTrackID: tracks[2].id, shuffled: false)
+            .startIndex(in: tracks.map(\.id))
+        XCTAssertEqual(start, 2)
+    }
+
     private func makeEntity(channels: Int, bitrate: Int?) -> TrackEntity {
         TrackEntity(
             id: UUID(),

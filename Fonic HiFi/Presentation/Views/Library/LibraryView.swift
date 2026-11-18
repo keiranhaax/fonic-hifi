@@ -163,7 +163,7 @@ struct LibraryView: View {
                     AlbumDetailView(
                         album: viewModel.albums.first(where: { $0.id == album.id }) ?? album,
                         viewModel: viewModel,
-                        onPlayTrack: playTrack,
+                        onPlayTracks: playTracks,
                         onPlayAlbum: playAlbum
                     )
                     .navigationTransition(.zoom(sourceID: album.id, in: albumZoomNamespace))
@@ -172,7 +172,7 @@ struct LibraryView: View {
                     ArtistEntityDetailView(
                         artist: viewModel.artists.first(where: { $0.id == artist.id }) ?? artist,
                         viewModel: viewModel,
-                        onPlayTrack: playTrack,
+                        onPlayTracks: playTracks,
                         onPlayAlbum: playAlbum
                     )
                 }
@@ -381,7 +381,7 @@ struct LibraryView: View {
             ForEach(Array(viewModel.tracks.enumerated()), id: \.element.id) { index, track in
                 TrackEntityRow(
                     track: track,
-                    onPlay: { playTrack(track) },
+                    onPlay: { playTracks(viewModel.tracks, startingAt: track.id) },
                     onInfo: { selectedTrack = track }
                 )
                 .contextMenu {
@@ -416,7 +416,7 @@ struct LibraryView: View {
     @ViewBuilder
     private func trackActions(for track: TrackEntity) -> some View {
         Button("Play", systemImage: "play.fill") {
-            playTrack(track)
+            playTracks(viewModel.tracks, startingAt: track.id)
         }
         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
             playNext(track)
@@ -545,7 +545,7 @@ struct LibraryView: View {
             isPaginating: viewModel.loadPhase(for: .tracks) == .pagination
         ) { track, size in
             Button {
-                playTrack(track)
+                playTracks(viewModel.tracks, startingAt: track.id)
             } label: {
                 LazyArtworkView(
                     trackId: track.id,
@@ -786,40 +786,39 @@ struct LibraryView: View {
         }
     }
 
-    /// The facade replaces the queue only once the chosen track has started, so
-    /// a failed start leaves the previous queue matching the audible track.
-    /// Playback starts in place; the mini player picks it up.
+    /// Play and Shuffle for an album or artist.
     private func playAlbum(_ tracks: [TrackEntity], shuffled: Bool) {
-        guard let startIndex = shuffled ? tracks.indices.randomElement() : tracks.indices.first else { return }
-        let first = tracks[startIndex]
+        playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: nil, shuffled: shuffled))
+    }
+
+    /// A row tap plays the list it was tapped in, in its shown order, from that
+    /// track onward, as playlists do; playback continues past the chosen track
+    /// instead of appending it to the old queue.
+    private func playTracks(_ tracks: [TrackEntity], startingAt trackID: UUID) {
+        playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: false))
+    }
+
+    /// The facade replaces the queue only once the chosen track has started, so
+    /// a failed start leaves the previous queue matching the audible track. A
+    /// superseded request leaves the transport to the newer one. Playback
+    /// starts in place; the mini player picks it up.
+    private func playCollection(_ tracks: [TrackEntity], request: PlaylistPlaybackRequest) {
+        let startIndex: Int
+        do {
+            startIndex = try request.startIndex(in: tracks.map(\.id))
+        } catch {
+            audioEngine.reportPlaybackControlError(error)
+            return
+        }
         Task {
-            let artwork = await artworkService?.artwork(for: first.id)
-            var collection = tracks.map { $0.asTrackRepresentation() }
-            collection[startIndex] = first.asTrackRepresentation(artwork: artwork)
+            let artwork = await artworkService?.artwork(for: tracks[startIndex].id)
+            let collection = LibraryCollectionPlayback.queue(for: tracks, startIndex: startIndex, artwork: artwork)
             do {
-                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
+                try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: request.shuffled)
             } catch is CancellationError {
                 return
             } catch {
                 logger.error("Failed to play collection: \(error.localizedDescription, privacy: .private)")
-                audioEngine.reportPlaybackControlError(error)
-            }
-        }
-    }
-
-    /// The facade publishes the new current track only once playback starts; a
-    /// failure keeps the prior track and surfaces the error. A superseded
-    /// request leaves the transport to the newer one.
-    private func playTrack(_ track: TrackEntity) {
-        Task {
-            let artwork = await artworkService?.artwork(for: track.id)
-            let playableTrack = track.asTrackRepresentation(artwork: artwork)
-            do {
-                try await audioEngine.play(track: playableTrack)
-            } catch is CancellationError {
-                return
-            } catch {
-                logger.error("Failed to play track: \(error.localizedDescription, privacy: .private)")
                 audioEngine.reportPlaybackControlError(error)
             }
         }
@@ -846,6 +845,16 @@ struct LibraryView: View {
     private func normalized(_ text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// The queue a Library collection plays: every track in its shown order, with
+/// the starting track carrying its artwork for the lock screen and mini player.
+enum LibraryCollectionPlayback {
+    static func queue(for tracks: [TrackEntity], startIndex: Int, artwork: Data?) -> [Track] {
+        tracks.enumerated().map { index, track in
+            track.asTrackRepresentation(artwork: index == startIndex ? artwork : nil)
+        }
     }
 }
 
