@@ -286,10 +286,12 @@ final class TrackDataActorTests: XCTestCase {
             XCTAssertNotNil(error as? TrackDataError)
         }
 
-        // Left pending, the insert would be counted, reported as a duplicate on
-        // the next claim, and committed by the next successful save.
-        let pendingCount = try await actor.getTracksCount()
-        XCTAssertEqual(pendingCount, 0)
+        // Left pending, the insert would show up in fetches, be reported as a
+        // duplicate on the next claim, and be committed by the next successful
+        // save. (fetchCount on a context whose save failed can report a stale
+        // count even after rollback, so check with a fetch.)
+        let visibleTracks = try await actor.getRecommendationCandidates(limit: 10)
+        XCTAssertTrue(visibleTracks.isEmpty)
         do {
             let retry = try await actor.claimImportedTrack(from: metadata)
             XCTFail("A retried claim must not see the failed insert, got \(retry)")
