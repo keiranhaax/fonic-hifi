@@ -713,7 +713,6 @@ public final class AudioEngineFacade: ObservableObject {
 
         preferenceObserver?.invalidate()
         preferenceObserver = nil
-        queueManager.delegate = nil
         // Remove all MPRemoteCommandCenter targets while the facade still owns
         // the delegate; no late command can reach a torn-down coordinator.
         await sessionManager.disableRemoteCommands()
@@ -1506,7 +1505,6 @@ public final class AudioEngineFacade: ObservableObject {
             setupStateBindings()
         }
 
-        queueManager.delegate = FacadeQueueDelegateBridge(stateManager: stateManager)
         if let engine = engineManager.currentEngine {
             await monitor.attachToEngine(engine)
             try ensureInitializationIsCurrent(initializationLifecycleID)
@@ -1655,20 +1653,4 @@ extension AudioEngineFacade: AudioSessionDelegate {
 public struct PlaybackErrorPresentation: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let message: String
-}
-
-private final class FacadeQueueDelegateBridge: AudioQueueDelegate {
-    private let stateManager: PlaybackStateManager
-
-    init(stateManager: PlaybackStateManager) {
-        self.stateManager = stateManager
-    }
-
-    func audioQueue(_: AudioQueue, didChangeCurrentTrack _: AudioTrack?, at _: Int?) {
-        // Facade manages state transitions directly via PlaybackController
-    }
-
-    func audioQueue(_: AudioQueue, didEncounterError error: AudioError) {
-        stateManager.handleEngineError(error)
-    }
 }
