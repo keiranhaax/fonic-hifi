@@ -7,13 +7,12 @@
 
 @preconcurrency import AudioKit
 import AVFoundation
-import Combine
 import Foundation
 import OSLog
 
 /// AudioKit-based implementation of AudioEngineService with native scheduling
 @MainActor
-public final class AudioKitEngineAdapter: NSObject, AudioEngineService, ObservableObject {
+public final class AudioKitEngineAdapter: NSObject, AudioEngineService {
     // MARK: - AudioKit Components
 
     private let engine = AudioEngine()
@@ -44,12 +43,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     private var playbackGeneration: UUID?
     private var pendingCompletion: (generation: UUID, slot: PlayerSlot)?
 
-    @Published public private(set) var _isPlaying = false
-    @Published public private(set) var _currentTime: TimeInterval = 0
-    @Published public private(set) var _duration: TimeInterval = 0
-    @Published public private(set) var _volume: Float = 1.0
+    private var _isPlaying = false
+    private var _currentTime: TimeInterval = 0
+    private var _duration: TimeInterval = 0
+    private var _volume: Float = 1.0
 
-    private var configuration: AudioEngineConfiguration = .default
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
     /// Gain stage of the incoming chain while a crossfade owns both players.
@@ -318,6 +316,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     public func seek(to time: TimeInterval) async throws {
+        // NaN names no position; the native adapter rejects it too. Checked
+        // first, so a rejected seek leaves the transport untouched.
+        guard !time.isNaN else {
+            throw AudioError.invalidSeekPosition(time)
+        }
         transportFadeGeneration = nil
         guard currentFile != nil else {
             throw AudioError.playbackFailed(reason: "No file loaded")
@@ -325,6 +328,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
         let wasPlaying = _isPlaying
         if wasPlaying {
+            // A seek that supersedes a pause or resume fade keeps playing, so
+            // the chain returns to its full level rather than staying where
+            // the superseded fade left it.
+            transportFadeWeight = 1
+            applyChainVolumes()
             // Only an audible seek needs a running engine.
             try restartEngineIfNeeded()
         }
@@ -361,9 +369,9 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         applyChainVolumes()
     }
 
-    public func configure(with configuration: AudioEngineConfiguration) async throws {
-        self.configuration = configuration
-    }
+    /// The engine-level configuration is not rendered here: rate, gain and
+    /// transitions arrive through their own calls.
+    public func configure(with _: AudioEngineConfiguration) async throws {}
 
     public func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage _: GainStagePlan) async {
         if overlap > 0 {
@@ -465,6 +473,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
     public func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainStage: GainStagePlan) async throws {
         transportFadeGeneration = nil
+        // A crossfade that supersedes a pause or resume fade starts from the
+        // chain's full level, as the native adapter does, so the superseded
+        // fade's weight does not carry over to the incoming chain.
+        transportFadeWeight = 1
+        applyChainVolumes()
         try Task.checkCancellation()
         try checkInitialization()
         cancelCrossfade(rearmSourceCompletion: true)

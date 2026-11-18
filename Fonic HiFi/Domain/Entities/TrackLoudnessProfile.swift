@@ -52,8 +52,9 @@ public struct LoudnessRampPoint: Sendable, Equatable {
 /// Sendable projection of one track's on-device loudness analysis.
 public struct TrackLoudnessProfile: Sendable, Equatable {
     /// Bump when the measurement or ramp extraction changes, so stored rows
-    /// are recomputed. Version 2 added the true peak.
-    public static let currentAnalysisVersion = 2
+    /// are recomputed. Version 2 added the true peak; version 3 put the
+    /// momentary hops on the 100 ms sample-clock grid and counted the tail.
+    public static let currentAnalysisVersion = 3
 
     public let trackID: UUID
     public let integratedLoudnessLUFS: Float
