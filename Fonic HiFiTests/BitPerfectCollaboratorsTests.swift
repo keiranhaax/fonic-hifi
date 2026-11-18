@@ -118,10 +118,12 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         )
     }
 
+    // The estimate was briefly 24-bit; an unmeasured estimate may only narrow
+    // eligibility, so wired headphones stay at the conservative 16 bits.
     func testWiredHeadphoneBitDepthComesFromTheRouteClassNotThePortName() {
         let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: .wiredHeadphones)
-        XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: .wiredHeadphones, capabilities: capabilities), 24)
-        XCTAssertEqual(capabilities.maxBitDepth, 24, "the table and the estimate agree")
+        XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: .wiredHeadphones, capabilities: capabilities), 16)
+        XCTAssertEqual(capabilities.maxBitDepth, 16, "the table and the estimate agree")
         XCTAssertEqual(capabilities.supportedSampleRates, [44100, 48000])
     }
 

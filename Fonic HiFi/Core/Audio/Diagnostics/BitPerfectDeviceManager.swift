@@ -96,15 +96,14 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
     }
 
     /// Estimated output word length for a route class. iOS reports no
-    /// hardware bit depth, so this is never measured. Wired headphones on
-    /// iPhone always pass through a Lightning or USB-C converter, which
-    /// takes 24-bit samples; the port name is localized and not consulted.
+    /// hardware bit depth, so this is never measured, and an estimate may
+    /// only narrow eligibility: wired headphones stay at the conservative
+    /// 16 bits whatever converter they use. The port name is localized and
+    /// not consulted.
     static func estimatedOutputBitDepth(for route: OutputRouteClass, capabilities: DeviceCapabilities) -> Int {
         switch route {
-        case .builtIn, .bluetooth, .carAudio, .airPlay, .lineOut, .other:
+        case .builtIn, .wiredHeadphones, .bluetooth, .carAudio, .airPlay, .lineOut, .other:
             16
-        case .wiredHeadphones:
-            24
         case .usbAudio:
             min(capabilities.maxBitDepth, 24)
         case .thunderbolt:
@@ -133,7 +132,7 @@ public final class BitPerfectDeviceManager: BitPerfectDeviceManaging {
             DeviceCapabilities(
                 supportedSampleRates: [44100, 48000],
                 // The same estimate as estimatedOutputBitDepth(for:capabilities:).
-                maxBitDepth: 24,
+                maxBitDepth: 16,
                 maxChannels: 2,
                 supportsHardwareVolume: false,
                 bypassesSystemMixer: false,

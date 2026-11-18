@@ -864,6 +864,52 @@ final class BitPerfectValidatorTests: XCTestCase {
         XCTAssertFalse(result.validationIssues.contains { $0.type == .processingDetected })
     }
 
+    func testWiredHeadphonesNeverGradeAHiResSourceEligibleOnAnEstimatedDepth() async {
+        let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: .wiredHeadphones)
+        let validator = BitPerfectValidator(
+            audioSession: AVAudioSession.sharedInstance(),
+            deviceManager: MockDeviceManager(
+                capabilities: capabilities,
+                deviceInfo: nil,
+                bitDepthEstimate: BitPerfectDeviceManager.estimatedOutputBitDepth(for: .wiredHeadphones, capabilities: capabilities)
+            ),
+            processingAnalyzer: MockProcessingAnalyzer(
+                detection: BitPerfectProcessingDetection(hasProcessing: false, stages: [], outputRoutes: [.wiredHeadphones])
+            ),
+            recommendationEngine: MockRecommendationEngine(confidence: 0.9)
+        )
+        func validate(bitDepth: UInt16) async -> (BitPerfectValidationResult, SignalPathSnapshot) {
+            let source = AudioFileInfo(
+                url: URL(fileURLWithPath: "/music/wired.flac"),
+                format: .flac,
+                duration: 180,
+                bitDepth: bitDepth,
+                sampleRate: 48000,
+                channels: 2,
+                fileSize: 1
+            )
+            let context = makeEvidenceContext(evidence: AudioEngineFormatEvidence(
+                isTrackLoaded: true,
+                loadedSampleRate: 48000,
+                loadedChannelCount: 2,
+                engineOutputSampleRate: 48000,
+                engineOutputChannelCount: 2,
+                hasEngineProcessing: false
+            ))
+            let result = await validator.validateBitPerfectPlayback(sourceFormat: source, outputDevice: nil, context: context)
+            return (result, SignalPathSnapshot(sourceFormat: source, context: context, validationResult: result, device: nil))
+        }
+
+        let (hiRes, hiResPath) = await validate(bitDepth: 24)
+        XCTAssertFalse(hiRes.isValid)
+        XCTAssertEqual(hiRes.mismatchReason, .bitDepthMismatch)
+        XCTAssertNotEqual(hiResPath.eligibility, .eligible)
+
+        let (cd, cdPath) = await validate(bitDepth: 16)
+        XCTAssertTrue(cd.isValid)
+        XCTAssertEqual(cdPath.eligibility, .eligible)
+    }
+
     func testUnverifiableRoutesCannotGradeEligibleOnAMatchingPath() async {
         let cases: [[OutputRouteClass]] = [[.airPlay], [.carAudio], [.hdmi], [.builtIn], [.other], [], [.usbAudio, .hdmi]]
         for routes in cases {
