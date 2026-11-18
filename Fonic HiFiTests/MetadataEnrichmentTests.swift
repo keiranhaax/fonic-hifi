@@ -114,6 +114,26 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(afterRetry.count, 2, "Missing images should become eligible after an hour, not a week")
     }
 
+    func testMatchWithoutArtworkIsNeitherAFailureNorRetriedHourly() async throws {
+        let fixture = try makeFixture()
+        let transport = FixtureTransport(image: makeImage(), withoutArtwork: true)
+        let provider = client(fixture, transport: transport)
+        let service = MetadataEnrichmentService(dataActor: fixture.actor, client: provider)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+
+        XCTAssertEqual(service.status, "Finished checking the library.")
+        XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Album>()).first?.notes, "Fixture album description")
+        let images = await transport.imageRequestCount
+        XCTAssertEqual(images, 0)
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        let afterTwoHours = await provider.pendingTargets(targets, now: Date().addingTimeInterval(2 * 60 * 60))
+        let afterEightDays = await provider.pendingTargets(targets, now: Date().addingTimeInterval(8 * 24 * 60 * 60))
+        XCTAssertTrue(afterTwoHours.isEmpty, "No offered artwork is not retried within the hour")
+        XCTAssertEqual(afterEightDays.count, 2, "Matched targets are checked again on the weekly schedule")
+    }
+
     func testImageHTTPFailureAndInvalidImageKeepMatchedDetails() async throws {
         let transports = [
             FixtureTransport(image: makeImage(), imageFailure: AudioDBClient.Failure.http(503)),
@@ -878,12 +898,15 @@ private actor FixtureTransport {
     private let blockedEndpoint: String?
     private let requested: XCTestExpectation?
     private var continuation: CheckedContinuation<Void, Never>?
+    private let withoutArtwork: Bool
 
     init(
         image: Data, blocked: Bool = false, requested: XCTestExpectation? = nil, failure: URLError? = nil,
-        imageFailure: (any Error)? = nil, blockedEndpoint: String? = nil, trackFailure: (any Error)? = nil
+        imageFailure: (any Error)? = nil, blockedEndpoint: String? = nil, trackFailure: (any Error)? = nil,
+        withoutArtwork: Bool = false
     ) {
         self.image = image
+        self.withoutArtwork = withoutArtwork
         self.blocked = blocked
         self.requested = requested
         self.failure = failure
@@ -919,16 +942,17 @@ private actor FixtureTransport {
         case "20000000-0000-0000-0000-000000000001":
             return Data(#"{"id":"20000000-0000-0000-0000-000000000001","name":"Fixture Artist","country":"US"}"#.utf8)
         case "search.php", "artist.php":
+            let thumb = withoutArtwork ? "" : #","strArtistThumb":"https://r2.theaudiodb.com/artist.jpg""#
             return Data("""
             {"artists":[{"idArtist":"10","strArtist":"Fixture Artist","strBiography":"Fixture biography",
-            "strCountry":"Fixture country","strGenre":"Remote genre",
-            "strArtistThumb":"https://r2.theaudiodb.com/artist.jpg"}]}
+            "strCountry":"Fixture country","strGenre":"Remote genre"\(thumb)}]}
             """.utf8)
         case "searchalbum.php":
+            let thumb = withoutArtwork ? "" : #","strAlbumThumb":"https://r2.theaudiodb.com/album.jpg""#
             return Data("""
             {"album":[{"idAlbum":"20","strArtist":"Fixture Artist","strAlbum":"Fixture Album",
             "intYearReleased":2018,"strGenre":"Remote genre","strLabel":"Fixture label",
-            "strDescriptionEN":"Fixture album description","strAlbumThumb":"https://r2.theaudiodb.com/album.jpg"}]}
+            "strDescriptionEN":"Fixture album description"\(thumb)}]}
             """.utf8)
         case "track.php":
             if let trackFailure { throw trackFailure }

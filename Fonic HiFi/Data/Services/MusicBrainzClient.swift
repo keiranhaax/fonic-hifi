@@ -140,17 +140,15 @@ actor MusicBrainzClient {
                 }
                 let coverURL = URL(string: "https://coverartarchive.org/release/" + release.id)
                 guard let coverURL else { throw AudioDBClient.Failure.invalidResponse }
-                let data = try await transport(URLRequest(url: coverURL), 1024 * 1024)
-                try Task.checkCancellation()
-                let cover = try JSONDecoder().decode(MBCoverArt.self, from: data)
-                let image = cover.images.first { $0.front && $0.approved }
-                guard let text = image?.thumbnails["1200"] ?? image?.thumbnails["500"],
-                      let url = Self.imageURL(text) else { throw AudioDBClient.Failure.invalidResponse }
-                let imageData = try await transport(URLRequest(url: url), 8 * 1024 * 1024)
-                try Task.checkCancellation()
-                guard let artwork = ArtworkCompressor.compress(imageData, maximumDimension: 1200) else { throw AudioDBClient.Failure.invalidResponse }
-                result.artwork = artwork
-                result.artworkURL = url
+                if let url = try await coverImageURL(coverURL) {
+                    let imageData = try await transport(URLRequest(url: url), 8 * 1024 * 1024)
+                    try Task.checkCancellation()
+                    guard let artwork = ArtworkCompressor.compress(imageData, maximumDimension: 1200) else { throw AudioDBClient.Failure.invalidResponse }
+                    result.artwork = artwork
+                    result.artworkURL = url
+                } else {
+                    result.artworkUnavailable = true
+                }
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError { throw error }
@@ -163,6 +161,26 @@ actor MusicBrainzClient {
             }
         }
         return result
+    }
+
+    /// The approved front cover's image, or `nil` when the Cover Art Archive
+    /// has none: it answers 404 for a release without art, which is not a failure.
+    private func coverImageURL(_ coverURL: URL) async throws -> URL? {
+        let data: Data
+        do {
+            data = try await transport(URLRequest(url: coverURL), 1024 * 1024)
+        } catch AudioDBClient.Failure.http(404) {
+            return nil
+        }
+        try Task.checkCancellation()
+        let cover = try JSONDecoder().decode(MBCoverArt.self, from: data)
+        guard let image = cover.images.first(where: { $0.front && $0.approved }),
+              let text = image.thumbnails["1200"] ?? image.thumbnails["500"]
+        else {
+            return nil
+        }
+        guard let url = Self.imageURL(text) else { throw AudioDBClient.Failure.invalidResponse }
+        return url
     }
 
     private func fetchArtist(_ target: MetadataEnrichmentTarget) async throws -> MetadataEnrichmentResult? {

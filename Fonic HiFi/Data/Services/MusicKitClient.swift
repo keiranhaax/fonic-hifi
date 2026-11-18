@@ -81,7 +81,10 @@ actor MusicKitClient {
         guard matches.count == 1, var result = matches.first, let id = result.providerIDs[Self.source] else { return nil }
         // Ranked name searches cannot prove uniqueness across regional releases.
         result.requiresConfirmation = target.kind == .album && target.providerIDs["AppleMusicAlbum"] != id && target.barcode == nil
-        if !result.requiresConfirmation, target.needsArtwork {
+        if !result.requiresConfirmation, target.needsArtwork, result.artworkURL == nil {
+            // The catalog has no artwork for this match; that is not a failure.
+            result.artworkUnavailable = true
+        } else if !result.requiresConfirmation, target.needsArtwork {
             do {
                 if let artworkRetryNotBefore, artworkRetryNotBefore > Date() {
                     throw AudioDBClient.Failure.throttled(artworkRetryNotBefore.timeIntervalSinceNow)

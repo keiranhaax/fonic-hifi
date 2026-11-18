@@ -55,7 +55,11 @@ struct MetadataEnrichmentResult: Sendable {
     let tracks: [AudioDBRecord]
     var artwork: Data?
     var artworkURL: URL?
+    /// The artwork download or decode failed; retried within the hour.
     var artworkFailed: Bool
+    /// The provider offers no artwork for this match. Not a failure: the
+    /// target is checked again on the normal schedule, not hourly.
+    var artworkUnavailable = false
     var tracksFailed = false
     var providerFailed = false
     var requiresConfirmation = false
@@ -240,7 +244,7 @@ actor AudioDBClient {
         let imageKey = target.kind == .artist ? "strArtistThumb" : "strAlbumThumb"
         let artworkURL = Self.imageURL(record[imageKey])
         var artwork: Data?
-        var artworkFailed = target.needsArtwork && artworkURL == nil
+        var artworkFailed = false
         if confirmed, target.needsArtwork, let artworkURL {
             do {
                 var request = URLRequest(url: artworkURL)
@@ -264,6 +268,7 @@ actor AudioDBClient {
         let path = target.kind == .artist ? "artist" : "album"
         return MetadataEnrichmentResult(
             record: record, tracks: tracks, artwork: artwork, artworkURL: artworkURL, artworkFailed: artworkFailed,
+            artworkUnavailable: target.needsArtwork && artworkURL == nil,
             tracksFailed: tracksFailed, requiresConfirmation: !confirmed,
             sourceURL: id.flatMap { URL(string: "https://www.theaudiodb.com/\(path)/\($0)") }, providerIDs: ids,
             retryAfter: retryNotBefore.map { max(0, $0.timeIntervalSinceNow) }
