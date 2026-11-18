@@ -137,6 +137,27 @@ private actor PlaylistStoreStub: PlaylistMutationStore {
         _ = try mutationResult()
     }
 
+    func playlistSnapshot(playlistID _: UUID) async throws -> PlaylistMutationSnapshot {
+        state.playlist
+    }
+
+    func playlistCandidateTracks() async throws -> [PlaylistTrackSnapshot] {
+        state.libraryTracks
+    }
+
+    func addTracks(_ trackIDs: [UUID], toPlaylist _: UUID) async throws -> PlaylistMutationSnapshot {
+        lastAddedTrackIDs = trackIDs
+        return try mutationResult().playlist
+    }
+
+    func removeTracks(_: [UUID], fromPlaylist _: UUID) async throws -> PlaylistMutationSnapshot {
+        try mutationResult().playlist
+    }
+
+    func moveTracks(_: [UUID], inPlaylist _: UUID, before _: UUID?) async throws -> PlaylistMutationSnapshot {
+        try mutationResult().playlist
+    }
+
     func addTracks(
         trackIDs: [UUID],
         toPlaylist _: UUID

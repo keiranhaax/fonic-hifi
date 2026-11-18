@@ -60,6 +60,33 @@ protocol PlaylistMutationStore: Sendable {
     /// Deletes the playlist itself. Its tracks stay in the library.
     func deletePlaylist(playlistID: UUID) async throws
 
+    /// The playlist and its ordered tracks, without the library list.
+    func playlistSnapshot(playlistID: UUID) async throws -> PlaylistMutationSnapshot
+
+    /// The library tracks a picker offers, by title then artist. Load it when
+    /// the picker opens rather than after every mutation.
+    func playlistCandidateTracks() async throws -> [PlaylistTrackSnapshot]
+
+    /// Adds tracks and returns only the playlist.
+    func addTracks(_ trackIDs: [UUID], toPlaylist playlistID: UUID) async throws -> PlaylistMutationSnapshot
+
+    /// Removes tracks and returns only the playlist.
+    func removeTracks(_ trackIDs: [UUID], fromPlaylist playlistID: UUID) async throws -> PlaylistMutationSnapshot
+
+    /// Moves `trackIDs`, in their current playlist order, to sit just before
+    /// `anchorTrackID`, or at the end when it is nil. Rows are named by ID, so
+    /// a removal that lands between the user's gesture and the save cannot
+    /// make the move hit the wrong row. Throws `invalidMove` when a named
+    /// track is no longer in the playlist.
+    func moveTracks(
+        _ trackIDs: [UUID],
+        inPlaylist playlistID: UUID,
+        before anchorTrackID: UUID?
+    ) async throws -> PlaylistMutationSnapshot
+
+    // The editor-state variants below also reload the picker's library list.
+    // They remain for existing callers.
+
     func addTracks(
         trackIDs: [UUID],
         toPlaylist playlistID: UUID
@@ -104,7 +131,7 @@ extension TrackDataActor: PlaylistMutationStore {
 
     func playlistEditorState(playlistID: UUID) async throws -> PlaylistEditorState {
         let playlist = try resolvePlaylist(with: playlistID)
-        return try makePlaylistEditorState(playlist)
+        return try await makePlaylistEditorState(makePlaylistSnapshot(playlist))
     }
 
     func renamePlaylist(playlistID: UUID, to name: String) async throws -> PlaylistMutationSnapshot {
@@ -130,6 +157,132 @@ extension TrackDataActor: PlaylistMutationStore {
         // Membership is a nullify relationship, so the tracks stay in the library.
         modelContext.delete(playlist)
         try savePlaylistMutation(operation: "delete playlist")
+    }
+
+    func playlistSnapshot(playlistID: UUID) async throws -> PlaylistMutationSnapshot {
+        makePlaylistSnapshot(try resolvePlaylist(with: playlistID))
+    }
+
+    func playlistCandidateTracks() async throws -> [PlaylistTrackSnapshot] {
+        // Five columns on a throwaway context: no artwork, and nothing kept in
+        // the actor's long-lived context.
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        var descriptor = FetchDescriptor<Track>(
+            sortBy: [
+                SortDescriptor(\Track.title),
+                SortDescriptor(\Track.artist),
+            ]
+        )
+        descriptor.propertiesToFetch = [\Track.id, \Track.title, \Track.artist, \Track.album, \Track.duration]
+        do {
+            return try context.fetch(descriptor).map(makeTrackSnapshot)
+        } catch {
+            throw PlaylistMutationError.persistenceFailure(
+                operation: "load library tracks",
+                reason: error.localizedDescription
+            )
+        }
+    }
+
+    func addTracks(_ trackIDs: [UUID], toPlaylist playlistID: UUID) async throws -> PlaylistMutationSnapshot {
+        try requireMutationAllowed()
+        let playlist = try resolveStaticPlaylist(with: playlistID)
+        let requestedIDs = trackIDs.reduce(into: [UUID]()) { result, trackID in
+            if !result.contains(trackID) {
+                result.append(trackID)
+            }
+        }
+
+        guard !requestedIDs.isEmpty else {
+            return makePlaylistSnapshot(playlist)
+        }
+
+        let tracks = try resolveTracks(with: requestedIDs)
+        let tracksByID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
+        if let missingID = requestedIDs.first(where: { tracksByID[$0] == nil }) {
+            throw PlaylistMutationError.trackNotFound(missingID)
+        }
+        var didChange = false
+
+        for trackID in requestedIDs {
+            guard let track = tracksByID[trackID] else {
+                throw PlaylistMutationError.trackNotFound(trackID)
+            }
+            if !playlist.trackIds.contains(trackID) {
+                playlist.trackIds.append(trackID)
+                didChange = true
+            }
+            if !playlist.tracks.contains(where: { $0.id == trackID }) {
+                playlist.tracks.append(track)
+                didChange = true
+            }
+        }
+
+        guard didChange else {
+            return makePlaylistSnapshot(playlist)
+        }
+        playlist.dateModified = Date()
+
+        try savePlaylistMutation(operation: "add tracks")
+        return makePlaylistSnapshot(playlist)
+    }
+
+    func removeTracks(_ trackIDs: [UUID], fromPlaylist playlistID: UUID) async throws -> PlaylistMutationSnapshot {
+        try requireMutationAllowed()
+        let playlist = try resolveStaticPlaylist(with: playlistID)
+        let removedIDs = Set(trackIDs)
+        guard !removedIDs.isEmpty, playlist.trackIds.contains(where: removedIDs.contains) else {
+            return makePlaylistSnapshot(playlist)
+        }
+
+        playlist.trackIds.removeAll(where: removedIDs.contains)
+        playlist.tracks.removeAll { removedIDs.contains($0.id) }
+        playlist.dateModified = Date()
+
+        try savePlaylistMutation(operation: "remove tracks")
+        return makePlaylistSnapshot(playlist)
+    }
+
+    func moveTracks(
+        _ trackIDs: [UUID],
+        inPlaylist playlistID: UUID,
+        before anchorTrackID: UUID?
+    ) async throws -> PlaylistMutationSnapshot {
+        try requireMutationAllowed()
+        let playlist = try resolveStaticPlaylist(with: playlistID)
+        let movedIDs = Set(trackIDs)
+        guard !movedIDs.isEmpty else {
+            return makePlaylistSnapshot(playlist)
+        }
+        let current = playlist.trackIds
+        let anchorIndex: Int
+        if let anchorTrackID {
+            guard let index = current.firstIndex(of: anchorTrackID) else {
+                throw PlaylistMutationError.invalidMove
+            }
+            anchorIndex = index
+        } else {
+            anchorIndex = current.endIndex
+        }
+        guard movedIDs.allSatisfy(current.contains) else {
+            throw PlaylistMutationError.invalidMove
+        }
+
+        // The same result as SwiftUI's move(fromOffsets:toOffset:) with the
+        // destination at the anchor's position.
+        let moved = current.filter(movedIDs.contains)
+        let before = current[..<anchorIndex].filter { !movedIDs.contains($0) }
+        let after = current[anchorIndex...].filter { !movedIDs.contains($0) }
+        let reordered = before + moved + after
+        guard reordered != current else {
+            return makePlaylistSnapshot(playlist)
+        }
+
+        playlist.trackIds = reordered
+        playlist.dateModified = Date()
+        try savePlaylistMutation(operation: "reorder tracks")
+        return makePlaylistSnapshot(playlist)
     }
 
     func smartPlaylistTrackIDs(playlistID: UUID) throws -> [UUID] {
@@ -191,65 +344,16 @@ extension TrackDataActor: PlaylistMutationStore {
         trackIDs: [UUID],
         toPlaylist playlistID: UUID
     ) async throws -> PlaylistEditorState {
-        try requireMutationAllowed()
-        let playlist = try resolveStaticPlaylist(with: playlistID)
-        let requestedIDs = trackIDs.reduce(into: [UUID]()) { result, trackID in
-            if !result.contains(trackID) {
-                result.append(trackID)
-            }
-        }
-
-        guard !requestedIDs.isEmpty else {
-            return try makePlaylistEditorState(playlist)
-        }
-
-        let tracks = try resolveTracks(with: requestedIDs)
-        let tracksByID = Dictionary(uniqueKeysWithValues: tracks.map { ($0.id, $0) })
-        if let missingID = requestedIDs.first(where: { tracksByID[$0] == nil }) {
-            throw PlaylistMutationError.trackNotFound(missingID)
-        }
-        var didChange = false
-
-        for trackID in requestedIDs {
-            guard let track = tracksByID[trackID] else {
-                throw PlaylistMutationError.trackNotFound(trackID)
-            }
-            if !playlist.trackIds.contains(trackID) {
-                playlist.trackIds.append(trackID)
-                didChange = true
-            }
-            if !playlist.tracks.contains(where: { $0.id == trackID }) {
-                playlist.tracks.append(track)
-                didChange = true
-            }
-        }
-
-        guard didChange else {
-            return try makePlaylistEditorState(playlist)
-        }
-        playlist.dateModified = Date()
-
-        try savePlaylistMutation(operation: "add tracks")
-        return try makePlaylistEditorState(playlist)
+        let playlist = try await addTracks(trackIDs, toPlaylist: playlistID)
+        return try await makePlaylistEditorState(playlist)
     }
 
     func removeTracks(
         trackIDs: [UUID],
         fromPlaylist playlistID: UUID
     ) async throws -> PlaylistEditorState {
-        try requireMutationAllowed()
-        let playlist = try resolveStaticPlaylist(with: playlistID)
-        let removedIDs = Set(trackIDs)
-        guard !removedIDs.isEmpty, playlist.trackIds.contains(where: removedIDs.contains) else {
-            return try makePlaylistEditorState(playlist)
-        }
-
-        playlist.trackIds.removeAll(where: removedIDs.contains)
-        playlist.tracks.removeAll { removedIDs.contains($0.id) }
-        playlist.dateModified = Date()
-
-        try savePlaylistMutation(operation: "remove tracks")
-        return try makePlaylistEditorState(playlist)
+        let playlist = try await removeTracks(trackIDs, fromPlaylist: playlistID)
+        return try await makePlaylistEditorState(playlist)
     }
 
     func movePlaylistTracks(
@@ -262,7 +366,7 @@ extension TrackDataActor: PlaylistMutationStore {
         let offsets = Array(Set(fromOffsets)).sorted()
 
         guard !offsets.isEmpty else {
-            return try makePlaylistEditorState(playlist)
+            return try await makePlaylistEditorState(makePlaylistSnapshot(playlist))
         }
         guard
             offsets.allSatisfy(playlist.trackIds.indices.contains),
@@ -282,7 +386,7 @@ extension TrackDataActor: PlaylistMutationStore {
         playlist.dateModified = Date()
 
         try savePlaylistMutation(operation: "reorder tracks")
-        return try makePlaylistEditorState(playlist)
+        return try await makePlaylistEditorState(makePlaylistSnapshot(playlist))
     }
 
     private func resolvePlaylist(with id: UUID) throws -> Playlist {
@@ -465,26 +569,8 @@ extension TrackDataActor: PlaylistMutationStore {
         return evaluateDate(actual, rule: rule, now: now)
     }
 
-    private func makePlaylistEditorState(_ playlist: Playlist) throws -> PlaylistEditorState {
-        let descriptor = FetchDescriptor<Track>(
-            sortBy: [
-                SortDescriptor(\Track.title),
-                SortDescriptor(\Track.artist),
-            ]
-        )
-
-        do {
-            let libraryTracks = try modelContext.fetch(descriptor).map(makeTrackSnapshot)
-            return PlaylistEditorState(
-                playlist: makePlaylistSnapshot(playlist),
-                libraryTracks: libraryTracks
-            )
-        } catch {
-            throw PlaylistMutationError.persistenceFailure(
-                operation: "refresh playlist",
-                reason: error.localizedDescription
-            )
-        }
+    private func makePlaylistEditorState(_ playlist: PlaylistMutationSnapshot) async throws -> PlaylistEditorState {
+        PlaylistEditorState(playlist: playlist, libraryTracks: try await playlistCandidateTracks())
     }
 
     private func makePlaylistSnapshot(_ playlist: Playlist) -> PlaylistMutationSnapshot {
