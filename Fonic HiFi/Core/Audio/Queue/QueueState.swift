@@ -162,6 +162,14 @@ public struct QueueState: Sendable, Equatable {
         }
     }
 
+    /// Whether an explicit Next has an entry to move to. `hasNext` follows
+    /// natural completion, which stays on the track under repeat-one; an
+    /// explicit skip escapes repeat-one, so on the last track it has nowhere
+    /// to go and would end playback instead.
+    public var hasManualNext: Bool {
+        repeatMode.manualNavigationMode.nextIndex(from: currentIndex, queueCount: tracks.count) != nil
+    }
+
     /// Get the next track that would play
     public var nextTrack: AudioTrack? {
         guard hasNext else { return nil }

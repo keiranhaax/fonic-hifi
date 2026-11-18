@@ -100,6 +100,28 @@ final class QueueStateTests: XCTestCase {
         XCTAssertEqual(state.nextTrack?.id, tracks.first?.id)
     }
 
+    func testManualNextEscapesRepeatOneButNotTheEndOfTheQueue() {
+        let tracks = makeTracks(titles: ["First", "Last"])
+        func state(current: Int?, repeatMode: QueueRepeatMode, tracks: [AudioTrack] = tracks) -> QueueState {
+            QueueState(tracks: tracks, currentIndex: current, repeatMode: repeatMode)
+        }
+
+        // Repeat-one repeats on completion, but an explicit Next on the last
+        // track has nowhere to go.
+        let queue = AudioQueueManager()
+        queue.replaceQueue(with: tracks, startIndex: 1)
+        queue.repeatMode = .one
+        XCTAssertTrue(queue.queueState.hasNext)
+        XCTAssertFalse(queue.queueState.hasManualNext)
+        XCTAssertNil(queue.peekNextManually())
+        XCTAssertFalse(state(current: 1, repeatMode: .one).hasManualNext)
+        XCTAssertTrue(state(current: 0, repeatMode: .one).hasManualNext)
+        XCTAssertFalse(state(current: 1, repeatMode: .none).hasManualNext)
+        XCTAssertTrue(state(current: 1, repeatMode: .all).hasManualNext)
+        XCTAssertTrue(state(current: nil, repeatMode: .one).hasManualNext)
+        XCTAssertFalse(state(current: nil, repeatMode: .none, tracks: []).hasManualNext)
+    }
+
     func testPositionAndDurationText() {
         let tracks = makeTracks(titles: ["Intro", "Verse"])
         let state = QueueState(
