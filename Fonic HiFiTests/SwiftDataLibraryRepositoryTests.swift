@@ -45,6 +45,32 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertTrue(representation.isFavorite)
     }
 
+    func testArtistDetailListsTracksAndAlbumsLinkedUnderAVariantSpelling() async throws {
+        let container = try ModelContainer(
+            for: Schema(versionedSchema: SchemaV5.self),
+            configurations: [ModelConfiguration(isStoredInMemoryOnly: true)]
+        )
+        let actor = TrackDataActor(modelContainer: container)
+        for (index, variant) in [("Beyoncé", "Lemonade"), ("Beyonce", "LEMONADE")].enumerated() {
+            let url = URL(fileURLWithPath: "/tmp/artist-detail-\(index).flac")
+            _ = try await actor.createTrack(from: TrackMetadata(
+                url: url, title: "Song \(index)", artist: variant.0, album: variant.1,
+                audioFormat: "FLAC", duration: 60, sampleRate: 44_100, bitDepth: 16, channels: 2, isLossless: true
+            ))
+        }
+        let repository = SwiftDataLibraryRepository(container: container)
+        let artistID = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<Artist>()).first?.id)
+
+        let entity = try await repository.artist(id: artistID)
+        let tracks = try await repository.tracks(by: "Beyoncé")
+        let albums = try await repository.albums(by: "Beyoncé")
+
+        XCTAssertEqual(entity?.trackCount, 2)
+        XCTAssertEqual(tracks.map(\.title), ["Song 0", "Song 1"], "the counted tracks are the listed tracks")
+        XCTAssertEqual(albums.map(\.title), ["Lemonade"])
+        XCTAssertEqual(albums.first?.trackCount, 2)
+    }
+
     func testSearchMatchesEveryWordAcrossFields() async throws {
         let container = try makeInMemoryContainer()
         let context = container.mainContext

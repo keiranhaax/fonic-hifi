@@ -166,7 +166,12 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
     public func albums(by artist: String) async throws -> [AlbumEntity] {
         try Task.checkCancellation()
         let context = try makeContext()
-        let descriptor = FetchDescriptor<Album>(predicate: #Predicate { $0.albumArtist == artist })
+        // Albums are linked to their artist row by a case- and diacritic-folded
+        // match, so an album tagged "Beyonce" can belong to "Beyoncé". Match the
+        // relationship as well as the tag, as the album count does.
+        let descriptor = FetchDescriptor<Album>(predicate: #Predicate { album in
+            album.albumArtist == artist || album.artistRelation?.name == artist
+        })
         return try albumEntities(context.fetch(descriptor), in: context).sorted {
             if $0.year != $1.year { return ($0.year ?? 0) > ($1.year ?? 0) }
             return $0.title.localizedStandardCompare($1.title) == .orderedAscending
@@ -175,8 +180,14 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
 
     public func tracks(by artist: String) async throws -> [TrackEntity] {
         let context = try makeContext()
+        // The track count follows the artist relationship, which folds case and
+        // diacritics, so list linked tracks as well as exact tag matches.
         let descriptor = FetchDescriptor<Track>(
-            predicate: #Predicate { $0.artist == artist || $0.albumArtist == artist },
+            predicate: #Predicate { track in
+                track.artist == artist || track.albumArtist == artist ||
+                    track.artistRelation?.name == artist ||
+                    track.albumRelation?.artistRelation?.name == artist
+            },
             sortBy: [SortDescriptor(\.title)]
         )
         var result: [TrackEntity] = []
