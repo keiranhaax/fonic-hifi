@@ -172,6 +172,9 @@ final class PlaybackController {
     /// media-services recovery re-plan it.
     private var activeGainStage: ActiveGainStage?
     private var crossfadeGeneration: UUID?
+    /// The transport the in-flight crossfade's target takes at commit; only
+    /// a completion carrying it is held for the commit.
+    private var crossfadeTargetTransport: UInt64?
     private var pendingCrossfadeCompletion = false
     private var preparedSuccessor: PreparedSuccessor?
     private var preparationRefreshGeneration: UInt64 = 0
@@ -843,6 +846,7 @@ final class PlaybackController {
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
         let targetTransport = nextTransportGeneration()
+        crossfadeTargetTransport = targetTransport
         do {
             let profile = await loudnessProfile(for: audioTrack.id)
             guard crossfadeGeneration == generation else { throw CancellationError() }
@@ -1561,7 +1565,14 @@ final class PlaybackController {
     /// Handle track completion - called when engine finishes playing naturally
     private func handleTrackCompletion(transport: UInt64) async {
         if crossfadeGeneration != nil {
-            pendingCrossfadeCompletion = true
+            // Only the crossfade target's completion waits for its commit. One
+            // from the outgoing track, queued just before the skip, would
+            // otherwise be replayed as the target's and skip it.
+            if transport == crossfadeTargetTransport {
+                pendingCrossfadeCompletion = true
+            } else {
+                logger.info("Ignored the outgoing track's completion during a crossfade")
+            }
             return
         }
         // A start, stop or recovery since this track's start owns transport;

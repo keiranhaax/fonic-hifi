@@ -373,6 +373,82 @@ struct PlaybackControllerTests {
         #expect(harness.stateManager.currentState.isPlaying)
     }
 
+    @Test("an outgoing track's completion queued before a manual crossfade does not skip the target")
+    @MainActor
+    func outgoingCompletionDuringCrossfadeIsIgnored() async throws {
+        let harness = try await makeCrossfadeCompletionHarness()
+        var completions = 0
+        harness.controller.onTrackComplete = { _ in completions += 1 }
+        let outgoingCompletion = try #require(harness.engine.completionHandler)
+        let clock = ControlledTestClock()
+        harness.engine.crossfadeClock = clock
+
+        let fade = Task { @MainActor in
+            try await harness.controller.crossfade(to: harness.tracks[1], displayTrack: makeDisplayTrack(from: harness.tracks[1]))
+        }
+        try await clock.waitUntilSleeperCount()
+        // The outgoing track ended just as the skip began.
+        outgoingCompletion()
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        clock.advance(by: .seconds(1))
+        try await fade.value
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+
+        #expect(completions == 0)
+        #expect(harness.uiState.currentTrack?.id == harness.tracks[1].id)
+    }
+
+    @Test("a crossfade target that ends during the fade completes once, after the commit")
+    @MainActor
+    func targetCompletionDuringCrossfadeIsHeldForTheCommit() async throws {
+        let harness = try await makeCrossfadeCompletionHarness()
+        var completions = 0
+        harness.controller.onTrackComplete = { _ in completions += 1 }
+        let clock = ControlledTestClock()
+        harness.engine.crossfadeClock = clock
+
+        let fade = Task { @MainActor in
+            try await harness.controller.crossfade(to: harness.tracks[1], displayTrack: makeDisplayTrack(from: harness.tracks[1]))
+        }
+        try await clock.waitUntilSleeperCount()
+        // The engine reports the target's end through the handler the
+        // crossfade installed.
+        harness.engine.completionHandler?()
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        #expect(completions == 0, "held until the crossfade commits")
+        clock.advance(by: .seconds(1))
+        try await fade.value
+        for _ in 0 ..< 50 where completions == 0 {
+            await Task.yield()
+        }
+
+        #expect(completions == 1)
+    }
+
+    /// Plays the first of three queued tracks with a 3 s crossfade configured.
+    @MainActor
+    private func makeCrossfadeCompletionHarness() async throws -> (
+        controller: PlaybackController,
+        engine: PlaybackControllerEngineStub,
+        uiState: AudioUIState,
+        tracks: [AudioTrack]
+    ) {
+        let tracks = [
+            makeAudioTrack(name: "xf-done-first", duration: 180),
+            makeAudioTrack(name: "xf-done-second", duration: 200),
+            makeAudioTrack(name: "xf-done-third", duration: 220),
+        ]
+        let harness = makeSmartHarness(tracks: tracks, crossfadeDuration: 3, mode: .crossfade)
+        try await harness.controller.play(track: makeDisplayTrack(from: tracks[0]), queueEntry: tracks[0])
+        return (harness.controller, harness.engine, harness.uiState, tracks)
+    }
+
     @Test("seek routes to engine and updates playing state on success")
     @MainActor
     func seekRoutesToEngineOnSuccess() async throws {
@@ -2615,6 +2691,13 @@ private final class PlaybackControllerEngineStub: AudioEngineService {
 
     func invalidatePreparedTransition() async {
         invalidateCallCount += 1
+    }
+
+    /// The handler the controller installed last.
+    private(set) var completionHandler: (() -> Void)?
+
+    func setCompletionHandler(_ handler: @escaping () -> Void) {
+        completionHandler = handler
     }
 
     func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainStage: GainStagePlan) async throws {
