@@ -2,6 +2,41 @@
 import XCTest
 
 final class SearchResultsTests: XCTestCase {
+    private func results(_ title: String) -> SearchResults {
+        SearchResults(tracks: [TrackEntity(track: Track(
+            url: URL(fileURLWithPath: "/tmp/\(title).flac"),
+            title: title,
+            artist: "Artist",
+            audioFormat: "FLAC"
+        ))])
+    }
+
+    func testPreviousResultsStayWhileTheNextSearchRuns() {
+        let previous = HeldSearchResults(query: "be", results: results("Beat"), isHeld: true)
+
+        let shown = HeldSearchResults.displayed(live: SearchResults(), liveQuery: "bea", held: previous, isSearching: true)
+
+        XCTAssertEqual(shown, previous, "Typing must not blank the list behind a spinner")
+    }
+
+    func testNewResultsReplaceTheHeldOnesWhenTheyCommit() {
+        let previous = HeldSearchResults(query: "be", results: results("Beat"), isHeld: true)
+        let live = results("Beatles")
+
+        let shown = HeldSearchResults.displayed(live: live, liveQuery: "bea", held: previous, isSearching: false)
+
+        XCTAssertEqual(shown, HeldSearchResults(query: "bea", results: live, isHeld: false))
+    }
+
+    func testFinishedSearchWithNoResultsDoesNotShowStaleOnes() {
+        let previous = HeldSearchResults(query: "be", results: results("Beat"), isHeld: true)
+
+        let shown = HeldSearchResults.displayed(live: SearchResults(), liveQuery: "bez", held: previous, isSearching: false)
+
+        XCTAssertTrue(shown.results.isEmpty)
+        XCTAssertFalse(shown.isHeld)
+    }
+
     func testEmptyResultsReportNoContent() {
         let results = SearchResults()
 

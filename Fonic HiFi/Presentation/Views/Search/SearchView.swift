@@ -80,6 +80,12 @@ struct SearchView: View {
     @State private var collectionUnavailable = false
     @State private var observedLibraryRevision: UInt64?
     @State private var isVisible = false
+    /// The last finished search, kept on screen while the next one runs so
+    /// typing never blanks the list.
+    @State private var heldResults: HeldSearchResults?
+    /// A submitted query whose search had not finished; it becomes a recent
+    /// search once its results arrive.
+    @State private var pendingRecentQuery: String?
 
     private let logger = Log.logger(.search)
 
@@ -90,6 +96,16 @@ struct SearchView: View {
 
     private var searchResults: SearchResults {
         SearchResults(tracks: viewModel.tracks, albums: viewModel.albums, artists: viewModel.artists, playlists: viewModel.playlists)
+    }
+
+    /// Live results, or the previous ones while a newer search is running.
+    private var displayedResults: HeldSearchResults {
+        HeldSearchResults.displayed(
+            live: searchResults,
+            liveQuery: searchText,
+            held: heldResults,
+            isSearching: isSearching
+        )
     }
 
     var body: some View {
@@ -115,24 +131,33 @@ struct SearchView: View {
                         }
                     )
                 }
-            } else if let standardSearchFailure = standardSearchPresentation.failure, searchResults.isEmpty {
+            } else if let standardSearchFailure = standardSearchPresentation.failure, displayedResults.results.isEmpty {
                 StandardSearchFailureView(failure: standardSearchFailure) {
                     scheduleSearch(standardSearchFailure.query)
                 }
-            } else if searchResults.isEmpty, !isSearching {
+            } else if displayedResults.results.isEmpty, !isSearching {
                 ContentUnavailableView.search(text: searchText)
-            } else if !searchResults.isEmpty {
+            } else if !displayedResults.results.isEmpty {
                 // Show search results
+                let displayed = displayedResults
                 SearchResultsListView(
                     viewModel: viewModel,
-                    onTrackSelected: playTrackResults,
+                    results: displayed.results,
+                    isRefreshing: displayed.isHeld,
+                    onTrackSelected: { tracks, index in
+                        recordRecentSearch(displayed.query)
+                        playTrackResults(tracks, from: index)
+                    },
                     onAlbumSelected: { album in
+                        recordRecentSearch(displayed.query)
                         openCollection(fetch: { try dataManager?.album(id: album.id) }, selection: $selectedAlbum)
                     },
                     onArtistSelected: { artist in
+                        recordRecentSearch(displayed.query)
                         openCollection(fetch: { try dataManager?.artist(id: artist.id) }, selection: $selectedArtist)
                     },
                     onPlaylistSelected: { playlist in
+                        recordRecentSearch(displayed.query)
                         openCollection(fetch: { try dataManager?.playlist(id: playlist.id) }, selection: $selectedPlaylist)
                     },
                     onLoadMore: loadMore,
@@ -149,6 +174,10 @@ struct SearchView: View {
         .toolbarTitleDisplayMode(.inlineLarge)
         .onChange(of: searchText) { _, newValue in
             scheduleSearch(newValue)
+        }
+        // Recents hold what the listener searched for, not every typing pause.
+        .onSubmit(of: .search) {
+            recordRecentSearchWhenFinished(searchText)
         }
         .onReceive(libraryRevisionPublisher) { revision in
             guard isVisible, observedLibraryRevision != revision else { return }
@@ -198,9 +227,11 @@ struct SearchView: View {
     private func scheduleSearch(_ query: String) {
         searchTask?.cancel()
         cancelPageTasks()
-        viewModel.clearSearch()
         standardSearchPresentation.beginSearch()
         if query.isEmpty {
+            viewModel.clearSearch()
+            heldResults = nil
+            pendingRecentQuery = nil
             isSearching = false
             // Refresh so searches recorded this session appear immediately.
             searchTask = Task {
@@ -209,6 +240,11 @@ struct SearchView: View {
             return
         }
 
+        // The current results stay up until the new ones commit.
+        let shown = displayedResults
+        if !shown.results.isEmpty {
+            heldResults = HeldSearchResults(query: shown.query, results: shown.results, isHeld: true)
+        }
         isSearching = true
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(300))
@@ -229,18 +265,44 @@ struct SearchView: View {
         await viewModel.search(query)
         guard !Task.isCancelled, query == searchText else { return }
         isSearching = false
+        heldResults = nil
         if viewModel.lastError != nil {
             standardSearchPresentation.recordFailure(query: query)
             return
         }
         standardSearchPresentation.recordSuccess()
+        if pendingRecentQuery == query {
+            pendingRecentQuery = nil
+            if !searchResults.isEmpty { recordRecentSearch(query) }
+        }
         let elapsed = start.duration(to: .now).components
         await performanceMonitor?.recordSearchLatency(
             Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
             resultCount: searchResults.totalCount
         )
-        guard !Task.isCancelled, query == searchText else { return }
-        if searchResults.totalCount > 0 { try? await dataManager.addRecentSearch(query) }
+    }
+
+    /// A submitted query becomes a recent search once it has results; one
+    /// still running is recorded when it finishes.
+    private func recordRecentSearchWhenFinished(_ query: String) {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if !isSearching, query == searchText, !searchResults.isEmpty {
+            recordRecentSearch(query)
+        } else {
+            pendingRecentQuery = query
+        }
+    }
+
+    private func recordRecentSearch(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let dataManager else { return }
+        Task {
+            do {
+                try await dataManager.addRecentSearch(trimmed)
+            } catch {
+                logger.error("Recent search could not be saved: \(error.localizedDescription, privacy: .private)")
+            }
+        }
     }
 
     private func loadMore(_ section: LibraryViewModel.Section) {
@@ -310,8 +372,7 @@ struct SearchView: View {
 
     /// A track result plays the loaded results from that row, keeping the
     /// listener's shuffle choice, so the rest of the list follows it.
-    private func playTrackResults(from index: Int) {
-        let results = viewModel.tracks
+    private func playTrackResults(_ results: [TrackEntity], from index: Int) {
         guard results.indices.contains(index) else { return }
         let shuffled = audioService.queueManager.shuffleMode.isActive
         Task {
@@ -369,9 +430,35 @@ private struct StandardSearchFailureView: View {
 
 // MARK: - Search Results List View
 
+/// Results with the query that produced them; `isHeld` marks the previous
+/// results shown while a newer search runs.
+struct HeldSearchResults: Equatable {
+    let query: String
+    let results: SearchResults
+    let isHeld: Bool
+
+    /// The previous results stay up while a newer search has nothing yet;
+    /// once it finishes, even with no results, its own results show.
+    static func displayed(
+        live: SearchResults,
+        liveQuery: String,
+        held: HeldSearchResults?,
+        isSearching: Bool
+    ) -> HeldSearchResults {
+        if isSearching, live.isEmpty, let held {
+            return held
+        }
+        return HeldSearchResults(query: liveQuery, results: live, isHeld: false)
+    }
+}
+
 private struct SearchResultsListView: View {
     @ObservedObject var viewModel: LibraryViewModel
-    let onTrackSelected: (Int) -> Void
+    let results: SearchResults
+    /// The rows are the previous search's while a newer one runs; paging
+    /// waits for the new results.
+    let isRefreshing: Bool
+    let onTrackSelected: ([TrackEntity], Int) -> Void
     let onAlbumSelected: (AlbumEntity) -> Void
     let onArtistSelected: (ArtistEntity) -> Void
     let onPlaylistSelected: (PlaylistEntity) -> Void
@@ -382,19 +469,19 @@ private struct SearchResultsListView: View {
     var body: some View {
         List {
             // Tracks section
-            if !viewModel.tracks.isEmpty {
+            if !results.tracks.isEmpty {
                 Section("Tracks") {
-                    ForEach(Array(viewModel.tracks.enumerated()), id: \.element.id) { index, track in
-                        TrackRowView(track: track) { onTrackSelected(index) }
+                    ForEach(Array(results.tracks.enumerated()), id: \.element.id) { index, track in
+                        TrackRowView(track: track) { onTrackSelected(results.tracks, index) }
                     }
                     loadMore(.tracks, title: "Load more tracks")
                 }
             }
 
             // Albums section
-            if !viewModel.albums.isEmpty {
+            if !results.albums.isEmpty {
                 Section("Albums") {
-                    ForEach(viewModel.albums) { album in
+                    ForEach(results.albums) { album in
                         Button { onAlbumSelected(album) } label: {
                             AlbumRowView(album: album)
                         }
@@ -407,9 +494,9 @@ private struct SearchResultsListView: View {
             }
 
             // Artists section
-            if !viewModel.artists.isEmpty {
+            if !results.artists.isEmpty {
                 Section("Artists") {
-                    ForEach(viewModel.artists) { artist in
+                    ForEach(results.artists) { artist in
                         Button { onArtistSelected(artist) } label: {
                             SearchArtistRow(artist: artist)
                         }
@@ -422,9 +509,9 @@ private struct SearchResultsListView: View {
             }
 
             // Playlists section
-            if !viewModel.playlists.isEmpty {
+            if !results.playlists.isEmpty {
                 Section("Playlists") {
-                    ForEach(viewModel.playlists) { playlist in
+                    ForEach(results.playlists) { playlist in
                         Button { onPlaylistSelected(playlist) } label: {
                             PlaylistSearchRowView(playlist: playlist)
                         }
@@ -442,7 +529,7 @@ private struct SearchResultsListView: View {
                     Button("Try Again", action: onRetry)
                         .frame(minHeight: 44)
                 }
-            } else if LibraryViewModel.Section.allCases.contains(where: { viewModel.loadPhase(for: $0) == .initial }) {
+            } else if isRefreshing || LibraryViewModel.Section.allCases.contains(where: { viewModel.loadPhase(for: $0) == .initial }) {
                 ProgressView("Searching…")
             }
         }
@@ -451,7 +538,9 @@ private struct SearchResultsListView: View {
 
     @ViewBuilder
     private func loadMore(_ section: LibraryViewModel.Section, title: LocalizedStringKey) -> some View {
-        if viewModel.loadPhase(for: section) == .pagination {
+        if isRefreshing {
+            EmptyView()
+        } else if viewModel.loadPhase(for: section) == .pagination {
             ProgressView("Loading more results…")
         } else if viewModel.hasMoreResults(in: section) {
             Button(title) { onLoadMore(section) }
