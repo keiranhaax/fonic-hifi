@@ -1105,12 +1105,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let recoveryGeneration = UUID()
 
         do {
+            // A crossfade or an armed overlap cannot survive the restart. As
+            // with pause or seek, the source keeps ownership, a crossfade
+            // reports cancellation, and the source chain returns to its gain.
+            cancelCrossfade(rearmSourceCompletion: false)
+            invalidateArmedInactivePlayer()
             primaryPlayerNode.stop()
             secondaryPlayerNode.stop()
-            preparedFile = nil
-            preparedTransition = nil
-            unconsumedPreparedURL = nil
-            hasNextPrepared = false
 
             // The hardware format may have changed under the main mixer; the
             // output tap is reinstalled against the restarted graph.

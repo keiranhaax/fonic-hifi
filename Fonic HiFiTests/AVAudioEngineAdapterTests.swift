@@ -377,6 +377,76 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testConfigurationRecoveryDuringCrossfadeCancelsItAndKeepsTheSource() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.2)
+        let observedTime = await adapter.currentTime
+        let clock = ControlledTestClock()
+        adapter.setCrossfadeSleeperForTesting { duration in
+            try await clock.sleep(for: duration)
+        }
+        let transition = Task {
+            try await adapter.crossfade(
+                to: targetURL, duration: 1, playbackRate: 1, gainStage: .defaultSettings(requestedDB: 0)
+            )
+        }
+        try await clock.waitUntilSleeperCount()
+        let cancelled = expectation(description: "The interrupted crossfade reports cancellation")
+        Task {
+            if case let .failure(error) = await transition.result, error is CancellationError {
+                cancelled.fulfill()
+            }
+        }
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        await fulfillment(of: [cancelled], timeout: 1)
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL, "the source keeps ownership")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.001)
+        let recoveredTime = await adapter.currentTime
+        XCTAssertGreaterThanOrEqual(recoveredTime, observedTime - 1.0 / 44_100)
+        await adapter.stop()
+    }
+
+    func testConfigurationRecoveryDuringArmedOverlapRestoresTheSourceGain() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        let clock = ControlledTestClock()
+        adapter.setOverlapSleeperForTesting { duration in
+            try await clock.sleep(for: duration)
+        }
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.1)
+        await adapter.scheduleTransition(to: targetURL, overlap: 1, gainStage: .defaultSettings(requestedDB: 0))
+        XCTAssertTrue(adapter.hasNextPrepared)
+        // Open the overlap window and let the ramp take its first step.
+        try await clock.waitUntilSleeperCount()
+        clock.advance(by: .seconds(10))
+        try await clock.waitUntilSleeperCount()
+        XCTAssertLessThan(adapter.chainVolumesForTesting.primary, 1, "the source chain is ramping down")
+
+        adapter.stopEngineForTesting()
+        adapter.captureConfigurationChangeTransport()
+        adapter.recoverAfterConfigurationChange()
+
+        XCTAssertFalse(adapter.hasNextPrepared)
+        XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "the source returns to its gain")
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, accuracy: 0.001)
+        await adapter.stop()
+    }
+
     func testMonitoringTapIsInstalledOnlyWhileRuntimeMonitoringIsActive() async throws {
         let url = try makePCMTestAudioFile(duration: 0.4, testCase: self)
         let adapter = try AVAudioEngineAdapter()
