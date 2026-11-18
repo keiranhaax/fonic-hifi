@@ -179,6 +179,11 @@ struct WidgetPlaybackProgress: Equatable {
     /// Mirrors `WidgetPlaybackState.isStale`: a snapshot the app has not refreshed
     /// for five minutes never counts as playing (the app may have been terminated).
     static let staleSnapshotAge: TimeInterval = 300
+    /// How long after the projected track end a playing snapshot still counts as
+    /// playing. The app publishes the next track, a loop, or the end of the queue
+    /// as soon as it happens, so only a snapshot whose app stopped reporting (a
+    /// crash or a kill) outlives this and then shows playback as ended.
+    static let trackEndSettleDelay: TimeInterval = 10
     /// Grace after the projected track end before the fallback reload, so the
     /// app's own reload for the next track normally arrives first.
     static let trackEndReloadGrace: TimeInterval = 30
@@ -201,8 +206,9 @@ struct WidgetPlaybackProgress: Equatable {
     let liveInterval: ClosedRange<Date>?
     /// Wall-clock time the track is projected to end, while playing.
     let projectedEnd: Date?
-    /// First wall-clock time at which the snapshot counts as stale, while playing.
-    let staleDate: Date?
+    /// While playing, when a follow-up timeline entry should show playback as
+    /// ended if the app has published nothing newer by then.
+    let playbackEndDate: Date?
 
     /// - Parameter trackDuration: The current track's own duration, used when the
     ///   playback state carries none. At the end of the queue playback is stopped
@@ -215,10 +221,20 @@ struct WidgetPlaybackProgress: Equatable {
         let age = date.timeIntervalSince(state.timestamp)
         let rate = Double(state.playbackRate)
         let advances = rate.isFinite && rate > 0
-        let isPlaying = state.isPlaying && age <= Self.staleSnapshotAge
+        let isFresh = state.isPlaying && age <= Self.staleSnapshotAge
+
+        // Wall-clock end of the track if playback ran on from the snapshot. A
+        // snapshot dated after the entry is read as taken at the entry date.
+        let trackEnd: Date? = if isFresh, advances, duration > 0 {
+            min(state.timestamp, date).addingTimeInterval(max(duration - currentTime, 0) / rate)
+        } else {
+            nil
+        }
+        let hasEnded = trackEnd.map { date >= $0.addingTimeInterval(Self.trackEndSettleDelay) } ?? false
+        let isPlaying = isFresh && !hasEnded
 
         var elapsed = duration > 0 ? min(currentTime, duration) : currentTime
-        if isPlaying, advances, duration > 0 {
+        if trackEnd != nil {
             elapsed = min(currentTime + max(age, 0) * rate, duration)
         }
         let remaining = max(duration - elapsed, 0)
@@ -227,12 +243,12 @@ struct WidgetPlaybackProgress: Equatable {
         self.elapsed = elapsed
         self.duration = duration
 
-        if isPlaying, advances, duration > 0 {
-            projectedEnd = date.addingTimeInterval(remaining / rate)
-            staleDate = state.timestamp.addingTimeInterval(Self.staleSnapshotAge + 1)
+        if isPlaying, let trackEnd {
+            projectedEnd = trackEnd
+            playbackEndDate = trackEnd.addingTimeInterval(Self.trackEndSettleDelay)
         } else {
             projectedEnd = nil
-            staleDate = nil
+            playbackEndDate = nil
         }
 
         if isPlaying, duration > 0, abs(rate - 1) < Self.normalRateTolerance,
@@ -261,15 +277,12 @@ struct WidgetPlaybackProgress: Equatable {
     /// `nil` when only the app can change what the widget shows. The app reloads
     /// timelines on every real playback change and WidgetKit reloads after each
     /// widget intent, so this only corrects a widget whose app stopped reporting.
+    /// A snapshot whose track has ended no longer counts as playing, so re-reading
+    /// it after the track end schedules nothing further.
     func fallbackReloadDate(after date: Date) -> Date? {
-        guard let projectedEnd, let staleDate else { return nil }
+        guard let projectedEnd else { return nil }
 
         let earliest = date.addingTimeInterval(Self.minimumReloadDelay)
-        guard projectedEnd > date else {
-            // Playback reached the projected end without a newer snapshot; wait
-            // for the snapshot to turn stale rather than polling for the next track.
-            return max(staleDate, earliest)
-        }
         let afterTrackEnd = projectedEnd.addingTimeInterval(Self.trackEndReloadGrace)
         let liveSpanEnd = date.addingTimeInterval(Self.maximumLiveTimelineSpan)
         return max(min(afterTrackEnd, liveSpanEnd), earliest)
