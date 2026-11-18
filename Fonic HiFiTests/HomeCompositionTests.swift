@@ -171,6 +171,15 @@ final class HomeCompositionTests: XCTestCase {
         XCTAssertEqual(collections.first?.tracks.map(\.id), [hearted.id])
     }
 
+    func testScaledCardWidthsStayInsideTheShelf() {
+        // Default text: the scaled width is used as is.
+        XCTAssertEqual(HomeCardMetrics.cappedWidth(scaled: 140, available: 402, inset: 48), 140)
+        // Largest accessibility sizes: capped to what the shelf shows.
+        XCTAssertEqual(HomeCardMetrics.cappedWidth(scaled: 430, available: 402, inset: 48), 354)
+        // Not yet measured: no cap.
+        XCTAssertEqual(HomeCardMetrics.cappedWidth(scaled: 430, available: 0, inset: 48), 430)
+    }
+
     func testForYouCardKeepsOnlyTracksThatStillExist() async throws {
         let schema = Schema(versionedSchema: SchemaV5.self)
         let container = try ModelContainer(

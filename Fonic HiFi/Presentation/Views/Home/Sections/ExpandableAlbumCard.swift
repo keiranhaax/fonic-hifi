@@ -10,10 +10,17 @@ import SwiftUI
 @MainActor
 struct ExpandableAlbumCard: View {
     let album: Album
+    /// The shelf's visible width; 0 until measured.
+    var availableWidth: CGFloat = 0
     let onTap: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The card grows with the text size so names stay readable.
-    @ScaledMetric(relativeTo: .callout) private var cardWidth: CGFloat = 140
+    @ScaledMetric(relativeTo: .callout) private var scaledWidth: CGFloat = 140
+
+    /// Shelf side padding (16 each side) and the card's own padding (8 each side).
+    private var cardWidth: CGFloat {
+        HomeCardMetrics.cappedWidth(scaled: scaledWidth, available: availableWidth, inset: 48)
+    }
 
     var body: some View {
         Button(action: onTap) {

@@ -12,6 +12,7 @@ struct AlbumsSection: View {
     let title: LocalizedStringKey
     let albums: [Album]
     let onAlbumTap: (Album) -> Void
+    @State private var shelfWidth: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -22,12 +23,14 @@ struct AlbumsSection: View {
                     ForEach(albums) { album in
                         ExpandableAlbumCard(
                             album: album,
+                            availableWidth: shelfWidth,
                             onTap: { onAlbumTap(album) }
                         )
                     }
                 }
                 .padding(.horizontal)
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         }
     }
 }
