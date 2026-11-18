@@ -108,6 +108,7 @@ struct AlbumSheetView: View {
                         Button("Done") { dismiss() }
                     }
                 }
+                .trackActionsHost()
             }
         }
         .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
@@ -188,8 +189,7 @@ struct AlbumSheetView: View {
                     isPlaying: audioEngine.isPlaying,
                     play: { playFromRow(at: index) }
                 ) {
-                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track) }
-                    Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track]) }
+                    TrackActionsMenu(track: TrackActionTarget(track))
                 }
                 if index < tracks.count - 1 {
                     Divider().padding(.leading, 50)

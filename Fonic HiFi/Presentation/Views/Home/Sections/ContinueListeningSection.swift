@@ -56,6 +56,7 @@ private struct ContinueListeningRow: View {
             .homeCardSurface()
         }
         .buttonStyle(.plain)
+        .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
         .accessibilityLabel("Play \(track.title) by \(track.artist)")
     }
 }

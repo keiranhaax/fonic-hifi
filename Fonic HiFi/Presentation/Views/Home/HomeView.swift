@@ -194,6 +194,8 @@ struct HomeView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Home's track rows present the shared menu's sheets from here.
+            .trackActionsHost()
             .background { HomeArtworkBackground() }
             .navigationTitle("Home")
             .toolbarTitleDisplayMode(.inlineLarge)
@@ -692,6 +694,7 @@ private struct CarouselView: View {
                         TrackCardView(track: track)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Play \(track.title) by \(track.artist)")
                 }

@@ -41,6 +41,7 @@ struct RecentlyAddedSection: View {
             )
         }
         .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
+        .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
         .accessibilityLabel("Play \(track.title) by \(track.artist)")
         .accessibilityIdentifier(track.id == tracks.first?.id ? "HomeFeaturedTrack" : "HomeFeaturedAddition")
     }
