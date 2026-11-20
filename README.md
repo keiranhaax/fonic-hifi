@@ -53,9 +53,11 @@ Gapless transitions, Bluetooth, AirPlay, USB DAC, and high-resolution output are
 
 ### Library
 
-- Import folders or files from the Files app, including iCloud Drive.
+- Import folders or files from the Files app, including iCloud Drive. Files without tags are named from their file name and, in a folder import, their folder names.
 - Metadata and artwork extraction, embedded lyrics, and a SwiftData library of songs, albums, artists, and playlists, with genre browsing on Home.
-- Library search, playlists, and a built-in file manager for imported media.
+- Library search, playlists you can rename and delete, a Favorites list, and a built-in file manager for imported media.
+- One track menu wherever a track is listed: Play Next, Add to Queue, Add to Playlist, Add to or Remove from Favorites, Track Info, and Remove from Library. Queue changes show a brief confirmation.
+- Remove from Library asks first, then deletes the app's own copy of the file if it keeps one; files stored elsewhere stay where they are.
 
 ### Interface
 
@@ -77,7 +79,7 @@ Online metadata enrichment is **off by default**. Each source is a separate togg
 
 | Source | Sent when enabled | Used for |
 | --- | --- | --- |
-| [TheAudioDB](https://www.theaudiodb.com) | Artist and album names | Artwork, album and track details |
+| [TheAudioDB](https://www.theaudiodb.com) | Artist and album names, or TheAudioDB and MusicBrainz IDs | Artwork, album and track details |
 | [MusicBrainz](https://musicbrainz.org) and [Cover Art Archive](https://coverartarchive.org) | Artist/album names, barcodes, or MusicBrainz IDs | Metadata and artwork |
 | Apple Music (MusicKit) | Artist and album names, barcodes, or Apple Music IDs, after you grant MusicKit access | Fallback metadata and artwork |
 
