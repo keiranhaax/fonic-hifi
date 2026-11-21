@@ -313,6 +313,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// Main-actor task that waits for an armed overlap window to open and
     /// then runs the transition ramp across it.
     private var overlapRampTask: Task<Void, Never>?
+    /// Generation of the armed transition whose overlap ramp has taken its
+    /// first step (`overlapRampOwnsChainGains`).
+    private var overlapRampGeneration: UUID?
     private var overlapSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
@@ -1709,7 +1712,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let gainNodeFaded = await applyLimiterBoost(activeGainStage.boostDB)
         // The limiter's state is part of the tap rule.
         updateOutputTap()
-        guard crossfadeGeneration == nil, !gainNodeFaded else { return }
+        // A crossfade or an overlap ramp weights the chain and renders the
+        // new plan at its next step.
+        guard crossfadeGeneration == nil, !overlapRampOwnsChainGains, !gainNodeFaded else { return }
         activeGainNode.outputVolume = linearGain(for: activeGainStage)
     }
 
@@ -1963,6 +1968,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private func cancelOverlapRamp() {
         overlapRampTask?.cancel()
         overlapRampTask = nil
+        overlapRampGeneration = nil
+    }
+
+    /// From its first step until its transition commits or is dropped, the
+    /// overlap ramp owns both chains' gain, including the wait for the
+    /// boundary after its last step: a full-gain write to the outgoing chain
+    /// would sum with the incoming one above either.
+    private var overlapRampOwnsChainGains: Bool {
+        guard let overlapRampGeneration else { return false }
+        return preparedTransition?.nextGeneration == overlapRampGeneration
     }
 
     /// Fade the two chains across the armed overlap. The ramp stands down the
@@ -1977,8 +1992,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                   transition.nextGeneration == generation,
                   transportFadeGeneration == nil
             else {
+                if overlapRampGeneration == generation {
+                    overlapRampGeneration = nil
+                }
                 return
             }
+            overlapRampGeneration = generation
             let weights = TransitionPlanner.transitionWeights(
                 progress: Double(step) / Double(steps),
                 amplitudeSafe: headroomEnabled

@@ -1139,6 +1139,87 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         }
     }
 
+    /// From its first step until the boundary commits, the overlap ramp owns
+    /// both chains' gain. A plan change late in the ramp (an EQ change or a
+    /// setting that re-plans the sounding track) lands weighted at the next
+    /// step; written at full gain, the outgoing chain would sum with the
+    /// incoming one well above either.
+    func testGainStageChangeLateInAnOverlapKeepsTheRampWeighting() async throws {
+        for headroomEnabled in [false, true] {
+            let context = GainStagePolicy.Context.make(headroomEnabled: headroomEnabled)
+            let sourcePlan = GainStagePolicy.plan(requestedDB: -1, truePeakDBTP: nil, context: context)
+            let changedPlan = GainStagePolicy.plan(requestedDB: -4, truePeakDBTP: nil, context: context)
+            let targetPlan = GainStagePolicy.plan(requestedDB: 0, truePeakDBTP: nil, context: context)
+            let adapter = try AVAudioEngineAdapter()
+            try await adapter.configure(with: AudioEngineConfiguration(headroomEnabled: headroomEnabled))
+            let clock = ControlledTestClock()
+            adapter.setOverlapSleeperForTesting { try await clock.sleep(for: $0) }
+            let sourceURL = try makePCMTestAudioFile(duration: 6, fileExtension: "wav", testCase: self)
+            try await adapter.load(url: sourceURL)
+            await adapter.applyGainStage(sourcePlan)
+            try await adapter.play()
+            await waitForCurrentTime(adapter, atLeast: 0.02)
+            let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+            await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: targetPlan)
+            XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.5, accuracy: 0.001)
+            let label = "headroom \(headroomEnabled)"
+            func weights(atStep step: Int) -> (source: Float, target: Float) {
+                TransitionPlanner.transitionWeights(progress: Double(step) / 10, amplitudeSafe: headroomEnabled)
+            }
+            // The incoming track plays at unity, the louder chain. With headroom
+            // on, the amplitude-safe weights hold the mix at or below it.
+            func assertMixAtOrBelowTheLouderChain(_ message: String) {
+                guard headroomEnabled else { return }
+                let volumes = adapter.chainVolumesForTesting
+                XCTAssertLessThanOrEqual(volumes.primary + volumes.secondary, 1 + 1e-6, message)
+            }
+
+            // Open the window and run the ramp to its eighth step of ten.
+            try await clock.waitUntilSleeperCount()
+            clock.advance(by: .seconds(60))
+            for _ in 1 ..< 8 {
+                try await clock.waitUntilSleeperCount()
+                clock.advance(by: .milliseconds(50))
+            }
+            try await clock.waitUntilSleeperCount()
+            let weighted = Self.chainGain(sourcePlan) * weights(atStep: 8).source
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, weighted, label)
+
+            await adapter.applyGainStage(changedPlan)
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, weighted, "the ramp keeps the outgoing weight, \(label)")
+            assertMixAtOrBelowTheLouderChain("after the change, \(label)")
+            clock.advance(by: .milliseconds(50))
+            try await clock.waitUntilSleeperCount()
+            XCTAssertEqual(
+                adapter.chainVolumesForTesting.primary,
+                Self.chainGain(changedPlan) * weights(atStep: 9).source,
+                "the next step renders the new plan, \(label)"
+            )
+
+            // After the last step the outgoing chain stays faded out until the
+            // boundary commits.
+            clock.advance(by: .milliseconds(50))
+            try await clock.waitUntilSleeperCount()
+            clock.advance(by: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(20))
+            await adapter.applyGainStage(sourcePlan)
+            XCTAssertEqual(
+                adapter.chainVolumesForTesting.primary,
+                Self.chainGain(changedPlan) * weights(atStep: 10).source,
+                "the ramp still owns the gain after its last step, \(label)"
+            )
+            XCTAssertEqual(adapter.chainVolumesForTesting.secondary, Self.chainGain(targetPlan), label)
+            assertMixAtOrBelowTheLouderChain("after the ramp, \(label)")
+            XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL, "the boundary has not committed, \(label)")
+
+            // Dropping the handover returns the source to the latest plan.
+            await adapter.invalidatePreparedTransition()
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, Self.chainGain(sourcePlan), label)
+            XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, label)
+            await adapter.stop()
+        }
+    }
+
     func testPauseFadesOutBeforePausingAndResumeFadesBackToGain() async throws {
         let adapter = try AVAudioEngineAdapter()
         let sleeps = FadeSleepLog()
