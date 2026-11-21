@@ -32,6 +32,7 @@ struct HomeTrackShelf: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
+                        .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
                         .accessibilityLabel("Play \(track.title) by \(track.artist)")
                         .containerRelativeFrame(.horizontal, count: dynamicTypeSize.isAccessibilitySize ? 1 : 3, spacing: DesignTokens.Spacing.medium)
                     }

@@ -16,17 +16,13 @@ public extension DataManager {
         case readOnly
     }
 
+    /// Which recovery store the app runs on. The words the listener sees are
+    /// presentation copy (RecoveryBannerContent), localized there.
     struct ImportRecoveryState: Equatable, Sendable {
         public let mode: ImportRecoveryMode
-        public let headline: String
-        public let message: String
-        public let guidance: String
 
-        public init(mode: ImportRecoveryMode, headline: String, message: String, guidance: String) {
+        public init(mode: ImportRecoveryMode) {
             self.mode = mode
-            self.headline = headline
-            self.message = message
-            self.guidance = guidance
         }
     }
 
@@ -296,25 +292,6 @@ private extension DataManager {
     }
 
     static func recoveryState(for mode: ImportRecoveryMode) -> ImportRecoveryState {
-        switch mode {
-        case .ephemeralStorage:
-            ImportRecoveryState(
-                mode: .ephemeralStorage,
-                headline: "Temporary Library Active",
-                message: "Fonic HiFi is using an in-memory library because the persistent store " +
-                    "is unavailable.",
-                guidance: "Keep the app open to preserve playback queues. Restart once storage access " +
-                    "is restored to resume full functionality."
-            )
-        case .readOnly:
-            ImportRecoveryState(
-                mode: .readOnly,
-                headline: "Read-Only Recovery Mode",
-                message: "Fonic HiFi switched to a read-only library because persistent storage " +
-                    "could not be initialized.",
-                guidance: "You can browse your existing library but changes cannot be saved. Restart " +
-                    "the app after freeing storage or resolving migration issues."
-            )
-        }
+        ImportRecoveryState(mode: mode)
     }
 }

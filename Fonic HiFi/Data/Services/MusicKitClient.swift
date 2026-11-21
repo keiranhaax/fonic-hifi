@@ -26,25 +26,8 @@ actor MusicKitClient {
         self.lookup = lookup ?? Self.lookupCatalog
         self.authorize = authorize ?? { await MusicAuthorization.request() }
         self.accessCheck = accessCheck ?? Self.checkAccess
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 60
-        let session = URLSession(configuration: configuration)
         self.imageTransport = imageTransport ?? { request, limit in
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { throw AudioDBClient.Failure.invalidResponse }
-            if http.statusCode == 429 || http.statusCode == 503 {
-                throw AudioDBClient.Failure.throttled(AudioDBClient.retryDelay(http.value(forHTTPHeaderField: "Retry-After")))
-            }
-            guard (200..<300).contains(http.statusCode) else { throw AudioDBClient.Failure.http(http.statusCode) }
-            guard response.expectedContentLength <= limit else { throw AudioDBClient.Failure.responseTooLarge }
-            var data = Data()
-            for try await byte in bytes {
-                guard data.count < limit else { throw AudioDBClient.Failure.responseTooLarge }
-                data.append(byte)
-            }
-            try Task.checkCancellation()
-            return data
+            try await MetadataHTTP.data(for: request, limit: limit, throttleStatuses: [429, 503])
         }
     }
 
@@ -81,7 +64,10 @@ actor MusicKitClient {
         guard matches.count == 1, var result = matches.first, let id = result.providerIDs[Self.source] else { return nil }
         // Ranked name searches cannot prove uniqueness across regional releases.
         result.requiresConfirmation = target.kind == .album && target.providerIDs["AppleMusicAlbum"] != id && target.barcode == nil
-        if !result.requiresConfirmation, target.needsArtwork {
+        if !result.requiresConfirmation, target.needsArtwork, result.artworkURL == nil {
+            // The catalog has no artwork for this match; that is not a failure.
+            result.artworkUnavailable = true
+        } else if !result.requiresConfirmation, target.needsArtwork {
             do {
                 if let artworkRetryNotBefore, artworkRetryNotBefore > Date() {
                     throw AudioDBClient.Failure.throttled(artworkRetryNotBefore.timeIntervalSinceNow)

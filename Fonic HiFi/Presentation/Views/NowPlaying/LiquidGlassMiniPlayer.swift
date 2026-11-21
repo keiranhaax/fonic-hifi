@@ -84,12 +84,12 @@ struct LiquidGlassMiniPlayer: View {
 
             // Tight line spacing keeps both lines centered in the accessory.
             VStack(alignment: .leading, spacing: presentation.isInline ? 0 : 1) {
-                Text(audioService.currentTrack?.title ?? "Not Playing")
+                Text(audioService.currentTrack?.title ?? String(localized: "Not Playing"))
                     .font(.callout)
                     .lineLimit(1)
 
                 if presentation.showsArtist && !dynamicTypeSize.isAccessibilitySize {
-                    Text(audioService.currentTrack?.artist ?? "No Artist")
+                    Text(audioService.currentTrack?.artist ?? String(localized: "No Artist"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -102,7 +102,7 @@ struct LiquidGlassMiniPlayer: View {
     }
 
     private var nowPlayingAccessibilityValue: String {
-        guard let track = audioService.currentTrack else { return "Not playing" }
+        guard let track = audioService.currentTrack else { return String(localized: "Not playing") }
         return "\(track.title), \(track.artist)"
     }
 

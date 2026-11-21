@@ -9,25 +9,62 @@ final class ArtworkPresentation: ObservableObject {
         let id = UUID()
         let image: UIImage
         fileprivate let data: Data
+        /// The shorter side the image was decoded for, in pixels; `nil` when
+        /// it was decoded at full size.
+        fileprivate let decodedPixelLength: CGFloat?
     }
 
     @Published private(set) var artwork: Artwork?
     private var requestID = UUID()
 
-    func load(_ fetch: () async -> Data?) async {
+    /// Loads and decodes a cover.
+    ///
+    /// - Parameter pixelLength: The displayed length of the image's shorter
+    ///   side in pixels. A larger cover is decoded as a thumbnail of that
+    ///   size rather than in full, so a 56-point row does not hold a 500-pixel
+    ///   bitmap; `nil` decodes the full image.
+    func load(pixelLength: CGFloat? = nil, _ fetch: () async -> Data?) async {
         guard !Task.isCancelled else { return }
         let request = UUID()
         requestID = request
         let data = await fetch()
         guard !Task.isCancelled, request == requestID else { return }
-        guard data != artwork?.data else { return }
+        if let artwork, data == artwork.data, Self.covers(artwork.decodedPixelLength, pixelLength) {
+            return
+        }
 
         guard let data, let image = UIImage(data: data) else {
             artwork = nil
             return
         }
-        let preparedImage = await image.byPreparingForDisplay() ?? image
+        let target = Self.thumbnailSize(for: image.size, pixelLength: pixelLength)
+        let preparedImage = if let target {
+            await image.byPreparingThumbnail(ofSize: target) ?? image
+        } else {
+            await image.byPreparingForDisplay() ?? image
+        }
         guard !Task.isCancelled, request == requestID else { return }
-        artwork = Artwork(image: preparedImage, data: data)
+        artwork = Artwork(image: preparedImage, data: data, decodedPixelLength: target == nil ? nil : pixelLength)
+    }
+
+    /// The thumbnail size that fills `pixelLength` on the shorter side while
+    /// keeping the aspect ratio, or `nil` when the image is not larger than
+    /// that and decodes in full.
+    static func thumbnailSize(for imageSize: CGSize, pixelLength: CGFloat?) -> CGSize? {
+        guard let pixelLength, pixelLength.isFinite, pixelLength > 0 else { return nil }
+        let shorterSide = min(imageSize.width, imageSize.height)
+        guard shorterSide > pixelLength else { return nil }
+        let scale = pixelLength / shorterSide
+        return CGSize(
+            width: (imageSize.width * scale).rounded(.up),
+            height: (imageSize.height * scale).rounded(.up)
+        )
+    }
+
+    /// Whether an image decoded for `decoded` pixels is sharp enough for `requested`.
+    private static func covers(_ decoded: CGFloat?, _ requested: CGFloat?) -> Bool {
+        guard let decoded else { return true }
+        guard let requested else { return false }
+        return decoded >= requested
     }
 }

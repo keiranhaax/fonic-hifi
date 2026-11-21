@@ -26,6 +26,8 @@ struct SleepTimerSheet: View {
 
     @State private var enableFadeOut: Bool = true
     @State private var fadeOutDuration: Double = 30
+    /// Set when a preset could not start the timer; the sheet stays open and says why.
+    @State private var startFailed = false
 
     // MARK: - Body
 
@@ -35,6 +37,9 @@ struct SleepTimerSheet: View {
                 if timerManager.isActive {
                     activeTimerSection
                 } else {
+                    if startFailed {
+                        startFailureSection
+                    }
                     // Configure the fade first: every preset starts the timer.
                     fadeOutSection
                     presetSection
@@ -83,6 +88,19 @@ struct SleepTimerSheet: View {
         } header: {
             Text("Active Timer")
         }
+    }
+
+    private var startFailureSection: some View {
+        Section {
+            Label {
+                Text("The sleep timer couldn't start. Play a track, then try again.")
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+            }
+            .font(.subheadline)
+        }
+        .accessibilityIdentifier("SleepTimerStartFailure")
     }
 
     private var presetSection: some View {
@@ -138,9 +156,15 @@ struct SleepTimerSheet: View {
 
     private func beginTimer(seconds: Int) {
         let fadeDuration = enableFadeOut ? Int(fadeOutDuration) : 0
+        startFailed = false
         Task { @MainActor in
             if await startTimer(seconds, fadeDuration) {
                 dismiss()
+            } else {
+                startFailed = true
+                AccessibilityNotification.Announcement(
+                    String(localized: "The sleep timer couldn't start. Play a track, then try again.")
+                ).post()
             }
         }
     }

@@ -14,6 +14,7 @@ struct NowPlayingContent: View {
     private let logger = Log.logger(.nowPlaying)
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager: DataManager?
+    @Environment(\.libraryRepository) private var libraryRepository
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.themePalette) private var theme
@@ -32,6 +33,8 @@ struct NowPlayingContent: View {
     @State private var showingLyrics = false
     @State private var showingSignalPath = false
     @State private var playlistRequest: AddToPlaylistRequest?
+    @State private var trackDetails: NowPlayingTrackDetails?
+    @State private var showingFavoriteFailure = false
     @AccessibilityFocusState private var overflowMenuFocused: Bool
 
     // Haptic triggers, advanced by the tap that performs each action.
@@ -65,12 +68,46 @@ struct NowPlayingContent: View {
         audioService.queueManager.repeatMode
     }
 
+    /// Persisted details for the track on screen; `nil` until they load or
+    /// while they still describe the previous track.
+    private var currentTrackDetails: NowPlayingTrackDetails? {
+        guard let trackDetails, trackDetails.trackID == audioService.currentTrack?.id else { return nil }
+        return trackDetails
+    }
+
     private var isFavorite: Bool {
-        audioService.currentTrack?.isFavorite ?? false
+        currentTrackDetails?.isFavorite ?? audioService.currentTrack?.isFavorite ?? false
+    }
+
+    /// The library's lyrics, or the display copy's for a track the library
+    /// does not store.
+    private var currentLyrics: String? {
+        currentTrackDetails?.lyrics ?? audioService.currentTrack?.lyrics
+    }
+
+    private var canChangeFavorite: Bool {
+        audioService.currentTrack != nil && dataManager?.mutationPolicy == .normal
     }
 
     private var signalPathEligibility: SignalPathEligibility {
-        audioService.diagnosticsStatus.signalPath?.eligibility ?? .unavailable
+        let signalPath = audioService.diagnosticsStatus.signalPath
+        return Self.signalPathEligibility(
+            signalPath?.eligibility,
+            measuredFor: signalPath?.trackID,
+            currentTrackID: audioService.currentTrack?.id
+        )
+    }
+
+    /// The verdict beside the quality pill, only while the snapshot was
+    /// measured for the track on screen, the same check the pill makes; a
+    /// snapshot still describing the previous track reads as unavailable.
+    nonisolated static func signalPathEligibility(
+        _ eligibility: SignalPathEligibility?,
+        measuredFor snapshotTrackID: UUID?,
+        currentTrackID: UUID?
+    ) -> SignalPathEligibility {
+        guard let eligibility, let currentTrackID, snapshotTrackID == currentTrackID else { return .unavailable }
+        return eligibility
     }
 
     /// Artwork accent kept legible on the always-dark listening surface.
@@ -168,9 +205,25 @@ struct NowPlayingContent: View {
                 overflowMenuFocused = true
             }
         }
+        // Lyrics belong to one track: a new track starts with them closed.
+        .onChange(of: audioService.currentTrack?.id) { _, _ in
+            showingLyrics = false
+        }
+        .task(id: audioService.currentTrack?.id) {
+            await loadTrackDetails()
+        }
+        .alert("Couldn't Update Favorite", isPresented: $showingFavoriteFailure) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Your change wasn't saved. Try again.")
+        }
         .sheet(item: $trackDetailItem) { item in
             NavigationStack {
-                TrackDetailView(track: item.track)
+                if let entity = item.entity {
+                    TrackDetailView(track: entity)
+                } else {
+                    TrackDetailView(track: item.track)
+                }
             }
         }
         .sheet(item: $playlistRequest) { request in
@@ -495,8 +548,7 @@ struct NowPlayingContent: View {
             .disabled(audioService.currentTrack == nil || dataManager?.mutationPolicy != .normal)
 
             Button {
-                guard let track = audioService.currentTrack else { return }
-                trackDetailItem = TrackDetailItem(track: track)
+                showTrackInfo()
             } label: {
                 Label("Track Info", systemImage: "info.circle")
             }
@@ -519,17 +571,25 @@ struct NowPlayingContent: View {
     /// and volume below keep their positions and stay available.
     private var artworkRegion: some View {
         ZStack {
-            // Hidden rather than removed, so the cover does not reload when lyrics close.
-            albumArtworkView
-                .opacity(showingLyrics ? 0 : 1)
-                .allowsHitTesting(!showingLyrics)
-                .accessibilityHidden(showingLyrics)
+            // The sleeve is hidden rather than removed, so the cover does not
+            // reload when lyrics close. In the immersive layout this is only an
+            // invisible detail-button region over the background cover, and
+            // hiding it left it exposed to VoiceOver behind the lyrics, so it
+            // is left out while lyrics show.
+            if !(showingLyrics && usesImmersiveArtwork) {
+                albumArtworkView
+                    .opacity(showingLyrics ? 0 : 1)
+                    .allowsHitTesting(!showingLyrics)
+                    .accessibilityHidden(showingLyrics)
+            }
 
             if showingLyrics {
                 LyricsView(
-                    lyrics: audioService.currentTrack?.lyrics,
+                    lyrics: currentLyrics,
                     isPresented: $showingLyrics
                 )
+                // A fresh panel per track, so its scroll position starts at the top.
+                .id(audioService.currentTrack?.id)
                 .padding(.horizontal, usesImmersiveArtwork ? DesignTokens.Spacing.xLarge : 0)
                 .frame(width: lyricsRegionSize.width, height: lyricsRegionSize.height)
                 .transition(.opacity)
@@ -553,8 +613,7 @@ struct NowPlayingContent: View {
 
     private var albumArtworkView: some View {
         Button {
-            guard let track = audioService.currentTrack else { return }
-            trackDetailItem = TrackDetailItem(track: track)
+            showTrackInfo()
         } label: {
             if usesImmersiveArtwork {
                 // The cover is behind the header; this keeps its detail action above the controls.
@@ -573,8 +632,8 @@ struct NowPlayingContent: View {
         .contentShape([.interaction, .accessibility], .rect(cornerRadius: DesignTokens.CornerRadius.medium))
         .disabled(audioService.currentTrack == nil)
         .accessibilityLabel(
-            audioService.currentTrack.map { "Track information for \($0.title)" }
-                ?? "Track information"
+            audioService.currentTrack.map { String(localized: "Track information for \($0.title)") }
+                ?? String(localized: "Track information")
         )
         .accessibilityHint("Shows details for the current track")
         .accessibilityIdentifier("NowPlayingArtwork")
@@ -589,7 +648,7 @@ struct NowPlayingContent: View {
 
         return layout {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
-                Text(audioService.currentTrack?.title ?? "Not Playing")
+                Text(audioService.currentTrack?.title ?? String(localized: "Not Playing"))
                     .font(.title2.weight(.semibold))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     .fixedSize(horizontal: false, vertical: true)
@@ -597,7 +656,7 @@ struct NowPlayingContent: View {
                     .contentTransition(motionEnabled ? .opacity : .identity)
                     .accessibilityIdentifier("NowPlayingTrackTitle")
 
-                Text(audioService.currentTrack?.artist ?? "No Artist")
+                Text(audioService.currentTrack?.artist ?? String(localized: "No Artist"))
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.75))
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
@@ -621,6 +680,7 @@ struct NowPlayingContent: View {
                 }
                 .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
                 .hapticFeedback(.impact(weight: .light), trigger: favoriteFeedbackTrigger)
+                .disabled(!canChangeFavorite)
                 .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
 
                 overflowMenu
@@ -652,6 +712,7 @@ struct NowPlayingContent: View {
             progressStore: audioService.progressStore,
             abLoopState: audioService.abLoopState,
             trackDuration: audioService.currentTrack?.duration ?? 0,
+            resumePosition: audioService.pendingResumePosition,
             reduceMotion: !motionEnabled,
             onSeek: { time in
                 try await audioService.seek(to: time)
@@ -856,15 +917,44 @@ struct NowPlayingContent: View {
 
     private var repeatModeAccessibilityValue: String {
         switch repeatMode {
-        case .none: "Off"
-        case .all: "All"
-        case .one: "One"
+        case .none: String(localized: "Off", comment: "Repeat mode value: no repeat")
+        case .all: String(localized: "All", comment: "Repeat mode value: repeat the queue")
+        case .one: String(localized: "One", comment: "Repeat mode value: repeat the current track")
         }
     }
 
     private var hasLyrics: Bool {
-        guard let lyrics = audioService.currentTrack?.lyrics else { return false }
+        guard let lyrics = currentLyrics else { return false }
         return !lyrics.isEmpty
+    }
+
+    // MARK: - Track Details
+
+    /// Reads the playing track's stored lyrics, catalog fields and favorite.
+    /// Runs again for every new track; a read that finishes after the track
+    /// changed is dropped.
+    private func loadTrackDetails() async {
+        guard let trackID = audioService.currentTrack?.id,
+              let repository = libraryRepository ?? dataManager?.makeLibraryRepository()
+        else {
+            trackDetails = nil
+            return
+        }
+        do {
+            let details = try await NowPlayingTrackDetails.load(trackID: trackID, from: repository)
+            guard !Task.isCancelled, audioService.currentTrack?.id == trackID else { return }
+            trackDetails = details
+        } catch is CancellationError {
+            return
+        } catch {
+            // The display copy stays on screen; nothing the listener did failed.
+            logger.error("Track details could not be loaded: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    private func showTrackInfo() {
+        guard let track = audioService.currentTrack else { return }
+        trackDetailItem = TrackDetailItem(track: track, entity: currentTrackDetails?.track)
     }
 
     // MARK: - A-B Loop Helpers
@@ -873,9 +963,9 @@ struct NowPlayingContent: View {
         if audioService.abLoopState.isEnabled {
             audioService.clearLoop()
         } else if audioService.abLoopState.pointA != nil {
-            audioService.setLoopPointB()
+            Task { await audioService.setLoopPointB() }
         } else {
-            audioService.setLoopPointA()
+            Task { await audioService.setLoopPointA() }
         }
     }
 
@@ -950,26 +1040,89 @@ struct NowPlayingContent: View {
         }
     }
 
+    /// Asks for the opposite of what the heart shows, as an explicit value, so
+    /// a heart that went stale cannot remove a favorite by toggling it.
     private func toggleFavorite() {
         guard let track = audioService.currentTrack,
               let trackDataActor = dataManager?.trackDataActor else { return }
+        let trackID = track.id
+        let requested = !isFavorite
 
         favoriteFeedbackTrigger += 1
 
         Task { @MainActor in
             do {
-                let persistedValue = try await trackDataActor.toggleFavorite(trackUUID: track.id)
-                guard audioService.currentTrack?.id == track.id else { return }
+                let persistedValue = try await NowPlayingFavoriteUpdate.set(
+                    requested,
+                    save: { try await trackDataActor.setFavorite(trackUUID: trackID, isFavorite: $0) },
+                    updateQueuedEntries: { audioService.updateQueuedFavorite($0, forTrackID: trackID) },
+                    libraryDidChange: { dataManager?.invalidateLibrary() }
+                )
                 track.isFavorite = persistedValue
-                logger.info("Favorite toggled: \(persistedValue, privacy: .public)")
+                if trackDetails?.trackID == trackID {
+                    trackDetails?.isFavorite = persistedValue
+                }
+                logger.info("Favorite saved: \(persistedValue, privacy: .public)")
             } catch {
-                logger.error("Failed to toggle favorite: \(error.localizedDescription, privacy: .private)")
+                logger.error("Failed to change favorite: \(error.localizedDescription, privacy: .private)")
+                showingFavoriteFailure = true
             }
         }
     }
 }
 
 // MARK: - Supporting Types
+
+/// What the progress bar shows and accepts. The launch-restored, stopped and
+/// failed surfaces have nothing loaded: they show their position but take no
+/// drag. A track that is loading or seeking keeps the bar enabled, so it does
+/// not dim on every track change.
+struct PlaybackProgressPresentation: Equatable {
+    /// Seeks stop this far short of the end, which the native engine rejects
+    /// as a position; the last moment then plays and the track finishes.
+    static let endMargin: TimeInterval = 0.1
+
+    /// Something is loaded or loading, so the bar takes a drag.
+    let canScrub: Bool
+    /// A released drag can seek now: the track is playing, paused or already
+    /// seeking. While a track loads, a release returns to the real position
+    /// instead of interrupting the load.
+    let canCommitSeek: Bool
+    let elapsed: TimeInterval
+    let total: TimeInterval
+
+    init(state: PlaybackState, trackDuration: TimeInterval, resumePosition: TimeInterval?) {
+        total = state.duration ?? max(0, trackDuration)
+        let hasTrack: Bool = switch state {
+        case .idle, .stopped, .error: false
+        default: true
+        }
+        let isSeekable: Bool = switch state {
+        case .playing, .paused, .seeking: true
+        default: false
+        }
+        canScrub = hasTrack && total > 0
+        canCommitSeek = isSeekable && total > 0
+        if state.isIdle, let resumePosition {
+            elapsed = resumePosition
+        } else {
+            elapsed = state.currentTime ?? 0
+        }
+    }
+
+    var progress: Double {
+        guard total > 0, elapsed.isFinite else { return 0 }
+        return min(1, max(0, elapsed / total))
+    }
+
+    /// Where a scrub released at `progress` seeks, or `nil` when nothing
+    /// loaded can seek.
+    func seekTarget(forProgress progress: Double) -> TimeInterval? {
+        guard canCommitSeek, progress.isFinite else { return nil }
+        let target = min(1, max(0, progress)) * total
+        return min(target, max(0, total - Self.endMargin))
+    }
+}
 
 @MainActor
 private struct PlaybackProgressSection: View {
@@ -980,6 +1133,8 @@ private struct PlaybackProgressSection: View {
     /// Total shown when the state carries no duration, such as the stopped
     /// end-of-queue surface that still displays its last track.
     let trackDuration: TimeInterval
+    /// The saved position of a launch-restored track that has not started.
+    let resumePosition: TimeInterval?
     let reduceMotion: Bool
     let onSeek: (TimeInterval) async throws -> Void
     let onLoopTap: () -> Void
@@ -987,20 +1142,20 @@ private struct PlaybackProgressSection: View {
     @State private var sliderProgress = 0.0
     @State private var isUserDragging = false
 
-    private var currentState: PlaybackState {
-        progressStore.currentState
-    }
-
-    private var currentTime: TimeInterval {
-        currentState.currentTime ?? 0
+    private var presentation: PlaybackProgressPresentation {
+        PlaybackProgressPresentation(
+            state: progressStore.currentState,
+            trackDuration: trackDuration,
+            resumePosition: resumePosition
+        )
     }
 
     private var duration: TimeInterval {
-        currentState.duration ?? 0
+        presentation.total
     }
 
     private var playbackProgress: Double {
-        currentState.progress ?? 0
+        presentation.progress
     }
 
     var body: some View {
@@ -1009,9 +1164,13 @@ private struct PlaybackProgressSection: View {
                 progress: $sliderProgress,
                 onEditingChanged: { editing in
                     isUserDragging = editing
-                    guard !editing, duration > 0 else { return }
+                    guard !editing else { return }
+                    guard let targetTime = presentation.seekTarget(forProgress: sliderProgress) else {
+                        // Nothing loaded to seek: return to the real position.
+                        sliderProgress = playbackProgress
+                        return
+                    }
 
-                    let targetTime = sliderProgress * duration
                     Task { @MainActor in
                         do {
                             try await onSeek(targetTime)
@@ -1030,6 +1189,8 @@ private struct PlaybackProgressSection: View {
                     sliderProgress = playbackProgress
                 }
             )
+            // A drag already in progress keeps the bar until it ends.
+            .disabled(!presentation.canScrub && !isUserDragging)
             .onAppear {
                 sliderProgress = playbackProgress
             }
@@ -1040,7 +1201,7 @@ private struct PlaybackProgressSection: View {
             }
 
             HStack {
-                timeLabel(isUserDragging ? sliderProgress * duration : currentTime)
+                timeLabel(isUserDragging ? sliderProgress * duration : presentation.elapsed)
 
                 Spacer()
 
@@ -1056,7 +1217,7 @@ private struct PlaybackProgressSection: View {
 
                 Spacer()
 
-                timeLabel(currentState.duration ?? trackDuration)
+                timeLabel(duration)
             }
         }
     }
@@ -1083,12 +1244,12 @@ private struct PlaybackProgressSection: View {
 
     private var loopAccessibilityLabel: String {
         if abLoopState.isEnabled {
-            return "Clear loop"
+            return String(localized: "Clear loop")
         }
         if abLoopState.pointA != nil {
-            return "Set loop point B"
+            return String(localized: "Set loop point B")
         }
-        return "Set loop point A"
+        return String(localized: "Set loop point A")
     }
 
     private func timeLabel(_ time: TimeInterval) -> some View {
@@ -1130,10 +1291,14 @@ private struct SleepTimerObservingView<Content: View>: View {
 private struct TrackDetailItem: Identifiable {
     let id: UUID
     let track: Track
+    /// The stored row, preferred because the display copy lacks genre, year,
+    /// bitrate and file size.
+    let entity: TrackEntity?
 
-    init(track: Track) {
+    init(track: Track, entity: TrackEntity?) {
         id = track.id
         self.track = track
+        self.entity = entity?.id == track.id ? entity : nil
     }
 }
 

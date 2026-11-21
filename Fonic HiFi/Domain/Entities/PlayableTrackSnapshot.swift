@@ -125,6 +125,7 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
     }
 
     /// Captures the queue's legacy value type without minting another UUID.
+    /// Entries stored before they carried a source format keep the defaults.
     public init(audioTrack: AudioTrack) {
         self.init(
             id: audioTrack.id,
@@ -138,6 +139,10 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
             album: audioTrack.album,
             audioFormat: audioTrack.audioFormat,
             duration: audioTrack.duration,
+            sampleRate: audioTrack.sampleRate ?? 44_100,
+            bitDepth: audioTrack.bitDepth ?? 16,
+            channels: audioTrack.channels ?? 2,
+            isLossless: audioTrack.isLossless ?? false,
             trackNumber: audioTrack.trackNumber,
             discNumber: audioTrack.discNumber,
         )
@@ -159,6 +164,10 @@ public struct PlayableTrackSnapshot: Sendable, Equatable, Identifiable {
         track.isAvailable = isAvailable
         track.trackNumber = trackNumber
         track.discNumber = discNumber
+        track.sampleRate = sampleRate
+        track.bitDepth = bitDepth
+        track.channels = channels
+        track.isLossless = isLossless
         return track
     }
 

@@ -52,21 +52,6 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(stored.replayGainAlbum), -4.25, accuracy: 0.001)
     }
 
-    func testCreateTracksStoresAllEntries() async throws {
-        let environment = try makeEnvironment(testCase: self)
-        let first = try makeTemporaryFile(named: "batch-one.flac", testCase: self)
-        let second = try makeTemporaryFile(named: "batch-two.flac", testCase: self)
-
-        let identifiers = try await environment.actor.createTracks(from: [
-            makeMetadata(url: first, title: "One"),
-            makeMetadata(url: second, title: "Two"),
-        ])
-
-        XCTAssertEqual(identifiers.count, 2)
-        let count = try await environment.actor.getTracksCount()
-        XCTAssertEqual(count, 2)
-    }
-
     func testGetTracksCountReturnsZeroForEmptyStore() async throws {
         let environment = try makeEnvironment(testCase: self)
 
@@ -96,40 +81,52 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(track.albumRelation?.artistRelation?.name, "Sample Artist")
     }
 
-    func testBackfillAlbumArtistRelationshipsPopulatesMissingRelations() async throws {
+    func testSeparateImportsShareArtistAndAlbumAcrossCaseAndDiacriticVariants() async throws {
         let environment = try makeEnvironment(testCase: self)
-        let fileURL = try makeTemporaryFile(named: "legacy-track.flac", testCase: self)
+        let variants: [(artist: String, album: String)] = [
+            ("Beyoncé", "Lemonade"),
+            ("Beyonce", "LEMONADE"),
+            ("AC/DC", "Back in Black"),
+            ("Ac/Dc", "back in black"),
+            ("Beyoncé Knowles", "Lemonade Live"),
+        ]
+        for (index, variant) in variants.enumerated() {
+            let fileURL = try makeTemporaryFile(named: "variant-\(index).flac", testCase: self)
+            let metadata = TrackMetadata(
+                url: fileURL,
+                title: "Track \(index)",
+                artist: variant.artist,
+                album: variant.album,
+                audioFormat: "FLAC",
+                duration: 60,
+                sampleRate: 44_100,
+                bitDepth: 16,
+                channels: 2,
+                isLossless: true,
+                sourceURL: fileURL
+            )
+            // Each claim uses fresh lookup caches, as real imports do.
+            guard case .created = try await environment.actor.claimImportedTrack(from: metadata) else {
+                return XCTFail("Expected a new track for \(variant.artist)")
+            }
+        }
 
         let context = ModelContext(environment.container)
-        let legacyTrack = Track(
-            url: fileURL,
-            title: "Legacy Track",
-            artist: "Legacy Artist",
-            album: "Legacy Album",
-            audioFormat: "FLAC",
-            duration: 180,
-            sampleRate: 44_100,
-            bitDepth: 16,
-            channels: 2,
-            isLossless: true
+        let artists = try context.fetch(FetchDescriptor<Artist>(sortBy: [SortDescriptor(\.name)]))
+        XCTAssertEqual(artists.map(\.name), ["AC/DC", "Beyoncé", "Beyoncé Knowles"])
+        let albums = try context.fetch(FetchDescriptor<Album>(sortBy: [SortDescriptor(\.title)]))
+        XCTAssertEqual(albums.map(\.title), ["Back in Black", "Lemonade", "Lemonade Live"])
+        let tracks = try context.fetch(FetchDescriptor<Track>())
+        XCTAssertEqual(
+            Set(tracks.filter { $0.album.lowercased() == "lemonade" }.compactMap { $0.albumRelation?.id }).count,
+            1,
+            "the variant spelling joins the existing album"
         )
-        context.insert(legacyTrack)
-        try context.save()
-
-        let result = try await environment.actor.backfillAlbumArtistRelationships(batchSize: 1)
-        XCTAssertEqual(result.scannedTracks, 1)
-        XCTAssertEqual(result.updatedTracks, 1)
-        XCTAssertEqual(result.createdAlbums, 1)
-        XCTAssertEqual(result.createdArtists, 1)
-
-        let reloadedTracks = try context.fetch(FetchDescriptor<Track>())
-        guard let track = reloadedTracks.first else {
-            XCTFail("Expected backfilled track")
-            return
-        }
-        XCTAssertNotNil(track.albumRelation)
-        XCTAssertNotNil(track.artistRelation)
-        XCTAssertEqual(track.albumRelation?.artistRelation?.name, "Legacy Artist")
+        XCTAssertEqual(
+            tracks.first { $0.artist == "Beyonce" }?.artist,
+            "Beyonce",
+            "each track keeps its own tag text"
+        )
     }
 
     func testAlbumArtistRepairCandidatesIncludeWhitespaceAndEmptyValues() async throws {
@@ -162,7 +159,8 @@ final class TrackDataActorTests: XCTestCase {
         [nilTrack, whitespaceTrack, emptyTrack, populatedTrack].forEach(context.insert)
         try context.save()
 
-        let candidates = try await environment.actor.albumArtistRepairCandidates(limit: 10)
+        let candidateIDs = try await environment.actor.albumArtistRepairCandidateIDs()
+        let candidates = try await environment.actor.albumArtistRepairCandidates(for: candidateIDs)
 
         XCTAssertEqual(Set(candidates.map(\.trackID)), Set([nilTrack.id, whitespaceTrack.id, emptyTrack.id]))
         XCTAssertFalse(candidates.contains { $0.trackID == populatedTrack.id })
@@ -273,6 +271,83 @@ final class TrackDataActorTests: XCTestCase {
         let repaired = try XCTUnwrap(verificationContext.fetch(FetchDescriptor<Track>()).first)
         XCTAssertEqual(repaired.albumRelation?.id, expectedAlbumID)
         XCTAssertEqual(repaired.albumRelation?.artistRelation?.id, expectedArtistID)
+    }
+
+    func testFailedClaimSaveIsRolledBackInsteadOfLeftPending() async throws {
+        let container = try makeSaveRejectingContainer(testCase: self)
+        let actor = TrackDataActor(modelContainer: container)
+        let fileURL = try makeTemporaryFile(named: "claim-save-failure.flac", testCase: self)
+        let metadata = makeMetadata(url: fileURL)
+
+        do {
+            let result = try await actor.claimImportedTrack(from: metadata)
+            XCTFail("The claim must fail when the store rejects the save, got \(result)")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+
+        // Left pending, the insert would show up in fetches, be reported as a
+        // duplicate on the next claim, and be committed by the next successful
+        // save. (fetchCount on a context whose save failed can report a stale
+        // count even after rollback, so check with a fetch.)
+        let visibleTracks = try await actor.getRecommendationCandidates(limit: 10)
+        XCTAssertTrue(visibleTracks.isEmpty)
+        do {
+            let retry = try await actor.claimImportedTrack(from: metadata)
+            XCTFail("A retried claim must not see the failed insert, got \(retry)")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+    }
+
+    func testFailedFavoriteAndPlayCountSavesAreRolledBack() async throws {
+        let trackID = UUID()
+        let container = try makeSaveRejectingContainer(testCase: self) { context in
+            let track = Track(id: trackID, url: URL(filePath: "/tmp/rollback.flac"), title: "Rollback", audioFormat: "FLAC")
+            context.insert(track)
+        }
+        let actor = TrackDataActor(modelContainer: container)
+
+        do {
+            _ = try await actor.toggleFavorite(trackUUID: trackID)
+            XCTFail("Toggling must fail when the store rejects the save")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+        do {
+            try await actor.incrementPlayCount(for: trackID)
+            XCTFail("Counting a play must fail when the store rejects the save")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+
+        let candidates = try await actor.getRecommendationCandidates(limit: 10)
+        let stored = try XCTUnwrap(candidates.first { $0.trackID == trackID })
+        XCTAssertFalse(stored.isFavorite, "the unsaved toggle must not survive in the actor context")
+        XCTAssertEqual(stored.playCount, 0)
+    }
+
+    func testFailedListeningSessionSaveIsRolledBack() async throws {
+        let container = try makeSaveRejectingContainer(testCase: self)
+        let actor = TrackDataActor(modelContainer: container)
+
+        do {
+            try await actor.recordListeningSession(
+                trackId: UUID(),
+                startedAt: Date(),
+                durationListened: 30,
+                trackDuration: 120,
+                completionPercentage: 0.25,
+                wasSkipped: false,
+                wasCompleted: false
+            )
+            XCTFail("Recording must fail when the store rejects the save")
+        } catch {
+            XCTAssertNotNil(error as? TrackDataError)
+        }
+
+        let sessions = try await actor.getListeningSessions(limit: 10)
+        XCTAssertTrue(sessions.isEmpty)
     }
 
     func testTrackExistsMatchesSourceURLAndBookmark() async throws {
@@ -403,6 +478,7 @@ final class TrackDataActorTests: XCTestCase {
         playlist.trackIds = [track.id]
         playlist.tracks = [track]
         setupContext.insert(playlist)
+        setupContext.insert(MetadataEnrichmentState(key: "track:" + track.id.uuidString))
         try setupContext.save()
 
         let removed = try await environment.actor.cleanupMissingFiles(
@@ -424,14 +500,201 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertTrue(storedPlaylist.tracks.isEmpty)
         XCTAssertTrue(storedPlaylist.trackIds.isEmpty)
 
-        let storedAlbum = try XCTUnwrap(
-            verificationContext.fetch(FetchDescriptor<Album>()).first
+        // The album and artist lost their only track, so they go in the same
+        // transaction instead of lingering as "0 tracks" rows.
+        XCTAssertTrue(try verificationContext.fetch(FetchDescriptor<Album>()).isEmpty)
+        XCTAssertTrue(try verificationContext.fetch(FetchDescriptor<Artist>()).isEmpty)
+        XCTAssertTrue(
+            try verificationContext.fetch(FetchDescriptor<MetadataEnrichmentState>()).isEmpty,
+            "the expired track's enrichment state goes with it"
         )
-        let storedArtist = try XCTUnwrap(
-            verificationContext.fetch(FetchDescriptor<Artist>()).first
+    }
+
+    func testMissingFileCheckCountsOnlyAvailabilityChangesAndRemovals() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let fileURL = try makeTemporaryFile(named: "still-missing.flac", testCase: self)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: fileURL))
+        let unavailable = TrackFileAvailabilityChecker { _ in false }
+        let policy = MissingFileQuarantinePolicy(requiredConsecutiveMisses: 3, minimumUnavailableDuration: 0)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let firstMiss = try await environment.actor.checkMissingFiles(checker: unavailable, policy: policy, now: start)
+        let secondMiss = try await environment.actor.checkMissingFiles(
+            checker: unavailable, policy: policy, now: start.addingTimeInterval(60)
         )
-        XCTAssertTrue(storedAlbum.tracks.isEmpty)
-        XCTAssertTrue(storedArtist.tracks.isEmpty)
+        let expiry = try await environment.actor.checkMissingFiles(
+            checker: unavailable, policy: policy, now: start.addingTimeInterval(120)
+        )
+
+        XCTAssertEqual(firstMiss, MissingFileCheckSummary(removedCount: 0, changedCount: 1), "available to unavailable")
+        XCTAssertEqual(
+            secondMiss,
+            MissingFileCheckSummary(removedCount: 0, changedCount: 0),
+            "another miss of a quarantined file must not refresh every list"
+        )
+        XCTAssertEqual(expiry, MissingFileCheckSummary(removedCount: 1, changedCount: 1))
+    }
+
+    func testCleanupMissingFilesKeepsAlbumAndArtistThatStillHaveTracks() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let missingURL = try makeTemporaryFile(named: "expired.flac", testCase: self)
+        let presentURL = try makeTemporaryFile(named: "present.flac", testCase: self)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: missingURL, title: "Expired"))
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: presentURL, title: "Present"))
+
+        let removed = try await environment.actor.cleanupMissingFiles(
+            checker: TrackFileAvailabilityChecker { $0 == presentURL },
+            policy: MissingFileQuarantinePolicy(requiredConsecutiveMisses: 1, minimumUnavailableDuration: 0),
+            now: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        XCTAssertEqual(removed, 1)
+        let context = ModelContext(environment.container)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Track>()).map(\.title), ["Present"])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Album>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Artist>()), 1)
+    }
+
+    func testRepairAlbumArtistDeletesThePerArtistAlbumItLeavesEmpty() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let fileURL = try makeTemporaryFile(named: "repair-vacates.flac", testCase: self)
+        _ = try await environment.actor.createTrack(
+            from: TrackMetadata(
+                url: fileURL,
+                title: "Compilation Track",
+                artist: "Guest Artist",
+                album: "Compilation Album",
+                audioFormat: "FLAC",
+                duration: 120,
+                sampleRate: 44_100,
+                bitDepth: 16,
+                channels: 2,
+                isLossless: true,
+                sourceURL: fileURL
+            )
+        )
+        let setup = ModelContext(environment.container)
+        let oldAlbum = try XCTUnwrap(setup.fetch(FetchDescriptor<Album>()).first)
+        XCTAssertEqual(oldAlbum.albumArtist, "Guest Artist")
+        let oldAlbumID = oldAlbum.id
+        let trackID = try XCTUnwrap(setup.fetch(FetchDescriptor<Track>()).first?.id)
+
+        _ = try await environment.actor.repairAlbumArtists([
+            AlbumArtistRepairUpdate(
+                trackID: trackID,
+                albumArtist: "Various Artists",
+                album: "Compilation Album",
+                artist: "Guest Artist"
+            ),
+        ])
+
+        let context = ModelContext(environment.container)
+        let albums = try context.fetch(FetchDescriptor<Album>())
+        XCTAssertEqual(albums.map(\.albumArtist), ["Various Artists"])
+        XCTAssertFalse(albums.contains { $0.id == oldAlbumID })
+        XCTAssertEqual(
+            Set(try context.fetch(FetchDescriptor<Artist>()).map(\.name)),
+            ["Guest Artist", "Various Artists"],
+            "the guest artist keeps the track; the album artist owns the album"
+        )
+    }
+
+    func testSweepChecksEachBatchWithBulkQueries() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let context = ModelContext(environment.container)
+        let albums = (0 ..< 5).map { Album(title: "Empty \($0)", albumArtist: "Nobody") }
+        albums.forEach(context.insert)
+        try context.save()
+        // An unlinked track names one album in the second batch by title; the
+        // batch query must keep that album and delete the others.
+        let named = albums[3]
+        context.insert(Track(url: URL(filePath: "/tmp/late.flac"), title: "Late", artist: "Nobody", album: named.title, audioFormat: "FLAC"))
+        try context.save()
+
+        let pruned = try await environment.actor.sweepEmptyAlbumsAndArtists(batchSize: 2)
+
+        XCTAssertEqual(Set(pruned.albumIDs), Set(albums.map(\.id)).subtracting([named.id]))
+        XCTAssertEqual(try ModelContext(environment.container).fetch(FetchDescriptor<Album>()).map(\.id), [named.id])
+    }
+
+    func testPruneKeepsAnArtistThatRemainingTracksNameAsAlbumArtist() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let context = ModelContext(environment.container)
+        let unlinkedAlbumArtist = Artist(name: "Legacy Various Artists")
+        let track = Track(url: URL(filePath: "/tmp/legacy-compilation.flac"), title: "Guest Song", artist: "Guest", album: "Mix", audioFormat: "FLAC")
+        track.albumArtist = unlinkedAlbumArtist.name
+        context.insert(unlinkedAlbumArtist)
+        context.insert(track)
+        try context.save()
+
+        let pruned = try await environment.actor.sweepEmptyAlbumsAndArtists()
+
+        XCTAssertTrue(pruned.artistIDs.isEmpty, "a track still names this artist as its album artist")
+        XCTAssertEqual(try ModelContext(environment.container).fetchCount(FetchDescriptor<Artist>()), 1)
+    }
+
+    func testRepairKeepsAnAlbumThatStillHasATrackWhileOthersMoveOut() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        var trackIDs: [UUID] = []
+        for index in 0 ..< 5 {
+            let fileURL = try makeTemporaryFile(named: "mixed-\(index).flac", testCase: self)
+            let identifier = try await environment.actor.createTrack(
+                from: TrackMetadata(
+                    url: fileURL, title: "Song \(index)", artist: "Guest Artist", album: "Mixed",
+                    audioFormat: "FLAC", duration: 60, sampleRate: 44_100, bitDepth: 16, channels: 2,
+                    isLossless: true, sourceURL: fileURL
+                )
+            )
+            trackIDs.append(try XCTUnwrap(ModelContext(environment.container).model(for: identifier) as? Track).id)
+        }
+        let oldAlbumID = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Album>()).first?.id)
+
+        // Four tracks move to the compilation album in one unsaved batch; the
+        // prune must still see the fifth track in the old album.
+        _ = try await environment.actor.repairAlbumArtists(
+            trackIDs.dropLast().map {
+                AlbumArtistRepairUpdate(trackID: $0, albumArtist: "Various Artists", album: "Mixed", artist: "Guest Artist")
+            }
+        )
+
+        let context = ModelContext(environment.container)
+        let oldAlbum = try XCTUnwrap(context.fetch(FetchDescriptor<Album>()).first { $0.id == oldAlbumID })
+        XCTAssertEqual(oldAlbum.tracks.map(\.id), [trackIDs[4]])
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Album>()), 2)
+    }
+
+    func testSweepRemovesOnlyAlbumsAndArtistsWithoutTracks() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let fileURL = try makeTemporaryFile(named: "sweep-kept.flac", testCase: self)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: fileURL, title: "Kept"))
+        let context = ModelContext(environment.container)
+        let emptyArtist = Artist(name: "Gone Artist")
+        let emptyAlbum = Album(title: "Gone Album", albumArtist: "Gone Artist")
+        emptyAlbum.artistRelation = emptyArtist
+        let unlinkedAlbum = Album(title: "Legacy Album", albumArtist: "Legacy Artist")
+        let legacyTrack = Track(url: URL(filePath: "/tmp/legacy-unlinked.flac"), title: "Legacy", artist: "Legacy Artist", album: "Legacy Album", audioFormat: "FLAC")
+        [emptyArtist].forEach(context.insert)
+        [emptyAlbum, unlinkedAlbum].forEach(context.insert)
+        context.insert(legacyTrack)
+        context.insert(MetadataEnrichmentState(key: "album:" + emptyAlbum.id.uuidString))
+        try context.save()
+
+        let pruned = try await environment.actor.sweepEmptyAlbumsAndArtists(batchSize: 1)
+
+        XCTAssertEqual(pruned.albumIDs, [emptyAlbum.id])
+        XCTAssertEqual(pruned.artistIDs, [emptyArtist.id])
+        let verification = ModelContext(environment.container)
+        XCTAssertEqual(
+            Set(try verification.fetch(FetchDescriptor<Album>()).map(\.title)),
+            ["Sample Album", "Legacy Album"],
+            "an album still named by an unlinked track is kept"
+        )
+        XCTAssertEqual(try verification.fetch(FetchDescriptor<Artist>()).map(\.name), ["Sample Artist"])
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<MetadataEnrichmentState>()), 0)
+        XCTAssertEqual(try verification.fetchCount(FetchDescriptor<Track>()), 2)
+
+        let secondPass = try await environment.actor.sweepEmptyAlbumsAndArtists()
+        XCTAssertTrue(secondPass.isEmpty)
     }
 
     @MainActor
@@ -572,6 +835,24 @@ final class TrackDataActorTests: XCTestCase {
         XCTAssertEqual(trackCount, 1)
     }
 
+    func testSourceHashCacheListsEveryStoredSource() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let first = try makeTemporaryFile(named: "hash-one.flac", testCase: self)
+        let second = try makeTemporaryFile(named: "hash-two.flac", testCase: self)
+        let bookmark = Data("bookmark".utf8)
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: first))
+        _ = try await environment.actor.createTrack(
+            from: makeMetadata(url: second).withSourceInfo(sourceURL: second, sourceBookmark: bookmark)
+        )
+
+        let cache = try await environment.actor.loadSourceHashCache()
+
+        XCTAssertTrue(cache.contains(urlHash: first.librarySourceHash(), bookmarkHash: nil, urlString: nil))
+        XCTAssertTrue(cache.contains(urlHash: nil, bookmarkHash: nil, urlString: second.absoluteString))
+        XCTAssertTrue(cache.contains(urlHash: nil, bookmarkHash: bookmark.sha256Hex(), urlString: nil))
+        XCTAssertFalse(cache.contains(urlHash: "unknown", bookmarkHash: "unknown", urlString: "unknown"))
+    }
+
     func testWithSourceInfoPopulatesHashes() {
         let fileURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hash-source.flac")
         let bookmark = Data([0x01, 0x02, 0x03])
@@ -626,6 +907,33 @@ final class TrackDataActorTests: XCTestCase {
     }
 
     // MARK: - Listening Sessions
+
+    func testSetFavoriteIsExplicitAndIdempotent() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let context = ModelContext(environment.container)
+        let track = makeTrack(title: "Hearted", playCount: 0, lastPlayed: nil)
+        context.insert(track)
+        try context.save()
+
+        let first = try await environment.actor.setFavorite(trackUUID: track.id, isFavorite: true)
+        let repeated = try await environment.actor.setFavorite(trackUUID: track.id, isFavorite: true)
+        XCTAssertTrue(first)
+        XCTAssertTrue(repeated, "a repeated request must not flip the state back")
+        XCTAssertTrue(try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first).isFavorite)
+
+        let cleared = try await environment.actor.setFavorite(trackUUID: track.id, isFavorite: false)
+        XCTAssertFalse(cleared)
+        XCTAssertFalse(try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first).isFavorite)
+
+        do {
+            try await environment.actor.setFavorite(trackUUID: UUID(), isFavorite: true)
+            XCTFail("An unknown track must be reported")
+        } catch {
+            guard case .trackUUIDNotFound = error as? TrackDataError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+        }
+    }
 
     func testRecordListeningSession() async throws {
         let environment = try makeEnvironment(testCase: self)
@@ -707,61 +1015,6 @@ final class TrackDataActorTests: XCTestCase {
 
     // MARK: - AI Recommendations Support
 
-    func testGetSessionsByHourRangeReturnsFilteredSessions() async throws {
-        let environment = try makeEnvironment(testCase: self)
-
-        // Create session at 8am (morning)
-        guard let morningDate = Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()) else {
-            XCTFail("Could not create morning date")
-            return
-        }
-        try await environment.actor.recordListeningSession(
-            trackId: UUID(),
-            startedAt: morningDate,
-            durationListened: 120,
-            trackDuration: 200,
-            completionPercentage: 0.6,
-            wasSkipped: false,
-            wasCompleted: false
-        )
-
-        // Create session at 3pm (afternoon)
-        guard let afternoonDate = Calendar.current.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) else {
-            XCTFail("Could not create afternoon date")
-            return
-        }
-        try await environment.actor.recordListeningSession(
-            trackId: UUID(),
-            startedAt: afternoonDate,
-            durationListened: 180,
-            trackDuration: 200,
-            completionPercentage: 0.9,
-            wasSkipped: false,
-            wasCompleted: true
-        )
-
-        let morningSessions = try await environment.actor.getSessionsByHourRange(startHour: 5, endHour: 12, limit: 10)
-
-        XCTAssertEqual(morningSessions.count, 1)
-        XCTAssertTrue(morningSessions.allSatisfy { (5..<12).contains($0.hourOfDay) })
-    }
-
-    func testGetAllTrackIDsReturnsTrackUUIDs() async throws {
-        let environment = try makeEnvironment(testCase: self)
-
-        // Create some tracks
-        let file1 = try makeTemporaryFile(named: "track1.flac", testCase: self)
-        let file2 = try makeTemporaryFile(named: "track2.flac", testCase: self)
-
-        _ = try await environment.actor.createTrack(from: makeMetadata(url: file1, title: "Track One"))
-        _ = try await environment.actor.createTrack(from: makeMetadata(url: file2, title: "Track Two"))
-
-        let trackIDs = try await environment.actor.getAllTrackIDs(limit: 100)
-
-        XCTAssertEqual(trackIDs.count, 2)
-    }
-
-    @MainActor
     func testRecommendationCandidatesSpanWholeAvailableLibrary() async throws {
         let environment = try makeEnvironment(testCase: self)
         let context = ModelContext(environment.container)
@@ -859,7 +1112,9 @@ private struct TrackActorEnvironment {
 }
 
 private func makeEnvironment(testCase: XCTestCase) throws -> TrackActorEnvironment {
-    let schema = Schema([Track.self, Artist.self, Album.self, Playlist.self, ListeningSession.self])
+    // The full production schema: removal and pruning also clear loudness
+    // analyses and enrichment state.
+    let schema = Schema(versionedSchema: SchemaV5.self)
     let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
     let container = try ModelContainer(for: schema, configurations: [configuration])
     let actor = TrackDataActor(modelContainer: container)
@@ -918,6 +1173,36 @@ private func makeTrack(
     track.playCount = playCount
     track.lastPlayed = lastPlayed
     return track
+}
+
+/// Opens an on-disk store read-only, so every save on it fails the way a full
+/// disk would, after `seed` has written the starting rows through a writable
+/// container.
+private func makeSaveRejectingContainer(
+    testCase: XCTestCase,
+    seed: (ModelContext) throws -> Void = { _ in }
+) throws -> ModelContainer {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SaveRejectingStore-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    testCase.addTeardownBlock {
+        try? FileManager.default.removeItem(at: directory)
+    }
+    let schema = Schema(versionedSchema: SchemaV5.self)
+    let storeURL = directory.appendingPathComponent("Library.store")
+    do {
+        let writable = try ModelContainer(
+            for: schema,
+            configurations: [ModelConfiguration(schema: schema, url: storeURL, cloudKitDatabase: .none)]
+        )
+        let context = ModelContext(writable)
+        try seed(context)
+        try context.save()
+    }
+    return try ModelContainer(
+        for: schema,
+        configurations: [ModelConfiguration(schema: schema, url: storeURL, allowsSave: false, cloudKitDatabase: .none)]
+    )
 }
 
 private func makeTemporaryFile(named name: String, testCase: XCTestCase) throws -> URL {

@@ -32,10 +32,11 @@ struct SmallWidgetView: View {
             ZStack(alignment: .bottomTrailing) {
                 WidgetArtworkView(artworkKey: entry.trackInfo.artworkKey, size: sizes.mediumArtwork)
 
-                // Play state indicator
+                // Play state indicator. Its hit area is larger than the visible
+                // circle, which keeps the circle's original inset.
                 if entry.hasContent {
                     playStateIndicator
-                        .padding(isStandByMode ? 6 : 4)
+                        .padding(isStandByMode ? 6 : 0)
                 }
             }
 
@@ -63,16 +64,22 @@ struct SmallWidgetView: View {
     }
 
     private var playStateIndicator: some View {
-        // Interactive play/pause button using App Intent. The circle is large
-        // enough to hit reliably on the Home Screen, not just to see.
+        // Interactive play/pause button using App Intent. The visible circle is
+        // 36 points on the Home Screen; the hit area is a 44-point square.
         Button(intent: PlayPauseIntent()) {
             Image(systemName: entry.isPlaying ? "pause.fill" : "play.fill")
                 .font(.system(size: isStandByMode ? 18 : 15, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: isStandByMode ? 44 : 36, height: isStandByMode ? 44 : 36)
                 .background(.ultraThinMaterial, in: Circle())
+                .frame(
+                    width: WidgetControlMetrics.minimumHitSize,
+                    height: WidgetControlMetrics.minimumHitSize
+                )
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(entry.isPlaying ? Text("Pause") : Text("Play"))
     }
 }
 

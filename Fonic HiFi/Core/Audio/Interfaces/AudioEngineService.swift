@@ -64,6 +64,11 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
     /// Whether a crossfade transition is rendering right now.
     public let crossfadeActive: Bool
 
+    /// Samples above full scale at the engine output for the loaded track.
+    /// `nil` when nothing is counted: the unprocessed native path without
+    /// monitoring, and engines without an output tap (AudioKit).
+    public let outputOvers: OutputOverSummary?
+
     public init(
         isTrackLoaded: Bool,
         loadedSampleRate: Double?,
@@ -75,7 +80,8 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
         limiterEngaged: Bool = false,
         headroomDB: Float = 0,
         gainLimit: GainStagePlan.Limit = .none,
-        crossfadeActive: Bool = false
+        crossfadeActive: Bool = false,
+        outputOvers: OutputOverSummary? = nil
     ) {
         self.isTrackLoaded = isTrackLoaded
         self.loadedSampleRate = loadedSampleRate
@@ -88,6 +94,7 @@ public struct AudioEngineFormatEvidence: Sendable, Equatable {
         self.headroomDB = headroomDB
         self.gainLimit = gainLimit
         self.crossfadeActive = crossfadeActive
+        self.outputOvers = outputOvers
     }
 }
 
@@ -181,11 +188,20 @@ public protocol AudioEngineService: Sendable {
     func prepareNext(url: URL) async
 
     /// Arm the next track to start `overlap` seconds before the current one
-    /// ends and fade across that window with equal-power weights. An overlap
+    /// ends and fade across that window (`TransitionPlanner.transitionWeights`:
+    /// equal power, or amplitude-safe while headroom is on). An overlap
     /// of zero is the gapless render-boundary preparation. `gainStage` is the
     /// incoming track's plan. An engine that cannot render the overlap
     /// prepares its honest fallback instead.
     func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async
+
+    /// Overlap, in seconds, of the handover armed against the engine's render
+    /// clock: `0` for a gapless boundary, otherwise the overlap the engine
+    /// renders (which can be shorter than requested). `nil` when nothing is
+    /// armed that way, including when the last arm fell back; the caller's
+    /// own fallback (a completion-time crossfade or a normal load) then owns
+    /// the handover.
+    var armedTransitionOverlap: TimeInterval? { get async }
 
     /// Invalidate any next-track preparation after the queue changes.
     func invalidatePreparedTransition() async
@@ -212,9 +228,6 @@ public protocol AudioEngineService: Sendable {
     /// Engines that declare `.unavailable` return `nil`; callers must not
     /// substitute zero-valued metrics and present them as measurements.
     func availableMetrics() async -> AudioMetrics?
-
-    /// Collect and store audio metrics for analysis
-    func collectMetrics() async
 
     /// Tell the engine whether runtime diagnostics monitoring is active.
     /// Engines that measure through render-path taps install them only while
@@ -270,17 +283,17 @@ public extension AudioEngineService {
         await prepareNext(url: url)
     }
 
+    /// Engines without render-boundary arming never report an armed handover.
+    var armedTransitionOverlap: TimeInterval? {
+        get async { nil }
+    }
+
     func consumePreparedTransition(to _: URL) async -> PreparedTrackTransition {
         .none
     }
 
     /// Default playback rate setter does nothing
     func setPlaybackRate(_: Double) async {
-        // Optional implementation
-    }
-
-    /// Default implementation does nothing for collectMetrics
-    func collectMetrics() async {
         // Optional implementation
     }
 

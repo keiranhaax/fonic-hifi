@@ -94,24 +94,81 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         XCTAssertNil(TechnicalReadout(format: nil, sampleRate: nil, bitDepth: nil).losslessTier)
     }
 
-    func testCDQualityLosslessShowsLosslessBadge() {
-        let readout = TechnicalReadout(format: "FLAC", sampleRate: 44_100, bitDepth: 16, isLossless: true)
-        let fortyEight = TechnicalReadout(format: "ALAC", sampleRate: 48_000, bitDepth: 16, isLossless: true)
-        let unknownDetails = TechnicalReadout(format: "WAV", sampleRate: nil, bitDepth: nil, isLossless: true)
+    // The tier used to be a source label on every path. It now describes the
+    // playback only when the path grades lossless at the source rate.
+    func testCDQualityLosslessShowsLosslessBadgeOnlyOnALosslessPath() {
+        let readout = TechnicalReadout(
+            format: "FLAC", sampleRate: 44_100, bitDepth: 16, isLossless: true, pathIsLosslessAtSourceRate: true
+        )
+        let fortyEight = TechnicalReadout(
+            format: "ALAC", sampleRate: 48_000, bitDepth: 16, isLossless: true, pathIsLosslessAtSourceRate: true
+        )
+        let unknownDetails = TechnicalReadout(
+            format: "WAV", sampleRate: nil, bitDepth: nil, isLossless: true, pathIsLosslessAtSourceRate: true
+        )
+        let sourceOnly = TechnicalReadout(format: "FLAC", sampleRate: 44_100, bitDepth: 16, isLossless: true)
 
         XCTAssertEqual(readout.losslessTier, .lossless)
         XCTAssertEqual(fortyEight.losslessTier, .lossless)
         XCTAssertEqual(unknownDetails.losslessTier, .lossless)
+        XCTAssertEqual(sourceOnly.losslessTier, .losslessSource)
         XCTAssertEqual(LosslessTier.lossless.title, "Lossless")
+        XCTAssertEqual(LosslessTier.losslessSource.title, "Lossless Source")
     }
 
-    func testHighRateOrDepthLosslessShowsHiResBadge() {
-        let highRate = TechnicalReadout(format: "FLAC", sampleRate: 96_000, bitDepth: 16, isLossless: true)
-        let highDepth = TechnicalReadout(format: "FLAC", sampleRate: 48_000, bitDepth: 24, isLossless: true)
+    func testHighRateOrDepthLosslessShowsHiResBadgeOnlyOnALosslessPath() {
+        let highRate = TechnicalReadout(
+            format: "FLAC", sampleRate: 96_000, bitDepth: 16, isLossless: true, pathIsLosslessAtSourceRate: true
+        )
+        let highDepth = TechnicalReadout(
+            format: "FLAC", sampleRate: 48_000, bitDepth: 24, isLossless: true, pathIsLosslessAtSourceRate: true
+        )
+        let sourceOnly = TechnicalReadout(format: "FLAC", sampleRate: 96_000, bitDepth: 24, isLossless: true)
 
         XCTAssertEqual(highRate.losslessTier, .hiResLossless)
         XCTAssertEqual(highDepth.losslessTier, .hiResLossless)
+        XCTAssertEqual(sourceOnly.losslessTier, .hiResLosslessSource)
         XCTAssertEqual(LosslessTier.hiResLossless.title, "Hi-Res Lossless")
+        XCTAssertEqual(LosslessTier.hiResLosslessSource.title, "Hi-Res Lossless Source")
+    }
+
+    func testHiResFLACNamesTheSourceWhenThePathDoesNotGradeLossless() {
+        let track = PlayableTrackSnapshot(
+            id: UUID(),
+            resolvedURL: URL(fileURLWithPath: "/tmp/hires.flac"),
+            title: "Hi-Res",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC",
+            duration: 1,
+            sampleRate: 96_000,
+            bitDepth: 24,
+            isLossless: true
+        )
+        let processed = makeSignalPath(
+            codec: "FLAC", sampleRate: 96_000, bitDepth: 24, replayGainEnabled: true, appliedGainDB: -4, trackID: track.id
+        )
+        XCTAssertEqual(processed.eligibility, .ineligible)
+        let otherRate = makeSignalPath(codec: "FLAC", sampleRate: 48_000, bitDepth: 24, trackID: track.id)
+        XCTAssertEqual(otherRate.eligibility, .eligible)
+        // The controller publishes the next track before its path is
+        // re-measured: a same-rate snapshot of another track cannot vouch.
+        let previousTrack = makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24, trackID: UUID())
+        XCTAssertEqual(previousTrack.eligibility, .eligible)
+        let unattributed = makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24)
+        XCTAssertEqual(unattributed.eligibility, .eligible)
+
+        for signalPath in [processed, otherRate, previousTrack, unattributed, nil] as [SignalPathSnapshot?] {
+            let readout = TechnicalReadout(currentTrack: track, signalPath: signalPath)
+            XCTAssertEqual(readout.losslessTier, .hiResLosslessSource, String(describing: signalPath?.eligibility))
+            XCTAssertFalse(readout.losslessTier?.describesPlayback ?? true)
+        }
+
+        let clean = TechnicalReadout(
+            currentTrack: track, signalPath: makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24, trackID: track.id)
+        )
+        XCTAssertEqual(clean.losslessTier, .hiResLossless)
+        XCTAssertTrue(clean.losslessTier?.describesPlayback ?? false)
     }
 
     func testHiResBadgeUsesSignalPathFallbackFields() {
@@ -129,7 +186,7 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         )
         let readout = TechnicalReadout(
             currentTrack: track,
-            signalPath: makeSignalPath(codec: "FLAC", sampleRate: 192_000, bitDepth: 24)
+            signalPath: makeSignalPath(codec: "FLAC", sampleRate: 192_000, bitDepth: 24, trackID: track.id)
         )
 
         XCTAssertEqual(readout.losslessTier, .hiResLossless)
@@ -177,6 +234,36 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         XCTAssertEqual(SignalPathBadge.presentation(for: tagged.eligibility).title, "Needs Changes")
     }
 
+    func testOverRowsLeaveTheBadgeUnchangedAndNeverClaimPrevention() {
+        let states: [(overs: OutputOverSummary?, row: String)] = [
+            (nil, "Overs not measured"),
+            (OutputOverSummary(sampleCount: 0, peakDBFS: -0.5, isCounting: true), "No overs detected this track"),
+            (
+                OutputOverSummary(sampleCount: 12, peakDBFS: 0.8, isCounting: true),
+                "Overs detected: 12 samples above full scale, highest +0.8 dBFS"
+            ),
+        ]
+        let baseline = makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24)
+        let baselineBadge = SignalPathBadge.presentation(for: baseline.eligibility)
+
+        for state in states {
+            let signalPath = makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24, overs: state.overs)
+            let badge = SignalPathBadge.presentation(for: signalPath.eligibility)
+            XCTAssertEqual(signalPath.eligibility, baseline.eligibility, "Overs are not a stage: \(state.row)")
+            XCTAssertEqual(badge.title, baselineBadge.title)
+            XCTAssertEqual(badge.accessibilityValue, baselineBadge.accessibilityValue)
+
+            let row = SignalPathTimelineModel.outputOversSummary(signalPath.outputOvers)
+            XCTAssertEqual(row, state.row)
+            for text in [row, SignalPathTimelineModel.outputOversFootnote, badge.accessibilityValue] {
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("prevent"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("no clipping"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("peaks limited"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("limiter active"), text)
+            }
+        }
+    }
+
     func testTechnicalReadoutOmitsAllInvalidSegments() {
         let readout = TechnicalReadout(
             format: "Unknown",
@@ -195,7 +282,9 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         sampleRate: Double,
         bitDepth: Int,
         replayGainEnabled: Bool = false,
-        appliedGainDB: Float = 0
+        appliedGainDB: Float = 0,
+        overs: OutputOverSummary? = nil,
+        trackID: UUID? = nil
     ) -> SignalPathSnapshot {
         let evidence = AudioEngineFormatEvidence(
             isTrackLoaded: true,
@@ -203,7 +292,8 @@ final class SignalPathBadgePresentationTests: XCTestCase {
             loadedChannelCount: 2,
             engineOutputSampleRate: sampleRate,
             engineOutputChannelCount: 2,
-            hasEngineProcessing: false
+            hasEngineProcessing: false,
+            outputOvers: overs
         )
         let source = AudioFileInfo(
             url: URL(fileURLWithPath: "/tmp/source.flac"),
@@ -238,6 +328,7 @@ final class SignalPathBadgePresentationTests: XCTestCase {
             mismatchReason: nil,
             deviceSupportsFormat: true,
             deviceCapabilitiesAreEstimated: true,
+            outputRoutes: [.usbAudio],
             hasAudioProcessing: false,
             systemVolume: 1,
             applicationVolume: 1
@@ -246,7 +337,8 @@ final class SignalPathBadgePresentationTests: XCTestCase {
             sourceFormat: source,
             context: context,
             validationResult: result,
-            device: nil
+            device: nil,
+            trackID: trackID
         )
     }
 }

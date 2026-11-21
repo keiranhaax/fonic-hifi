@@ -41,6 +41,7 @@ struct RecentlyAddedSection: View {
             )
         }
         .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
+        .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
         .accessibilityLabel("Play \(track.title) by \(track.artist)")
         .accessibilityIdentifier(track.id == tracks.first?.id ? "HomeFeaturedTrack" : "HomeFeaturedAddition")
     }
@@ -103,12 +104,12 @@ struct HomeFeatureCard: View {
                 )
             }
         }
-        .clipShape(.rect(cornerRadius: DesignTokens.Spacing.xLarge))
+        .clipShape(.rect(cornerRadius: DesignTokens.CornerRadius.xLarge))
         .overlay {
-            RoundedRectangle(cornerRadius: DesignTokens.Spacing.xLarge)
+            RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.xLarge)
                 .strokeBorder(.white.opacity(0.16), lineWidth: 1)
         }
-        .contentShape(.rect(cornerRadius: DesignTokens.Spacing.xLarge))
+        .contentShape(.rect(cornerRadius: DesignTokens.CornerRadius.xLarge))
         .accessibilityElement(children: .ignore)
     }
 }

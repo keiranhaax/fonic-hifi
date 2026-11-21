@@ -16,6 +16,8 @@ struct EqualizerView: View {
     @State private var selectedPreset: String = "Flat"
     @State private var hasLoadedFromPersistence = false
     @State private var accessibilityApplyTask: Task<Void, Never>?
+    /// Band columns widen with the text size so their labels stay readable.
+    @ScaledMetric(relativeTo: .caption2) private var bandColumnWidth = EqualizerBandSliderMetrics.minimumTargetWidth
 
     private let presetNames = Array(EqualizerConfiguration.presets.keys).sorted()
 
@@ -51,19 +53,38 @@ struct EqualizerView: View {
                 }
             }
 
-            // Enable Toggle Section
-            Section {
-                Toggle("Enable Equalizer", isOn: $configuration.isEnabled)
-                    .onChange(of: configuration.isEnabled) { _, _ in
+            if let failureMessage = localizedFailureMessage {
+                Section {
+                    Label("Equalizer Not Applied", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(verbatim: failureMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Try Again") {
+                        accessibilityApplyTask?.cancel()
                         applyConfiguration()
                     }
+                }
+                .accessibilityIdentifier("EqualizerApplyFailure")
+            }
+
+            // Enable Toggle Section. Only the listener's own change applies;
+            // loading the saved configuration does not.
+            Section {
+                Toggle("Enable Equalizer", isOn: Binding(
+                    get: { configuration.isEnabled },
+                    set: { isEnabled in
+                        configuration.isEnabled = isEnabled
+                        applyConfiguration()
+                    }
+                ))
             } footer: {
                 Text("Enabling the equalizer makes playback ineligible for bit-perfect output.")
             }
 
             // Preset Picker Section
             Section("Preset") {
-                Picker("Preset", selection: $selectedPreset) {
+                Picker("Preset", selection: Binding(get: { selectedPreset }, set: selectPreset)) {
                     if selectedPreset == "Custom" {
                         presetLabel("Custom")
                             .tag("Custom")
@@ -74,13 +95,6 @@ struct EqualizerView: View {
                     }
                 }
                 .pickerStyle(.menu)
-                .onChange(of: selectedPreset) { _, newValue in
-                    accessibilityApplyTask?.cancel()
-                    if let preset = EqualizerConfiguration.presets[newValue] {
-                        configuration = preset
-                        applyConfiguration()
-                    }
-                }
             }
 
             // Frequency Response Curve
@@ -117,11 +131,13 @@ struct EqualizerView: View {
             Section {
                 Button("Reset to Flat") {
                     accessibilityApplyTask?.cancel()
-                    configuration = .default
+                    configuration = EqualizerPresetSelection.flat(keeping: configuration)
                     selectedPreset = "Flat"
                     applyConfiguration()
                 }
                 .foregroundStyle(.orange)
+            } footer: {
+                Text("Sets every band to 0 dB. The equalizer stays on or off as it is.")
             }
         }
         .navigationTitle("Equalizer")
@@ -130,6 +146,7 @@ struct EqualizerView: View {
             guard !hasLoadedFromPersistence else { return }
             hasLoadedFromPersistence = true
 
+            // Showing the saved preset applies nothing; only a listener's pick does.
             configuration = audioEngine.equalizerConfiguration
             selectedPreset = configuration.presetName ?? "Custom"
         }
@@ -207,10 +224,22 @@ struct EqualizerView: View {
             }
             .font(.caption2)
             .lineLimit(1)
-            .minimumScaleFactor(0.5)
+            .minimumScaleFactor(0.8)
             .accessibilityHidden(true)
         }
-        .frame(width: EqualizerBandSliderMetrics.minimumTargetWidth)
+        .frame(width: max(EqualizerBandSliderMetrics.minimumTargetWidth, bandColumnWidth))
+    }
+
+    /// A preset picked by the listener replaces the bands and keeps the
+    /// equalizer on or off as it was.
+    private func selectPreset(_ name: String) {
+        selectedPreset = name
+        guard let updated = EqualizerPresetSelection.configuration(applyingPreset: name, to: configuration) else {
+            return
+        }
+        accessibilityApplyTask?.cancel()
+        configuration = updated
+        applyConfiguration()
     }
 
     private func applyConfiguration(_ configurationToApply: EqualizerConfiguration? = nil) {
@@ -253,6 +282,10 @@ struct EqualizerView: View {
         return updatedConfiguration
     }
 
+    private var localizedFailureMessage: String? {
+        EqualizerPresetSelection.failureMessage(for: audioEngine.equalizerApplicationResult, locale: locale)
+    }
+
     private var localizedUnavailableMessage: String? {
         guard case let .unsupported(engine) = audioEngine.equalizerApplicationResult else {
             return nil
@@ -289,6 +322,44 @@ struct EqualizerView: View {
         } else {
             .secondary
         }
+    }
+}
+
+// MARK: - Preset Selection
+
+/// Preset and reset edits from the Equalizer screen. They change the bands
+/// only; turning the equalizer on or off is the toggle's job.
+enum EqualizerPresetSelection {
+    static func configuration(
+        applyingPreset name: String,
+        to current: EqualizerConfiguration
+    ) -> EqualizerConfiguration? {
+        guard var preset = EqualizerConfiguration.presets[name] else { return nil }
+        preset.isEnabled = current.isEnabled
+        return preset
+    }
+
+    static func flat(keeping current: EqualizerConfiguration) -> EqualizerConfiguration {
+        var flat = EqualizerConfiguration.default
+        flat.isEnabled = current.isEnabled
+        return flat
+    }
+
+    /// What to show when the engine could not apply the configuration, or
+    /// `nil` for every other result.
+    static func failureMessage(
+        for result: EqualizerApplicationResult,
+        locale: Locale = .current,
+        bundle: Bundle = .main
+    ) -> String? {
+        guard case let .failed(engine) = result else { return nil }
+        let engineName = LocalizedFormatters.audioEngineName(engine, locale: locale, bundle: bundle)
+        return String(
+            localized: "\(engineName) couldn't apply this equalizer setting. Your setting is saved; try again.",
+            bundle: bundle,
+            locale: locale,
+            comment: "Equalizer application failure. The placeholder is an audio engine name."
+        )
     }
 }
 

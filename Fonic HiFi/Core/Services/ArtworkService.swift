@@ -34,8 +34,22 @@ public actor ArtworkFetcher {
         descriptor.fetchLimit = 1
         guard let artist = try? modelContext.fetch(descriptor).first else { return nil }
         if let artwork = artist.artwork { return artwork }
-        if let album = artist.albums.first { return fetchAlbumArtwork(albumId: album.id) }
-        if let track = artist.tracks.first { return fetchTrackArtwork(trackId: track.id) }
+        // Fetch one related ID instead of faulting the whole albums or tracks
+        // relationship, artwork included, just to take its first element.
+        var albums = FetchDescriptor<Album>(
+            predicate: #Predicate { $0.artistRelation?.id == artistId },
+            sortBy: [SortDescriptor(\Album.title)]
+        )
+        albums.fetchLimit = 1
+        albums.propertiesToFetch = [\Album.id]
+        if let albumID = try? modelContext.fetch(albums).first?.id { return fetchAlbumArtwork(albumId: albumID) }
+        var tracks = FetchDescriptor<Track>(
+            predicate: #Predicate { $0.artistRelation?.id == artistId },
+            sortBy: [SortDescriptor(\Track.dateAdded)]
+        )
+        tracks.fetchLimit = 1
+        tracks.propertiesToFetch = [\Track.id]
+        if let trackID = try? modelContext.fetch(tracks).first?.id { return fetchTrackArtwork(trackId: trackID) }
         return nil
     }
 
@@ -134,25 +148,6 @@ public final class ArtworkService: ObservableObject {
 
         let generation = cacheGeneration
         let artwork = await fetcher.fetchAlbumArtwork(albumId: albumId)
-
-        if let artwork, generation == cacheGeneration {
-            maintainCacheSize()
-            cache[key] = artwork
-        }
-
-        return artwork
-    }
-
-    /// Load artwork by album title and artist (for views using SwiftData models directly)
-    public func albumArtwork(title: String, artist: String) async -> Data? {
-        let key = "album:\(title):\(artist)"
-
-        if let cached = cache[key] {
-            return cached
-        }
-
-        let generation = cacheGeneration
-        let artwork = await fetcher.fetchArtworkByAlbumName(title: title, artist: artist)
 
         if let artwork, generation == cacheGeneration {
             maintainCacheSize()

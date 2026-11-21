@@ -80,6 +80,74 @@ final class LibraryMosaicLayoutTests: XCTestCase {
         XCTAssertEqual(tiers.count, items.count)
     }
 
+    func testUnplayedItemsStaySmallWhenFewItemsHavePlays() {
+        // 2 of 20 played: the old all-item percentiles were 0, so every tile became featured.
+        let items = (0 ..< 20).map { Item(id: $0, playCount: $0 == 4 ? 3 : ($0 == 11 ? 10 : 0)) }
+        let tiers = LibraryMosaicLayout.percentileTiers(items: items, playCount: \.playCount)
+
+        XCTAssertEqual(tiers.enumerated().filter { $0.element != .small }.map(\.offset), [11])
+        XCTAssertEqual(tiers[11], .large)
+        XCTAssertTrue(zip(items, tiers).filter { $0.0.playCount == 0 }.allSatisfy { $0.1 == .small })
+    }
+
+    func testOnePlayedItemInManyIsTheOnlyFeaturedTile() {
+        // Under 5 percent played used to make every tile large.
+        let items = (0 ..< 40).map { Item(id: $0, playCount: $0 == 7 ? 2 : 0) }
+        let tiers = LibraryMosaicLayout.percentileTiers(items: items, playCount: \.playCount)
+
+        XCTAssertEqual(tiers.enumerated().filter { $0.element != .small }.map(\.offset), [7])
+    }
+
+    func testTiedCountsCannotFeatureMoreThanTheirShare() {
+        // Half the library played once: a quarter of the tiles is the most a tier may take.
+        let items = (0 ..< 60).map { Item(id: $0, playCount: $0 < 30 ? 1 : 0) }
+        let tiers = LibraryMosaicLayout.percentileTiers(items: items, playCount: \.playCount)
+
+        XCTAssertEqual(tiers, Array(repeating: .small, count: items.count))
+    }
+
+    func testItemsPlayedEquallyOftenStayOneSize() {
+        let items = (0 ..< 12).map { Item(id: $0, playCount: 1) }
+        let tiers = LibraryMosaicLayout.percentileTiers(items: items, playCount: \.playCount)
+
+        XCTAssertEqual(tiers, Array(repeating: .small, count: items.count))
+    }
+
+    func testPlacedTiersSurviveAppendedPagesWithHigherCounts() {
+        let firstPage = (0 ..< 8).map { Item(id: $0, playCount: $0 + 1) }
+        let firstTiers = LibraryMosaicLayout.percentileTiers(items: firstPage, playCount: \.playCount)
+        let placed = Dictionary(uniqueKeysWithValues: zip(firstPage.map(\.id), firstTiers))
+        let secondPage = (8 ..< 16).map { Item(id: $0, playCount: 100 + $0) }
+
+        let tiers = LibraryMosaicLayout.stableTiers(items: firstPage + secondPage, placed: placed, playCount: \.playCount)
+
+        XCTAssertEqual(Array(tiers.prefix(8)), firstTiers, "Tiles already placed keep their size as pages load")
+        XCTAssertEqual(tiers.last, .large)
+    }
+
+    @MainActor
+    func testLayoutCacheKeepsTiersAndReusesBandsUntilItemsOrColumnsChange() {
+        let cache = MosaicLayoutCache<Item>()
+        var rankings = 0
+        let count: (Item) -> Int = { item in
+            rankings += 1
+            return item.playCount
+        }
+        let firstPage = (0 ..< 8).map { Item(id: $0, playCount: $0 + 1) }
+        let first = cache.bands(for: firstPage, columns: 4, playCount: count)
+        let firstTiers = first.flatMap(\.tiles).map(\.tier)
+
+        rankings = 0
+        _ = cache.bands(for: firstPage, columns: 4, playCount: count)
+        _ = cache.bands(for: firstPage, columns: 3, playCount: count)
+        XCTAssertEqual(rankings, 0, "A pinch or a repeated pass does not re-rank the items")
+
+        let appended = firstPage + (8 ..< 16).map { Item(id: $0, playCount: 500) }
+        let grown = cache.bands(for: appended, columns: 4, playCount: count)
+        XCTAssertEqual(Array(grown.flatMap(\.tiles).map(\.tier).prefix(8)), firstTiers)
+        XCTAssertEqual(grown.flatMap(\.originalIndices), Array(appended.indices))
+    }
+
     func testSingleItemInputIsRetained() {
         let item = Item(id: 42, playCount: 10)
         let bands = LibraryMosaicLayout.bands(items: [item], tier: { _ in .large }, columns: 6)

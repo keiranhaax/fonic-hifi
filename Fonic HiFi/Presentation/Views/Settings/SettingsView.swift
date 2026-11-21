@@ -37,7 +37,7 @@ struct SettingsView: View {
                         SettingsRow(
                             icon: "speaker.wave.3.fill",
                             iconColor: DesignTokens.Settings.amber,
-                            title: "Audio Engine",
+                            title: "Audio Settings",
                             subtitle: "Engine and playback settings",
                         )
                     }
@@ -217,7 +217,7 @@ struct SettingsView: View {
                         SettingsRow(
                             icon: "arrow.counterclockwise",
                             iconColor: DesignTokens.Settings.terracotta,
-                            title: "Reset All Settings"
+                            title: "Reset App Preferences"
                         )
                     }
                 }
@@ -225,10 +225,10 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .toolbarTitleDisplayMode(dynamicTypeSize.isAccessibilitySize ? .inline : .inlineLarge)
             .alert(
-                "Reset all settings?",
+                "Reset app preferences?",
                 isPresented: $showingResetConfirmation
             ) {
-                Button("Reset Settings", role: .destructive) {
+                Button("Reset Preferences", role: .destructive) {
                     resetSettings()
                 }
                 Button("Cancel", role: .cancel) {}
@@ -266,7 +266,7 @@ struct SettingsView: View {
         automaticMetadataEnrichment = false
         musicBrainzMetadataEnrichment = false
         musicKitMetadataEnrichment = false
-        logger.info("Reset all settings to defaults")
+        logger.info("Reset app preferences to defaults")
     }
 }
 

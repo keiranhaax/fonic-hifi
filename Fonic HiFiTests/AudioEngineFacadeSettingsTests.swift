@@ -264,10 +264,33 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
             fileSize: 1024,
         )
 
+        // Only the current track's measurement publishes.
+        facade.setCurrentTrack(track)
         await facade.refreshDiagnostics(for: track, formatInfo: info)
 
         XCTAssertEqual(facade.diagnosticsStatus.track?.title, track.title)
         XCTAssertNotNil(facade.diagnosticsStatus.metrics)
+    }
+
+    func testPerformanceModeUpdateAppliesTheCurrentConfigurationAndPersists() async {
+        let suiteName = "AudioEngineFacadeSettingsTests.performance-mode.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = AudioPlaybackSettingsStore(suiteName: suiteName)
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            monitor: AudioMonitor(),
+            playbackSettingsStore: store,
+        )
+
+        await facade.updatePerformanceMode(.quality)
+        await facade.updateCrossfadeDuration(4)
+
+        XCTAssertEqual(facade.performanceMode, .quality)
+        XCTAssertEqual(facade.crossfadeDuration, 4, "neither update overwrote the other")
+        let restored = await AudioPlaybackSettingsStore(suiteName: suiteName).configuration(merging: .default)
+        XCTAssertEqual(restored.performanceMode, .quality)
+        XCTAssertEqual(restored.crossfadeDuration, 4)
     }
 
     func testPlayNextTriggersCrossfadeWithConfiguredParameters() async throws {
@@ -413,6 +436,7 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
         XCTAssertTrue(facade.isHeadroomEnabled)
         let stored = await store.isHeadroomEnabled()
         XCTAssertTrue(stored)
+        XCTAssertEqual(engine.configurations.last?.headroomEnabled, true, "the engine chooses its transition curve from it")
         XCTAssertEqual(engine.gainStages.last?.isUnity, true, "headroom alone leaves a unity path untouched")
 
         var equalizer = EqualizerConfiguration.default
@@ -426,6 +450,7 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
 
         await facade.updateHeadroomEnabled(false)
         XCTAssertFalse(facade.isHeadroomEnabled)
+        XCTAssertEqual(engine.configurations.last?.headroomEnabled, false)
     }
 
     func testEqualizerChangeWithDefaultSettingsDoesNotTouchTheGainStage() async {

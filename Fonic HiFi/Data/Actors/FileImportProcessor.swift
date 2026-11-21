@@ -24,6 +24,44 @@ struct DefaultSecurityScopedAccessor: SecurityScopedAccessing {
     }
 }
 
+/// Names of the uniquely prefixed copies the import pipeline stages in the
+/// managed container before validation and the move to the final name.
+enum ImportStagingName {
+    static let prefix = ".staging-"
+
+    static func stagedFileName(for sourceFileName: String, id: UUID = UUID()) -> String {
+        "\(prefix)\(id.uuidString)-\(sourceFileName)"
+    }
+
+    /// The source name inside a staged name, or `nil` when `name` does not
+    /// have the exact `.staging-<UUID>-<name>` form.
+    static func sourceName(fromStagedName name: String) -> String? {
+        guard name.hasPrefix(prefix) else { return nil }
+        let remainder = name.dropFirst(prefix.count)
+        let identifierLength = 36
+        guard remainder.count > identifierLength + 1 else { return nil }
+        let identifierEnd = remainder.index(remainder.startIndex, offsetBy: identifierLength)
+        guard UUID(uuidString: String(remainder[..<identifierEnd])) != nil,
+              remainder[identifierEnd] == "-"
+        else {
+            return nil
+        }
+        let sourceName = remainder[remainder.index(after: identifierEnd)...]
+        return sourceName.isEmpty ? nil : String(sourceName)
+    }
+}
+
+/// Carries a copy's progress reporter into copyfile's C callback, and the
+/// error the callback saw when it stopped a failing copy.
+private final class CopyProgressContext {
+    let report: (Int) -> Void
+    var failure: Int32?
+
+    init(report: @escaping (Int) -> Void) {
+        self.report = report
+    }
+}
+
 /// Actor responsible for file I/O operations during import
 /// Runs off main thread to prevent UI blocking
 actor FileImportProcessor {
@@ -33,12 +71,21 @@ actor FileImportProcessor {
     typealias FileMover = @Sendable (URL, URL) throws -> Void
     typealias FileRemover = @Sendable (URL) throws -> Void
 
-    private static let stagingPrefix = ".staging-"
     private static let maxCollisionRetries = 8
 
     struct DiscoveredAudioFile: Sendable {
         let originalURL: URL
         let securityScopedBookmark: Data?
+        /// Folders from the picked folder down to the file's parent, which
+        /// untagged files take artist and album names from; empty for a file
+        /// picked on its own.
+        let folderNames: [String]
+
+        init(originalURL: URL, securityScopedBookmark: Data?, folderNames: [String] = []) {
+            self.originalURL = originalURL
+            self.securityScopedBookmark = securityScopedBookmark
+            self.folderNames = folderNames
+        }
     }
 
     struct ProcessedFileError: Error, Sendable, LocalizedError {
@@ -129,9 +176,12 @@ actor FileImportProcessor {
         var errorDescription: String? {
             switch self {
             case .stalled:
-                "The audio file stopped downloading. Check your connection and try again."
+                String(
+                    localized: "The audio file stopped downloading. Check your connection and try again.",
+                    comment: "Import failure reason"
+                )
             case .timedOut:
-                "The audio file could not be downloaded in time."
+                String(localized: "The audio file could not be downloaded in time.", comment: "Import failure reason")
             }
         }
     }
@@ -193,61 +243,22 @@ actor FileImportProcessor {
 
     // MARK: - Public Methods
 
-    /// Discover all audio files from URLs (handles directories recursively)
-    func discoverAudioFiles(from urls: [URL]) async -> [DiscoveredAudioFile] {
-        var audioFiles: [DiscoveredAudioFile] = []
-        let discovery = startDiscovery(from: urls)
-        for await file in discovery.stream {
-            audioFiles.append(file)
-        }
-        await withTaskCancellationHandler {
-            await discovery.producer.value
-        } onCancel: {
-            discovery.producer.cancel()
-        }
-        return audioFiles
-    }
-
-    /// Discover audio files lazily via streaming sequence
-    func discoverAudioFilesStream(from urls: [URL]) -> AsyncStream<DiscoveredAudioFile> {
-        startDiscovery(from: urls).stream
-    }
+    /// Reports how many files discovery has yielded so far, and once more with
+    /// `isFinished` when discovery ends, including after cancellation.
+    typealias DiscoveryProgress = @Sendable (_ discoveredCount: Int, _ isFinished: Bool) -> Void
 
     /// The consumer owns both termination and the producer's completed cleanup.
-    func startDiscovery(from urls: [URL]) -> (
+    /// Discovery is not held back by the consumer, so `progress` counts files as
+    /// they are found rather than as they are taken for import.
+    func startDiscovery(from urls: [URL], progress: DiscoveryProgress? = nil) -> (
         stream: AsyncStream<DiscoveredAudioFile>, producer: Task<Void, Never>
     ) {
         let (stream, continuation) = AsyncStream<DiscoveredAudioFile>.makeStream()
-        let producer = Task { await self.emitDiscoveredFiles(from: urls, to: continuation) }
+        let producer = Task { await self.emitDiscoveredFiles(from: urls, to: continuation, progress: progress) }
         continuation.onTermination = { @Sendable _ in
             producer.cancel()
         }
         return (stream, producer)
-    }
-
-    /// Process multiple audio files with bounded concurrency as a streaming sequence.
-    /// - Parameters:
-    ///   - files: Files to import
-    ///   - maxConcurrentTasks: Maximum concurrent processing tasks
-    /// - Returns: Stream of results in order of completion
-    func processFilesStream(
-        _ files: [DiscoveredAudioFile],
-        maxConcurrentTasks: Int = 3
-    ) -> AsyncStream<ProcessedFileResult> {
-        let stream = AsyncStream<DiscoveredAudioFile> { continuation in
-            for file in files {
-                continuation.yield(file)
-            }
-            continuation.finish()
-        }
-        return processFilesStream(stream, maxConcurrentTasks: maxConcurrentTasks)
-    }
-
-    func processFilesStream(
-        _ files: AsyncStream<DiscoveredAudioFile>,
-        maxConcurrentTasks: Int = 3
-    ) -> AsyncStream<ProcessedFileResult> {
-        startProcessing(files, maxConcurrentTasks: maxConcurrentTasks).stream
     }
 
     func startProcessing(
@@ -294,70 +305,6 @@ actor FileImportProcessor {
             producer.cancel()
         }
         return (stream, producer)
-    }
-
-    /// Process multiple audio files with bounded concurrency
-    /// - Parameters:
-    ///   - files: Files to import
-    ///   - maxConcurrentTasks: Maximum concurrent processing tasks
-    /// - Returns: Results for each processed file in order of completion
-    func processFiles(
-        _ files: [DiscoveredAudioFile],
-        maxConcurrentTasks: Int = 3,
-    ) async -> [ProcessedFileResult] {
-        var results: [ProcessedFileResult] = []
-        let input = AsyncStream<DiscoveredAudioFile> { continuation in
-            files.forEach { continuation.yield($0) }
-            continuation.finish()
-        }
-        let processing = startProcessing(input, maxConcurrentTasks: maxConcurrentTasks)
-        for await result in processing.stream {
-            results.append(result)
-        }
-        await withTaskCancellationHandler {
-            await processing.producer.value
-        } onCancel: {
-            processing.producer.cancel()
-        }
-        return results
-    }
-
-    /// Process a single audio file (extract metadata, copy to container, create Track)
-    func processAudioFile(_ file: DiscoveredAudioFile) async throws -> PersistentIdentifier {
-        // Ensure music container exists
-        try ensureMusicContainerExists()
-
-        let result = try await Self.importFile(
-            file,
-            baseDirectory: musicContainerURL,
-            metadataExtractor: metadataExtractor,
-            trackDataActor: trackDataActor,
-            securityAccessor: securityAccessor,
-            logger: logger,
-            formatValidator: formatValidator,
-            materializer: materializer,
-            coordinatedCopy: coordinatedCopy,
-            fileMover: fileMover,
-            fileRemover: fileRemover,
-        )
-
-        switch result {
-        case let .created(identifier):
-            return identifier
-        case .duplicate:
-            throw ProcessedFileError(message: "Duplicate file already exists")
-        }
-    }
-
-    /// Check if a file already exists in the library
-    func fileExists(_ url: URL) async -> Bool {
-        do {
-            let existingTrackId = try await trackDataActor.trackExists(for: url)
-            return existingTrackId != nil
-        } catch {
-            logger.error("Error checking if file exists: \(error.localizedDescription, privacy: .private)")
-            return false
-        }
     }
 
     // MARK: - Private Methods
@@ -445,67 +392,55 @@ actor FileImportProcessor {
         var iterator = files.makeAsyncIterator()
         let concurrency = max(1, maxConcurrentTasks)
 
-        var hashCache = await loadSourceHashCache(from: trackDataActor, logger: logger)
+        // The cache is owned by this loop alone and consulted before a worker
+        // starts, so workers never hold a copy that the next success would
+        // have to duplicate.
+        let loadedCache = await loadSourceHashCache(from: trackDataActor, logger: logger)
+        var hashCache = loadedCache.cache
         guard !Task.isCancelled else { return }
         var stats = ImportQueueStats()
 
         await withTaskGroup(of: ProcessedFileResult?.self) { group in
-            for _ in 0 ..< concurrency {
-                guard !Task.isCancelled else { break }
-                guard let discoveredFile = await iterator.next() else { break }
+            var inFlight = 0
+            var isExhausted = false
+            var isStopped = false
 
-                let currentCache = hashCache
-                group.addTask {
-                    await Self.processDiscoveredFile(
-                        discoveredFile,
-                        hashCache: currentCache,
-                        baseDirectory: baseDirectory,
-                        metadataExtractor: metadataExtractor,
-                        trackDataActor: trackDataActor,
-                        securityAccessor: securityAccessor,
-                        logger: logger,
-                        formatValidator: formatValidator,
-                        materializer: materializer,
-                        coordinatedCopy: coordinatedCopy,
-                        fileMover: fileMover,
-                        fileRemover: fileRemover,
-                    )
-                }
-                stats.recordLaunch()
-            }
+            while !isStopped {
+                // Keep up to `concurrency` imports running.
+                while !isStopped, !isExhausted, inFlight < concurrency {
+                    if Task.isCancelled {
+                        isStopped = true
+                        break
+                    }
+                    guard let discoveredFile = await iterator.next() else {
+                        isExhausted = true
+                        break
+                    }
 
-            while let next = await group.next() {
-                guard let result = next else {
-                    group.cancelAll()
-                    break
-                }
+                    if hashCache.contains(
+                        urlHash: discoveredFile.originalURL.librarySourceHash(),
+                        bookmarkHash: discoveredFile.securityScopedBookmark?.sha256Hex(),
+                        urlString: discoveredFile.originalURL.absoluteString
+                    ) {
+                        logger.notice("Duplicate import skipped (cache hit): \(discoveredFile.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
+                        let result = ProcessedFileResult(file: discoveredFile, outcome: .duplicate, duration: 0)
+                        stats.recordLaunch()
+                        stats.recordCompletion(for: result)
+                        if !Self.consumerIsActive(after: continuation.yield(result)) {
+                            isStopped = true
+                        }
+                        continue
+                    }
 
-                stats.recordCompletion(for: result)
-
-                if result.succeeded {
-                    let urlHash = result.file.originalURL.librarySourceHash()
-                    let bookmarkHash = result.file.securityScopedBookmark?.sha256Hex()
-                    let urlString = result.file.originalURL.absoluteString
-                    hashCache.addEntry(urlHash: urlHash, bookmarkHash: bookmarkHash, urlString: urlString)
-                }
-
-                let yieldResult = continuation.yield(result)
-                guard Self.consumerIsActive(after: yieldResult) else {
-                    group.cancelAll()
-                    break
-                }
-
-                if Task.isCancelled {
-                    group.cancelAll()
-                    break
-                }
-
-                if let discoveredFile = await iterator.next() {
-                    let currentCache = hashCache
+                    // A loaded cache already answers the source checks, so the
+                    // per-file library query is needed only without it, or for a
+                    // source inside the managed folder (the cache has no managed URLs).
+                    let checksLibraryFirst = !loadedCache.isComplete ||
+                        Self.isInside(discoveredFile.originalURL, directory: baseDirectory)
                     group.addTask {
                         await Self.processDiscoveredFile(
                             discoveredFile,
-                            hashCache: currentCache,
+                            checksLibraryFirst: checksLibraryFirst,
                             baseDirectory: baseDirectory,
                             metadataExtractor: metadataExtractor,
                             trackDataActor: trackDataActor,
@@ -518,8 +453,25 @@ actor FileImportProcessor {
                             fileRemover: fileRemover,
                         )
                     }
+                    inFlight += 1
                     stats.recordLaunch()
                 }
+
+                guard !isStopped, inFlight > 0, let next = await group.next() else { break }
+                inFlight -= 1
+                guard let result = next else { break }
+
+                stats.recordCompletion(for: result)
+
+                if result.succeeded {
+                    let urlHash = result.file.originalURL.librarySourceHash()
+                    let bookmarkHash = result.file.securityScopedBookmark?.sha256Hex()
+                    let urlString = result.file.originalURL.absoluteString
+                    hashCache.addEntry(urlHash: urlHash, bookmarkHash: bookmarkHash, urlString: urlString)
+                }
+
+                let yieldResult = continuation.yield(result)
+                guard Self.consumerIsActive(after: yieldResult), !Task.isCancelled else { break }
 
                 logQueueProgressIfNeeded(stats: &stats, logger: logger)
             }
@@ -543,21 +495,29 @@ actor FileImportProcessor {
         }
     }
 
+    /// `isComplete` is false when loading failed and the cache is empty, so
+    /// each file must be checked against the library instead.
     private static func loadSourceHashCache(
         from trackDataActor: TrackDataActor,
         logger: Logger
-    ) async -> SourceHashCache {
+    ) async -> (cache: SourceHashCache, isComplete: Bool) {
         do {
-            return try await trackDataActor.loadSourceHashCache()
+            return (try await trackDataActor.loadSourceHashCache(), true)
         } catch {
             logger.warning("Failed to load hash cache, falling back to per-file checks: \(error.localizedDescription, privacy: .private)")
-            return SourceHashCache()
+            return (SourceHashCache(), false)
         }
+    }
+
+    private static func isInside(_ url: URL, directory: URL) -> Bool {
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let root = directory.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        return path.count > root.count && path.starts(with: root)
     }
 
     private static func processDiscoveredFile(
         _ file: DiscoveredAudioFile,
-        hashCache: SourceHashCache,
+        checksLibraryFirst: Bool,
         baseDirectory: URL,
         metadataExtractor: MetadataExtracting,
         trackDataActor: TrackDataActor,
@@ -571,24 +531,12 @@ actor FileImportProcessor {
     ) async -> ProcessedFileResult? {
         let taskStart = Date()
 
-        let urlHash = file.originalURL.librarySourceHash()
-        let bookmarkHash = file.securityScopedBookmark?.sha256Hex()
-        let urlString = file.originalURL.absoluteString
-
         do {
             try Task.checkCancellation()
 
-            if hashCache.contains(urlHash: urlHash, bookmarkHash: bookmarkHash, urlString: urlString) {
-                logger.notice("Duplicate import skipped (cache hit): \(file.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
-                return ProcessedFileResult(
-                    file: file,
-                    outcome: .duplicate,
-                    duration: Date().timeIntervalSince(taskStart),
-                )
-            }
-
             let importResult = try await Self.importFile(
                 file,
+                checksLibraryFirst: checksLibraryFirst,
                 baseDirectory: baseDirectory,
                 metadataExtractor: metadataExtractor,
                 trackDataActor: trackDataActor,
@@ -629,10 +577,63 @@ actor FileImportProcessor {
             )
             return ProcessedFileResult(
                 file: file,
-                outcome: .failed(ProcessedFileError(message: error.localizedDescription)),
+                outcome: .failed(ProcessedFileError(message: Self.importFailureReason(for: error))),
                 duration: duration,
             )
         }
+    }
+
+    /// One user-facing reason per failed file. Internal error text names the
+    /// staged copy and uses developer wording, so it goes to the log only.
+    static func importFailureReason(for error: any Error) -> String {
+        if let error = error as? ImportValidationError {
+            return error.errorDescription ?? ImportFailureText.generic
+        }
+        if let error = error as? UbiquitousDownloadError {
+            return error.errorDescription ?? ImportFailureText.generic
+        }
+        if let error = error as? DataMutationError {
+            return error.errorDescription ?? ImportFailureText.generic
+        }
+        if let error = error as? DetectionError {
+            switch error {
+            case .fileNotFound: return ImportFailureText.notFound
+            case .accessDenied: return ImportFailureText.noPermission
+            case .unknownFormat: return ImportFailureText.unsupported
+            case .invalidFile: return ImportFailureText.damaged
+            case .timeout: return ImportFailureText.timedOut
+            case .assetLoadingFailed, .metadataExtractionFailed: return ImportFailureText.undecodable
+            }
+        }
+        if let error = error as? MetadataExtractionError {
+            switch error {
+            case .fileNotFound: return ImportFailureText.notFound
+            case .fileNotAccessible: return ImportFailureText.noPermission
+            case .noAudioTrack: return ImportFailureText.noAudio
+            case .invalidFormat: return ImportFailureText.undecodable
+            case .extractionFailed: return ImportFailureText.unreadableDetails
+            }
+        }
+        if error is TrackDataError {
+            return ImportFailureText.notSaved
+        }
+        if let error = error as? POSIXError {
+            switch error.code {
+            case .ENOSPC, .EDQUOT: return ImportFailureText.outOfSpace
+            case .EACCES, .EPERM: return ImportFailureText.noPermission
+            case .ENOENT: return ImportFailureText.notFound
+            default: return ImportFailureText.notCopied
+            }
+        }
+        if let error = error as? CocoaError {
+            switch error.code {
+            case .fileWriteOutOfSpace: return ImportFailureText.outOfSpace
+            case .fileReadNoPermission, .fileWriteNoPermission: return ImportFailureText.noPermission
+            case .fileReadNoSuchFile, .fileNoSuchFile: return ImportFailureText.notFound
+            default: return ImportFailureText.notCopied
+            }
+        }
+        return ImportFailureText.generic
     }
 
     private static func logQueueProgressIfNeeded(
@@ -685,8 +686,10 @@ actor FileImportProcessor {
     private func emitDiscoveredFiles(
         from urls: [URL],
         to continuation: AsyncStream<DiscoveredAudioFile>.Continuation,
+        progress: DiscoveryProgress? = nil,
     ) async {
         var totalYielded = 0
+        defer { progress?(totalYielded, true) }
 
         for url in urls {
             if Task.isCancelled {
@@ -717,6 +720,7 @@ actor FileImportProcessor {
                         return false
                     }
                     totalYielded += 1
+                    progress?(totalYielded, false)
                     return true
                 }
                 if !completed {
@@ -734,6 +738,7 @@ actor FileImportProcessor {
                     break
                 }
                 totalYielded += 1
+                progress?(totalYielded, false)
                 await Task.yield()
             } else {
                 if accessed {
@@ -766,6 +771,7 @@ actor FileImportProcessor {
         ) else {
             return true
         }
+        let rootComponents = directoryURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
 
         while let fileURL = enumerator.nextObject() as? URL {
             if Task.isCancelled {
@@ -781,7 +787,16 @@ actor FileImportProcessor {
 
             if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
                 let bookmark = bookmarkData(for: fileURL, requiresSecurityScope: requiresSecurityScope)
-                guard yield(DiscoveredAudioFile(originalURL: fileURL, securityScopedBookmark: bookmark)) else {
+                let fileComponents = fileURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+                let folderNames = fileComponents.starts(with: rootComponents)
+                    ? [directoryURL.lastPathComponent] + fileComponents.dropFirst(rootComponents.count).dropLast()
+                    : []
+                let file = DiscoveredAudioFile(
+                    originalURL: fileURL,
+                    securityScopedBookmark: bookmark,
+                    folderNames: folderNames
+                )
+                guard yield(file) else {
                     return false
                 }
                 await Task.yield()
@@ -809,7 +824,7 @@ actor FileImportProcessor {
             includingPropertiesForKeys: nil,
             options: [],
         )
-        for entry in entries where entry.lastPathComponent.hasPrefix(Self.stagingPrefix) {
+        for entry in entries where entry.lastPathComponent.hasPrefix(ImportStagingName.prefix) {
             do {
                 try fileManager.removeItem(at: entry)
             } catch {
@@ -844,6 +859,7 @@ actor FileImportProcessor {
 
     private static func importFile(
         _ file: DiscoveredAudioFile,
+        checksLibraryFirst: Bool = true,
         baseDirectory: URL,
         metadataExtractor: MetadataExtracting,
         trackDataActor: TrackDataActor,
@@ -861,7 +877,9 @@ actor FileImportProcessor {
         )
         defer { stopAccess() }
 
-        if let existingTrackID = try await trackDataActor.trackExists(
+        // The claim below re-checks atomically; this early check only avoids
+        // copying a file the library already has.
+        if checksLibraryFirst, let existingTrackID = try await trackDataActor.trackExists(
             for: file.originalURL,
             bookmark: file.securityScopedBookmark
         ) {
@@ -895,7 +913,7 @@ actor FileImportProcessor {
 
         do {
             stagingURL = baseDirectory.appendingPathComponent(
-                "\(Self.stagingPrefix)\(UUID().uuidString)-\(resolvedURL.lastPathComponent)",
+                ImportStagingName.stagedFileName(for: resolvedURL.lastPathComponent),
             )
             guard let currentStagingURL = stagingURL else { throw ImportValidationError.stagingFailed }
             try coordinatedCopy(resolvedURL, currentStagingURL)
@@ -913,9 +931,24 @@ actor FileImportProcessor {
             }
 
             try Task.checkCancellation()
-            let trackMetadata = try await metadataExtractor.extractTrackMetadata(from: currentStagingURL)
+            // The staged copy has a generated name; untagged titles come from the source.
+            // The validated format is passed on, so the file is not detected twice.
+            let extraction = try await metadataExtractor.extractImportMetadata(
+                from: currentStagingURL,
+                source: ImportedFileSource(url: resolvedURL, folderNames: file.folderNames),
+                detectedFormat: formatInfo,
+            )
+            let trackMetadata = extraction.metadata
             guard Self.isFinite(trackMetadata) else {
                 throw ImportValidationError.invalidMetadata
+            }
+            if !extraction.inferredNames.isEmpty {
+                // Recorded before the track exists, so a folder-derived name is
+                // never eligible for a lookup, even if a later step fails.
+                try await trackDataActor.recordLocallyInferredNames(
+                    extraction.inferredNames,
+                    sourceHash: file.originalURL.librarySourceHash()
+                )
             }
             try Task.checkCancellation()
             let destinationURL = try moveStagedFile(
@@ -936,6 +969,20 @@ actor FileImportProcessor {
 
             try Task.checkCancellation()
             let claimResult = try await trackDataActor.claimImportedTrack(from: enrichedMetadata)
+            if case .created = claimResult {
+                // This source now has a new track; its record must describe only
+                // what this import inferred. A duplicate keeps the old record,
+                // since the existing track still carries its folder names.
+                do {
+                    try await trackDataActor.replaceLocallyInferredNames(
+                        extraction.inferredNames,
+                        sourceHash: file.originalURL.librarySourceHash()
+                    )
+                } catch {
+                    // Leaving a stale record only keeps names out of lookups.
+                    logger.warning("Could not update inferred-name record: \(error.localizedDescription, privacy: .private)")
+                }
+            }
             if case let .duplicate(existingManagedURL) = claimResult {
                 managedFileURL = nil
                 // Only remove a duplicate destination when it is distinct
@@ -1130,13 +1177,81 @@ actor FileImportProcessor {
         var copyError: Error?
         coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { coordinatedURL in
             do {
-                try FileManager.default.copyItem(at: coordinatedURL, to: destinationURL)
+                try copyFileContents(from: coordinatedURL, to: destinationURL)
             } catch {
                 copyError = error
             }
         }
         if let coordinationError { throw coordinationError }
         if let copyError { throw copyError }
+    }
+
+    static let copyChunkSize = 1_048_576
+
+    /// Copies a source into the managed container with copyfile(3), as
+    /// `copyItem` did: an APFS clone when the volume allows it (instant, and it
+    /// shares blocks), otherwise a byte copy in `chunkSize` blocks whose
+    /// progress callback stops the copy once the task is cancelled. The stat
+    /// metadata copyfile carries over keeps the source's modification date,
+    /// which the library shows as "Date Modified", without the app reading the
+    /// picked file's timestamps itself. A failed or cancelled copy leaves no
+    /// destination. `didCopyChunk` receives the bytes copied so far.
+    nonisolated static func copyFileContents(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        chunkSize: Int = copyChunkSize,
+        allowsClone: Bool = true,
+        didCopyChunk: (Int) -> Void = { _ in },
+    ) throws {
+        try Task.checkCancellation()
+        guard let state = copyfile_state_alloc() else { throw CocoaError(.fileWriteUnknown) }
+        defer { copyfile_state_free(state) }
+
+        // copyfile reads this state value as a uint32_t.
+        var blockSize = UInt32(clamping: max(1, chunkSize))
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_BSIZE), &blockSize)
+        let progressCallback: copyfile_callback_t = { what, stage, state, _, _, context in
+            let progress = context.map { Unmanaged<CopyProgressContext>.fromOpaque($0).takeUnretainedValue() }
+            if what == COPYFILE_COPY_DATA, stage == COPYFILE_ERR {
+                progress?.failure = errno
+            }
+            if what == COPYFILE_COPY_DATA, stage == COPYFILE_PROGRESS, let state, let progress {
+                var copied: off_t = 0
+                copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied)
+                progress.report(Int(copied))
+            }
+            return FileImportProcessor.copyStatusAction(what: what, stage: stage, isCancelled: Task.isCancelled)
+        }
+        copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(progressCallback, to: UnsafeRawPointer.self))
+
+        // COPYFILE_CLONE clones when it can and otherwise copies data, stat
+        // metadata, ACLs and extended attributes, failing if the destination exists.
+        let flags = allowsClone ? copyfile_flags_t(COPYFILE_CLONE) : copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL)
+        let (result, failure) = withoutActuallyEscaping(didCopyChunk) { report in
+            let context = CopyProgressContext(report: report)
+            return withExtendedLifetime(context) {
+                copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(context).toOpaque())
+                let result = copyfile(sourceURL.path, destinationURL.path, state, flags)
+                return (result, context.failure ?? errno)
+            }
+        }
+
+        guard result == 0, !Task.isCancelled else {
+            try? FileManager.default.removeItem(at: destinationURL)
+            if result == 0 || Task.isCancelled || failure == ECANCELED { throw CancellationError() }
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+        }
+    }
+
+    /// What copyfile should do after a status callback. A data error stops the
+    /// copy, because continuing would retry the failed write forever (for
+    /// example on a full disk), and its errno is reported. An extended
+    /// attribute that cannot be set on the copy is skipped, as before.
+    /// Cancellation stops any step.
+    nonisolated static func copyStatusAction(what: Int32, stage: Int32, isCancelled: Bool) -> Int32 {
+        if isCancelled { return COPYFILE_QUIT }
+        guard stage == COPYFILE_ERR else { return COPYFILE_CONTINUE }
+        return what == COPYFILE_COPY_DATA ? COPYFILE_QUIT : COPYFILE_SKIP
     }
 
     private nonisolated static func moveItem(_ sourceURL: URL, _ destinationURL: URL) throws {
@@ -1160,19 +1275,51 @@ private enum ImportValidationError: Error, LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .emptyFile:
-            "The audio file is empty."
+            String(localized: "The audio file is empty.", comment: "Import failure reason")
         case .stagedFileSizeMismatch:
-            "The copied audio file was incomplete and was not added to your library."
+            String(
+                localized: "The copied audio file was incomplete and was not added to your library.",
+                comment: "Import failure reason"
+            )
         case .invalidFormat:
-            "The audio file could not be decoded."
+            ImportFailureText.undecodable
         case .invalidMetadata:
-            "The audio file contains invalid metadata."
-        case .stagingFailed:
-            "The audio file could not be staged."
-        case .destinationCollisionLimit:
-            "The managed file name could not be made unique."
+            String(localized: "The audio file contains invalid metadata.", comment: "Import failure reason")
+        case .stagingFailed, .destinationCollisionLimit:
+            ImportFailureText.notCopied
         }
     }
+}
+
+/// User-facing import failure reasons, shown once per file next to its name.
+enum ImportFailureText {
+    static let generic = String(localized: "The file could not be imported.", comment: "Import failure reason")
+    static let notFound = String(localized: "The file could not be found.", comment: "Import failure reason")
+    static let noPermission = String(
+        localized: "Fonic HiFi does not have permission to read this file.",
+        comment: "Import failure reason"
+    )
+    static let unsupported = String(localized: "This audio format is not supported.", comment: "Import failure reason")
+    static let damaged = String(localized: "The audio file is damaged or incomplete.", comment: "Import failure reason")
+    static let undecodable = String(localized: "The audio file could not be decoded.", comment: "Import failure reason")
+    static let noAudio = String(localized: "The file does not contain audio.", comment: "Import failure reason")
+    static let unreadableDetails = String(
+        localized: "The details in this audio file could not be read.",
+        comment: "Import failure reason"
+    )
+    static let timedOut = String(localized: "Reading the audio file took too long.", comment: "Import failure reason")
+    static let notSaved = String(
+        localized: "The track could not be saved to your library.",
+        comment: "Import failure reason"
+    )
+    static let outOfSpace = String(
+        localized: "There is not enough storage to import this file.",
+        comment: "Import failure reason"
+    )
+    static let notCopied = String(
+        localized: "The file could not be copied into your library.",
+        comment: "Import failure reason"
+    )
 }
 
 private extension TrackMetadata {

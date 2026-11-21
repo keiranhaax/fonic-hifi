@@ -165,7 +165,7 @@ final class ImportPipelineTests: XCTestCase {
 
         XCTAssertEqual(importService.totalFiles, urls.count)
         XCTAssertEqual(importService.filesProcessed, urls.count)
-        XCTAssertEqual(importService.recentlyImported.count, urls.count)
+        XCTAssertEqual(importService.importedTrackCount, urls.count)
         XCTAssertTrue(importService.importErrors.isEmpty)
         XCTAssertEqual(invalidationCount, 1)
         XCTAssertEqual(importService.importProgress, 1.0, accuracy: 0.0001)
@@ -208,7 +208,8 @@ final class ImportPipelineTests: XCTestCase {
                 successes += 1
             } else {
                 failures += 1
-                XCTAssertEqual(result.error?.message, StubExtractionError.failure.localizedDescription)
+                // Internal error text stays in the log; people see one user-facing reason.
+                XCTAssertEqual(result.error?.message, ImportFailureText.generic)
             }
         }
 
@@ -348,20 +349,6 @@ private final class MockMetadataExtractor: MetadataExtracting {
             Task { await self.tracker.end() }
         })
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        try await withThrowingTaskGroup(of: TrackMetadata.self) { group in
-            for url in urls {
-                group.addTask { try await self.extractTrackMetadata(from: url) }
-            }
-
-            var results: [TrackMetadata] = []
-            for try await metadata in group {
-                results.append(metadata)
-            }
-            return results
-        }
-    }
 }
 
 private final class MockSecurityScopedAccessor: SecurityScopedAccessing, @unchecked Sendable {
@@ -392,10 +379,6 @@ private actor StubMetadataExtractor: MetadataExtracting {
 
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
         try behavior(url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        try urls.map { try behavior($0) }
     }
 }
 

@@ -28,6 +28,22 @@ final class MusicKitClientTests: XCTestCase {
         XCTAssertTrue(fetched?.artworkFailed == true)
     }
 
+    func testAcceptedMatchWithoutCatalogArtworkIsUnavailableRatherThanFailed() async throws {
+        var target = target()
+        target.barcode = "123456789012"
+        var match = result()
+        match.artworkURL = nil
+        let response = match
+        let client = MusicKitClient(lookup: { _ in [response] }, imageTransport: { _, _ in
+            XCTFail("There is no artwork to download")
+            return Data()
+        })
+        let fetched = try await client.fetch(target)
+        XCTAssertFalse(fetched?.requiresConfirmation == true)
+        XCTAssertTrue(fetched?.artworkUnavailable == true)
+        XCTAssertFalse(fetched?.artworkFailed == true)
+    }
+
     func testContradictoryEditionArtistYearAndBarcodeStayUnresolved() async throws {
         let variations = [
             ["strAlbum": "Fixture Album (Deluxe Edition)"],

@@ -83,7 +83,7 @@ final class ImportPipelineContractTests: XCTestCase {
         let count = try await trackActor.getTracksCount()
         XCTAssertEqual(count, 0)
         XCTAssertEqual(service.importErrors.count, 1)
-        XCTAssertTrue(service.recentlyImported.isEmpty)
+        XCTAssertEqual(service.importedTrackCount, 0)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: music.path).isEmpty)
         XCTAssertEqual(try Data(contentsOf: source), data)
     }
@@ -276,7 +276,7 @@ final class ImportPipelineContractTests: XCTestCase {
         guard case .cancelled = service.importOutcome else { return XCTFail("Expected cancelled") }
         let count = try await trackActor.getTracksCount()
         XCTAssertEqual(count, 0)
-        XCTAssertTrue(service.recentlyImported.isEmpty)
+        XCTAssertEqual(service.importedTrackCount, 0)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: musicDirectory.path).isEmpty)
         XCTAssertEqual(try Data(contentsOf: files[0]), originalData)
 
@@ -292,7 +292,7 @@ final class ImportPipelineContractTests: XCTestCase {
         finishObservation.cancel()
         let finalCount = try await trackActor.getTracksCount()
         XCTAssertEqual(finalCount, 1)
-        XCTAssertEqual(service.recentlyImported.count, 1)
+        XCTAssertEqual(service.importedTrackCount, 1)
         XCTAssertEqual(try Data(contentsOf: files[0]), originalData)
     }
 
@@ -325,15 +325,6 @@ private struct NonFiniteMetadataExtractor: MetadataExtracting {
             sourceURL: url,
         )
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 private actor CancellationBlockingMetadataExtractor: MetadataExtracting {
@@ -363,15 +354,6 @@ private actor CancellationBlockingMetadataExtractor: MetadataExtracting {
         return started
     }
 
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
-
     private func cancelWaiter() {
         guard let waiter else { return }
         self.waiter = nil
@@ -399,15 +381,6 @@ private actor PipelineGateMetadataExtractor: MetadataExtracting {
 
         try Task.checkCancellation()
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
     }
 
     func waitForStartedCount(atLeast expected: Int, timeout: Duration = .seconds(2)) async -> Bool {

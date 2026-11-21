@@ -153,25 +153,15 @@ final class AudioEngineFactoryTests: XCTestCase {
         XCTAssertEqual(engine, .avAudioEngine)
     }
 
-    func testDiagnosticsSurfacesAlternatives() throws {
-        let factory = try AudioEngineFactory(preferences: makePreferences())
-        let diagnostics = factory.diagnostics(for: .aac)
-
-        XCTAssertEqual(diagnostics.preferredEngine, .avAudioEngine)
-        XCTAssertTrue(diagnostics.alternativeEngines.contains(.audioKitEngine))
-        XCTAssertTrue(diagnostics.isPreferredAvailable)
-        XCTAssertFalse(diagnostics.summary.isEmpty)
-    }
-
-    func testRegisterEngineUpdatesAvailabilityAndListing() {
+    func testRegisterEngineUpdatesAvailability() {
         let factory = AudioEngineFactory()
         factory.registerEngine(.audioKitEngine, isAvailable: false)
 
-        XCTAssertFalse(factory.availableEngineTypes().contains(.audioKitEngine))
+        XCTAssertFalse(factory.isEngineAvailable(.audioKitEngine))
 
         factory.registerEngine(.audioKitEngine, isAvailable: true)
 
-        XCTAssertTrue(factory.availableEngineTypes().contains(.audioKitEngine))
+        XCTAssertTrue(factory.isEngineAvailable(.audioKitEngine))
     }
 
     func testLegacyAudioKitPreferenceOverridesPerformanceModeAndMigrates() throws {
@@ -270,29 +260,13 @@ final class AudioEngineFactoryTests: XCTestCase {
         )
     }
 
-    func testMakeEngineForURLUsesInjectedFormatDetector() async throws {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("factory-injection")
-            .appendingPathExtension("wav")
-
-        let detectedInfo = AudioFileInfo(
-            url: url,
-            format: .wav,
-            duration: 30,
-            bitDepth: 16,
-            sampleRate: 44_100,
-            channels: 2,
-            fileSize: 4_096
-        )
-        let detector = StubFormatDetectionService(fileInfo: detectedInfo)
-        let factory = AudioEngineFactory(formatDetector: detector)
+    func testMakeEngineCreatesTheSelectedAdapter() async throws {
+        let factory = try AudioEngineFactory(preferences: makePreferences())
         let configuration = AudioEngineConfiguration(performanceMode: .efficiency)
 
-        let engine = try await factory.makeEngine(for: url, configuration: configuration)
+        let engine = try await factory.makeEngine(for: .wav, configuration: configuration)
 
         XCTAssertTrue(engine is AVAudioEngineAdapter)
-        let calls = await detector.detectCallCount()
-        XCTAssertEqual(calls, 1)
     }
 
     private func makePreferences() throws -> UserDefaults {
@@ -304,34 +278,4 @@ final class AudioEngineFactoryTests: XCTestCase {
         }
         return preferences
     }
-}
-
-private actor StubFormatDetectionService: FormatDetectionService {
-    private let fileInfo: AudioFileInfo
-    private var calls = 0
-
-    init(fileInfo: AudioFileInfo) {
-        self.fileInfo = fileInfo
-    }
-
-    func detectFormat(at _: URL) async throws -> AudioFileInfo {
-        calls += 1
-        return fileInfo
-    }
-
-    func validateFile(at _: URL) async -> Bool { true }
-    func isFormatSupported(_: AudioFormat) -> Bool { true }
-
-    func getFormatCapabilities(_: AudioFormat) -> FormatCapabilities? {
-        FormatCapabilities(
-            maxSampleRate: 192_000,
-            maxBitDepth: 24,
-            supportsMultiChannel: true,
-            supportsArtwork: true,
-            supportsChapters: false,
-            requiresSpecializedDecoder: false
-        )
-    }
-
-    func detectCallCount() -> Int { calls }
 }

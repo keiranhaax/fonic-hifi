@@ -8,7 +8,9 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertEqual(
             LibraryView.loadingOverlayMessage(
                 selectedTab: .tracks,
-                phase: .initial
+                phase: .initial,
+                isSectionEmpty: true,
+                hasLoaded: false
             ),
             "Loading tracks…"
         )
@@ -18,8 +20,35 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertNil(
             LibraryView.loadingOverlayMessage(
                 selectedTab: .tracks,
-                phase: .pagination
+                phase: .pagination,
+                isSectionEmpty: true,
+                hasLoaded: false
             )
+        )
+    }
+
+    func testRefreshOfItemsOnScreenDoesNotUseBlockingMessage() {
+        XCTAssertNil(
+            LibraryView.loadingOverlayMessage(
+                selectedTab: .tracks,
+                phase: .initial,
+                isSectionEmpty: false,
+                hasLoaded: true
+            )
+        )
+    }
+
+    func testSectionWhoseFirstLoadWasCancelledShowsNoEmptyState() {
+        XCTAssertEqual(
+            LibraryView.contentState(
+                for: .tracks,
+                isSectionEmpty: true,
+                failure: nil,
+                searchQuery: nil,
+                libraryTrackCount: nil,
+                hasLoaded: false
+            ),
+            .loading
         )
     }
 
@@ -27,7 +56,9 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertNil(
             LibraryView.loadingOverlayMessage(
                 selectedTab: .albums,
-                phase: .idle
+                phase: .idle,
+                isSectionEmpty: true,
+                hasLoaded: false
             )
         )
     }
@@ -38,11 +69,11 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertEqual(
             LibraryView.contentState(
                 for: .tracks,
-                phase: .idle,
                 isSectionEmpty: false,
                 failure: .fetchFailed(section: .tracks, reason: "offline"),
                 searchQuery: "beta",
-                libraryTrackCount: 12
+                libraryTrackCount: 12,
+                hasLoaded: true
             ),
             .content
         )
@@ -52,13 +83,36 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertEqual(
             LibraryView.contentState(
                 for: .albums,
-                phase: .initial,
                 isSectionEmpty: true,
                 failure: nil,
                 searchQuery: nil,
-                libraryTrackCount: nil
+                libraryTrackCount: nil,
+                hasLoaded: false
             ),
             .loading
+        )
+    }
+
+    func testReturningToALoadedEmptySectionKeepsItsEmptyStateWithoutTheLoadingCard() {
+        // Every return refetches in the background (phase .initial).
+        XCTAssertNil(
+            LibraryView.loadingOverlayMessage(
+                selectedTab: .playlists,
+                phase: .initial,
+                isSectionEmpty: true,
+                hasLoaded: true
+            )
+        )
+        XCTAssertEqual(
+            LibraryView.contentState(
+                for: .playlists,
+                isSectionEmpty: true,
+                failure: nil,
+                searchQuery: nil,
+                libraryTrackCount: 40,
+                hasLoaded: true
+            ),
+            .emptySection(.playlists)
         )
     }
 
@@ -68,11 +122,11 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertEqual(
             LibraryView.contentState(
                 for: .albums,
-                phase: .idle,
                 isSectionEmpty: true,
                 failure: failure,
                 searchQuery: "after",
-                libraryTrackCount: 0
+                libraryTrackCount: 0,
+                hasLoaded: true
             ),
             .failed(message: failure.errorDescription ?? "")
         )
@@ -83,11 +137,11 @@ final class LibraryLoadingPresentationTests: XCTestCase {
             XCTAssertEqual(
                 LibraryView.contentState(
                     for: .tracks,
-                    phase: .idle,
                     isSectionEmpty: true,
                     failure: nil,
                     searchQuery: "zzz",
-                    libraryTrackCount: trackCount
+                    libraryTrackCount: trackCount,
+                    hasLoaded: true
                 ),
                 .noSearchResults(query: "zzz")
             )
@@ -98,11 +152,11 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertEqual(
             LibraryView.contentState(
                 for: .playlists,
-                phase: .idle,
                 isSectionEmpty: true,
                 failure: nil,
                 searchQuery: nil,
-                libraryTrackCount: 40
+                libraryTrackCount: 40,
+                hasLoaded: true
             ),
             .emptySection(.playlists)
         )
@@ -113,11 +167,11 @@ final class LibraryLoadingPresentationTests: XCTestCase {
             XCTAssertEqual(
                 LibraryView.contentState(
                     for: tab,
-                    phase: .idle,
                     isSectionEmpty: true,
                     failure: nil,
                     searchQuery: nil,
-                    libraryTrackCount: 0
+                    libraryTrackCount: 0,
+                    hasLoaded: true
                 ),
                 .emptyLibrary
             )
@@ -128,22 +182,22 @@ final class LibraryLoadingPresentationTests: XCTestCase {
         XCTAssertEqual(
             LibraryView.contentState(
                 for: .tracks,
-                phase: .idle,
                 isSectionEmpty: true,
                 failure: nil,
                 searchQuery: nil,
-                libraryTrackCount: nil
+                libraryTrackCount: nil,
+                hasLoaded: true
             ),
             .emptyLibrary
         )
         XCTAssertEqual(
             LibraryView.contentState(
                 for: .playlists,
-                phase: .idle,
                 isSectionEmpty: true,
                 failure: nil,
                 searchQuery: nil,
-                libraryTrackCount: nil
+                libraryTrackCount: nil,
+                hasLoaded: true
             ),
             .emptySection(.playlists)
         )

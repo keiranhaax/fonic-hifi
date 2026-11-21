@@ -22,7 +22,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(queue.currentIndex, traversal.count)
         XCTAssertEqual(ids(queue.tracks), traversal + [missing.id])
         XCTAssertEqual(ids(queue.history), history)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         XCTAssertTrue(queue.validateState().isEmpty, "\(queue.validateState())")
     }
 
@@ -43,7 +42,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(queue.currentIndex, currentIndex)
         XCTAssertEqual(queue.currentTrack?.id, currentID)
         XCTAssertEqual(ids(queue.history), history)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         XCTAssertTrue(queue.validateState().isEmpty, "\(queue.validateState())")
     }
 
@@ -65,7 +63,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(queue.currentTrack?.id, currentID)
         XCTAssertEqual(ids(queue.history), history)
         XCTAssertEqual(queue.peekNextManually()?.id, playNext[0].id)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
         XCTAssertTrue(queue.validateState().isEmpty, "\(queue.validateState())")
     }
 
@@ -112,18 +109,20 @@ final class QueueShuffleTraversalTests: XCTestCase {
         let currentID = queue.currentTrack?.id
         let traversal = ids(queue.tracks)
 
-        let removed = try XCTUnwrap(queue.remove(at: 3))
+        // The current track is first, so Up Next offset n is traversal index n + 1.
+        XCTAssertEqual(queue.currentIndex, 0)
+        let removed = queue.tracks[3]
+        queue.removeRemaining(at: IndexSet(integer: 2))
         var expected = traversal
         expected.remove(at: 3)
         XCTAssertEqual(ids(queue.tracks), expected)
         XCTAssertEqual(queue.currentTrack?.id, currentID)
 
-        queue.move(from: 4, to: 1)
+        queue.moveRemaining(fromOffsets: IndexSet(integer: 3), toOffset: 0)
         let moved = expected.remove(at: 4)
         expected.insert(moved, at: 1)
         XCTAssertEqual(ids(queue.tracks), expected)
         XCTAssertEqual(queue.currentTrack?.id, currentID)
-        XCTAssertEqual(queue.queueState.shuffleSequence, Array(queue.tracks.indices))
 
         // A shuffled move edits the traversal only; the canonical order keeps
         // every surviving track in its original position.
@@ -138,7 +137,7 @@ final class QueueShuffleTraversalTests: XCTestCase {
         queue.enqueue(tracks: canonical)
         XCTAssertTrue(queue.setCurrentIndex(0))
 
-        queue.move(from: 3, to: 1)
+        queue.moveRemaining(fromOffsets: IndexSet(integer: 2), toOffset: 0)
         let playOrder = [canonical[0].id, canonical[3].id, canonical[1].id, canonical[2].id]
         XCTAssertEqual(ids(queue.tracks), playOrder)
 
@@ -180,14 +179,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
             trackCount: second.count, currentIndex: 0, tracks: second, using: &expectedGenerator
         )
         XCTAssertEqual(ids(queue.tracks), secondPermutation.map { second[$0].id })
-        XCTAssertEqual(queue.currentTrack?.id, second[0].id)
-
-        // An explicit reshuffle also draws a fresh permutation.
-        queue.shuffle()
-        let reshuffled = QueueShuffleMode.random.generateShuffleSequence(
-            trackCount: second.count, currentIndex: 0, tracks: second, using: &expectedGenerator
-        )
-        XCTAssertEqual(ids(queue.tracks), reshuffled.map { second[$0].id })
         XCTAssertEqual(queue.currentTrack?.id, second[0].id)
     }
 
@@ -268,7 +259,10 @@ final class QueueShuffleTraversalTests: XCTestCase {
 
     private func advance(_ queue: AudioQueueManager, times: Int) {
         for _ in 0 ..< times {
-            XCTAssertNotNil(queue.next())
+            guard let next = queue.peekNextAfterCompletion() else {
+                return XCTFail("The queue has no next track")
+            }
+            XCTAssertTrue(queue.commitNext(next, expectedCurrentEntryID: queue.currentTrack?.entryID))
         }
     }
 
@@ -283,7 +277,6 @@ final class QueueShuffleTraversalTests: XCTestCase {
         XCTAssertEqual(events.count, 1, file: file, line: line)
         XCTAssertEqual(events.first?.tracks.map(\.id), ids(queue.tracks), file: file, line: line)
         XCTAssertEqual(events.first?.currentTrack?.id, queue.currentTrack?.id, file: file, line: line)
-        XCTAssertEqual(events.first?.shuffleSequence, Array(queue.tracks.indices), file: file, line: line)
         XCTAssertEqual(persister.takeRequestedStates().count, 1, file: file, line: line)
     }
 

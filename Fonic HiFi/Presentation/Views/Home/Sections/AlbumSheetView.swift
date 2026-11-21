@@ -12,7 +12,6 @@ import SwiftUI
 @MainActor
 struct AlbumSheetView: View {
     let album: Album
-    let onTrackTap: (Track) -> Void
     let onPlay: (([Track], Int) -> Void)?
     let onShuffle: (([Track]) -> Void)?
 
@@ -21,12 +20,10 @@ struct AlbumSheetView: View {
 
     init(
         album: Album,
-        onTrackTap: @escaping (Track) -> Void,
         onPlay: (([Track], Int) -> Void)? = nil,
         onShuffle: (([Track]) -> Void)? = nil
     ) {
         self.album = album
-        self.onTrackTap = onTrackTap
         self.onPlay = onPlay
         self.onShuffle = onShuffle
 
@@ -87,14 +84,14 @@ struct AlbumSheetView: View {
                         VStack(alignment: .leading, spacing: 28) {
                             CollectionPlaybackButtons(isEmpty: tracks.isEmpty, play: play, shuffle: shuffle)
                             tracksSection
-                            RelatedAlbumsSection(album: album, onTrackTap: onTrackTap, onPlay: onPlay, onShuffle: onShuffle)
+                            RelatedAlbumsSection(album: album, onPlay: onPlay, onShuffle: onShuffle)
                             CollectionCredits(credits: credits)
                             if let label = album.label {
                                 Text(label).font(.footnote).foregroundStyle(.secondary)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 32)
+                        .padding(.horizontal, DesignTokens.Spacing.large)
+                        .padding(.bottom, DesignTokens.Spacing.section)
                     }
                 }
                 .accessibilityIdentifier("AlbumDetailScroll")
@@ -111,6 +108,7 @@ struct AlbumSheetView: View {
                         Button("Done") { dismiss() }
                     }
                 }
+                .trackActionsHost()
             }
         }
         .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
@@ -171,6 +169,13 @@ struct AlbumSheetView: View {
         }
     }
 
+    /// A row plays the album from that track, keeping the listener's shuffle
+    /// choice, so the rest of the album follows it.
+    private func playFromRow(at index: Int) {
+        guard tracks.indices.contains(index) else { return }
+        startCollection(at: index, shuffled: audioEngine.queueManager.shuffleMode.isActive)
+    }
+
     private var tracksSection: some View {
         LazyVStack(spacing: 0) {
             if tracks.isEmpty {
@@ -182,10 +187,9 @@ struct AlbumSheetView: View {
                     title: track.title, duration: track.formattedDuration,
                     isCurrent: audioEngine.currentTrack?.id == track.id,
                     isPlaying: audioEngine.isPlaying,
-                    play: { onTrackTap(track) }
+                    play: { playFromRow(at: index) }
                 ) {
-                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { audioEngine.enqueueNext(track) }
-                    Button("Add to Queue", systemImage: "text.badge.plus") { audioEngine.enqueue([track]) }
+                    TrackActionsMenu(track: TrackActionTarget(track))
                 }
                 if index < tracks.count - 1 {
                     Divider().padding(.leading, 50)
@@ -200,19 +204,17 @@ struct AlbumSheetView: View {
 private struct RelatedAlbumsSection: View {
     @Query private var albums: [Album]
     @Environment(\.locale) private var locale
-    let onTrackTap: (Track) -> Void
     let onPlay: (([Track], Int) -> Void)?
     let onShuffle: (([Track]) -> Void)?
     @State private var selectedAlbum: Album?
 
-    init(album: Album, onTrackTap: @escaping (Track) -> Void, onPlay: (([Track], Int) -> Void)?, onShuffle: (([Track]) -> Void)?) {
+    init(album: Album, onPlay: (([Track], Int) -> Void)?, onShuffle: (([Track]) -> Void)?) {
         let artist = album.albumArtist
         let albumID = album.id
         _albums = Query(
             filter: #Predicate<Album> { $0.albumArtist == artist && $0.id != albumID },
             sort: [SortDescriptor(\Album.year, order: .reverse), SortDescriptor(\Album.title)]
         )
-        self.onTrackTap = onTrackTap
         self.onPlay = onPlay
         self.onShuffle = onShuffle
     }
@@ -222,7 +224,7 @@ private struct RelatedAlbumsSection: View {
             selectedAlbum = albums.first { $0.id == id }
         }
         .sheet(item: $selectedAlbum) { album in
-            AlbumSheetView(album: album, onTrackTap: onTrackTap, onPlay: onPlay, onShuffle: onShuffle)
+            AlbumSheetView(album: album, onPlay: onPlay, onShuffle: onShuffle)
         }
     }
 }

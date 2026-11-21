@@ -44,9 +44,6 @@ public final class DataManager: ObservableObject {
     /// The main model context for UI operations
     public let mainContext: ModelContext
 
-    /// Background context for import operations
-    public let backgroundContext: ModelContext
-
     /// Track data actor for concurrency-safe operations
     public let trackDataActor: TrackDataActor
 
@@ -110,13 +107,11 @@ public final class DataManager: ObservableObject {
     ) {
         self.container = container
         mainContext = container.mainContext
-        backgroundContext = ModelContext(container)
         self.isFallback = isFallback
         self.mutationPolicy = mutationPolicy
         self.importRecoveryState = importRecoveryState
 
         mainContext.autosaveEnabled = true
-        backgroundContext.autosaveEnabled = false
 
         let formatDetectionService = AudioFormatDetectionManager()
         metadataExtractor = MetadataExtractionService(formatDetectionService: formatDetectionService)
@@ -130,6 +125,12 @@ public final class DataManager: ObservableObject {
 
 extension DataManager: LibraryRepositoryFactory {
     public func makeLibraryRepository() -> LibraryRepository {
+        swiftDataLibraryRepository
+    }
+
+    /// The concrete repository, for queries the `LibraryRepository` protocol
+    /// does not declare.
+    var swiftDataLibraryRepository: SwiftDataLibraryRepository {
         if let libraryRepositoryCache {
             return libraryRepositoryCache
         }
@@ -155,7 +156,6 @@ public enum DataManagerError: LocalizedError {
     case initializationFailed(Error)
     case modelValidationFailed(String, Error)
     case fetchFailed(Error)
-    case searchFailed(Error)
     case cleanupFailed(Error)
     case emergencyFallbackFailed(Error)
 
@@ -167,8 +167,6 @@ public enum DataManagerError: LocalizedError {
             "Model '\(modelName)' validation failed: \(error.localizedDescription)"
         case let .fetchFailed(error):
             "Failed to fetch data: \(error.localizedDescription)"
-        case let .searchFailed(error):
-            "Search operation failed: \(error.localizedDescription)"
         case let .cleanupFailed(error):
             "Cleanup operation failed: \(error.localizedDescription)"
         case let .emergencyFallbackFailed(error):
