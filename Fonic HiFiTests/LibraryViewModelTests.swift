@@ -421,7 +421,7 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertEqual(model.loadPhase(for: .tracks), .idle)
     }
 
-    // MARK: - Refresh keeps the shown items (L1)
+    // MARK: - Refresh keeps the shown items
 
     func testRefreshKeepsShownItemsUntilReplacementCommits() async {
         let repository = ControlledLibraryRepository()
@@ -673,7 +673,7 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.hasLoaded(.tracks))
     }
 
-    // MARK: - Whole-list playback (L14)
+    // MARK: - Whole-list playback
 
     func testPlaybackListIsTheWholeCollectionWhenPagesRemain() async throws {
         let repository = MockLibraryRepository()
@@ -711,7 +711,7 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertEqual(playable.map(\.title), ["Alpha", "Mike", "Zulu"])
     }
 
-    // MARK: - Sort persistence (L10)
+    // MARK: - Sort persistence
 
     func testLibrarySortChoiceSurvivesANewViewModel() async throws {
         let suite = "LibrarySortPreferencesTests.\(UUID().uuidString)"
