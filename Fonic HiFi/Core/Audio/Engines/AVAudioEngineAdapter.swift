@@ -2015,6 +2015,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             do {
                 try await overlapSleeper(.milliseconds(Int(stepDuration * 1_000)))
             } catch {
+                if overlapRampGeneration == generation {
+                    overlapRampGeneration = nil
+                }
                 return
             }
         }

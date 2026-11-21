@@ -1201,6 +1201,9 @@ final class AVAudioEngineAdapterTests: XCTestCase {
             clock.advance(by: .milliseconds(50))
             try await clock.waitUntilSleeperCount()
             clock.advance(by: .milliseconds(50))
+            // Let the ramp task leave its loop, so the change below lands in
+            // the wait for the boundary, not in the last step's sleep: without
+            // this, a ramp that gave up the gain when its loop ended would pass.
             try await Task.sleep(for: .milliseconds(20))
             await adapter.applyGainStage(sourcePlan)
             XCTAssertEqual(
