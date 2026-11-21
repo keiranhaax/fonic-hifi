@@ -271,6 +271,82 @@ struct StateCoordinatorTests {
         #expect(owner.renegotiateOutputCount == 2)
     }
 
+    @Test("Losing the output while not playing still re-measures the signal path and does not pause")
+    @MainActor
+    func routeLossWhilePausedRemeasuresTheSignalPath() async {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let owner = StateCoordinatorOwnerSpy(stateManager: stateManager)
+        let coordinator = StateCoordinator(
+            stateManager: stateManager,
+            queueManager: AudioQueueManager(),
+            sessionManager: AudioSessionManager(),
+            uiStateStore: AudioUIState(),
+            facade: owner,
+            monitor: StateCoordinatorMonitorStub()
+        )
+        stateManager.forceUpdateState(.paused(currentTime: 4, duration: 120))
+
+        await coordinator.handleRouteChange(
+            AudioRouteChange(reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker")
+        )
+
+        #expect(owner.pauseCount == 0)
+        #expect(owner.diagnosticsRefreshCount == 1)
+    }
+
+    @Test("An interruption or route loss while a track is loading pauses it")
+    @MainActor
+    func interruptionAndRouteLossDuringLoadingPause() async {
+        for event in ["interruption", "route loss"] {
+            let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+            let owner = StateCoordinatorOwnerSpy(stateManager: stateManager)
+            let coordinator = StateCoordinator(
+                stateManager: stateManager,
+                queueManager: AudioQueueManager(),
+                sessionManager: AudioSessionManager(),
+                uiStateStore: AudioUIState(),
+                facade: owner,
+                monitor: StateCoordinatorMonitorStub()
+            )
+            stateManager.forceUpdateState(.loading())
+
+            if event == "interruption" {
+                await coordinator.handleSessionInterruption(.began)
+            } else {
+                await coordinator.handleRouteChange(
+                    AudioRouteChange(reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker")
+                )
+            }
+
+            #expect(owner.pauseCount == 1, Comment(rawValue: event))
+        }
+    }
+
+    @Test("Every route change asks for the signal path to be re-measured")
+    @MainActor
+    func routeChangesRemeasureTheSignalPath() async {
+        let stateManager = PlaybackStateManager(enableTransitionValidation: false)
+        let owner = StateCoordinatorOwnerSpy(stateManager: stateManager)
+        let coordinator = StateCoordinator(
+            stateManager: stateManager,
+            queueManager: AudioQueueManager(),
+            sessionManager: AudioSessionManager(),
+            uiStateStore: AudioUIState(),
+            facade: owner,
+            monitor: StateCoordinatorMonitorStub()
+        )
+        stateManager.forceUpdateState(.playing(currentTime: 4, duration: 120))
+
+        let reasons: [AudioRouteChangeReason] = [.newDeviceAvailable, .oldDeviceUnavailable, .routeConfigurationChange]
+        for reason in reasons {
+            await coordinator.handleRouteChange(
+                AudioRouteChange(reason: reason, previousRoute: "Speaker", currentRoute: "Bluetooth")
+            )
+        }
+
+        #expect(owner.diagnosticsRefreshCount == reasons.count)
+    }
+
 }
 
 @MainActor
@@ -279,6 +355,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     private(set) var pauseCount = 0
     private(set) var resumeCount = 0
     private(set) var renegotiateOutputCount = 0
+    private(set) var diagnosticsRefreshCount = 0
 
     init(stateManager: PlaybackStateManager) {
         self.stateManager = stateManager
@@ -296,7 +373,7 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
         stateManager.forceUpdateState(.paused(currentTime: 5, duration: 120))
     }
 
-    func stop() async {}
+    func stopFromRemoteCommand() async {}
     func playNext() async throws {}
     func playPrevious() async throws {}
     func seek(to _: TimeInterval) async throws {}
@@ -304,6 +381,10 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
 
     func renegotiateOutput() async {
         renegotiateOutputCount += 1
+    }
+
+    func scheduleDiagnosticsRefresh() {
+        diagnosticsRefreshCount += 1
     }
 }
 

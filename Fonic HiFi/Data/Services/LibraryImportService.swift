@@ -57,14 +57,18 @@ public final class LibraryImportService: ObservableObject {
     /// Number of files processed
     @Published public private(set) var filesProcessed: Int = 0
 
-    /// Total number of files to process
+    /// Total number of files to process. It grows while discovery runs.
     @Published public private(set) var totalFiles: Int = 0
+
+    /// Whether discovery is still finding files, so `totalFiles` is not final.
+    @Published public private(set) var isDiscoveringFiles: Bool = false
 
     /// Import errors encountered
     @Published public private(set) var importErrors: [ImportError] = []
 
-    /// Recently imported track identifiers
-    @Published public private(set) var recentlyImported: [PersistentIdentifier] = []
+    /// Tracks the most recent import added. It is not published per file;
+    /// read it when `importOutcome` changes.
+    public private(set) var importedTrackCount: Int = 0
 
     /// Session-identified lifecycle state for presentation surfaces.
     @Published public private(set) var importOutcome: ImportSessionOutcome = .idle
@@ -79,11 +83,21 @@ public final class LibraryImportService: ObservableObject {
     private let statisticsInvalidator: () -> Void
     private let fileProcessingConcurrency: Int
     private let mutationPolicy: DataMutationPolicy
+    private let progressPublishInterval: Duration
 
     // MARK: - Private Properties
 
     private var importTask: Task<Void, Never>?
     private var importGeneration: UUID?
+    private var isCancellationRequested = false
+    /// Live counts; the published `filesProcessed` and `totalFiles` follow them
+    /// at most every `progressPublishInterval`.
+    private var processedFileCount = 0
+    private var discoveredFileCount = 0
+    private var lastProgressPublish: ContinuousClock.Instant?
+    /// Publishes counts a throttled update skipped, once the interval passes,
+    /// so the surface never stays behind while the next file takes long.
+    private var trailingProgressPublish: Task<Void, Never>?
 
     // MARK: - Initialization
 
@@ -101,19 +115,26 @@ public final class LibraryImportService: ObservableObject {
         self.statisticsInvalidator = statisticsInvalidator
         self.fileProcessingConcurrency = max(1, fileProcessingConcurrency)
         self.mutationPolicy = mutationPolicy
+        progressPublishInterval = Self.defaultProgressPublishInterval
     }
 
     init(
         fileProcessor: FileImportProcessor,
         fileProcessingConcurrency: Int = 4,
         mutationPolicy: DataMutationPolicy = .normal,
+        progressPublishInterval: Duration = LibraryImportService.defaultProgressPublishInterval,
         statisticsInvalidator: @escaping () -> Void = {},
     ) {
         self.fileProcessor = fileProcessor
         self.statisticsInvalidator = statisticsInvalidator
         self.fileProcessingConcurrency = max(1, fileProcessingConcurrency)
         self.mutationPolicy = mutationPolicy
+        self.progressPublishInterval = progressPublishInterval
     }
+
+    /// Progress changes reach observers at most this often; the final counts
+    /// are always published.
+    static let defaultProgressPublishInterval: Duration = .milliseconds(100)
 
     // MARK: - Public Methods
 
@@ -134,8 +155,15 @@ public final class LibraryImportService: ObservableObject {
         isImportComplete = false
         filesProcessed = 0
         totalFiles = 0
+        processedFileCount = 0
+        discoveredFileCount = 0
+        lastProgressPublish = nil
+        trailingProgressPublish?.cancel()
+        trailingProgressPublish = nil
+        isDiscoveringFiles = false
+        isCancellationRequested = false
         importErrors.removeAll()
-        recentlyImported.removeAll()
+        importedTrackCount = 0
         isImporting = true
         statusMessage = ImportStatus.scanning
 
@@ -171,54 +199,12 @@ public final class LibraryImportService: ObservableObject {
         // drained discovery and worker cleanup. This prevents a retrigger from
         // overlapping the previous import.
         task.cancel()
+        isCancellationRequested = true
         isImportComplete = false
         importOutcome = .cancelling(sessionID: sessionID)
         statusMessage = ImportStatus.cancelled
 
         self.logger.info("Import operation cancelled")
-    }
-
-    /// Check if a file is already in the library
-    public func isFileInLibrary(_ url: URL) async -> Bool {
-        await self.fileProcessor.fileExists(url)
-    }
-
-    /// Import a single file (for testing or manual import)
-    public func importSingleFile(_ url: URL) async -> PersistentIdentifier? {
-        let sessionID = UUID()
-        guard mutationPolicy == .normal else {
-            rejectReadOnlyImport(url: url, sessionID: sessionID)
-            return nil
-        }
-
-        do {
-            let hasSecurityScope = url.startAccessingSecurityScopedResource()
-            defer {
-                if hasSecurityScope {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
-
-            let bookmark = hasSecurityScope ? try? url.bookmarkData(
-                options: [],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ) : nil
-
-            let file = FileImportProcessor.DiscoveredAudioFile(originalURL: url, securityScopedBookmark: bookmark)
-            let identifier = try await self.fileProcessor.processAudioFile(file)
-            self.recentlyImported.append(identifier)
-            statisticsInvalidator()
-            return identifier
-        } catch {
-            self.logger.error("Failed to import single file: \(error.localizedDescription, privacy: .private)")
-            self.importErrors.append(ImportError(
-                url: url,
-                error: error,
-                message: "Failed to import file",
-            ))
-            return nil
-        }
     }
 
     // MARK: - Private Methods
@@ -235,8 +221,15 @@ public final class LibraryImportService: ObservableObject {
         isImportComplete = false
         filesProcessed = 0
         totalFiles = 0
+        processedFileCount = 0
+        discoveredFileCount = 0
+        lastProgressPublish = nil
+        trailingProgressPublish?.cancel()
+        trailingProgressPublish = nil
+        isDiscoveringFiles = false
+        isCancellationRequested = false
         importErrors.removeAll()
-        recentlyImported.removeAll()
+        importedTrackCount = 0
         isImporting = true
         statusMessage = ImportStatus.scanning
         importGeneration = sessionID
@@ -265,9 +258,9 @@ public final class LibraryImportService: ObservableObject {
         var duplicates = 0
         var failures = 0
         var accumulatedDuration: TimeInterval = 0
-        var totalDiscovered = 0
 
         self.statusMessage = ImportStatus.scanning
+        self.isDiscoveringFiles = true
 
         let queueCapacity = max(1, concurrency * 4)
         let queueSemaphore = AsyncSemaphore(value: queueCapacity)
@@ -299,31 +292,32 @@ public final class LibraryImportService: ObservableObject {
             }
         }
 
+        // Discovery runs ahead of the bounded import queue, so it reports its
+        // own count. Only the newest count matters; older ones are dropped.
+        let (discoveryCounts, discoveryCountContinuation) = AsyncStream<Int>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        let discoveryCountUpdates = Task(priority: .userInitiated) {
+            for await count in discoveryCounts where self.ownsImportState(generation) {
+                self.recordDiscoveredFileCount(count)
+            }
+            guard self.ownsImportState(generation) else { return }
+            self.finishDiscovery()
+            let discoveryElapsed = Date().timeIntervalSince(discoveryStarted)
+            self.logger.info("import.discovery.summary discovered=\(self.discoveredFileCount, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
+        }
+
         let discoveryTask = Task(priority: .userInitiated) {
-            let discovery = await self.fileProcessor.startDiscovery(from: urls)
+            let discovery = await self.fileProcessor.startDiscovery(from: urls) { count, isFinished in
+                discoveryCountContinuation.yield(count)
+                if isFinished { discoveryCountContinuation.finish() }
+            }
 
             await withTaskCancellationHandler {
                 for await file in discovery.stream {
                     if Task.isCancelled { break }
 
                     guard await enqueue(file) else { break }
-
-                    await MainActor.run {
-                        guard self.ownsImportState(generation) else { return }
-                        totalDiscovered += 1
-                        self.totalFiles = totalDiscovered
-                        if totalDiscovered == 1 {
-                            self.statusMessage = ImportStatus.importingSingleFile(concurrency: concurrency)
-                        } else {
-                            self.statusMessage = ImportStatus.importingFiles(
-                                totalDiscovered,
-                                concurrency: concurrency
-                            )
-                            if totalDiscovered % 25 == 0 {
-                                self.logger.info("import.discovery.progress discovered=\(totalDiscovered, privacy: .public) concurrency=\(concurrency, privacy: .public)")
-                            }
-                        }
-                    }
 
                     Metrics.increment(.importsDiscovered, metadata: [
                         "file": LogPrivacy.filename(file.originalURL)
@@ -335,12 +329,7 @@ public final class LibraryImportService: ObservableObject {
             }
 
             queueContinuation.finish()
-
-            let discoveryElapsed = Date().timeIntervalSince(discoveryStarted)
-            await MainActor.run {
-                guard self.ownsImportState(generation) else { return }
-                self.logger.info("import.discovery.summary discovered=\(totalDiscovered, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
-            }
+            await discoveryCountUpdates.value
         }
 
         let processingStarted = Date()
@@ -369,8 +358,8 @@ public final class LibraryImportService: ObservableObject {
 
                 accumulatedDuration += result.duration
 
-                if let identifier = result.identifier {
-                    self.recentlyImported.append(identifier)
+                if result.identifier != nil {
+                    self.importedTrackCount += 1
                     successes += 1
                     Metrics.increment(.importsCompleted, metadata: [
                         "file": LogPrivacy.filename(result.file.originalURL),
@@ -398,17 +387,17 @@ public final class LibraryImportService: ObservableObject {
 
                 self.updateProgress()
 
-                let processed = self.filesProcessed
-                if processed % 20 == 0 || processed == self.totalFiles {
+                let processed = self.processedFileCount
+                if processed % 20 == 0 || processed == self.discoveredFileCount {
                     let elapsed = Date().timeIntervalSince(processingStarted)
                     let throughput = elapsed > 0 ? Double(processed) / elapsed : Double(processed)
-                    let remaining = self.totalFiles - processed
+                    let remaining = self.discoveredFileCount - processed
                     let throughputLabel = String(format: "%.2f", throughput)
                     self.logger.info(
                         """
                         import.pipeline.progress processed=\(processed, privacy: .public) successes=\(successes, privacy: .public)
                         duplicates=\(duplicates, privacy: .public) failures=\(failures, privacy: .public) remaining=\(remaining, privacy: .public)
-                        discovered=\(self.totalFiles, privacy: .public) concurrency=\(concurrency, privacy: .public) throughput=\(throughputLabel, privacy: .public)
+                        discovered=\(self.discoveredFileCount, privacy: .public) concurrency=\(concurrency, privacy: .public) throughput=\(throughputLabel, privacy: .public)
                         """
                     )
                 }
@@ -426,6 +415,8 @@ public final class LibraryImportService: ObservableObject {
         }
 
         guard ownsImportState(generation) else { return }
+        publishProgress(force: true)
+        let totalDiscovered = discoveredFileCount
         if successes > 0 {
             statisticsInvalidator()
         }
@@ -483,25 +474,56 @@ public final class LibraryImportService: ObservableObject {
 
     // All file I/O operations moved to FileImportProcessor actor
 
-    /// Verify that a track file is accessible for playback
-    public func verifyTrackAccess(_ track: Track) -> Bool {
-        let fileExists = FileManager.default.fileExists(atPath: track.url.path)
-
-        if !fileExists {
-            self.logger.warning("Track file not found: \(LogPrivacy.filename(track.url), privacy: .private(mask: .hash))")
-        }
-
-        return fileExists
-    }
-
     /// Update import progress
     private func updateProgress() {
-        self.filesProcessed += 1
-        self.importProgress = self.totalFiles > 0 ? Double(self.filesProcessed) / Double(self.totalFiles) : 0.0
-        self.statusMessage = ImportStatus.processed(
-            self.filesProcessed,
-            total: self.totalFiles
-        )
+        processedFileCount += 1
+        publishProgress()
+    }
+
+    private func recordDiscoveredFileCount(_ count: Int) {
+        guard count > discoveredFileCount else { return }
+        discoveredFileCount = count
+        publishProgress()
+    }
+
+    private func finishDiscovery() {
+        isDiscoveringFiles = false
+        publishProgress(force: true)
+    }
+
+    /// Publishes the live counts at most every `progressPublishInterval`, and
+    /// only values that changed, so a large import does not redraw observers
+    /// for every file. The progress fraction only means something once
+    /// discovery has a final total; until then the surface shows an
+    /// indeterminate bar. A cancelled session keeps its "Import cancelled" status.
+    private func publishProgress(force: Bool = false) {
+        let now = ContinuousClock.now
+        if !force, let lastProgressPublish, lastProgressPublish.duration(to: now) < progressPublishInterval {
+            scheduleTrailingProgressPublish(after: progressPublishInterval - lastProgressPublish.duration(to: now))
+            return
+        }
+        trailingProgressPublish?.cancel()
+        trailingProgressPublish = nil
+        lastProgressPublish = now
+        if totalFiles != discoveredFileCount { totalFiles = discoveredFileCount }
+        if filesProcessed != processedFileCount { filesProcessed = processedFileCount }
+        let progress = totalFiles > 0 ? Double(filesProcessed) / Double(totalFiles) : 0.0
+        if importProgress != progress { importProgress = progress }
+        guard !isCancellationRequested else { return }
+        let message = isDiscoveringFiles
+            ? ImportStatus.discovering(totalFiles)
+            : ImportStatus.processed(filesProcessed, total: totalFiles)
+        if statusMessage != message { statusMessage = message }
+    }
+
+    private func scheduleTrailingProgressPublish(after delay: Duration) {
+        guard trailingProgressPublish == nil else { return }
+        trailingProgressPublish = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.trailingProgressPublish = nil
+            self.publishProgress(force: true)
+        }
     }
 
     private func ownsImportState(_ generation: UUID?) -> Bool {
@@ -539,17 +561,10 @@ private enum ImportStatus {
         comment: "Import progress status when discovery finds no supported audio files"
     )
 
-    static func importingSingleFile(concurrency: Int) -> String {
+    static func discovering(_ count: Int) -> String {
         String(
-            localized: "Importing 1 file (concurrency \(concurrency))",
-            comment: "Import progress status after discovering the first audio file"
-        )
-    }
-
-    static func importingFiles(_ count: Int, concurrency: Int) -> String {
-        String(
-            localized: "Importing \(count) files (concurrency \(concurrency))",
-            comment: "Import progress status with discovered file and worker counts"
+            localized: "Found \(count) audio files so far",
+            comment: "Import progress status while discovery is still finding audio files"
         )
     }
 

@@ -2,6 +2,57 @@
 import XCTest
 
 final class SearchResultsTests: XCTestCase {
+    private func results(_ title: String) -> SearchResults {
+        SearchResults(tracks: [TrackEntity(track: Track(
+            url: URL(fileURLWithPath: "/tmp/\(title).flac"),
+            title: title,
+            artist: "Artist",
+            audioFormat: "FLAC"
+        ))])
+    }
+
+    func testPreviousResultsStayWhileTheNextSearchRuns() {
+        let previous = HeldSearchResults(queries: [.tracks: "be"], results: results("Beat"), isHeld: true)
+
+        let shown = HeldSearchResults.displayed(live: SearchResults(), liveQueries: [:], held: previous, isSearching: true)
+
+        XCTAssertEqual(shown, previous, "Typing must not blank the list behind a spinner")
+    }
+
+    func testNewResultsReplaceTheHeldOnesWhenTheyCommit() {
+        let previous = HeldSearchResults(queries: [.tracks: "be"], results: results("Beat"), isHeld: true)
+        let live = results("Beatles")
+
+        let shown = HeldSearchResults.displayed(
+            live: live, liveQueries: [.tracks: "bea"], held: previous, isSearching: false
+        )
+
+        XCTAssertEqual(shown, HeldSearchResults(queries: [.tracks: "bea"], results: live, isHeld: false))
+    }
+
+    func testEachSectionRecordsTheQueryThatLoadedItsRows() {
+        // Tracks committed for "bea" while albums still show what "be" found.
+        let live = SearchResults(tracks: results("Beatles").tracks, albums: [])
+        let shown = HeldSearchResults.displayed(
+            live: live, liveQueries: [.tracks: "bea", .albums: "be"], held: nil, isSearching: true
+        )
+
+        XCTAssertEqual(shown.query(for: .tracks), "bea")
+        XCTAssertEqual(shown.query(for: .albums), "be", "A row must be recorded under the query that loaded it")
+        XCTAssertNil(shown.query(for: .playlists))
+    }
+
+    func testFinishedSearchWithNoResultsDoesNotShowStaleOnes() {
+        let previous = HeldSearchResults(queries: [.tracks: "be"], results: results("Beat"), isHeld: true)
+
+        let shown = HeldSearchResults.displayed(
+            live: SearchResults(), liveQueries: [.tracks: "bez"], held: previous, isSearching: false
+        )
+
+        XCTAssertTrue(shown.results.isEmpty)
+        XCTAssertFalse(shown.isHeld)
+    }
+
     func testEmptyResultsReportNoContent() {
         let results = SearchResults()
 

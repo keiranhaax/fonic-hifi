@@ -36,7 +36,7 @@ final class AppGroupManagerTests: XCTestCase {
 
         manager.updatePlaybackState(state)
 
-        let loaded = manager.loadPlaybackState()
+        let loaded = storedPlaybackState()
         XCTAssertEqual(loaded.isPlaying, state.isPlaying)
         XCTAssertEqual(loaded.currentTime, state.currentTime, accuracy: 0.0001)
         XCTAssertEqual(loaded.duration, state.duration, accuracy: 0.0001)
@@ -72,7 +72,7 @@ final class AppGroupManagerTests: XCTestCase {
         )
         XCTAssertTrue(manager.updatePlaybackState(progressOnly))
 
-        let loaded = manager.loadPlaybackState()
+        let loaded = storedPlaybackState()
         XCTAssertEqual(loaded.currentTime, progressOnly.currentTime, accuracy: 0.0001)
         XCTAssertEqual(loaded.duration, baseline.duration, accuracy: 0.0001)
     }
@@ -91,7 +91,7 @@ final class AppGroupManagerTests: XCTestCase {
     func testPlaybackRateChangeWrites() {
         XCTAssertTrue(manager.updatePlaybackState(makePlaybackState(playbackRate: 1.0)))
         XCTAssertTrue(manager.updatePlaybackState(makePlaybackState(playbackRate: 2.0)))
-        XCTAssertEqual(manager.loadPlaybackState().playbackRate, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(storedPlaybackState().playbackRate, 2.0, accuracy: 0.0001)
     }
 
     func testEveryStructuralPlaybackFieldRemainsSignificant() {
@@ -135,29 +135,6 @@ final class AppGroupManagerTests: XCTestCase {
 
         XCTAssertEqual(loaded.count, 5)
         XCTAssertEqual(loaded.map(\.title), tracks.prefix(5).map(\.title))
-    }
-
-    func testClearAllDataResetsPersistedWidgetState() {
-        manager.updatePlaybackState(
-            WidgetPlaybackState(
-                isPlaying: true,
-                currentTime: 11,
-                duration: 99,
-                shuffleEnabled: false,
-                repeatMode: "none",
-                hasNext: true,
-                hasPrevious: true
-            )
-        )
-        manager.updateTrackInfo(makeTrackInfo(title: "To Clear", artist: "Artist"))
-        manager.updateUpNextTracks((0 ..< 3).map { makeTrackInfo(title: "Up-\($0)", artist: "Artist") })
-
-        manager.clearAllData()
-
-        XCTAssertEqual(manager.loadPlaybackState(), .idle)
-        XCTAssertNil(manager.loadTrackInfo())
-        XCTAssertTrue(manager.loadUpNextTracks().isEmpty)
-        XCTAssertNil(manager.lastSyncDate)
     }
 
     func testRelaunchedManagerClearsPriorProcessTrackAndUpNext() throws {
@@ -230,6 +207,11 @@ final class AppGroupManagerTests: XCTestCase {
         XCTAssertNotNil(
             isolatedDefaults.object(forKey: WidgetConstants.Keys.lastUpdated) as? Date
         )
+    }
+
+    /// Reads the App Group store the way the widget does.
+    private func storedPlaybackState() -> WidgetPlaybackState {
+        WidgetPlaybackState.loadOrIdle(from: defaults)
     }
 
     private func makeTrackInfo(

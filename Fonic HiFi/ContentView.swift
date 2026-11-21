@@ -12,12 +12,12 @@ import SwiftUI
 struct ContentView: View {
     @Environment(\.dataManager) private var dataManager
     @EnvironmentObject private var audioService: AudioEngineFacade
-    @EnvironmentObject private var importService: LibraryImportService
     @Environment(\.libraryRepository) private var libraryRepository
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.isLaunchPreparationComplete) private var isLaunchPreparationComplete
 
     @ObservedObject private var colorService = DominantColorService.shared
     @AppStorage(AppPreferenceKey.appearance) private var appearance = AppearanceMode.initialValue()
@@ -26,12 +26,17 @@ struct ContentView: View {
 
     @Namespace private var miniPlayerNamespace
     @State private var showingNowPlaying = false
-    @State private var searchText = ""
+    @State private var selectedTab = RootTab.home
+    /// A Now Playing link that arrived before launch restoration finished.
+    @State private var pendingLink: AppLink?
     @State private var isMiniPlayerVisible = false
     @State private var hasAppliedRestoredMiniPlayerVisibility = false
     /// Shared by every tab's import status surface so acknowledging a finished
     /// import in one tab dismisses it everywhere.
     @State private var importAcknowledgement = ImportOverlayAcknowledgement()
+    /// Held, not observed: the presenter below observes it, so a queue
+    /// confirmation does not re-run this body.
+    @State private var queueFeedback = QueueFeedbackCenter()
 
     // Quick Actions (navigation bar menu on Home and Library)
     @State private var recommendationService = RecommendationService()
@@ -39,8 +44,18 @@ struct ContentView: View {
     @State private var showingFilePicker = false
     @State private var pickerFailure: ImportPickerFailure?
     @State private var showingCreatePlaylist = false
+    /// Mirrors the one import value the root needs. Progress ticks publish
+    /// several times per file; observing the whole service would re-run this
+    /// body, and rebuild every tab's inputs, on each of them.
+    @State private var isImporting = false
 
+    /// Held without observation; see `isImporting`.
+    private let importService: LibraryImportService
     private let logger = Log.logger(.presentation)
+
+    init(importService: LibraryImportService) {
+        self.importService = importService
+    }
 
     private var miniPlayerActive: Bool {
         audioService.showMiniPlayer && audioService.currentTrack != nil
@@ -54,7 +69,7 @@ struct ContentView: View {
         QuickActionsContext(
             availability: QuickActionAvailability(
                 isReadOnly: isReadOnly,
-                isImporting: importService.isImporting,
+                isImporting: isImporting,
                 isSurpriseMeRunning: surpriseMeRequestGate.isRunning
             ),
             select: performQuickAction
@@ -62,20 +77,18 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView {
-            Tab {
+        TabView(selection: $selectedTab) {
+            Tab(value: RootTab.home) {
                 HomeView(recommendationService: recommendationService)
-                    .environment(\.showingNowPlaying, $showingNowPlaying)
                     .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Home", systemImage: "house.fill")
             }
 
-            Tab {
+            Tab(value: RootTab.library) {
                 Group {
                     if let repository = libraryRepository {
-                        LibraryView(viewModel: LibraryViewModel(repository: repository))
-                            .environment(\.showingNowPlaying, $showingNowPlaying)
+                        LibraryView(repository: repository)
                     } else {
                         LibraryUnavailableView()
                     }
@@ -85,16 +98,11 @@ struct ContentView: View {
                 tabLabel("Library", systemImage: "music.note.list")
             }
 
-            Tab {
+            Tab(value: RootTab.search) {
                 NavigationStack {
                     if let repository = libraryRepository {
-                        SearchView(
-                            searchText: $searchText,
-                            viewModel: LibraryViewModel(repository: repository, configuration: .init(pageSize: 25))
-                        )
-                        .searchable(text: $searchText, placement: .toolbar, prompt: Text("Search Library"))
-                        .environment(\.showingNowPlaying, $showingNowPlaying)
-                        .audioEngine(audioService)
+                        SearchTab(repository: repository)
+                            .audioEngine(audioService)
                     } else {
                         ContentUnavailableView(
                             "Search Unavailable", systemImage: "magnifyingglass",
@@ -107,7 +115,7 @@ struct ContentView: View {
                 tabLabel("Search", systemImage: "magnifyingglass")
             }
 
-            Tab {
+            Tab(value: RootTab.settings) {
                 SettingsView()
                     .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
@@ -116,6 +124,11 @@ struct ContentView: View {
         }
         .preferredColorScheme(appearance.colorScheme)
         .environment(\.quickActions, quickActionsContext)
+        .environment(\.queueFeedback, queueFeedback)
+        .modifier(QueueFeedbackPresenter(center: queueFeedback))
+        .onReceive(importService.$isImporting.removeDuplicates()) { importing in
+            isImporting = importing
+        }
         .fileImporter(
             isPresented: $showingFilePicker,
             allowedContentTypes: AudioImportContentTypes.all + [.folder],
@@ -215,10 +228,31 @@ struct ContentView: View {
             colorService.updateLightModeThemingEnabled(artworkThemingLightMode)
         }
         .onOpenURL { url in
-            guard url.scheme == "fonichifi", url.host == "nowplaying", url.path.isEmpty else {
-                return
-            }
+            guard let link = AppLink(url: url) else { return }
+            open(link)
+        }
+        .onChange(of: isLaunchPreparationComplete) { _, isComplete in
+            guard isComplete, let link = pendingLink else { return }
+            pendingLink = nil
+            open(link)
+        }
+    }
+
+    private func open(_ link: AppLink) {
+        switch AppLinkAction.resolve(
+            link,
+            hasCurrentTrack: audioService.currentTrack != nil,
+            isLaunchPreparationComplete: isLaunchPreparationComplete
+        ) {
+        case .openNowPlaying:
             showingNowPlaying = true
+        case .selectLibrary:
+            showingNowPlaying = false
+            selectedTab = .library
+        case .waitForLaunch:
+            pendingLink = link
+        case .ignore:
+            break
         }
     }
 
@@ -344,7 +378,7 @@ struct ContentView: View {
             throw QuickActionError.libraryUnavailable
         }
 
-        let allTracks = try await dataManager.fetchAllTracksInBatches()
+        let allTracks = try await dataManager.libraryTracksForPlayback().map { $0.asTrackRepresentation() }
         guard !allTracks.isEmpty else {
             throw QuickActionError.noPlayableTracks
         }
@@ -367,6 +401,53 @@ struct ContentView: View {
     }
 }
 
+private enum RootTab: Hashable {
+    case home
+    case library
+    case search
+    case settings
+}
+
+/// The app's `fonichifi://` links, sent by the widgets.
+enum AppLink: Equatable {
+    case nowPlaying
+    case library
+
+    init?(url: URL) {
+        guard url.scheme == "fonichifi", url.path.isEmpty else { return nil }
+        switch url.host {
+        case "nowplaying": self = .nowPlaying
+        case "library": self = .library
+        default: return nil
+        }
+    }
+}
+
+/// What the root view does with a link.
+enum AppLinkAction: Equatable {
+    case openNowPlaying
+    case selectLibrary
+    /// Launch restoration may still publish the current track.
+    case waitForLaunch
+    case ignore
+
+    /// Now Playing opens only over a current track, so a widget showing Not
+    /// Playing does not open an empty player. On a cold start the link waits
+    /// for the persisted track to be restored before deciding.
+    static func resolve(_ link: AppLink, hasCurrentTrack: Bool, isLaunchPreparationComplete: Bool) -> Self {
+        switch link {
+        case .library:
+            .selectLibrary
+        case .nowPlaying where hasCurrentTrack:
+            .openNowPlaying
+        case .nowPlaying where !isLaunchPreparationComplete:
+            .waitForLaunch
+        case .nowPlaying:
+            .ignore
+        }
+    }
+}
+
 private enum QuickActionError: LocalizedError {
     case libraryUnavailable
     case noPlayableTracks
@@ -374,10 +455,32 @@ private enum QuickActionError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .libraryUnavailable:
-            "Your music library is unavailable."
+            String(localized: "Your music library is unavailable.")
         case .noPlayableTracks:
-            "No music is available to play."
+            String(localized: "No music is available to play.")
         }
+    }
+}
+
+/// The Search tab owns its query and view model, so typing re-evaluates
+/// this tab rather than the root view and every other tab.
+private struct SearchTab: View {
+    @StateObject private var viewModel: LibraryViewModel
+    @State private var searchText = ""
+
+    init(repository: LibraryRepository) {
+        _viewModel = StateObject(
+            wrappedValue: LibraryViewModel(repository: repository, configuration: .init(pageSize: 25))
+        )
+    }
+
+    var body: some View {
+        // SearchView attaches the one search field itself, with the submit
+        // action that records recent searches wrapped around it.
+        SearchView(searchText: $searchText, viewModel: viewModel)
+            // Search result rows present track actions from this host, which
+            // outlives the rows a new query replaces.
+            .trackActionsHost()
     }
 }
 
@@ -408,6 +511,12 @@ private struct PreviewLibraryRepository: LibraryRepository {
     func artist(id: UUID) async throws -> ArtistEntity? { sampleArtists.first { $0.id == id } }
     func albums(by artist: String) async throws -> [AlbumEntity] { sampleAlbums.filter { $0.albumArtist == artist } }
     func tracks(by artist: String) async throws -> [TrackEntity] { sampleTracks.filter { $0.artist == artist || $0.albumArtist == artist } }
+    func track(id: UUID) async throws -> TrackEntity? { sampleTracks.first { $0.id == id } }
+    func lyrics(forTrack id: UUID) async throws -> String? { nil }
+    func tracks(inGenre genre: String, page: Int, pageSize: Int, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        let matches = sampleTracks.filter { $0.genre == genre }
+        return Page(items: matches, hasMore: false, nextPage: page + 1, totalCount: matches.count)
+    }
 
     func tracks(
         page: Int,
@@ -533,7 +642,7 @@ private struct PreviewLibraryRepository: LibraryRepository {
 
 #Preview {
     if let importService = DataManager.makePreviewImportService() {
-        ContentView()
+        ContentView(importService: importService)
             .importService(importService)
             .audioEngine(AudioEngineFacade())
             .libraryRepository(PreviewLibraryRepository())

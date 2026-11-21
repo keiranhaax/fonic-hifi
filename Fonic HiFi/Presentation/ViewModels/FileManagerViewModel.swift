@@ -171,6 +171,10 @@ final class FileManagerViewModel {
             currentDirectory = directory
             directoryContents = items
             selectedItems = selectedItems.intersection(Set(items))
+        } catch is CancellationError {
+            // A cancelled load, such as a pull to refresh SwiftUI ended early,
+            // keeps the current list and is not an error worth an alert.
+            return
         } catch {
             guard generation == loadGeneration else { return }
             present(error, operation: .load)

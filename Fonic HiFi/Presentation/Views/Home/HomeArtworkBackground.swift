@@ -8,9 +8,9 @@ struct HomeArtworkBackground: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage("artworkThemingEnabled") private var themingEnabled = true
-    @AppStorage("artworkThemingLightMode") private var lightModeTheming = true
-    @AppStorage("showNowPlayingAnimation") private var animationEnabled = true
+    @AppStorage(AppPreferenceKey.artworkTheming) private var themingEnabled = true
+    @AppStorage(AppPreferenceKey.artworkThemingInLightMode) private var lightModeTheming = true
+    @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var animationEnabled = true
     @StateObject private var presentation = ArtworkPresentation()
 
     private var showsArtwork: Bool {

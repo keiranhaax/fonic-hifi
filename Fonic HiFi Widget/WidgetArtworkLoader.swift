@@ -69,6 +69,8 @@ struct WidgetArtworkView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.12))
+        // Decorative: the track title and artist are always shown beside it.
+        .accessibilityHidden(true)
     }
 
     private var placeholderView: some View {

@@ -163,14 +163,55 @@ struct PlaybackControllerContractTests {
         harness.progressTimer.stop()
     }
 
-    @Test("Refreshing respects gapless eligibility when crossfade is enabled")
+    // Crossfade mode used to make the successor ineligible, so enabling a
+    // crossfade dropped it. It now arms the duration as an overlap: the
+    // handover changed, so the successor is re-armed while it is silent.
+    @Test("Enabling a crossfade re-arms the successor with the overlap")
     @MainActor
-    func refreshRespectsCrossfadeEligibility() async throws {
+    func refreshRearmsTheSuccessorForACrossfade() async throws {
         let harness = ContractHarness()
         let tracks = harness.makeQueue(count: 2)
         try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
         await harness.engineManager.updateConfiguration(
             harness.engineManager.configuration.with(crossfadeDuration: 2)
+        )
+        harness.engine.events.removeAll()
+
+        await harness.controller.refreshPreparedTransitionAfterTransitionChange()
+
+        #expect(harness.engine.events == [.invalidate, .prepareNext(tracks[1].url)])
+        #expect(harness.engine.armedURL == tracks[1].url)
+        harness.progressTimer.stop()
+    }
+
+    // Gapless governs render boundaries only; a crossfade overlap is armed
+    // with it off as well, so enabling one re-arms the successor.
+    @Test("Enabling a crossfade with gapless off re-arms the successor with the overlap")
+    @MainActor
+    func refreshRearmsTheOverlapWhenGaplessIsOff() async throws {
+        let harness = ContractHarness()
+        let tracks = harness.makeQueue(count: 2)
+        try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
+        await harness.engineManager.updateConfiguration(
+            harness.engineManager.configuration.with(crossfadeDuration: 2).with(enableGapless: false)
+        )
+        harness.engine.events.removeAll()
+
+        await harness.controller.refreshPreparedTransitionAfterTransitionChange()
+
+        #expect(harness.engine.events == [.invalidate, .prepareNext(tracks[1].url)])
+        #expect(harness.engine.armedURL == tracks[1].url)
+        harness.progressTimer.stop()
+    }
+
+    @Test("Turning gapless off without a crossfade drops the armed boundary")
+    @MainActor
+    func refreshDropsTheBoundaryWhenGaplessIsOff() async throws {
+        let harness = ContractHarness()
+        let tracks = harness.makeQueue(count: 2)
+        try await harness.controller.play(track: tracks[0], queueEntry: tracks[0].toAudioTrack())
+        await harness.engineManager.updateConfiguration(
+            harness.engineManager.configuration.with(enableGapless: false)
         )
         harness.engine.events.removeAll()
 
@@ -452,7 +493,7 @@ private final class ContractEngineStub: AudioEngineService {
 
     func setVolume(_: Float) async {}
     func setPlaybackRate(_: Double) async {}
-    func applyReplayGain(_: Float) async {}
+    func applyGainStage(_: GainStagePlan) async {}
     func configure(with _: AudioEngineConfiguration) async throws {}
 
     func prepareNext(url: URL) async {
@@ -465,7 +506,7 @@ private final class ContractEngineStub: AudioEngineService {
         armedURL = nil
     }
 
-    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainDB _: Float) async throws {}
+    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainStage _: GainStagePlan) async throws {}
 
     var metricsAvailability: AudioMetricsAvailability { .available }
     func availableMetrics() async -> AudioMetrics? { .empty }

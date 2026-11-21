@@ -49,10 +49,10 @@ final class MetadataEnrichmentTests: XCTestCase {
 
         let artworkService = ArtworkService(container: fixture.container)
         let trackArtwork = await artworkService.artwork(for: track.id)
-        let nameArtwork = await artworkService.albumArtwork(title: album.title, artist: album.albumArtist)
+        let albumArtwork = await artworkService.albumArtwork(for: album.id)
         let artistArtwork = await artworkService.artistArtwork(for: artist.id)
         XCTAssertEqual(trackArtwork, album.artwork)
-        XCTAssertEqual(nameArtwork, album.artwork)
+        XCTAssertEqual(albumArtwork, album.artwork)
         XCTAssertEqual(artistArtwork, artist.artwork)
 
         let repository = SwiftDataLibraryRepository(container: fixture.container)
@@ -112,6 +112,26 @@ final class MetadataEnrichmentTests: XCTestCase {
         let afterRetry = await provider.pendingTargets(targets, now: Date().addingTimeInterval(61 * 60))
         XCTAssertTrue(beforeRetry.isEmpty, "Failed images must not trigger a tight retry loop")
         XCTAssertEqual(afterRetry.count, 2, "Missing images should become eligible after an hour, not a week")
+    }
+
+    func testMatchWithoutArtworkIsNeitherAFailureNorRetriedHourly() async throws {
+        let fixture = try makeFixture()
+        let transport = FixtureTransport(image: makeImage(), withoutArtwork: true)
+        let provider = client(fixture, transport: transport)
+        let service = MetadataEnrichmentService(dataActor: fixture.actor, client: provider)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+
+        XCTAssertEqual(service.status, "Finished checking the library.")
+        XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Album>()).first?.notes, "Fixture album description")
+        let images = await transport.imageRequestCount
+        XCTAssertEqual(images, 0)
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        let afterTwoHours = await provider.pendingTargets(targets, now: Date().addingTimeInterval(2 * 60 * 60))
+        let afterEightDays = await provider.pendingTargets(targets, now: Date().addingTimeInterval(8 * 24 * 60 * 60))
+        XCTAssertTrue(afterTwoHours.isEmpty, "No offered artwork is not retried within the hour")
+        XCTAssertEqual(afterEightDays.count, 2, "Matched targets are checked again on the weekly schedule")
     }
 
     func testImageHTTPFailureAndInvalidImageKeepMatchedDetails() async throws {
@@ -218,6 +238,153 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(refreshed.first(where: { $0.id == second.id })?.comments, "Second description")
         let afterImport = await transport.requestCount
         XCTAssertEqual(afterImport - afterRelaunch, 2, "Only the changed album and its tracks need another lookup")
+    }
+
+    func testInterruptedPassKeepsFinishedLookupsAndContinuesOnNextActivation() async throws {
+        let fixture = try makeFixture()
+        let context = ModelContext(fixture.container)
+        let artist = try XCTUnwrap(context.fetch(FetchDescriptor<Artist>()).first)
+        let second = Album(title: "Second Album", albumArtist: artist.name)
+        second.artistRelation = artist
+        let track = Track(
+            url: fixture.audioURL, title: "Other song", artist: artist.name, album: second.title,
+            audioFormat: "WAV", duration: 1
+        )
+        track.albumArtist = artist.name
+        track.albumRelation = second
+        track.artistRelation = artist
+        context.insert(track)
+        try context.save()
+        let requested = expectation(description: "Second album lookup started")
+        let transport = AlbumGateTransport(
+            base: FixtureTransport(image: makeImage()), blockedAlbum: second.title, requested: requested
+        )
+        let service = MetadataEnrichmentService(dataActor: fixture.actor, client: AudioDBClient(
+            interval: .zero, checkpointURL: fixture.checkpointURL, transport: { request, _ in
+                try await transport.data(for: request)
+            }
+        ))
+
+        service.setEnabled(true)
+        service.setActive(true)
+        await fulfillment(of: [requested], timeout: 5)
+        // Leaving the foreground cancels the run partway through the album pass.
+        service.setActive(false)
+        await transport.release()
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+
+        let searches = await transport.albumSearches
+        XCTAssertEqual(searches.filter { $0 == "Fixture Album" }.count, 1, "A finished album is not looked up again")
+        XCTAssertEqual(searches.filter { $0 == "Second Album" }.count, 2, "The interrupted album is looked up again")
+        XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Artist>()).first?.biography, "Fixture biography")
+    }
+
+    func testFolderInferredNamesAreNeverSentAsSearchTerms() async throws {
+        let root = try makeTemporaryTestDirectory(named: "InferredNames", testCase: self)
+        let picked = root.appendingPathComponent("Music", isDirectory: true)
+        let folderAlbum = picked.appendingPathComponent("Folder Artist/Folder Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderAlbum, withIntermediateDirectories: true)
+        try makeValidPCMTestWAVData().write(to: folderAlbum.appendingPathComponent("01 Untagged.wav"))
+        let tagged = try TaggedAudioFixture.flac(
+            comments: [("TITLE", "Tagged Song"), ("ARTIST", "Tagged Artist"), ("ALBUM", "Tagged Album")],
+            testCase: self
+        )
+        try FileManager.default.copyItem(at: tagged, to: picked.appendingPathComponent("tagged.flac"))
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let actor = TrackDataActor(modelContainer: container)
+        let processor = FileImportProcessor(
+            trackDataActor: actor,
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: root.appendingPathComponent("Managed", isDirectory: true)
+        )
+        let results = await processor.processFiles(await processor.discoverAudioFiles(from: [picked]))
+        XCTAssertEqual(results.filter(\.succeeded).count, 2)
+
+        let targets = try await actor.metadataEnrichmentTargets()
+        XCTAssertFalse(targets.contains { $0.artist == "Folder Artist" || $0.title == "Folder Album" })
+        XCTAssertTrue(targets.contains { $0.kind == .album && $0.title == "Tagged Album" })
+
+        let requests = RequestRecorder()
+        let service = MetadataEnrichmentService(dataActor: actor, client: AudioDBClient(
+            interval: .zero, checkpointURL: root.appendingPathComponent("lookups.json"), transport: { request, _ in
+                await requests.record(request)
+                // Empty answers keep the run going, so every eligible target is tried.
+                switch request.url?.lastPathComponent {
+                case "searchalbum.php": return Data(#"{"album":null}"#.utf8)
+                case "track.php": return Data(#"{"track":null}"#.utf8)
+                default: return Data(#"{"artists":null}"#.utf8)
+                }
+            }
+        ))
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let sent = await requests.urls
+        XCTAssertTrue(sent.contains { $0.contains("Tagged%20Album") }, "The tagged album is still looked up")
+        XCTAssertTrue(sent.contains { $0.contains("searchalbum.php") == false && $0.contains("Tagged%20Artist") })
+        XCTAssertFalse(sent.contains { $0.contains("Folder") }, "Folder names never leave the device")
+    }
+
+    func testReimportWithRealTagsMakesTheSourceSearchableAgain() async throws {
+        let root = try makeTemporaryTestDirectory(named: "InferredNamesCleared", testCase: self)
+        let picked = root.appendingPathComponent("Music", isDirectory: true)
+        let folder = picked.appendingPathComponent("Folder Artist/Folder Album", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = folder.appendingPathComponent("01 Song.flac")
+        try FileManager.default.copyItem(at: try TaggedAudioFixture.flac(comments: [], testCase: self), to: source)
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(
+            for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)]
+        )
+        let actor = TrackDataActor(modelContainer: container)
+        let processor = FileImportProcessor(
+            trackDataActor: actor,
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: root.appendingPathComponent("Managed", isDirectory: true)
+        )
+        func importPicked() async -> [FileImportProcessor.ProcessedFileResult] {
+            await processor.processFiles(await processor.discoverAudioFiles(from: [picked]))
+        }
+        func searchable() async throws -> [MetadataEnrichmentTarget] {
+            try await actor.metadataEnrichmentTargets()
+        }
+
+        let untagged = await importPicked()
+        XCTAssertEqual(untagged.filter(\.succeeded).count, 1)
+        let afterUntagged = try await searchable()
+        XCTAssertTrue(afterUntagged.isEmpty, "Folder names are not searchable")
+
+        // Tagged later and picked again: a duplicate, so the old track and its record stay.
+        try FileManager.default.removeItem(at: source)
+        let tagged = try TaggedAudioFixture.flac(comments: [("ARTIST", "Tag Artist"), ("ALBUM", "Tag Album")], testCase: self)
+        try FileManager.default.copyItem(at: tagged, to: source)
+        let duplicate = await importPicked()
+        XCTAssertTrue(duplicate.first?.isDuplicate == true)
+        let afterDuplicate = try await searchable()
+        XCTAssertTrue(afterDuplicate.isEmpty)
+
+        // Once the old track is gone, its artist row alone is never searched.
+        let context = ModelContext(container)
+        for track in try context.fetch(FetchDescriptor<Track>()) { context.delete(track) }
+        try context.save()
+        let afterRemoval = try await searchable()
+        XCTAssertTrue(afterRemoval.isEmpty, "An artist named only by folders stays local without its tracks")
+
+        // A new import of the now-tagged source clears the record.
+        let reimported = await importPicked()
+        XCTAssertEqual(reimported.filter(\.succeeded).count, 1)
+        let targets = try await searchable()
+        XCTAssertTrue(targets.contains { $0.kind == .album && $0.title == "Tag Album" })
+        XCTAssertTrue(targets.contains { $0.kind == .artist && $0.artist == "Tag Artist" })
+        XCTAssertFalse(targets.contains { $0.artist == "Folder Artist" })
+        let records = try ModelContext(container).fetch(FetchDescriptor<MetadataEnrichmentState>())
+            .filter { $0.key.hasPrefix(TrackDataActor.locallyInferredNamesKeyPrefix) }
+        XCTAssertTrue(records.isEmpty)
     }
 
     func testOfflineFailureStopsOnceAndResumesOnNextActivation() async throws {
@@ -412,6 +579,92 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(try refreshed.fetch(FetchDescriptor<Artist>()).first?.biography, "Fixture biography")
         XCTAssertNil(try refreshed.fetch(FetchDescriptor<Album>()).first?.notes)
         XCTAssertNotNil(service.reviewItems.first { $0.target.kind == .album }?.candidate)
+    }
+
+    func testReviewSuggestionsSurviveRelaunchAndCanBeAccepted() async throws {
+        let fixture = try makeFixture()
+        let context = ModelContext(fixture.container)
+        for state in try context.fetch(FetchDescriptor<MetadataEnrichmentState>()) { state.providerIDs = [:] }
+        try context.save()
+        let transport = FixtureTransport(image: makeImage())
+        let first = makeService(fixture, transport: transport)
+        first.setEnabled(true)
+        first.setActive(true)
+        try await waitUntil({ !first.isRunning }, timeout: 5)
+        XCTAssertEqual(first.reviewItems.filter { $0.candidate != nil }.count, 2)
+        first.setEnabled(false)
+        let requestsBeforeRelaunch = await transport.requestCount
+
+        let relaunched = makeService(fixture, transport: transport)
+        await relaunched.refreshReviewItems()
+        XCTAssertEqual(relaunched.reviewItems.filter { $0.candidate != nil }.count, 2, "Suggestions survive a relaunch")
+        let requestsAfterRelaunch = await transport.requestCount
+        XCTAssertEqual(requestsAfterRelaunch, requestsBeforeRelaunch, "Stored suggestions need no new lookup")
+
+        relaunched.setEnabled(true)
+        relaunched.setActive(true)
+        try await waitUntil({ !relaunched.isRunning }, timeout: 5)
+        let artist = try XCTUnwrap(relaunched.reviewItems.first { $0.target.kind == .artist })
+        XCTAssertNotNil(artist.candidate)
+        await relaunched.confirm(artist)
+        try await waitUntil({ !relaunched.isRunning }, timeout: 5)
+        XCTAssertEqual(try ModelContext(fixture.container).fetch(FetchDescriptor<Artist>()).first?.biography, "Fixture biography")
+        XCTAssertNil(relaunched.reviewItems.first { $0.target.kind == .artist }?.candidate)
+    }
+
+    func testReviewListsMatchesThatNeedReviewFirst() {
+        func item(
+            _ name: String, kind: MetadataEnrichmentTarget.Kind, candidate: Bool = false, downloaded: Bool = false
+        ) -> MetadataEnrichmentService.ReviewItem {
+            var target = MetadataEnrichmentTarget(
+                id: UUID(), kind: kind, artist: name, title: name, year: nil, needsArtwork: false, songs: []
+            )
+            if downloaded { target.downloadedSources = ["label": "TheAudioDB"] }
+            let result = candidate ? MetadataEnrichmentResult(
+                record: AudioDBRecord(values: [:]), tracks: [], artwork: nil, artworkURL: nil, artworkFailed: false
+            ) : nil
+            return MetadataEnrichmentService.ReviewItem(target: target, candidate: result)
+        }
+        let items = [
+            item("A", kind: .artist), item("B", kind: .artist, downloaded: true), item("C", kind: .artist, candidate: true),
+            item("D", kind: .album, candidate: true), item("E", kind: .album),
+        ]
+
+        let ordered = MetadataEnrichmentService.orderedForReview(items).map(\.target.artist)
+
+        XCTAssertEqual(ordered, ["C", "D", "B", "A", "E"])
+    }
+
+    func testCarriedCheckpointAcceptsTheSignatureBeforeAndAfterFilledNumbers() async throws {
+        let directory = try makeTemporaryTestDirectory(named: "DualSignature", testCase: self)
+        let client = AudioDBClient(interval: .zero, checkpointURL: directory.appendingPathComponent("lookups.json"), transport: { _, _ in
+            throw URLError(.notConnectedToInternet)
+        })
+        let songID = UUID()
+        let target = MetadataEnrichmentTarget(
+            id: UUID(), kind: .album, artist: "Artist", title: "Album", year: nil, needsArtwork: false,
+            songs: [.init(id: songID, title: "Song", artist: "Artist", number: nil, duration: 100)]
+        )
+        _ = await client.pendingTargets([target])
+        await client.recordAttempt(target)
+        let filled = target.fillingSongNumbers(from: [songID: EmbeddedTagValues(trackNumber: 1)])
+
+        await client.carryCheckpoints(from: [target], to: [filled])
+
+        let dueBeforeWrite = await client.pendingTargets([target])
+        let dueAfterWrite = await client.pendingTargets([filled])
+        XCTAssertTrue(dueBeforeWrite.isEmpty, "Until the backfill writes, the old signature is still accepted")
+        XCTAssertTrue(dueAfterWrite.isEmpty)
+        var edited = filled
+        edited.year = 1999
+        let dueAfterEdit = await client.pendingTargets([edited])
+        XCTAssertEqual(dueAfterEdit.count, 1, "Any other change still makes the album due")
+
+        var renumbered = filled
+        renumbered.songs = [.init(id: songID, title: "Song", artist: "Artist", number: 2, duration: 100)]
+        await client.carryCheckpoints(from: [filled], to: [renumbered])
+        let dueAfterRenumber = await client.pendingTargets([renumbered])
+        XCTAssertEqual(dueAfterRenumber.count, 1, "Changing an existing number is not a fill and is not carried")
     }
 
     func testCheckpointChangesWhenMatchingEvidenceOrArtworkNeedChanges() async throws {
@@ -788,6 +1041,49 @@ private actor AppleAuthorizationPrompt {
     func checkAccess() { accessChecks += 1 }
 }
 
+private actor RequestRecorder {
+    private(set) var urls: [String] = []
+    func record(_ request: URLRequest) { urls.append(request.url?.absoluteString ?? "") }
+}
+
+/// Blocks the first search for one album until released, and records the
+/// album name of every search.
+private actor AlbumGateTransport {
+    let base: FixtureTransport
+    let blockedAlbum: String
+    let requested: XCTestExpectation
+    private(set) var albumSearches: [String] = []
+    private var isBlocking = true
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(base: FixtureTransport, blockedAlbum: String, requested: XCTestExpectation) {
+        self.base = base
+        self.blockedAlbum = blockedAlbum
+        self.requested = requested
+    }
+
+    func data(for request: URLRequest) async throws -> Data {
+        if let url = request.url, url.lastPathComponent == "searchalbum.php",
+           let album = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+               .queryItems?.first(where: { $0.name == "a" })?.value {
+            albumSearches.append(album)
+            if album == blockedAlbum, isBlocking {
+                isBlocking = false
+                await withCheckedContinuation { continuation in
+                    self.continuation = continuation
+                    requested.fulfill()
+                }
+            }
+        }
+        return try await base.data(for: request)
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 private actor FixtureTransport {
     let image: Data
     var requestCount = 0
@@ -799,12 +1095,15 @@ private actor FixtureTransport {
     private let blockedEndpoint: String?
     private let requested: XCTestExpectation?
     private var continuation: CheckedContinuation<Void, Never>?
+    private let withoutArtwork: Bool
 
     init(
         image: Data, blocked: Bool = false, requested: XCTestExpectation? = nil, failure: URLError? = nil,
-        imageFailure: (any Error)? = nil, blockedEndpoint: String? = nil, trackFailure: (any Error)? = nil
+        imageFailure: (any Error)? = nil, blockedEndpoint: String? = nil, trackFailure: (any Error)? = nil,
+        withoutArtwork: Bool = false
     ) {
         self.image = image
+        self.withoutArtwork = withoutArtwork
         self.blocked = blocked
         self.requested = requested
         self.failure = failure
@@ -840,16 +1139,17 @@ private actor FixtureTransport {
         case "20000000-0000-0000-0000-000000000001":
             return Data(#"{"id":"20000000-0000-0000-0000-000000000001","name":"Fixture Artist","country":"US"}"#.utf8)
         case "search.php", "artist.php":
+            let thumb = withoutArtwork ? "" : #","strArtistThumb":"https://r2.theaudiodb.com/artist.jpg""#
             return Data("""
             {"artists":[{"idArtist":"10","strArtist":"Fixture Artist","strBiography":"Fixture biography",
-            "strCountry":"Fixture country","strGenre":"Remote genre",
-            "strArtistThumb":"https://r2.theaudiodb.com/artist.jpg"}]}
+            "strCountry":"Fixture country","strGenre":"Remote genre"\(thumb)}]}
             """.utf8)
         case "searchalbum.php":
+            let thumb = withoutArtwork ? "" : #","strAlbumThumb":"https://r2.theaudiodb.com/album.jpg""#
             return Data("""
             {"album":[{"idAlbum":"20","strArtist":"Fixture Artist","strAlbum":"Fixture Album",
             "intYearReleased":2018,"strGenre":"Remote genre","strLabel":"Fixture label",
-            "strDescriptionEN":"Fixture album description","strAlbumThumb":"https://r2.theaudiodb.com/album.jpg"}]}
+            "strDescriptionEN":"Fixture album description"\(thumb)}]}
             """.utf8)
         case "track.php":
             if let trackFailure { throw trackFailure }

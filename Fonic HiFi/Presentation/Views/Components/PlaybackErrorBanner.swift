@@ -6,7 +6,7 @@ struct PlaybackErrorBanner: View {
     let dismiss: () -> Void
 
     static func presentationAnimation(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .easeInOut(duration: 0.2)
+        reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration)
     }
 
     static func presentationTransition(reduceMotion: Bool) -> AnyTransition {
@@ -14,7 +14,7 @@ struct PlaybackErrorBanner: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DesignTokens.Spacing.small) {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(.yellow)
                 .accessibilityHidden(true)
@@ -37,11 +37,11 @@ struct PlaybackErrorBanner: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss playback error")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .glassSurface(cornerRadius: 22)
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+        .padding(.horizontal, DesignTokens.Spacing.medium)
+        .padding(.vertical, DesignTokens.Spacing.xSmall)
+        .glassSurface(cornerRadius: DesignTokens.CornerRadius.xLarge)
+        .padding(.horizontal, DesignTokens.Spacing.large)
+        .padding(.top, DesignTokens.Spacing.small)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(accessibilityIdentifier)
     }

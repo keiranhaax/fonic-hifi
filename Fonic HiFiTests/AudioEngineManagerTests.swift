@@ -291,16 +291,16 @@ final class AudioEngineManagerTests: XCTestCase {
         XCTAssertTrue(attenuated.replayGainActive)
         XCTAssertTrue(attenuated.hasDSP)
 
-        // A pending gain for the starting track overrides the previous track's reported gain.
-        let pendingUnity = await manager.bitPerfectEligibilityContext(pendingGainDB: 0)
+        // A pending plan for the starting track overrides the previous track's reported gain.
+        let pendingUnity = await manager.bitPerfectEligibilityContext(pendingGain: .defaultSettings(requestedDB: 0))
         XCTAssertEqual(pendingUnity.appliedGainDB, 0)
         XCTAssertFalse(pendingUnity.hasDSP)
-        let pendingAttenuated = await manager.bitPerfectEligibilityContext(pendingGainDB: -1.5)
+        let pendingAttenuated = await manager.bitPerfectEligibilityContext(pendingGain: .defaultSettings(requestedDB: -1.5))
         XCTAssertEqual(pendingAttenuated.appliedGainDB, -1.5, accuracy: 0.0001)
         XCTAssertTrue(pendingAttenuated.hasDSP)
 
-        // A positive pending gain renders at unity under the gain stage's ceiling.
-        let pendingBoost = await manager.bitPerfectEligibilityContext(pendingGainDB: 3)
+        // A positive pending request renders at unity while Raise Quiet Tracks is off.
+        let pendingBoost = await manager.bitPerfectEligibilityContext(pendingGain: .defaultSettings(requestedDB: 3))
         XCTAssertEqual(pendingBoost.appliedGainDB, 0)
         XCTAssertFalse(pendingBoost.replayGainActive)
         XCTAssertFalse(pendingBoost.hasDSP)
@@ -319,13 +319,81 @@ final class AudioEngineManagerTests: XCTestCase {
         XCTAssertFalse(unknown.hasDSP)
     }
 
-    func testRenderedGainKeepsRequestsWithinTheUnityCeiling() {
-        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: -6), -6)
-        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: 0), 0)
-        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: 4.5), 0)
-        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: .nan), 0)
-        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: .infinity), 0)
-        XCTAssertEqual(AudioEngineFormatEvidence.renderedGainDB(forRequested: -.infinity), 0)
+    func testEligibilityContextCarriesThePendingPlansLimiterAndHeadroom() async throws {
+        let factory = RecordingEngineFactory(typeForFormat: [.flac: .avAudioEngine])
+        let manager = AudioEngineManager(
+            configuration: AudioEngineConfiguration.default.with(replayGainMode: .track),
+            engineFactory: factory,
+            monitor: AudioMonitor(),
+        )
+        let created = try await manager.ensureEngine(for: makeInfo(format: .flac))
+        let engine = try XCTUnwrap(created as? RecordingAudioEngine)
+        engine.formatEvidence = makeEvidence(appliedGainDB: 0, crossfadeActive: false)
+
+        let boosted = GainStagePolicy.plan(
+            requestedDB: 9,
+            truePeakDBTP: nil,
+            context: .make(positiveGainEnabled: true, headroomEnabled: true)
+        )
+        let context = await manager.bitPerfectEligibilityContext(pendingGain: boosted)
+        XCTAssertEqual(context.appliedGainDB, 6)
+        XCTAssertTrue(context.limiterEngaged)
+        XCTAssertEqual(context.headroomDB, -3)
+        XCTAssertEqual(context.gainLimit, .unknownPeak(capDB: 6))
+        XCTAssertTrue(context.hasDSP)
+
+        // Without a pending plan the engine's reported stage grades the chain.
+        engine.formatEvidence = AudioEngineFormatEvidence(
+            isTrackLoaded: true,
+            loadedSampleRate: 44100,
+            loadedChannelCount: 2,
+            engineOutputSampleRate: 44100,
+            engineOutputChannelCount: 2,
+            hasEngineProcessing: true,
+            appliedGainDB: 4,
+            limiterEngaged: true,
+            headroomDB: -3,
+            gainLimit: .unknownPeak(capDB: 6)
+        )
+        let reported = await manager.bitPerfectEligibilityContext()
+        XCTAssertEqual(reported.appliedGainDB, 4)
+        XCTAssertTrue(reported.limiterEngaged, "the engine's limiter state is not dropped")
+        XCTAssertEqual(reported.headroomDB, -3)
+        XCTAssertEqual(reported.gainLimit, .unknownPeak(capDB: 6), "the engine's limit is not dropped")
+        XCTAssertTrue(reported.hasDSP)
+    }
+
+    func testHasDSPTruthTable() {
+        func context(
+            rate: Double = 1,
+            gain: Float = 0,
+            equalizer: Bool = false,
+            crossfade: Bool = false,
+            limiter: Bool = false,
+            headroom: Float = 0
+        ) -> BitPerfectEligibilityContext {
+            BitPerfectEligibilityContext(
+                engineIdentifier: "test",
+                applicationVolume: 1,
+                playbackRate: rate,
+                replayGainEnabled: true,
+                equalizerEnabled: equalizer,
+                crossfadeEnabled: true,
+                appliedGainDB: gain,
+                limiterEngaged: limiter,
+                headroomDB: headroom,
+                crossfadeActive: crossfade
+            )
+        }
+        XCTAssertFalse(context().hasDSP, "settings on but idle are not processing")
+        XCTAssertTrue(context(rate: 1.25).hasDSP)
+        XCTAssertTrue(context(gain: -1).hasDSP)
+        XCTAssertTrue(context(gain: 2).hasDSP)
+        XCTAssertTrue(context(equalizer: true).hasDSP)
+        XCTAssertTrue(context(crossfade: true).hasDSP)
+        XCTAssertTrue(context(limiter: true).hasDSP)
+        XCTAssertTrue(context(headroom: -3).hasDSP)
+        XCTAssertFalse(BitPerfectEligibilityContext.unknown.hasDSP)
     }
 
     private func makeEvidence(appliedGainDB: Float, crossfadeActive: Bool) -> AudioEngineFormatEvidence {
@@ -451,7 +519,7 @@ private final class RecordingAudioEngine: AudioEngineService {
     func seek(to _: TimeInterval) async throws {}
     func setVolume(_: Float) async {}
     func setPlaybackRate(_: Double) async {}
-    func applyReplayGain(_: Float) async {}
+    func applyGainStage(_: GainStagePlan) async {}
 
     func configure(with configuration: AudioEngineConfiguration) async throws {
         configureCount += 1
@@ -461,7 +529,7 @@ private final class RecordingAudioEngine: AudioEngineService {
     func prepareNext(url _: URL) async {}
     func invalidatePreparedTransition() async {}
 
-    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainDB _: Float) async throws {}
+    func crossfade(to _: URL, duration _: TimeInterval, playbackRate _: Double, gainStage _: GainStagePlan) async throws {}
 
     var metricsAvailability: AudioMetricsAvailability { .available }
 

@@ -48,6 +48,15 @@ struct MosaicBand<Item: Identifiable>: Identifiable {
     }
 }
 
+/// The column counts the artwork mosaic offers.
+enum LibraryMosaicColumns {
+    static let range = 2 ... 6
+
+    static func clamped(_ count: Int) -> Int {
+        min(range.upperBound, max(range.lowerBound, count))
+    }
+}
+
 enum LibraryMosaicLayout {
     /// Builds deterministic, order-preserving bands for a set of items.
     ///
@@ -61,14 +70,24 @@ enum LibraryMosaicLayout {
         tier: (Item) -> MosaicTier,
         columns requestedColumns: Int
     ) -> [MosaicBand<Item>] {
+        bands(items: items, tiers: items.map(tier), columns: requestedColumns)
+    }
+
+    /// The same banding with one tier per item, by position.
+    static func bands<Item: Identifiable>(
+        items: [Item],
+        tiers: [MosaicTier],
+        columns requestedColumns: Int
+    ) -> [MosaicBand<Item>] {
         let columns = max(2, min(6, requestedColumns))
         guard !items.isEmpty else { return [] }
+        let tier = { (index: Int) in tiers.indices.contains(index) ? tiers[index] : .small }
 
         var result: [MosaicBand<Item>] = []
         var index = 0
 
         while index < items.count {
-            let currentTier = tier(items[index])
+            let currentTier = tier(index)
 
             if currentTier >= .medium {
                 let featureSpan = max(1, min(currentTier.rawValue, columns - 1))
@@ -86,7 +105,7 @@ enum LibraryMosaicLayout {
                 index += 1
 
                 while index < items.count, tiles.count - 1 < sideCapacity {
-                    let nextTier = tier(items[index])
+                    let nextTier = tier(index)
                     guard nextTier == .small else { break }
                     tiles.append(
                         MosaicTile(
@@ -113,7 +132,7 @@ enum LibraryMosaicLayout {
                 let startIndex = index
                 var tiles: [MosaicTile<Item>] = []
                 while index < items.count, tiles.count < columns {
-                    let nextTier = tier(items[index])
+                    let nextTier = tier(index)
                     guard nextTier == .small else { break }
                     tiles.append(
                         MosaicTile(
@@ -130,7 +149,7 @@ enum LibraryMosaicLayout {
                 // The loop can only reach this branch with a small item, but
                 // keep progress explicit if a future tier is introduced.
                 if tiles.isEmpty {
-                    let fallbackTier = tier(items[index])
+                    let fallbackTier = tier(index)
                     tiles.append(
                         MosaicTile(
                             item: items[index],
@@ -164,20 +183,57 @@ enum LibraryMosaicLayout {
         items: [Item],
         playCount: (Item) -> Int
     ) -> [MosaicTier] {
-        guard !items.isEmpty else { return [] }
         let counts = items.map { max(0, playCount($0)) }
-        guard counts.contains(where: { $0 > 0 }) else {
-            return Array(repeating: .small, count: items.count)
+        let thresholds = TierThresholds(counts: counts)
+        return counts.map { thresholds?.tier(for: $0) ?? .small }
+    }
+
+    /// Tiers that stay put once an item has been placed: items in `placed`
+    /// keep their tier, and only new items, such as a page appended while the
+    /// listener scrolls, are ranked against the counts now loaded.
+    static func stableTiers<Item: Identifiable>(
+        items: [Item],
+        placed: [Item.ID: MosaicTier],
+        playCount: (Item) -> Int
+    ) -> [MosaicTier] {
+        let thresholds = TierThresholds(counts: items.map { max(0, playCount($0)) })
+        return items.map { item in
+            placed[item.id] ?? thresholds?.tier(for: max(0, playCount(item))) ?? .small
+        }
+    }
+
+    /// Medium and large thresholds from the 75th and 95th percentiles of the
+    /// played items only, so unplayed items never reach a featured tier
+    /// however few items have plays. Each tier also holds at most its share
+    /// of the loaded items (25 percent medium or larger, 5 percent large);
+    /// when equal counts would push a tier past that share, its threshold
+    /// moves up to the next higher count, so items played equally often
+    /// always share a size and a library of single plays stays a uniform grid.
+    private struct TierThresholds {
+        let medium: Int?
+        let large: Int?
+
+        init?(counts: [Int]) {
+            let played = counts.filter { $0 > 0 }.sorted()
+            guard !played.isEmpty else { return nil }
+            let total = counts.count
+            func capped(_ percentile: Double, share: Double) -> Int? {
+                let cap = Int((Double(total) * share).rounded(.up))
+                var threshold = LibraryMosaicLayout.percentileThreshold(played, percentile: percentile)
+                while played.count - (played.firstIndex { $0 >= threshold } ?? played.count) > cap {
+                    guard let higher = played.first(where: { $0 > threshold }) else { return nil }
+                    threshold = higher
+                }
+                return threshold
+            }
+            medium = capped(0.75, share: 0.25)
+            large = capped(0.95, share: 0.05)
         }
 
-        let sorted = counts.sorted()
-        let mediumThreshold = percentileThreshold(sorted, percentile: 0.75)
-        let largeThreshold = percentileThreshold(sorted, percentile: 0.95)
-
-        return counts.map { count in
-            if count >= largeThreshold {
+        func tier(for count: Int) -> MosaicTier {
+            if let large, count >= large {
                 .large
-            } else if count >= mediumThreshold {
+            } else if let medium, count >= medium {
                 .medium
             } else {
                 .small
@@ -185,9 +241,41 @@ enum LibraryMosaicLayout {
         }
     }
 
-    private static func percentileThreshold(_ sorted: [Int], percentile: Double) -> Int {
+    fileprivate static func percentileThreshold(_ sorted: [Int], percentile: Double) -> Int {
         guard let last = sorted.indices.last else { return 0 }
         let rank = Int((Double(last) * percentile).rounded(.up))
         return sorted[min(last, max(0, rank))]
+    }
+}
+
+/// Memoizes one mosaic's layout. Tiers are assigned once per item and kept
+/// while pages append or a refresh reloads the same items, and bands are
+/// rebuilt only when the items or the column count change, so a pinch does
+/// not re-rank and re-pack everything loaded on each frame.
+///
+/// Owned by one mosaic view identity; a new query or sort gives the view a
+/// new identity and with it a fresh cache.
+@MainActor
+final class MosaicLayoutCache<Item: Identifiable & Equatable> {
+    private var items: [Item] = []
+    private var tiers: [MosaicTier] = []
+    private var placedTiers: [Item.ID: MosaicTier] = [:]
+    private var bandsByColumns: [Int: [MosaicBand<Item>]] = [:]
+
+    func bands(for newItems: [Item], columns: Int, playCount: (Item) -> Int) -> [MosaicBand<Item>] {
+        if newItems != items {
+            tiers = LibraryMosaicLayout.stableTiers(items: newItems, placed: placedTiers, playCount: playCount)
+            for (item, tier) in zip(newItems, tiers) where placedTiers[item.id] == nil {
+                placedTiers[item.id] = tier
+            }
+            items = newItems
+            bandsByColumns = [:]
+        }
+        if let cached = bandsByColumns[columns] {
+            return cached
+        }
+        let built = LibraryMosaicLayout.bands(items: newItems, tiers: tiers, columns: columns)
+        bandsByColumns[columns] = built
+        return built
     }
 }

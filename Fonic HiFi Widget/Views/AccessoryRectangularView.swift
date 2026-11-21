@@ -70,6 +70,7 @@ struct AccessoryRectangularView: View {
                 Image(systemName: entry.isPlaying ? "waveform" : "music.note")
                     .font(.system(size: isStandByMode ? 24 : 18, weight: .medium))
                     .frame(width: sizes.smallArtwork, height: sizes.smallArtwork)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -85,6 +86,7 @@ struct AccessoryRectangularView: View {
                 .font(.system(size: isStandByMode ? 26 : 20, weight: .medium))
                 .frame(width: sizes.smallArtwork, height: sizes.smallArtwork)
                 .opacity(0.5)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: isStandByMode ? 4 : 2) {
                 Text("Fonic HiFi")

@@ -7,13 +7,12 @@
 
 @preconcurrency import AudioKit
 import AVFoundation
-import Combine
 import Foundation
 import OSLog
 
 /// AudioKit-based implementation of AudioEngineService with native scheduling
 @MainActor
-public final class AudioKitEngineAdapter: NSObject, AudioEngineService, ObservableObject {
+public final class AudioKitEngineAdapter: NSObject, AudioEngineService {
     // MARK: - AudioKit Components
 
     private let engine = AudioEngine()
@@ -44,17 +43,16 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     private var playbackGeneration: UUID?
     private var pendingCompletion: (generation: UUID, slot: PlayerSlot)?
 
-    @Published public private(set) var _isPlaying = false
-    @Published public private(set) var _currentTime: TimeInterval = 0
-    @Published public private(set) var _duration: TimeInterval = 0
-    @Published public private(set) var _volume: Float = 1.0
+    private var _isPlaying = false
+    private var _currentTime: TimeInterval = 0
+    private var _duration: TimeInterval = 0
+    private var _volume: Float = 1.0
 
-    private var configuration: AudioEngineConfiguration = .default
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
-    /// ReplayGain of the incoming chain while a crossfade owns both players.
-    /// The outgoing chain keeps `currentGainDB` until the transition commits.
-    private var crossfadeTargetGainDB: Float?
+    /// Gain stage of the incoming chain while a crossfade owns both players.
+    /// The outgoing chain keeps `activeGainStage` until the transition commits.
+    private var crossfadeTargetGainStage: GainStagePlan?
     private var crossfadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
@@ -68,7 +66,9 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     /// pause, 1 while playing. Folded into the player volume with the gain.
     private var transportFadeWeight: AUValue = 1
     private var currentPlaybackRate: Double = 1.0
-    private var currentGainDB: Float = 0
+    /// The plan the active chain renders: what `applyGainStage` received,
+    /// less the boost this engine cannot render.
+    private var activeGainStage: GainStagePlan = .unity
 
     /// Crossfade weights for each chain. User volume, per-chain ReplayGain
     /// and these weights are folded into each player's own volume; the shared
@@ -123,9 +123,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             // Performance mode is a preference, not signal-path evidence.
             guard let file = currentFile else { return false }
             let outputSampleRate = engine.avEngine.outputNode.outputFormat(forBus: 0).sampleRate
+            // The rendered plan is graded, not the request: a positive request
+            // that renders at unity leaves the samples unchanged.
             return file.processingFormat.sampleRate == outputSampleRate &&
                 currentPlaybackRate == 1 &&
-                abs(currentGainDB) < .ulpOfOne &&
+                activeGainStage.isUnity &&
                 _volume == 1
         }
     }
@@ -138,8 +140,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
             loadedChannelCount: currentFile.map { Int($0.processingFormat.channelCount) },
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
-            hasEngineProcessing: currentPlaybackRate != 1 || abs(renderedGainDB) >= .ulpOfOne,
-            appliedGainDB: renderedGainDB,
+            hasEngineProcessing: currentPlaybackRate != 1 || !activeGainStage.isUnity,
+            appliedGainDB: activeGainStage.appliedDB,
+            limiterEngaged: activeGainStage.limiterEngaged,
+            headroomDB: activeGainStage.headroomDB,
+            gainLimit: activeGainStage.limit,
             crossfadeActive: crossfadeGeneration != nil
         )
     }
@@ -310,6 +315,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
     }
 
     public func seek(to time: TimeInterval) async throws {
+        // NaN names no position; the native adapter rejects it too. Checked
+        // first, so a rejected seek leaves the transport untouched.
+        guard !time.isNaN else {
+            throw AudioError.invalidSeekPosition(time)
+        }
         transportFadeGeneration = nil
         guard currentFile != nil else {
             throw AudioError.playbackFailed(reason: "No file loaded")
@@ -317,6 +327,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
         let wasPlaying = _isPlaying
         if wasPlaying {
+            // A seek that supersedes a pause or resume fade keeps playing, so
+            // the chain returns to its full level rather than staying where
+            // the superseded fade left it.
+            transportFadeWeight = 1
+            applyChainVolumes()
             // Only an audible seek needs a running engine.
             try restartEngineIfNeeded()
         }
@@ -353,11 +368,11 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         applyChainVolumes()
     }
 
-    public func configure(with configuration: AudioEngineConfiguration) async throws {
-        self.configuration = configuration
-    }
+    /// The engine-level configuration is not rendered here: rate, gain and
+    /// transitions arrive through their own calls.
+    public func configure(with _: AudioEngineConfiguration) async throws {}
 
-    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB _: Float) async {
+    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage _: GainStagePlan) async {
         if overlap > 0 {
             Log.logger(.audioEngine).info(
                 "An overlap of \(overlap, privacy: .public)s is not rendered by this engine; preparing the stop/start fallback"
@@ -441,17 +456,27 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         applyPlaybackRate(rate)
     }
 
-    public func applyReplayGain(_ gainDB: Float) async {
-        currentGainDB = gainDB.isFinite ? gainDB : 0
+    public func applyGainStage(_ plan: GainStagePlan) async {
+        activeGainStage = plan.withoutBoost(.engine)
         applyChainVolumes()
+    }
+
+    /// AudioKit's chains have no limiter, so the policy plans no boost here.
+    public var supportsPositiveGain: Bool {
+        false
     }
 
     public var supportsEQ: Bool {
         get async { false }
     }
 
-    public func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainDB: Float) async throws {
+    public func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainStage: GainStagePlan) async throws {
         transportFadeGeneration = nil
+        // A crossfade that supersedes a pause or resume fade starts from the
+        // chain's full level, as the native adapter does, so the superseded
+        // fade's weight does not carry over to the incoming chain.
+        transportFadeWeight = 1
+        applyChainVolumes()
         try Task.checkCancellation()
         try checkInitialization()
         cancelCrossfade(rearmSourceCompletion: true)
@@ -471,9 +496,9 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
 
         currentPlaybackRate = playbackRate
         applyPlaybackRate(playbackRate)
-        // The outgoing chain keeps its own ReplayGain for the whole ramp; the
-        // target's gain applies only to the incoming chain.
-        crossfadeTargetGainDB = gainDB.isFinite ? gainDB : 0
+        // The outgoing chain keeps its own gain stage for the whole ramp; the
+        // target's applies only to the incoming chain.
+        crossfadeTargetGainStage = gainStage.withoutBoost(.engine)
         activeChainWeight = 1
         inactiveChainWeight = 0
         applyChainVolumes()
@@ -778,30 +803,25 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         (!primaryPitch.isStarted, !secondaryPitch.isStarted)
     }
 
-    /// Fold user volume, each chain's ReplayGain and the crossfade weights
+    /// Fold user volume, each chain's gain stage and the crossfade weights
     /// into the player volumes. Outside a crossfade the inactive weight is 0.
     private func applyChainVolumes() {
-        activePlayer.volume = chainVolume(gainDB: currentGainDB, weight: activeChainWeight) * transportFadeWeight
+        activePlayer.volume = chainVolume(gainStage: activeGainStage, weight: activeChainWeight) * transportFadeWeight
         inactivePlayer.volume = chainVolume(
-            gainDB: crossfadeTargetGainDB ?? currentGainDB,
+            gainStage: crossfadeTargetGainStage ?? activeGainStage,
             weight: inactiveChainWeight
         )
     }
 
-    private func chainVolume(gainDB: Float, weight: AUValue) -> AUValue {
-        AUValue(_volume) * Self.linearGain(for: gainDB) * weight
+    private func chainVolume(gainStage: GainStagePlan, weight: AUValue) -> AUValue {
+        AUValue(_volume) * Self.linearGain(for: gainStage) * weight
     }
 
     /// Player volume is a linear scalar that AudioKit amplifies above 1. Keep
-    /// it within unity, as `AVAudioEngineAdapter` does, so positive
-    /// ReplayGain is represented by the ceiling rather than clipping.
-    static func linearGain(for gainDB: Float) -> AUValue {
-        pow(10, AudioEngineFormatEvidence.renderedGainDB(forRequested: gainDB) / 20)
-    }
-
-    /// The gain the active chain renders, which eligibility grades.
-    private var renderedGainDB: Float {
-        AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGainDB)
+    /// it within unity, as `AVAudioEngineAdapter` does: the player renders
+    /// the plan's trim, which is never positive.
+    static func linearGain(for gainStage: GainStagePlan) -> AUValue {
+        pow(10, gainStage.trimDB / 20)
     }
 
     /// Transport position. While playing it is read from the active player;
@@ -830,8 +850,8 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         activePlayer.stop()
         swap(&activePlayer, &inactivePlayer)
         swap(&activePitch, &inactivePitch)
-        currentGainDB = crossfadeTargetGainDB ?? currentGainDB
-        crossfadeTargetGainDB = nil
+        activeGainStage = crossfadeTargetGainStage ?? activeGainStage
+        crossfadeTargetGainStage = nil
         activeChainWeight = 1
         inactiveChainWeight = 0
         applyChainVolumes()
@@ -876,7 +896,7 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService, Observab
         crossfadeGeneration = nil
         // The outgoing chain kept its own gain throughout the ramp, so
         // dropping the target's gain restores the source level exactly.
-        crossfadeTargetGainDB = nil
+        crossfadeTargetGainStage = nil
         inactivePlayer.stop()
         activeChainWeight = 1
         inactiveChainWeight = 0

@@ -62,7 +62,8 @@ extension PlaybackQueueHandling {
 @MainActor
 final class PlaybackController {
     typealias DiagnosticsHandler = @MainActor (Track, AudioFileInfo?) async -> Void
-    typealias TrackCompletionHandler = @MainActor () async -> Void
+    /// Receives the transport generation the completing track belonged to.
+    typealias TrackCompletionHandler = @MainActor (_ completedTransport: UInt64) async -> Void
     typealias LoopCheckHandler = @MainActor (TimeInterval) -> TimeInterval?
 
     /// Foreground cadence keeps the visible progress and A-B loop boundary
@@ -78,7 +79,66 @@ final class PlaybackController {
     private struct PreparedSuccessor: Equatable {
         let ownerID: UUID
         let nextID: UUID
+        /// The handover the engine was armed with.
+        let transition: TransitionPlan
+        /// The plan the successor's chain was armed with. Adoption keeps it
+        /// only when re-planning would flip the limiter on the sounding chain.
+        let gainStage: ResolvedGainStage
+        /// Seconds the incoming chain starts before the boundary; 0 when gapless.
+        let overlap: TimeInterval
+        /// Whether the owner's chain rendered through its limiter: the engine
+        /// aligned the incoming start to that chain's latency.
+        let ownerLimiterEngaged: Bool
+        /// The owner's engine duration and position, the clock and the rate
+        /// when the successor was armed: the engine scheduled the incoming
+        /// chain against them.
+        let ownerDuration: TimeInterval
+        let ownerPosition: TimeInterval
+        let armedAt: Date
+        let playbackRate: Double
+        /// Whether the engine was asked to arm the handover. With Gapless off
+        /// a boundary with no overlap is recorded unscheduled: the next track
+        /// starts normally at completion, never through a crossfade.
+        let scheduled: Bool
     }
+
+    /// A plan with the inputs it was resolved from, so an EQ change can
+    /// re-derive its headroom without re-resolving the request.
+    private struct ResolvedGainStage: Equatable {
+        let plan: GainStagePlan
+        let truePeakDBTP: Float?
+        let context: GainStagePolicy.Context
+
+        /// The same request and true peak under another EQ or headroom
+        /// state: only the headroom predicate can move.
+        func rederivingHeadroom(equalizerEnabled: Bool, headroomEnabled: Bool) -> ResolvedGainStage {
+            let context = GainStagePolicy.Context(
+                positiveGainEnabled: context.positiveGainEnabled,
+                engineSupportsBoost: context.engineSupportsBoost,
+                channelCount: context.channelCount,
+                headroomEnabled: headroomEnabled,
+                equalizerEnabled: equalizerEnabled,
+                playbackRate: context.playbackRate
+            )
+            return ResolvedGainStage(
+                plan: GainStagePolicy.plan(requestedDB: plan.requestedDB, truePeakDBTP: truePeakDBTP, context: context),
+                truePeakDBTP: truePeakDBTP,
+                context: context
+            )
+        }
+    }
+
+    /// The gain stage resolved for the track instance owning transport.
+    private struct ActiveGainStage: Equatable {
+        let trackID: UUID
+        let resolved: ResolvedGainStage
+
+        var plan: GainStagePlan { resolved.plan }
+    }
+
+    /// Margin around an armed handover inside which re-arming could reach an
+    /// incoming chain that is already audible.
+    static let rearmSafetyMargin: TimeInterval = 1
 
     private let sessionManager: any AudioSessionService
     private let formatDetectionManager: any FormatDetectionService
@@ -112,10 +172,32 @@ final class PlaybackController {
     /// every later gain resolution for it (resume, settings change, recovery)
     /// sees the same value.
     private var activeLoudnessProfile: TrackLoudnessProfile?
+    /// Channel count of the track owning transport, when its format was
+    /// detected; the policy refuses boost above two channels.
+    private var activeChannelCount: Int?
+    /// Fixed once the track renders; only `reapplyPlaybackParameters()` and
+    /// media-services recovery re-plan it.
+    private var activeGainStage: ActiveGainStage?
     private var crossfadeGeneration: UUID?
+    /// The transport the in-flight crossfade's target takes at commit; only
+    /// a completion carrying it is held for the commit.
+    private var crossfadeTargetTransport: UInt64?
     private var pendingCrossfadeCompletion = false
     private var preparedSuccessor: PreparedSuccessor?
     private var preparationRefreshGeneration: UInt64 = 0
+    /// Orders successor arming, which runs from play, resume, seek, selection
+    /// and the queue refresh chain without being serialized with them. Each
+    /// arming takes the next value; a command that drops the successor
+    /// advances it, so an arming that resumes after either is stale.
+    private var armingGeneration: UInt64 = 0
+    /// Advances whenever transport changes owner: a start or crossfade the
+    /// engine committed to, a stop, or a recovery. A natural completion
+    /// belongs to the value it saw; a later one means it is obsolete.
+    private(set) var transportGeneration: UInt64 = 0
+    /// Source of unique transport generations; a crossfade takes its
+    /// target's value before the fade, so the target's completion handler
+    /// can carry it.
+    private var transportGenerationCounter: UInt64 = 0
     private var isApplicationActive = true
     private var isLoopMonitoringActive = false
 
@@ -177,12 +259,31 @@ final class PlaybackController {
         guard isApplicationActive != isActive else { return }
         isApplicationActive = isActive
         progressTimer.updatePollInterval(progressPollInterval)
+        updateProgressContinuityThreshold()
     }
 
     func setLoopMonitoringActive(_ isActive: Bool) {
         guard isLoopMonitoringActive != isActive else { return }
         isLoopMonitoringActive = isActive
         progressTimer.updatePollInterval(progressPollInterval)
+        updateProgressContinuityThreshold()
+    }
+
+    /// A progress tick advances about `playbackRate * pollInterval`; twice
+    /// that (and never less than the 1x default) still counts as continuous,
+    /// so a background tick at 2x is not treated as a seek that rewrites and
+    /// reloads the widget every second.
+    static func progressContinuityThreshold(playbackRate: Double, pollInterval: TimeInterval) -> TimeInterval {
+        let rate = playbackRate.isFinite && playbackRate > 0 ? playbackRate : 1
+        let interval = pollInterval.isFinite && pollInterval > 0 ? pollInterval : foregroundProgressPollInterval
+        return max(PlaybackStateChange.defaultContinuityThreshold, 2 * rate * interval)
+    }
+
+    private func updateProgressContinuityThreshold() {
+        stateManager.continuousProgressThreshold = Self.progressContinuityThreshold(
+            playbackRate: engineManager.configuration.playbackRate,
+            pollInterval: progressPollInterval
+        )
     }
 
     // MARK: - Playback Commands
@@ -232,11 +333,20 @@ final class PlaybackController {
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
         let previousOutputRequest = activeOutputRequest
+        let previousNegotiation = lastOutputNegotiation
+        let previousLoudnessProfile = activeLoudnessProfile
+        let previousChannelCount = activeChannelCount
         var requestedOutput = false
         // Everything before the engine is touched (format detection and
         // session activation) leaves the current transport audible. A failure
         // there keeps the prior playback; after it, the engine is stopped.
         var engineTouched = false
+        // Set once the engine renders, or is about to load, the new track:
+        // the prior track can no longer resume. From then on a cancellation
+        // (pause, seek, a newer request) lets the start finish, and the
+        // cancelling command applies to the started track.
+        var transportCommitted = false
+        var armedSuccessor: PreparedSuccessor?
         var activeEngine: AudioEngineService?
 
         do {
@@ -251,9 +361,12 @@ final class PlaybackController {
             logger.info("Detected format for playback: \(info.format.displayName, privacy: .public)")
 
             engineTouched = true
-            preparedSuccessor = nil
+            armedSuccessor = preparedSuccessor
+            dropPreparedSuccessor()
             let preparedEngine = engineManager.currentEngine
-            let preparedTransition = if let preparedEngine {
+            // A deferred engine switch is applied by `ensureEngine`, so the
+            // old engine's preparation is not adopted.
+            let preparedTransition = if let preparedEngine, !engineManager.hasPendingEngineSwitch {
                 await preparedEngine.consumePreparedTransition(to: audioTrack.url)
             } else {
                 PreparedTrackTransition.none
@@ -267,57 +380,83 @@ final class PlaybackController {
                         "Adopted preloaded track with a stop/start fallback; no render-boundary gapless claim"
                     )
                 }
+                // The engine already renders the adopted track.
+                transportCommitted = true
+                transportGeneration = nextTransportGeneration()
             } else {
                 engine = try await engineManager.ensureEngine(for: info)
+                if !Self.isSameEngine(engine, preparedEngine) {
+                    // A replacement engine: the prior one no longer renders.
+                    transportCommitted = true
+                    transportGeneration = nextTransportGeneration()
+                }
             }
             activeEngine = engine
-            try Task.checkCancellation()
+            if !transportCommitted { try Task.checkCancellation() }
 
             // Verify what the session gave before anything is loaded. An
             // adopted gapless transition already renders at this rate, so it
             // takes the session as it is instead of waiting out settle windows.
             let negotiation = await negotiator.verify(request, allowSettling: !adoptedPreparedTransition)
             lastOutputNegotiation = negotiation
-            try Task.checkCancellation()
+            if !transportCommitted { try Task.checkCancellation() }
 
             activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
-            try Task.checkCancellation()
-            // The gain validated here is the gain applied below, so the
-            // eligibility verdict and the rendered chain cannot disagree.
-            let replayGain = replayGainValue(for: audioTrack, mode: engineManager.configuration.replayGainMode)
+            activeChannelCount = info.channels > 0 ? Int(info.channels) : nil
+            if !transportCommitted { try Task.checkCancellation() }
+            // The plan validated here is the plan applied below, so the
+            // eligibility verdict and the rendered chain cannot disagree. An
+            // adopted transition keeps the plan its chain was armed with only
+            // when the fresh plan would flip the limiter on the now sounding
+            // chain; otherwise the fresh plan applies.
+            let freshGainStage = resolveGainStage(
+                for: audioTrack, profile: activeLoudnessProfile, engine: engine, channelCount: activeChannelCount
+            )
+            let gainStage = if adoptedPreparedTransition,
+                               let armedSuccessor,
+                               armedSuccessor.nextID == audioTrack.id,
+                               armedSuccessor.gainStage.plan.limiterEngaged != freshGainStage.plan.limiterEngaged {
+                armedSuccessor.gainStage
+            } else {
+                freshGainStage
+            }
             if engineManager.configuration.performanceMode == .quality {
                 let validation = await validator.validateBitPerfectPlayback(
                     sourceFormat: info,
                     outputDevice: nil,
                     context: await engineManager.bitPerfectEligibilityContext(
-                        pendingGainDB: replayGain,
+                        pendingGain: gainStage.plan,
                         negotiation: negotiation
                     )
                 )
-                try Task.checkCancellation()
+                if !transportCommitted { try Task.checkCancellation() }
                 if !validation.isValid {
                     logger.warning("Bit-perfect eligibility check failed: \(validation.mismatchReason?.userFriendlyDescription ?? "Unknown", privacy: .private)")
                 }
             }
 
+            // Loading replaces what the engine renders: the start commits here.
+            if !transportCommitted {
+                transportCommitted = true
+                transportGeneration = nextTransportGeneration()
+            }
             stateManager.forceUpdateState(.loading())
 
             if !adoptedPreparedTransition {
                 try await engine.load(url: audioTrack.url)
-                try Task.checkCancellation()
             }
-            await applyPlaybackParameters(for: audioTrack, engine: engine, gainDB: replayGain)
-            try Task.checkCancellation()
+            activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
+            await applyPlaybackParameters(engine: engine, gainStage: gainStage.plan)
 
-            // Set completion handler for auto-advance.
-            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self))
+            // Set completion handler for auto-advance, bound to this start.
+            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
 
             if !adoptedPreparedTransition {
                 try await engine.play()
-                try Task.checkCancellation()
             }
 
             let startingTime: TimeInterval
+            var appliedInitialPosition: TimeInterval?
             if let initialPosition,
                initialPosition.isFinite,
                info.duration.isFinite,
@@ -325,8 +464,13 @@ final class PlaybackController {
                initialPosition > 0,
                initialPosition < info.duration {
                 try await engine.seek(to: initialPosition)
-                try Task.checkCancellation()
                 startingTime = initialPosition
+                appliedInitialPosition = initialPosition
+            } else if adoptedPreparedTransition {
+                // An armed overlap started the track before the boundary; it
+                // is already that far in when it is adopted.
+                let enginePosition = await engine.currentTime
+                startingTime = enginePosition.isFinite ? max(0, enginePosition) : 0
             } else {
                 startingTime = 0
             }
@@ -341,14 +485,11 @@ final class PlaybackController {
                 duration: info.duration,
                 currentTime: startingTime
             )
-            try Task.checkCancellation()
 
             startProgressTracking(engine: engine)
             await diagnosticsHandler(displayTrack, info)
-            try Task.checkCancellation()
             await prepareUpcomingTrack(engine: engine, after: audioTrack.id)
-            try Task.checkCancellation()
-            return startingTime > 0 ? startingTime : nil
+            return appliedInitialPosition
         } catch {
             guard engineTouched else {
                 await keepPriorTransportAfterUntouchedFailure(
@@ -356,10 +497,22 @@ final class PlaybackController {
                 )
                 throw error
             }
+            if !transportCommitted, error is CancellationError {
+                // Cancelled before the engine changed what it renders: the
+                // prior track is still loaded and audible, with its armed
+                // successor. Keep it, as for an untouched failure.
+                preparedSuccessor = armedSuccessor
+                lastOutputNegotiation = previousNegotiation
+                activeLoudnessProfile = previousLoudnessProfile
+                activeChannelCount = previousChannelCount
+                await keepPriorTransportAfterUntouchedFailure(reasserting: previousOutputRequest)
+                throw error
+            }
 
             progressTimer.stop()
             activeOutputRequest = nil
-            preparedSuccessor = nil
+            dropPreparedSuccessor()
+            activeGainStage = nil
             if let engine = activeEngine ?? engineManager.currentEngine {
                 await engine.stop()
             }
@@ -404,26 +557,23 @@ final class PlaybackController {
         try Task.checkCancellation()
 
         if let track = uiState.currentTrack {
-            await applyPlaybackParameters(for: track, engine: engine)
+            await applyPlaybackParameters(engine: engine, gainStage: gainStage(for: track, engine: engine))
             try Task.checkCancellation()
         }
 
         try await engine.play()
-        try Task.checkCancellation()
 
+        // The engine is audible again. Publish that even if this request was
+        // cancelled meanwhile: the command that cancelled it applies next, to
+        // a transport whose state matches the engine.
         let currentTime = await engine.currentTime
-        try Task.checkCancellation()
         let duration = await engine.duration
-        try Task.checkCancellation()
         publishTransportState(.playing(currentTime: currentTime, duration: duration))
 
         if let track = uiState.currentTrack {
             await updateNowPlayingInfo(track: track, duration: duration, currentTime: currentTime)
-            try Task.checkCancellation()
             await prepareUpcomingTrack(engine: engine, after: track.id)
-            try Task.checkCancellation()
             await diagnosticsHandler(track, nil)
-            try Task.checkCancellation()
         }
 
         startProgressTracking(engine: engine)
@@ -439,7 +589,7 @@ final class PlaybackController {
 
         progressTimer.stop()
         // Pausing drops the engine's armed successor; resume re-prepares it.
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         await engine.pause()
 
         // A resume, seek, or load that landed during the engine's pause fade
@@ -464,7 +614,9 @@ final class PlaybackController {
     func stop() async {
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
+        activeGainStage = nil
+        transportGeneration = nextTransportGeneration()
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -483,6 +635,13 @@ final class PlaybackController {
     /// as stopped at position zero, and resuming reloads it from the start.
     /// Audio-session release remains the caller's terminal decision.
     func finishQueuePlayback() async {
+        await stopKeepingSurface(at: 0)
+    }
+
+    /// Stops transport without tearing down the playback surface: the track
+    /// stays displayed, and in Now Playing as stopped at `position`.
+    /// Resuming reloads it; where it resumes is the caller's to record.
+    func stopKeepingSurface(at position: TimeInterval) async {
         guard let track = uiState.currentTrack else {
             await stop()
             return
@@ -491,7 +650,8 @@ final class PlaybackController {
         let duration = stateManager.currentState.duration ?? track.duration
         crossfadeGeneration = nil
         pendingCrossfadeCompletion = false
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
+        transportGeneration = nextTransportGeneration()
         progressTimer.stop()
 
         if let engine = engineManager.currentEngine {
@@ -505,9 +665,64 @@ final class PlaybackController {
         await updateNowPlayingInfo(
             track: track,
             duration: duration,
-            currentTime: 0,
+            currentTime: max(0, position),
             playbackRate: 0
         )
+    }
+
+    /// The engine failed to restart after a configuration change while
+    /// transport showed playing, and renders nothing. Leave "playing" for an
+    /// error state that keeps the position, so Play reloads the track there
+    /// (a full start renegotiates the new route). A paused transport is left
+    /// alone: the listener heard nothing stop, and resuming surfaces any
+    /// failure that remains. A failure that a later command already overcame
+    /// (the engine plays again) is stale. Returns whether transport changed.
+    ///
+    /// The error state is published before anything else is awaited, so a
+    /// start or resume from then on sees it and reloads with a fresh start
+    /// (a new transport and completion handler). Returns whether the failed
+    /// transport still owns playback afterwards; a reload that began while the
+    /// engine was being silenced owns it otherwise.
+    @discardableResult
+    func handleEngineConfigurationRecoveryFailure() async -> Bool {
+        guard stateManager.currentState.isPlaying, let engine = engineManager.currentEngine else { return false }
+        let transport = transportGeneration
+        // The position comes from the engine before anything pauses it; a
+        // pause may not keep the frame.
+        let enginePosition = await engine.currentTime
+        guard !(await engine.isPlaying),
+              transport == transportGeneration,
+              stateManager.currentState.isPlaying,
+              Self.isSameEngine(engine, engineManager.currentEngine)
+        else {
+            return false
+        }
+        let statePosition = stateManager.currentState.currentTime
+        let duration = stateManager.currentState.duration
+        let position = enginePosition.isFinite && enginePosition > 0 ? enginePosition : statePosition
+        crossfadeGeneration = nil
+        pendingCrossfadeCompletion = false
+        dropPreparedSuccessor()
+        let failedTransport = nextTransportGeneration()
+        transportGeneration = failedTransport
+        progressTimer.stop()
+        stateManager.forceUpdateState(.error(
+            .playbackFailed(reason: "Audio engine could not restart after a configuration change"),
+            lastKnownTime: position
+        ))
+        // Nothing may render under the error state, even if the graph comes
+        // back on its own.
+        await engine.pause()
+        guard transportGeneration == failedTransport else { return false }
+        if let track = uiState.currentTrack {
+            await updateNowPlayingInfo(
+                track: track,
+                duration: duration ?? track.duration,
+                currentTime: position ?? 0,
+                playbackRate: 0
+            )
+        }
+        return transportGeneration == failedTransport
     }
 
     /// Re-negotiate the active output request after the system changes
@@ -558,7 +773,7 @@ final class PlaybackController {
         let duration = await engine.duration
         stateManager.updateState(.seeking(targetTime: time, currentTime: currentTime))
         // Engines drop an armed gapless successor when they reschedule.
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
 
         do {
             try await engine.seek(to: time)
@@ -623,52 +838,72 @@ final class PlaybackController {
         commit: @MainActor () throws -> Void = {}
     ) async throws {
         let audioTrack = queueEntry ?? snapshot.audioTrack
-        guard let engine = engineManager.currentEngine else {
-            try await play(snapshot: snapshot, queueEntry: audioTrack)
-            try commit()
+        // Without an engine, or with a switch deferred to the next load, the
+        // target starts through `play`, which creates the engine it needs.
+        guard let engine = engineManager.currentEngine, !engineManager.hasPendingEngineSwitch else {
+            try await startInsteadOfCrossfade(snapshot: snapshot, queueEntry: audioTrack, commit: commit)
             return
         }
 
         // Validate the target before the engine is touched, as `play` does: an
         // unreadable or missing file keeps the current track audible and throws
         // a detection error that queue navigation can mark as unplayable.
-        _ = try await formatDetectionManager.detectFormat(at: audioTrack.url)
+        let info = try await formatDetectionManager.detectFormat(at: audioTrack.url)
         try Task.checkCancellation()
+        let targetRequest = outputRequest(for: info)
+        if let activeOutputRequest, Self.needsOutputNegotiation(from: activeOutputRequest, to: targetRequest) {
+            // A crossfade keeps the session as it is; another rate or channel
+            // count needs the output negotiation only a start runs.
+            try await startInsteadOfCrossfade(snapshot: snapshot, queueEntry: audioTrack, commit: commit)
+            return
+        }
 
         let generation = UUID()
         crossfadeGeneration = generation
         pendingCrossfadeCompletion = false
-        preparedSuccessor = nil
+        let hadArmedSuccessor = preparedSuccessor?.scheduled == true
+        dropPreparedSuccessor()
         let previousState = stateManager.currentState
         let previousTrack = uiState.currentTrack
+        let targetTransport = nextTransportGeneration()
+        crossfadeTargetTransport = targetTransport
         do {
-            activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
+            let profile = await loudnessProfile(for: audioTrack.id)
             guard crossfadeGeneration == generation else { throw CancellationError() }
-            let gain = replayGainValue(for: audioTrack, mode: engineManager.configuration.replayGainMode)
+            let channelCount = info.channels > 0 ? Int(info.channels) : (snapshot.channels > 0 ? snapshot.channels : nil)
+            let gainStage = resolveGainStage(for: audioTrack, profile: profile, engine: engine, channelCount: channelCount)
+            activeLoudnessProfile = profile
+            if hadArmedSuccessor {
+                // The crossfade takes the inactive chain; an armed handover and
+                // its overlap ramp must not keep writing to it.
+                await engine.invalidatePreparedTransition()
+                guard crossfadeGeneration == generation else { throw CancellationError() }
+            }
+            // During the fade the engine reports only the target's completion
+            // (it can end inside the fade), so the handler carries the
+            // transport the target takes at commit.
+            engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: targetTransport))
             try await engine.crossfade(
                 to: audioTrack.url,
                 duration: engineManager.configuration.crossfadeDuration,
                 playbackRate: engineManager.configuration.playbackRate,
-                gainDB: gain,
+                gainStage: gainStage.plan,
             )
             guard crossfadeGeneration == generation else { throw CancellationError() }
+            transportGeneration = targetTransport
+            activeChannelCount = channelCount
+            activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
             // The adapter has committed. Queue identity must commit before any
             // metadata await can deliver the target's natural completion.
             try commit()
 
             let displayTrack = snapshot.makeDisplayTrack()
-            if snapshot.sampleRate > 0, snapshot.sampleRate.isFinite {
+            if targetRequest.sampleRate > 0, targetRequest.sampleRate.isFinite {
                 // A crossfade does not re-prepare the session; it reports the
-                // session as it is so diagnostics describe the target track.
-                let request = OutputRequest(
-                    sampleRate: snapshot.sampleRate,
-                    channelCount: max(1, snapshot.channels),
-                    bitDepth: snapshot.bitDepth,
-                    performanceMode: engineManager.configuration.performanceMode,
-                    fixedSampleRate: engineManager.configuration.heldOutputSampleRate
-                )
-                activeOutputRequest = request
-                lastOutputNegotiation = await negotiator.verify(request, allowSettling: false)
+                // session as it is, graded against the target's detected format,
+                // so diagnostics describe the target track.
+                activeOutputRequest = targetRequest
+                lastOutputNegotiation = await negotiator.verify(targetRequest, allowSettling: false)
                 guard crossfadeGeneration == generation else { throw CancellationError() }
             }
             uiState.setCurrentTrack(displayTrack)
@@ -680,18 +915,26 @@ final class PlaybackController {
             )
             guard crossfadeGeneration == generation else { throw CancellationError() }
             startProgressTracking(engine: engine)
-            await diagnosticsHandler(displayTrack, nil)
+            await diagnosticsHandler(displayTrack, info)
             guard crossfadeGeneration == generation else { throw CancellationError() }
             crossfadeGeneration = nil
             if pendingCrossfadeCompletion {
                 pendingCrossfadeCompletion = false
+                let transport = transportGeneration
                 Task { @MainActor [weak self] in
                     guard let self, self.uiState.currentTrack?.id == displayTrack.id,
                           self.stateManager.currentState.isPlaying else { return }
-                    await self.handleTrackCompletion()
+                    await self.handleTrackCompletion(transport: transport)
                 }
+            } else {
+                // The target owns transport now; arm its successor as a start does.
+                await prepareUpcomingTrack(engine: engine, after: audioTrack.id)
             }
         } catch {
+            if transportGeneration != targetTransport {
+                // Not committed: the source keeps transport, and its completion.
+                engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
+            }
             guard crossfadeGeneration == generation else { throw error }
             crossfadeGeneration = nil
             pendingCrossfadeCompletion = false
@@ -710,6 +953,26 @@ final class PlaybackController {
         }
     }
 
+    /// Starts a crossfade's target through `play` when it cannot fade, then
+    /// commits it. If the queue rejects the commit, the started track is
+    /// stopped, as a direct start's is, so it never plays uncommitted; a
+    /// superseded commit leaves transport to the newer request.
+    private func startInsteadOfCrossfade(
+        snapshot: PlayableTrackSnapshot,
+        queueEntry: AudioTrack,
+        commit: @MainActor () throws -> Void
+    ) async throws {
+        try await play(snapshot: snapshot, queueEntry: queueEntry)
+        do {
+            try commit()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            await stop()
+            throw error
+        }
+    }
+
     /// Rebuild playback after AVFoundation resets media services.
     ///
     /// The replacement engine is loaded and positioned but intentionally left
@@ -722,7 +985,8 @@ final class PlaybackController {
         preservedPosition: TimeInterval
     ) async throws {
         progressTimer.stop()
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
+        transportGeneration = nextTransportGeneration()
 
         let request = outputRequest(for: info)
         await negotiator.prepare(request)
@@ -734,8 +998,13 @@ final class PlaybackController {
         try await engine.load(url: audioTrack.url)
         lastOutputNegotiation = await negotiator.verify(request)
         activeLoudnessProfile = await loudnessProfile(for: audioTrack.id)
-        await applyPlaybackParameters(for: audioTrack, engine: engine)
-        engine.setCompletionHandler(Self.makeCompletionHandler(owner: self))
+        activeChannelCount = info.channels > 0 ? Int(info.channels) : nil
+        // The replacement engine is planned for afresh: its boost support
+        // may differ from the engine it replaces.
+        let gainStage = resolveGainStage(for: audioTrack, profile: activeLoudnessProfile, engine: engine, channelCount: activeChannelCount)
+        activeGainStage = ActiveGainStage(trackID: audioTrack.id, resolved: gainStage)
+        await applyPlaybackParameters(engine: engine, gainStage: gainStage.plan)
+        engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
 
         if position > 0 {
             try await engine.seek(to: position)
@@ -751,35 +1020,92 @@ final class PlaybackController {
             currentTime: position,
             playbackRate: 0
         )
-        await prepareUpcomingTrack(engine: engine)
+        // The rebuilt engine stays paused; resume arms its successor, as after
+        // any pause.
     }
 
     // MARK: - Helpers
 
+    /// Whether moving from `current` to `target` changes what the session
+    /// is asked for: the requested rate (the source rate, or the held fixed
+    /// rate) or the channel count.
+    static func needsOutputNegotiation(from current: OutputRequest, to target: OutputRequest) -> Bool {
+        current.requestedSampleRate != target.requestedSampleRate || current.channelCount != target.channelCount
+    }
+
+    private static func isSameEngine(_ lhs: AudioEngineService?, _ rhs: AudioEngineService?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        return (lhs as AnyObject) === (rhs as AnyObject)
+    }
+
+    /// The handler carries the transport generation of the start that
+    /// installed it, so a completion is attributed to the track the engine
+    /// was rendering, not to whatever owns transport by the time it is
+    /// handled.
     private nonisolated static func makeCompletionHandler(
-        owner: PlaybackController
+        owner: PlaybackController,
+        transport: UInt64
     ) -> () -> Void {
         { [weak owner] in
             Task { @MainActor [weak owner] in
-                await owner?.handleTrackCompletion()
+                await owner?.handleTrackCompletion(transport: transport)
             }
         }
     }
 
-    /// `gainDB` lets a caller that already resolved the track's gain (for
-    /// validation) apply exactly that value.
-    private func applyPlaybackParameters(
-        for track: any TrackProtocol,
-        engine: AudioEngineService,
-        gainDB: Float? = nil
-    ) async {
+    private func applyPlaybackParameters(engine: AudioEngineService, gainStage: GainStagePlan) async {
         await engine.setPlaybackRate(engineManager.configuration.playbackRate)
-        let gain = gainDB ?? replayGainValue(for: track, mode: engineManager.configuration.replayGainMode)
-        await engine.applyReplayGain(gain)
+        updateProgressContinuityThreshold()
+        await engine.applyGainStage(gainStage)
     }
 
-    private func replayGainValue(for track: any TrackProtocol, mode: ReplayGainMode) -> Float {
-        replayGainValue(for: track, mode: mode, profile: activeLoudnessProfile)
+    /// The plan of the track instance owning transport, resolved now when
+    /// that track has none yet.
+    private func gainStage(for track: any TrackProtocol, engine: AudioEngineService) -> GainStagePlan {
+        if let activeGainStage, activeGainStage.trackID == track.id {
+            return activeGainStage.plan
+        }
+        return replanActiveGainStage(for: track, engine: engine)
+    }
+
+    @discardableResult
+    private func replanActiveGainStage(for track: any TrackProtocol, engine: AudioEngineService) -> GainStagePlan {
+        let resolved = resolveGainStage(
+            for: track, profile: activeLoudnessProfile, engine: engine, channelCount: activeChannelCount
+        )
+        activeGainStage = ActiveGainStage(trackID: track.id, resolved: resolved)
+        return resolved.plan
+    }
+
+    /// Resolve how `track` is rendered under the current settings, EQ state,
+    /// playback rate and engine. `channelCount` is `nil` when the format is
+    /// not known yet; the engine then enforces the channel limit itself.
+    private func resolveGainStage(
+        for track: any TrackProtocol,
+        profile: TrackLoudnessProfile?,
+        engine: AudioEngineService?,
+        channelCount: Int?
+    ) -> ResolvedGainStage {
+        let configuration = engineManager.configuration
+        let trackProfile = profile.flatMap { $0.trackID == track.id ? $0 : nil }
+        let truePeak = trackProfile?.truePeakDBTP.flatMap { $0.isFinite ? $0 : nil }
+        let context = GainStagePolicy.Context(
+            positiveGainEnabled: configuration.positiveGainEnabled,
+            engineSupportsBoost: engine?.supportsPositiveGain ?? false,
+            channelCount: channelCount,
+            headroomEnabled: configuration.headroomEnabled,
+            equalizerEnabled: engineManager.equalizerConfiguration.isEnabled,
+            playbackRate: configuration.playbackRate
+        )
+        return ResolvedGainStage(
+            plan: GainStagePolicy.plan(
+                requestedDB: replayGainValue(for: track, mode: configuration.replayGainMode, profile: trackProfile),
+                truePeakDBTP: truePeak,
+                context: context
+            ),
+            truePeakDBTP: truePeak,
+            context: context
+        )
     }
 
     private func replayGainValue(
@@ -801,8 +1127,8 @@ final class PlaybackController {
 
     /// Gain that brings an untagged track's integrated loudness to the
     /// transition target, when an on-device analysis exists for it. Clamped to
-    /// the range tags are trusted over; positive gain is still capped by the
-    /// engine's unity ceiling.
+    /// the range tags are trusted over; positive gain is still bounded by
+    /// `GainStagePolicy`.
     private func loudnessDerivedGain(for track: any TrackProtocol, profile: TrackLoudnessProfile?) -> Float? {
         guard let profile,
               profile.trackID == track.id,
@@ -823,36 +1149,72 @@ final class PlaybackController {
         return await loudnessProfileProvider.loudnessProfile(forTrack: trackID)
     }
 
-    /// Preparation arms the engine for the successor whenever gapless is on
-    /// and a crossfade will not own the inactive player at completion: with
-    /// transitions off, with the crossfade slider at zero, or under smart
-    /// transitions, where the plan decides per pair.
-    private var isGaplessPreparationEligible: Bool {
+    /// Preparation arms the engine for the successor whenever gapless is on:
+    /// a render boundary with transitions off or the crossfade slider at
+    /// zero, the configured crossfade as an overlap in crossfade mode, and
+    /// the per-pair plan under smart transitions (the configured crossfade
+    /// as an overlap when an analysis is missing). A configured crossfade is
+    /// armed only on an engine that renders overlaps; on AudioKit, whose
+    /// scheduled transition is a stop/start fallback, completion starts it.
+    ///
+    /// The Gapless toggle governs render-boundary arming (and AudioKit's
+    /// preload fallback). An overlap the engine renders, a crossfade or a
+    /// smart handover, is armed whether or not it is on: Settings promises
+    /// that those modes overlap, and with nothing armed the fade would start
+    /// from silence after the outgoing track ended.
+    private var isSuccessorPreparationEligible: Bool {
         let configuration = engineManager.configuration
-        return configuration.enableGapless
-            && (configuration.transitionMode != .crossfade || configuration.crossfadeDuration == 0)
+        // A deferred engine switch applies at the next load; an armed
+        // successor would carry the old engine across the boundary.
+        guard !engineManager.hasPendingEngineSwitch else { return false }
+        let rendersOverlap = engineManager.currentEngineRendersOverlap
+        switch configuration.transitionMode {
+        case .off:
+            return configuration.enableGapless
+        case .crossfade:
+            return configuration.crossfadeDuration > 0 ? rendersOverlap : configuration.enableGapless
+        case .smart:
+            // Every pair is planned: an overlap arms when the engine renders
+            // it (or Gapless allows AudioKit's preload), and a gapless pair
+            // with Gapless off is recorded as a normal start.
+            return true
+        }
     }
 
-    /// Natural completion crossfades only when nothing is armed for it: the
-    /// crossfade mode with a duration, or a smart plan that fell back to the
-    /// configured crossfade because an analysis was missing.
+    /// Whether a handover with `overlap` may be armed: always when the
+    /// engine renders the overlap, otherwise only with Gapless on.
+    private func mayArm(overlap: TimeInterval) -> Bool {
+        engineManager.configuration.enableGapless || (overlap > 0 && engineManager.currentEngineRendersOverlap)
+    }
+
+    /// Natural completion crossfades only when nothing is armed for it: a
+    /// configured crossfade (crossfade mode, or a smart plan that fell back
+    /// to it because an analysis was missing) on an engine that renders no
+    /// overlap.
     var shouldCrossfadeAtCompletion: Bool {
         let configuration = engineManager.configuration
         switch configuration.transitionMode {
         case .off:
             return false
-        case .crossfade:
-            return configuration.crossfadeDuration > 0
-        case .smart:
+        case .crossfade, .smart:
             return preparedSuccessor == nil && configuration.crossfadeDuration > 0
         }
     }
 
+    /// Arms the engine with the successor of `trackID` (by default the
+    /// queue's current track) while transport plays on `engine`. After its
+    /// awaits it re-checks that it is still the latest arming and that the
+    /// engine, transport and successor are unchanged; a stale arming neither
+    /// schedules nor publishes, and a paused or stopped engine is never armed.
     private func prepareUpcomingTrack(
         engine: AudioEngineService,
         after trackID: UUID? = nil
     ) async {
-        guard isGaplessPreparationEligible,
+        armingGeneration &+= 1
+        let generation = armingGeneration
+        guard isSuccessorPreparationEligible,
+              stateManager.currentState.isPlaying,
+              Self.isSameEngine(engine, engineManager.currentEngine),
               let ownerID = trackID ?? queueManager.currentTrack?.id,
               let nextTrack = queueManager.peekNextAfterCompletion(after: ownerID)
         else {
@@ -860,27 +1222,109 @@ final class PlaybackController {
             return
         }
 
-        let transition = await transitionPlan(from: ownerID, to: nextTrack)
+        let transition = await transitionPlan(from: ownerID, to: nextTrack, engine: engine)
+        let overlap: TimeInterval
         switch transition.plan {
+        case let .crossfade(duration) where engineManager.currentEngineRendersOverlap:
+            // Crossfade mode, or a smart plan that fell back to the configured
+            // crossfade for want of an analysis: the pair overlaps across the
+            // duration before the boundary, so the fade-out and fade-in sound
+            // together.
+            overlap = duration
         case .crossfade:
-            // Completion starts the configured crossfade; nothing is armed.
+            // AudioKit renders no overlap: completion starts the configured
+            // crossfade; nothing is armed.
             preparedSuccessor = nil
             return
         case .gapless:
-            await engine.scheduleTransition(to: nextTrack.url, overlap: 0, gainDB: transition.nextGainDB)
+            overlap = 0
         case let .overlap(seconds):
-            await engine.scheduleTransition(to: nextTrack.url, overlap: seconds, gainDB: transition.nextGainDB)
+            overlap = seconds
         }
-        preparedSuccessor = PreparedSuccessor(ownerID: ownerID, nextID: nextTrack.id)
+        // Gapless off leaves a boundary with no overlap to a normal start,
+        // recorded unscheduled so completion does not crossfade. An overlap the
+        // engine does not render then falls back to the completion crossfade.
+        let schedules = mayArm(overlap: overlap)
+        guard schedules || overlap == 0 else {
+            preparedSuccessor = nil
+            return
+        }
+        let ownerDuration = await engine.duration
+        let ownerPosition = await engine.currentTime
+        guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
+        // The clock and the rate the engine schedules against, read together.
+        let armedAt = nowProvider()
+        let armedRate = engineManager.configuration.playbackRate
+        var armedOverlap = overlap
+        if schedules {
+            await engine.scheduleTransition(to: nextTrack.url, overlap: overlap, gainStage: transition.nextGainStage.plan)
+            if engineManager.currentEngineRendersOverlap {
+                // Record what the engine really armed. It declines, for example,
+                // before the source has rendered or across a format change.
+                if let armed = await engine.armedTransitionOverlap {
+                    armedOverlap = armed
+                } else if overlap > 0 {
+                    guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else {
+                        return
+                    }
+                    // Not armed: completion runs the configured crossfade
+                    // instead of cutting to the next track.
+                    logger.info("The engine did not arm the overlap; completion will crossfade")
+                    preparedSuccessor = nil
+                    return
+                }
+                // A declined gapless boundary starts normally at completion.
+            }
+        }
+        guard isArmingCurrent(generation, engine: engine, ownerID: ownerID, nextID: nextTrack.id) else { return }
+        preparedSuccessor = PreparedSuccessor(
+            ownerID: ownerID,
+            nextID: nextTrack.id,
+            transition: transition.plan,
+            gainStage: transition.nextGainStage,
+            overlap: armedOverlap,
+            ownerLimiterEngaged: ownerLimiterEngaged(ownerID),
+            ownerDuration: ownerDuration,
+            ownerPosition: ownerPosition,
+            armedAt: armedAt,
+            playbackRate: armedRate,
+            scheduled: schedules
+        )
+    }
+
+    private func isArmingCurrent(
+        _ generation: UInt64,
+        engine: AudioEngineService,
+        ownerID: UUID,
+        nextID: UUID
+    ) -> Bool {
+        generation == armingGeneration
+            && crossfadeGeneration == nil
+            && stateManager.currentState.isPlaying
+            && Self.isSameEngine(engine, engineManager.currentEngine)
+            && queueManager.peekNextAfterCompletion(after: ownerID)?.id == nextID
+    }
+
+    private func nextTransportGeneration() -> UInt64 {
+        transportGenerationCounter &+= 1
+        return transportGenerationCounter
+    }
+
+    /// Forgets the armed successor and makes any arming in flight stale.
+    private func dropPreparedSuccessor() {
+        preparedSuccessor = nil
+        armingGeneration &+= 1
     }
 
     /// Plan the handover from the track owning transport to `next`, with the
-    /// gain each will play at, so the engine can be armed with both. The plan
-    /// uses the gain each chain renders; the engine is armed with the request.
+    /// plan each will play at, so the engine can be armed with both. The
+    /// planner sees each plan's normalization gain; headroom is a playback
+    /// offset, not normalization, so it stays out of the handover level.
     private func transitionPlan(
         from ownerID: UUID,
-        to next: AudioTrack
-    ) async -> (plan: TransitionPlan, nextGainDB: Float) {
+        to next: AudioTrack,
+        engine: AudioEngineService
+    ) async -> (plan: TransitionPlan, nextGainStage: ResolvedGainStage) {
         let configuration = engineManager.configuration
         let current = queueManager.currentTrack.flatMap { $0.id == ownerID ? $0 : nil }
         let currentProfile: TrackLoudnessProfile? = if let active = activeLoudnessProfile, active.trackID == ownerID {
@@ -889,27 +1333,35 @@ final class PlaybackController {
             await loudnessProfile(for: ownerID)
         }
         let nextProfile = await loudnessProfile(for: next.id)
-        let currentGain = current.map { replayGainValue(for: $0, mode: configuration.replayGainMode, profile: currentProfile) } ?? 0
-        let nextGain = replayGainValue(for: next, mode: configuration.replayGainMode, profile: nextProfile)
+        let currentGainStage: GainStagePlan = if let activeGainStage, activeGainStage.trackID == ownerID {
+            activeGainStage.plan
+        } else if let current {
+            resolveGainStage(for: current, profile: currentProfile, engine: engine, channelCount: nil).plan
+        } else {
+            .unity
+        }
+        // The successor's format is not detected yet; the engine enforces the
+        // channel limit when it arms the chain.
+        let nextGainStage = resolveGainStage(for: next, profile: nextProfile, engine: engine, channelCount: nil)
         let plan = TransitionPlanner.plan(
             from: TransitionPlanner.Endpoint(
                 albumKey: current.flatMap(Self.albumKey(for:)),
                 discNumber: current?.discNumber,
                 trackNumber: current?.trackNumber,
                 profile: currentProfile,
-                gainDB: AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGain)
+                gainDB: currentGainStage.appliedDB
             ),
             to: TransitionPlanner.Endpoint(
                 albumKey: Self.albumKey(for: next),
                 discNumber: next.discNumber,
                 trackNumber: next.trackNumber,
                 profile: nextProfile,
-                gainDB: AudioEngineFormatEvidence.renderedGainDB(forRequested: nextGain)
+                gainDB: nextGainStage.plan.appliedDB
             ),
             mode: configuration.transitionMode,
             crossfadeDuration: configuration.crossfadeDuration
         )
-        return (plan, nextGain)
+        return (plan, nextGainStage)
     }
 
     /// Album identity available on the transport entry: the title, unless
@@ -931,8 +1383,8 @@ final class PlaybackController {
 
     /// The successor the engine should hold right now, or `nil` when no
     /// gapless preparation is valid (ineligible, not playing, or no next).
-    private func desiredPreparedSuccessor() -> PreparedSuccessor? {
-        guard isGaplessPreparationEligible,
+    private func desiredPreparedSuccessor() -> (ownerID: UUID, nextID: UUID)? {
+        guard isSuccessorPreparationEligible,
               crossfadeGeneration == nil,
               stateManager.currentState.isPlaying,
               let ownerID = uiState.currentTrack?.id,
@@ -940,7 +1392,7 @@ final class PlaybackController {
         else {
             return nil
         }
-        return PreparedSuccessor(ownerID: ownerID, nextID: nextTrack.id)
+        return (ownerID, nextTrack.id)
     }
 
     /// Reconciles the engine's armed gapless successor after the queue or the
@@ -951,8 +1403,9 @@ final class PlaybackController {
     /// the successor that playback just prepared. Otherwise the stale
     /// preparation is invalidated and, while playback owns a playing track,
     /// re-armed in the same MainActor pass. A newer refresh supersedes an
-    /// older one that is still awaiting its invalidation.
-    func refreshPreparedTransition() async {
+    /// older one that is still awaiting its invalidation. `replanning`
+    /// re-arms even a matching successor, because its plan changed.
+    func refreshPreparedTransition(replanning: Bool = false) async {
         preparationRefreshGeneration &+= 1
         let generation = preparationRefreshGeneration
         // An in-flight crossfade owns the inactive player.
@@ -962,11 +1415,16 @@ final class PlaybackController {
             return
         }
 
-        if let desired = desiredPreparedSuccessor(), desired == preparedSuccessor {
+        if !replanning,
+           let desired = desiredPreparedSuccessor(),
+           let preparedSuccessor,
+           desired.ownerID == preparedSuccessor.ownerID,
+           desired.nextID == preparedSuccessor.nextID,
+           mayArm(overlap: preparedSuccessor.overlap) == preparedSuccessor.scheduled {
             return
         }
 
-        preparedSuccessor = nil
+        dropPreparedSuccessor()
         await engine.invalidatePreparedTransition()
 
         guard generation == preparationRefreshGeneration,
@@ -978,7 +1436,17 @@ final class PlaybackController {
         await prepareUpcomingTrack(engine: currentEngine, after: desired.ownerID)
     }
 
+    /// Reconciles the armed successor after the transition mode or the
+    /// crossfade duration changed: a stale or ineligible preparation is
+    /// dropped, and a kept one is re-armed when its handover changed and it
+    /// is certainly still silent.
+    func refreshPreparedTransitionAfterTransitionChange() async {
+        await refreshPreparedTransition()
+        await rearmPreparedSuccessorIfReplanned()
+    }
+
     private func startProgressTracking(engine: AudioEngineService) {
+        updateProgressContinuityThreshold()
         progressTimer.start(pollInterval: progressPollInterval) { [weak self] in
             guard let self else { return }
             await refreshPlaybackProgress(engine: engine)
@@ -1019,7 +1487,7 @@ final class PlaybackController {
                 try await engine.seek(to: seekTarget)
                 // The engine dropped its armed successor when it rescheduled;
                 // it is re-armed once the loop is cleared.
-                preparedSuccessor = nil
+                dropPreparedSuccessor()
                 stateManager.updateTime(seekTarget, duration: total)
                 elapsedTime = seekTarget
                 forceNowPlayingUpdate = true
@@ -1108,10 +1576,10 @@ final class PlaybackController {
         }
         let data = await artworkDataProvider?(track.id) ?? track.artwork
         guard let data else { return nil }
-        let image = await Task.detached(priority: .utility) {
-            UIImage(data: data)
-        }.value
-        guard let image, !Task.isCancelled else { return nil }
+        // `UIImage(data:)` decodes lazily; the render happens later in the
+        // artwork's request handler, so there is no decode to move off the
+        // main actor here.
+        guard let image = UIImage(data: data), !Task.isCancelled else { return nil }
 
         let artwork = Self.makeNowPlayingArtwork(image: image)
         storeNowPlayingArtwork(artwork, for: track.id)
@@ -1170,9 +1638,22 @@ final class PlaybackController {
     }
 
     /// Handle track completion - called when engine finishes playing naturally
-    private func handleTrackCompletion() async {
+    private func handleTrackCompletion(transport: UInt64) async {
         if crossfadeGeneration != nil {
-            pendingCrossfadeCompletion = true
+            // Only the crossfade target's completion waits for its commit. One
+            // from the outgoing track, queued just before the skip, would
+            // otherwise be replayed as the target's and skip it.
+            if transport == crossfadeTargetTransport {
+                pendingCrossfadeCompletion = true
+            } else {
+                logger.info("Ignored the outgoing track's completion during a crossfade")
+            }
+            return
+        }
+        // A start, stop or recovery since this track's start owns transport;
+        // its progress and state must not be touched.
+        guard transport == transportGeneration else {
+            logger.info("Ignored the completion of a track that no longer owns transport")
             return
         }
         logger.info("Track completed naturally")
@@ -1180,18 +1661,133 @@ final class PlaybackController {
 
         // Invoke the completion callback (set by facade for auto-advance)
         if let onTrackComplete {
-            await onTrackComplete()
+            await onTrackComplete(transport)
         } else {
             // No callback set - just stop
             stateManager.updateState(.stopped)
         }
     }
 
+    /// Re-plans the gain stage of the track owning transport after a
+    /// setting that feeds the policy changed (Replay Gain mode, rate, EQ,
+    /// Raise Quiet Tracks, headroom), and re-arms the successor when its plan
+    /// or handover changed with it.
     func reapplyPlaybackParameters() async {
         guard let engine = engineManager.currentEngine else { return }
         if let track = uiState.currentTrack {
-            await applyPlaybackParameters(for: track, engine: engine)
+            let plan = replanActiveGainStage(for: track, engine: engine)
+            await applyPlaybackParameters(engine: engine, gainStage: plan)
         }
+        await rearmPreparedSuccessorIfReplanned()
+    }
+
+    /// EQ feeds only the headroom predicate, so an EQ change never
+    /// re-resolves the request: with headroom off it moves nothing, and with
+    /// headroom on the active plan's own request and true peak are re-planned
+    /// under the new EQ state. A rendering crossfade, or an armed handover
+    /// that may already be sounding, is left alone; the next track is planned
+    /// with the new EQ state when it starts.
+    func reapplyGainStageAfterEqualizerChange() async {
+        guard engineManager.configuration.headroomEnabled,
+              crossfadeGeneration == nil,
+              let engine = engineManager.currentEngine,
+              let track = uiState.currentTrack,
+              let active = activeGainStage, active.trackID == track.id
+        else {
+            return
+        }
+        if let prepared = preparedSuccessor, await armedTransitionMayBeSounding(prepared, engine: engine) {
+            return
+        }
+        guard crossfadeGeneration == nil, activeGainStage == active else { return }
+        let rederived = active.resolved.rederivingHeadroom(
+            equalizerEnabled: engineManager.equalizerConfiguration.isEnabled,
+            headroomEnabled: engineManager.configuration.headroomEnabled
+        )
+        guard rederived.plan != active.plan else { return }
+        activeGainStage = ActiveGainStage(trackID: track.id, resolved: rederived)
+        await engine.applyGainStage(rederived.plan)
+        await rearmPreparedSuccessorIfReplanned()
+    }
+
+    /// Re-arms the successor when a setting changed what it would render
+    /// (its trim or boost), whether the owner's limiter is engaged (the armed
+    /// start is aligned to the owner chain's latency), the handover itself,
+    /// or the playback rate, and only while its chain is certainly still
+    /// silent. The engine schedules
+    /// the incoming chain against the clock at the rate it was armed with,
+    /// so a rate change moves the real boundary away from that schedule. A
+    /// new request or limit that renders the same keeps the armed chain, and
+    /// adoption re-plans it anyway.
+    private func rearmPreparedSuccessorIfReplanned() async {
+        if engineManager.hasPendingEngineSwitch, preparedSuccessor != nil {
+            // A switch deferred by this change: drop the old engine's successor.
+            await refreshPreparedTransition()
+            return
+        }
+        guard let prepared = preparedSuccessor,
+              crossfadeGeneration == nil,
+              let engine = engineManager.currentEngine,
+              let next = queueManager.peekNextAfterCompletion(after: prepared.ownerID),
+              next.id == prepared.nextID
+        else {
+            return
+        }
+        let replanned = await transitionPlan(from: prepared.ownerID, to: next, engine: engine)
+        guard replanned.plan != prepared.transition
+            || !Self.rendersAlike(replanned.nextGainStage.plan, prepared.gainStage.plan)
+            || ownerLimiterEngaged(prepared.ownerID) != prepared.ownerLimiterEngaged
+            || prepared.playbackRate != engineManager.configuration.playbackRate,
+            preparedSuccessor == prepared
+        else {
+            return
+        }
+        guard !(await armedTransitionMayBeSounding(prepared, engine: engine)),
+              preparedSuccessor == prepared
+        else {
+            return
+        }
+        await refreshPreparedTransition(replanning: true)
+    }
+
+    /// Whether the plan of `ownerID`, while it owns transport, engages the
+    /// limiter on its chain.
+    private func ownerLimiterEngaged(_ ownerID: UUID) -> Bool {
+        guard let activeGainStage, activeGainStage.trackID == ownerID else { return false }
+        return activeGainStage.plan.limiterEngaged
+    }
+
+    private static func rendersAlike(_ lhs: GainStagePlan, _ rhs: GainStagePlan) -> Bool {
+        lhs.trimDB == rhs.trimDB && lhs.boostDB == rhs.boostDB
+    }
+
+    /// Whether the armed handover may already be sounding or have committed:
+    /// inside its overlap window or the margin before a gapless boundary,
+    /// past it, or with the engine already rendering another file. Errs
+    /// toward `true`: a successor left armed is re-planned at adoption.
+    private func armedTransitionMayBeSounding(
+        _ prepared: PreparedSuccessor,
+        engine: AudioEngineService
+    ) async -> Bool {
+        let window = prepared.overlap + Self.rearmSafetyMargin
+        // The engine scheduled the incoming chain against the clock when it
+        // was armed, so elapsed time alone can place the window.
+        let armedRate = prepared.playbackRate > 0 ? prepared.playbackRate : 1
+        let remainingAtArm = (prepared.ownerDuration - prepared.ownerPosition) / armedRate
+        if remainingAtArm - nowProvider().timeIntervalSince(prepared.armedAt) <= window {
+            return true
+        }
+        let duration = await engine.duration
+        let position = await engine.currentTime
+        // Another duration, or a position behind where arming saw the owner,
+        // means the boundary committed and the engine renders the successor.
+        guard abs(duration - prepared.ownerDuration) < 0.001,
+              position + Self.rearmSafetyMargin >= prepared.ownerPosition
+        else {
+            return true
+        }
+        let rate = engineManager.configuration.playbackRate > 0 ? engineManager.configuration.playbackRate : 1
+        return (duration - position) / rate <= window
     }
 
     func refreshNowPlayingMetadata(refreshArtwork: Bool = false) async {

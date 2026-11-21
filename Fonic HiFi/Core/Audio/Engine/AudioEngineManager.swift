@@ -21,6 +21,19 @@ public final class AudioEngineManager {
 
     private(set) var currentEngine: AudioEngineService?
     private(set) var currentEngineType: AudioEngineType?
+
+    /// Whether an engine switch is deferred to the next track load. While it
+    /// is, nothing may keep the current engine across a boundary (adopting an
+    /// armed successor, crossfading), or the old engine plays on.
+    var hasPendingEngineSwitch: Bool {
+        pendingEngineSwitch
+    }
+
+    /// Whether the current engine renders an armed overlap. AudioKit renders
+    /// none: its scheduled transition is a stop/start fallback.
+    var currentEngineRendersOverlap: Bool {
+        currentEngineType == .avAudioEngine
+    }
     private(set) var currentFormat: AudioFormat?
     private var pendingEngineSwitch: Bool = false
     private(set) var equalizerConfiguration: EqualizerConfiguration = .default
@@ -101,14 +114,14 @@ public final class AudioEngineManager {
     }
 
     /// Eligibility is graded on what the chain applies, not on what Settings
-    /// enables. `pendingGainDB` is the gain a caller is about to apply to a
+    /// enables. `pendingGain` is the plan a caller is about to apply to a
     /// track that is starting, when the engine still reports the previous
-    /// track's gain; it is graded as the gain stage will render it. Without it
-    /// the engine's reported gain is used, which is the confirmation once the
-    /// track plays. `negotiation` is the session state the controller verified
-    /// for the track that owns transport.
+    /// track's gain stage. Without it the engine's reported stage is used,
+    /// which is the confirmation once the track plays. `negotiation` is the
+    /// session state the controller verified for the track that owns
+    /// transport.
     func bitPerfectEligibilityContext(
-        pendingGainDB: Float? = nil,
+        pendingGain: GainStagePlan? = nil,
         negotiation: OutputNegotiationResult? = nil
     ) async -> BitPerfectEligibilityContext {
         let applicationVolume: Float
@@ -128,8 +141,10 @@ public final class AudioEngineManager {
             replayGainEnabled: configuration.replayGainMode != .off,
             equalizerEnabled: equalizerConfiguration.isEnabled,
             crossfadeEnabled: configuration.effectiveCrossfadeDuration > 0,
-            appliedGainDB: pendingGainDB.map(AudioEngineFormatEvidence.renderedGainDB(forRequested:))
-                ?? engineEvidence?.appliedGainDB ?? 0,
+            appliedGainDB: pendingGain?.appliedDB ?? engineEvidence?.appliedGainDB ?? 0,
+            limiterEngaged: pendingGain?.limiterEngaged ?? engineEvidence?.limiterEngaged ?? false,
+            headroomDB: pendingGain?.headroomDB ?? engineEvidence?.headroomDB ?? 0,
+            gainLimit: pendingGain?.limit ?? engineEvidence?.gainLimit ?? GainStagePlan.Limit.none,
             crossfadeActive: engineEvidence?.crossfadeActive ?? false,
             negotiation: negotiation,
             engineEvidence: engineEvidence

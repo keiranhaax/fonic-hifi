@@ -264,10 +264,33 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
             fileSize: 1024,
         )
 
+        // Only the current track's measurement publishes.
+        facade.setCurrentTrack(track)
         await facade.refreshDiagnostics(for: track, formatInfo: info)
 
         XCTAssertEqual(facade.diagnosticsStatus.track?.title, track.title)
         XCTAssertNotNil(facade.diagnosticsStatus.metrics)
+    }
+
+    func testPerformanceModeUpdateAppliesTheCurrentConfigurationAndPersists() async {
+        let suiteName = "AudioEngineFacadeSettingsTests.performance-mode.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = AudioPlaybackSettingsStore(suiteName: suiteName)
+        let facade = AudioEngineFacade(
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            monitor: AudioMonitor(),
+            playbackSettingsStore: store,
+        )
+
+        await facade.updatePerformanceMode(.quality)
+        await facade.updateCrossfadeDuration(4)
+
+        XCTAssertEqual(facade.performanceMode, .quality)
+        XCTAssertEqual(facade.crossfadeDuration, 4, "neither update overwrote the other")
+        let restored = await AudioPlaybackSettingsStore(suiteName: suiteName).configuration(merging: .default)
+        XCTAssertEqual(restored.performanceMode, .quality)
+        XCTAssertEqual(restored.crossfadeDuration, 4)
     }
 
     func testPlayNextTriggersCrossfadeWithConfiguredParameters() async throws {
@@ -344,12 +367,124 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
             XCTFail("Expected replay gain value to be recorded")
         }
     }
+
+    func testRaiseQuietTracksAndHeadroomDefaultOff() async {
+        let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults("gain-defaults"))
+        let facade = AudioEngineFacade(playbackSettingsStore: store)
+
+        XCTAssertFalse(facade.isPositiveGainEnabled)
+        XCTAssertFalse(facade.isHeadroomEnabled)
+        let storedPositiveGain = await store.isPositiveGainEnabled()
+        let storedHeadroom = await store.isHeadroomEnabled()
+        XCTAssertFalse(storedPositiveGain)
+        XCTAssertFalse(storedHeadroom)
+    }
+
+    func testRaiseQuietTracksPersistsAndReplansTheCurrentTrack() async {
+        let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults("positive-gain"))
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(),
+            formatDetectionManager: AudioFormatDetectionManager(),
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            validator: BitPerfectValidator(),
+            monitor: AudioMonitor(),
+            playbackSettingsStore: store,
+        )
+        let engine = MockAudioEngineService()
+        facade.setCurrentEngine(engine)
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("positive-gain.flac")
+        let track = Track(url: url, title: "Quiet", artist: "Tester", album: "Album", audioFormat: "FLAC", duration: 100)
+        track.replayGainTrack = 4.5
+        facade.setCurrentTrack(track)
+        await facade.updateReplayGainMode(.track)
+        XCTAssertEqual(engine.gainStages.last?.limit, .positiveGainOff)
+
+        await facade.updatePositiveGainEnabled(true)
+
+        XCTAssertTrue(facade.isPositiveGainEnabled)
+        let stored = await store.isPositiveGainEnabled()
+        XCTAssertTrue(stored)
+        // The mock engine cannot boost, so the re-plan reports why it stays at unity.
+        XCTAssertEqual(engine.gainStages.last?.limit, .unsupported(.engine))
+        XCTAssertEqual(engine.gainStages.last?.isUnity, true)
+
+        await facade.updatePositiveGainEnabled(false)
+        XCTAssertFalse(facade.isPositiveGainEnabled)
+        XCTAssertEqual(engine.gainStages.last?.limit, .positiveGainOff)
+    }
+
+    func testHeadroomPersistsAndReplansWithTheEqualizer() async {
+        let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults("headroom"))
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(),
+            formatDetectionManager: AudioFormatDetectionManager(),
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            validator: BitPerfectValidator(),
+            monitor: AudioMonitor(),
+            playbackSettingsStore: store,
+        )
+        let engine = MockAudioEngineService(supportsEqualizer: true)
+        facade.setCurrentEngine(engine)
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("headroom.flac")
+        let track = Track(url: url, title: "Track", artist: "Tester", album: "Album", audioFormat: "FLAC", duration: 100)
+        facade.setCurrentTrack(track)
+
+        await facade.updateHeadroomEnabled(true)
+
+        XCTAssertTrue(facade.isHeadroomEnabled)
+        let stored = await store.isHeadroomEnabled()
+        XCTAssertTrue(stored)
+        XCTAssertEqual(engine.gainStages.last?.isUnity, true, "headroom alone leaves a unity path untouched")
+
+        var equalizer = EqualizerConfiguration.default
+        equalizer.isEnabled = true
+        await facade.applyEQ(equalizer)
+        XCTAssertEqual(engine.gainStages.last?.trimDB, -3, "EQ engages the headroom")
+
+        equalizer.isEnabled = false
+        await facade.applyEQ(equalizer)
+        XCTAssertEqual(engine.gainStages.last?.isUnity, true)
+
+        await facade.updateHeadroomEnabled(false)
+        XCTAssertFalse(facade.isHeadroomEnabled)
+    }
+
+    func testEqualizerChangeWithDefaultSettingsDoesNotTouchTheGainStage() async {
+        let store = AudioPlaybackSettingsStore(defaults: makeAudioEngineFacadeDefaults("eq-default-gain"))
+        let facade = AudioEngineFacade(
+            sessionManager: AudioSessionManager(),
+            formatDetectionManager: AudioFormatDetectionManager(),
+            stateManager: PlaybackStateManager(),
+            queueManager: AudioQueueManager(),
+            validator: BitPerfectValidator(),
+            monitor: AudioMonitor(),
+            playbackSettingsStore: store,
+        )
+        let engine = MockAudioEngineService(supportsEqualizer: true)
+        facade.setCurrentEngine(engine)
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("eq-default-gain.flac")
+        let track = Track(url: url, title: "Track", artist: "Tester", album: "Album", audioFormat: "FLAC", duration: 100)
+        track.replayGainTrack = -2
+        facade.setCurrentTrack(track)
+        await facade.updateReplayGainMode(.track)
+        let before = engine.gainStages
+
+        var equalizer = EqualizerConfiguration.default
+        equalizer.isEnabled = true
+        await facade.applyEQ(equalizer)
+
+        XCTAssertEqual(engine.gainStages, before)
+    }
 }
 
 @MainActor
 private final class MockAudioEngineService: AudioEngineService {
     var playbackRates: [Double] = []
-    var replayGains: [Float] = []
+    var gainStages: [GainStagePlan] = []
+    /// The requests the applied plans were resolved from.
+    var replayGains: [Float] { gainStages.map(\.requestedDB) }
     var crossfadeCalls: [(url: URL, duration: TimeInterval, playbackRate: Double, gainDB: Float)] = []
     var configurations: [AudioEngineConfiguration] = []
     var equalizerConfigurations: [EqualizerConfiguration] = []
@@ -376,10 +511,10 @@ private final class MockAudioEngineService: AudioEngineService {
     }
     func prepareNext(url _: URL) async {}
     func invalidatePreparedTransition() async {}
-    func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainDB: Float) async throws {
-        crossfadeCalls.append((url, duration, playbackRate, gainDB))
+    func crossfade(to url: URL, duration: TimeInterval, playbackRate: Double, gainStage: GainStagePlan) async throws {
+        crossfadeCalls.append((url, duration, playbackRate, gainStage.requestedDB))
         await setPlaybackRate(playbackRate)
-        await applyReplayGain(gainDB)
+        await applyGainStage(gainStage)
     }
 
     var metricsAvailability: AudioMetricsAvailability { .available }
@@ -390,8 +525,8 @@ private final class MockAudioEngineService: AudioEngineService {
         playbackRates.append(rate)
     }
 
-    func applyReplayGain(_ gainDB: Float) async {
-        replayGains.append(gainDB)
+    func applyGainStage(_ plan: GainStagePlan) async {
+        gainStages.append(plan)
     }
 
     var supportsEQ: Bool {

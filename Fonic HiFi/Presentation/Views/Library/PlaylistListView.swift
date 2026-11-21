@@ -23,6 +23,18 @@ struct PlaylistDetailView: View {
     @State private var smartPlaylistError: String?
     @State private var observedLibraryRevision: UInt64 = 0
     @State private var reloadToken = UUID()
+    @State private var orderCache = DerivedValueCache<OrderKey, [Track]>()
+
+    /// What the shown order of a static playlist depends on. The view
+    /// observes the facade, so without this the playlist was rebuilt and
+    /// re-sorted (and a random order reshuffled) on every playback event.
+    private struct OrderKey: Equatable {
+        let trackIds: [UUID]
+        let sortOrder: PlaylistSortOrder
+        let libraryRevision: UInt64
+        let members: [UUID]
+        let values: [TrackSortValue]
+    }
 
     init(playlist: Playlist, showsDismissButton: Bool = false) {
         self.playlist = playlist
@@ -36,9 +48,34 @@ struct PlaylistDetailView: View {
             return smartTracks
         } else {
             guard !playlist.trackIds.isEmpty else { return [] }
-            let lookup = Dictionary(uniqueKeysWithValues: playlist.tracks.map { ($0.id, $0) })
-            let ordered = playlist.trackIds.compactMap { lookup[$0] }
-            return sortTracks(ordered, preserveManualOrder: true)
+            let members = playlist.tracks
+            let key = OrderKey(
+                trackIds: playlist.trackIds,
+                sortOrder: playlist.sortOrder,
+                libraryRevision: observedLibraryRevision,
+                members: members.map(\.id),
+                values: members.compactMap { Self.sortValue(of: $0, by: playlist.sortOrder) }
+            )
+            return orderCache.value(for: key) {
+                let lookup = Dictionary(members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let ordered = playlist.trackIds.compactMap { lookup[$0] }
+                return sortTracks(ordered)
+            }
+        }
+    }
+
+    private static func sortValue(of track: Track, by order: PlaylistSortOrder) -> TrackSortValue? {
+        switch order {
+        case .manual, .random: nil
+        case .dateAdded: .date(track.dateAdded)
+        case .dateModified: .date(track.dateModified)
+        case .title: .text(track.title)
+        case .artist: .text(track.artist)
+        case .album: .text(track.album)
+        case .duration: .number(track.duration)
+        case .playCount: .number(Double(track.playCount))
+        case .rating: .number(Double(track.rating ?? 0))
+        case .sampleRate: .number(track.sampleRate)
         }
     }
 
@@ -124,6 +161,7 @@ struct PlaylistDetailView: View {
                 }
             }
         }
+        .trackActionsHost()
         .task(id: smartPlaylistLoadKey) {
             await loadSmartPlaylistTracks()
         }
@@ -154,7 +192,7 @@ struct PlaylistDetailView: View {
         guard let dataManager else {
             smartTracks = []
             isLoadingSmartPlaylist = false
-            smartPlaylistError = "The music library is unavailable."
+            smartPlaylistError = String(localized: "The music library is unavailable.")
             return
         }
 
@@ -255,10 +293,10 @@ struct PlaylistDetailView: View {
         .padding(.horizontal)
     }
 
-    private func sortTracks(_ tracks: [Track], preserveManualOrder: Bool) -> [Track] {
+    private func sortTracks(_ tracks: [Track]) -> [Track] {
         switch playlist.sortOrder {
         case .manual:
-            preserveManualOrder ? tracks : tracks
+            tracks
         case .dateAdded:
             tracks.sorted { $0.dateAdded > $1.dateAdded }
         case .dateModified:

@@ -101,6 +101,10 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
     /// Whether device format support was inferred from route type or cached metadata
     public let deviceCapabilitiesAreEstimated: Bool
 
+    /// One class per output of the route that was graded. Empty when no
+    /// route was graded.
+    public let outputRoutes: [OutputRouteClass]
+
     // MARK: - Processing Chain Analysis
 
     /// Whether any audio processing is detected in the chain
@@ -114,17 +118,6 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
 
     /// Application volume level
     public let applicationVolume: Float
-
-    // MARK: - Recommendations
-
-    /// Recommended settings to achieve or improve bit-perfect playback
-    public let recommendedSettings: BitPerfectSettings
-
-    /// Alternative configurations if bit-perfect is not possible
-    public let alternatives: [AlternativeConfiguration]
-
-    /// Performance impact assessment
-    public let performanceImpact: PerformanceImpact
 
     // MARK: - Initialization
 
@@ -146,18 +139,20 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         deviceInfo: DeviceValidationInfo? = nil,
         deviceSupportsFormat: Bool = true,
         deviceCapabilitiesAreEstimated: Bool = false,
+        outputRoutes: [OutputRouteClass] = [],
         hasAudioProcessing: Bool = false,
         processingStages: [AudioProcessingStage] = [],
         systemVolume: Float = 1.0,
         applicationVolume: Float = 1.0,
-        recommendedSettings: BitPerfectSettings = BitPerfectSettings(),
-        alternatives: [AlternativeConfiguration] = [],
-        performanceImpact: PerformanceImpact = .low,
     ) {
         let sampleRateMatches = expectedSampleRate == actualSampleRate
         let bitDepthMatches = expectedBitDepth <= actualBitDepth
         let channelCountMatches = expectedChannels == actualChannels
-        let inferredMismatchReason: BitPerfectMismatchReason? = if !sampleRateMatches {
+        // The route ranks first and fails closed: a result with no graded
+        // route is not eligible.
+        let inferredMismatchReason: BitPerfectMismatchReason? = if let routeReason = outputRoutes.verification.mismatchReason {
+            routeReason
+        } else if !sampleRateMatches {
             .sampleRateMismatch
         } else if !bitDepthMatches {
             .bitDepthMismatch
@@ -196,13 +191,11 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         self.deviceInfo = deviceInfo
         self.deviceSupportsFormat = deviceSupportsFormat
         self.deviceCapabilitiesAreEstimated = deviceCapabilitiesAreEstimated
+        self.outputRoutes = outputRoutes
         self.hasAudioProcessing = hasAudioProcessing
         self.processingStages = processingStages
         self.systemVolume = systemVolume
         self.applicationVolume = applicationVolume
-        self.recommendedSettings = recommendedSettings
-        self.alternatives = alternatives
-        self.performanceImpact = performanceImpact
     }
 
     // MARK: - Computed Properties
@@ -217,6 +210,19 @@ public struct BitPerfectValidationResult: Sendable, Equatable {
         if hasAudioProcessing { score -= 0.1 }
 
         return max(0.0, score)
+    }
+
+    /// Whether everything Fonic sees outside the route allows eligibility:
+    /// formats, device support, both volumes and processing. With a
+    /// verifiable route this is the eligibility; otherwise the route decides.
+    public var softwarePathIsClean: Bool {
+        sampleRateMatches &&
+            bitDepthMatches &&
+            channelCountMatches &&
+            deviceSupportsFormat &&
+            systemVolume == 1 &&
+            applicationVolume == 1 &&
+            !hasAudioProcessing
     }
 
     /// Whether all critical parameters match
@@ -336,6 +342,10 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
     case dspProcessingEnabled = "dsp_processing_enabled"
     case equalizerActive = "equalizer_active"
     case spatialAudioActive = "spatial_audio_active"
+    /// Nothing Fonic can see changes the samples, but the output route can
+    /// process them in ways Fonic cannot observe. Ranked last, so it is the
+    /// reason only when nothing else blocks eligibility.
+    case outputRouteUnverifiable = "output_route_unverifiable"
     case unknownIssue = "unknown_issue"
 
     /// User-friendly description of the mismatch reason
@@ -371,6 +381,8 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             "Audio equalizer is active"
         case .spatialAudioActive:
             "Spatial audio processing is active"
+        case .outputRouteUnverifiable:
+            "The output route can't be verified"
         case .unknownIssue:
             "Unknown issue preventing bit-perfect playback"
         }
@@ -409,6 +421,8 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             "Audio equalizer is applying frequency response modifications"
         case .spatialAudioActive:
             "Spatial audio processing is virtualizing the soundstage"
+        case .outputRouteUnverifiable:
+            "The output route, its receiver, or iOS can process the signal in ways the app cannot observe"
         case .unknownIssue:
             "An unidentified issue is preventing bit-perfect audio playback"
         }
@@ -427,10 +441,25 @@ public enum BitPerfectMismatchReason: String, Sendable, CaseIterable {
             .warning
         case .bluetoothCompression, .airplayCompression:
             .info
+        case .outputRouteUnverifiable:
+            .warning
         case .dspProcessingEnabled, .equalizerActive, .spatialAudioActive:
             .warning
         case .unknownIssue:
             .error
+        }
+    }
+}
+
+public extension OutputRouteVerification {
+    /// Why a route blocks eligibility, or `nil` for a software-verifiable
+    /// route. Anything else blocks: a lossy codec, or a route Fonic cannot
+    /// see into (including no route at all).
+    var mismatchReason: BitPerfectMismatchReason? {
+        switch self {
+        case .softwareVerifiable: nil
+        case .lossyCodec: .bluetoothCompression
+        case .unverifiable: .outputRouteUnverifiable
         }
     }
 }
@@ -455,6 +484,11 @@ public struct ValidationIssue: Sendable, Equatable {
     /// Whether this issue can be automatically resolved
     public let canAutoResolve: Bool
 
+    /// The typed cause, with the values the view formats and localizes. The
+    /// English `description` and `suggestedResolution` serve logs and the
+    /// detailed report. `nil` for an issue built from free text.
+    public let cause: ValidationIssueCause?
+
     public init(
         type: ValidationIssueType,
         description: String,
@@ -462,6 +496,7 @@ public struct ValidationIssue: Sendable, Equatable {
         severity: LimitationSeverity,
         suggestedResolution: String,
         canAutoResolve: Bool = false,
+        cause: ValidationIssueCause? = nil,
     ) {
         self.type = type
         self.description = description
@@ -469,7 +504,34 @@ public struct ValidationIssue: Sendable, Equatable {
         self.severity = severity
         self.suggestedResolution = suggestedResolution
         self.canAutoResolve = canAutoResolve
+        self.cause = cause
     }
+}
+
+/// What raised a validation issue, with typed values for presentation.
+public enum ValidationIssueCause: Sendable, Equatable {
+    /// Session-level processing, with the stage types the session reported.
+    case sessionProcessing(stages: [ProcessingType])
+    case otherAudioPlaying
+    /// Application processing, with the actions that would clear it.
+    case applicationProcessing(actions: [ApplicationProcessingAction])
+    case engineProcessing
+    case sampleRateMismatch(sourceHz: Double, outputHz: Double)
+    case bitDepthLimit(sourceBits: Int, outputBits: Int)
+    case channelMismatch(source: Int, output: Int)
+    case systemVolume(Float)
+    case applicationVolume(Float)
+    case deviceFormatUnsupported
+    case outputRouteUnverifiable
+}
+
+/// A user action that clears one application-side processing cause.
+public enum ApplicationProcessingAction: Sendable, Equatable, CaseIterable {
+    case disableEqualizer
+    case turnOffReplayGain
+    case turnOffRaiseQuietTracks
+    case resetPlaybackRate
+    case letCrossfadeFinish
 }
 
 /// Types of validation issues
@@ -533,8 +595,8 @@ public struct DeviceValidationInfo: Sendable, Equatable {
     /// Device-specific capabilities
     public let capabilities: DeviceCapabilities
 
-    /// Connection type (wired, wireless, etc.)
-    public let connectionType: DeviceConnectionType
+    /// Connection type, from the route's port classification
+    public let connectionType: AudioConnectionType
 
     public init(
         id: String,
@@ -542,7 +604,7 @@ public struct DeviceValidationInfo: Sendable, Equatable {
         type: AudioDeviceType,
         isDefault: Bool,
         capabilities: DeviceCapabilities,
-        connectionType: DeviceConnectionType,
+        connectionType: AudioConnectionType,
     ) {
         self.id = id
         self.name = name
@@ -550,81 +612,5 @@ public struct DeviceValidationInfo: Sendable, Equatable {
         self.isDefault = isDefault
         self.capabilities = capabilities
         self.connectionType = connectionType
-    }
-}
-
-/// Device connection types
-public enum DeviceConnectionType: String, Sendable {
-    case wired
-    case bluetooth
-    case airplay
-    case usb
-    case thunderbolt
-    case lightning
-    case builtin
-    case `internal`
-    case unknown
-
-    /// Whether this connection type typically supports bit-perfect audio
-    public var supportsBitPerfect: Bool {
-        switch self {
-        case .wired, .usb, .thunderbolt, .lightning, .internal:
-            true
-        case .builtin, .bluetooth, .airplay:
-            false
-        case .unknown:
-            false
-        }
-    }
-}
-
-/// Recommended settings for optimal bit-perfect playback
-public struct BitPerfectSettings: Sendable, Equatable {
-    /// Recommended sample rate
-    public let sampleRate: Int
-
-    /// Recommended bit depth
-    public let bitDepth: Int
-
-    /// Recommended buffer size
-    public let bufferSize: Int
-
-    /// Whether to enable exclusive mode (if available)
-    public let useExclusiveMode: Bool
-
-    /// Whether to bypass system volume control
-    public let bypassSystemVolume: Bool
-
-    /// Recommended audio session category
-    public let sessionCategory: String
-
-    /// Additional configuration options
-    public let additionalSettings: [String: String]
-
-    public init(
-        sampleRate: Int = 44100,
-        bitDepth: Int = 16,
-        bufferSize: Int = 512,
-        useExclusiveMode: Bool = false,
-        bypassSystemVolume: Bool = false,
-        sessionCategory: String = "playback",
-        additionalSettings: [String: String] = [:],
-    ) {
-        self.sampleRate = sampleRate
-        self.bitDepth = bitDepth
-        self.bufferSize = bufferSize
-        self.useExclusiveMode = useExclusiveMode
-        self.bypassSystemVolume = bypassSystemVolume
-        self.sessionCategory = sessionCategory
-        self.additionalSettings = additionalSettings
-    }
-
-    public static func == (lhs: BitPerfectSettings, rhs: BitPerfectSettings) -> Bool {
-        lhs.sampleRate == rhs.sampleRate &&
-            lhs.bitDepth == rhs.bitDepth &&
-            lhs.bufferSize == rhs.bufferSize &&
-            lhs.useExclusiveMode == rhs.useExclusiveMode &&
-            lhs.bypassSystemVolume == rhs.bypassSystemVolume &&
-            lhs.sessionCategory == rhs.sessionCategory
     }
 }

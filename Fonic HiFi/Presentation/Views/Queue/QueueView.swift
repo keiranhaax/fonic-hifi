@@ -40,6 +40,12 @@ struct QueueView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            // The sheet covers Now Playing's banner, so a failed row tap shows here.
+            .playbackErrorOverlay(
+                audioService.playbackError,
+                accessibilityIdentifier: "QueuePlaybackErrorBanner",
+                dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
+            )
         }
     }
 
@@ -61,7 +67,8 @@ struct QueueView: View {
         let remaining = audioService.queueManager.queueState.remainingTracks
         if !remaining.isEmpty {
             Section {
-                ForEach(remaining) { track in
+                // A track queued twice is two rows; each row is its entry.
+                ForEach(remaining, id: \.entryID) { track in
                     QueueRowView(track: track, state: .upNext) {
                         Task {
                             await jump(to: track)

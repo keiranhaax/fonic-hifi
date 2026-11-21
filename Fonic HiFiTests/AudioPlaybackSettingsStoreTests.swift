@@ -101,6 +101,54 @@ final class AudioPlaybackSettingsStoreTests: XCTestCase {
         XCTAssertEqual(matching.fixedOutputSampleRate, 96_000, "the chosen rate is kept for when Fixed returns")
     }
 
+    func testRaiseQuietTracksAndHeadroomDefaultOffAndRoundTrip() async {
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Unable to create UserDefaults suite")
+            return
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        let store = AudioPlaybackSettingsStore(defaults: defaults)
+
+        // Stores written before these settings existed keep both off.
+        await store.setCrossfadeDuration(2)
+        let older = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertFalse(older.positiveGainEnabled)
+        XCTAssertFalse(older.headroomEnabled)
+        let defaultPositiveGain = await store.isPositiveGainEnabled()
+        let defaultHeadroom = await store.isHeadroomEnabled()
+        XCTAssertFalse(defaultPositiveGain)
+        XCTAssertFalse(defaultHeadroom)
+
+        await store.setPositiveGainEnabled(true)
+        await store.setHeadroomEnabled(true)
+        let merged = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertTrue(merged.positiveGainEnabled)
+        XCTAssertTrue(merged.headroomEnabled)
+        // The store owns `defaults`; the keys are read through another
+        // instance of the same suite.
+        let suite = UserDefaults(suiteName: suiteName)
+        XCTAssertEqual(suite?.object(forKey: "audio.positiveGainEnabled") as? Bool, true)
+        XCTAssertEqual(suite?.object(forKey: "audio.headroomEnabled") as? Bool, true)
+
+        // Merging keeps every other stored field, and later copies keep both.
+        XCTAssertEqual(merged.crossfadeDuration, 2, accuracy: 0.0001)
+        let copied = merged
+            .with(replayGainMode: .track)
+            .with(outputSampleRatePolicy: .fixed)
+            .with(fixedOutputSampleRate: 96_000)
+            .with(equalizerEnabled: true)
+        XCTAssertTrue(copied.positiveGainEnabled)
+        XCTAssertTrue(copied.headroomEnabled)
+        XCTAssertEqual(copied.outputSampleRatePolicy, .fixed)
+        XCTAssertEqual(copied.fixedOutputSampleRate, 96_000)
+
+        await store.setPositiveGainEnabled(false)
+        await store.setHeadroomEnabled(false)
+        let cleared = await store.configuration(merging: AudioEngineConfiguration.default)
+        XCTAssertFalse(cleared.positiveGainEnabled)
+        XCTAssertFalse(cleared.headroomEnabled)
+    }
+
     func testUnknownStoredOutputSampleRateValuesFallBackToDefaults() async {
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             XCTFail("Unable to create UserDefaults suite")

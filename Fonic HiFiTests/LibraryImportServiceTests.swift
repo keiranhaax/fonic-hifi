@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import os
 import SwiftData
+import Synchronization
 import XCTest
 
 @MainActor
@@ -80,17 +81,19 @@ final class LibraryImportServiceTests: XCTestCase {
             return
         }
 
-        let firstImport = await service.importSingleFile(fileURL)
-        let duplicateImport = await service.importSingleFile(fileURL)
+        await service.executeImportPipeline(urls: [fileURL])
+        XCTAssertEqual(service.importedTrackCount, 1)
+        guard case .completed(_, 1, 0, 0) = service.importOutcome else {
+            XCTFail("Expected the first import to add the file, got \(service.importOutcome)")
+            return
+        }
 
-        XCTAssertEqual(service.recentlyImported.count, 1)
-        XCTAssertEqual(service.importErrors.count, 1)
-        XCTAssertNotNil(firstImport)
-        XCTAssertNil(duplicateImport)
-        if let duplicateError = service.importErrors.first?.error as? FileImportProcessor.ProcessedFileError {
-            XCTAssertTrue(duplicateError.message.contains("Duplicate"))
-        } else {
-            XCTFail("Unexpected error type: \(String(describing: service.importErrors.first?.error))")
+        await service.executeImportPipeline(urls: [fileURL])
+        XCTAssertEqual(service.importedTrackCount, 0)
+        XCTAssertTrue(service.importErrors.isEmpty, "A duplicate is skipped, not a failure")
+        guard case .completed(_, 0, 1, 0) = service.importOutcome else {
+            XCTFail("Expected the second import to skip the duplicate, got \(service.importOutcome)")
+            return
         }
 
         service.importFiles(from: [fileURL])
@@ -102,7 +105,7 @@ final class LibraryImportServiceTests: XCTestCase {
         )
     }
 
-    func testReadOnlyPolicyRejectsBulkAndSingleImportBeforeCopying() async throws {
+    func testReadOnlyPolicyRejectsEveryImportEntryBeforeCopying() async throws {
         let root = try makeTemporaryTestDirectory(named: "read-only-import", testCase: self)
         let musicDirectory = root.appendingPathComponent("Music", isDirectory: true)
         try FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
@@ -132,8 +135,7 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertTrue(service.statusMessage.localizedCaseInsensitiveContains("read-only"))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: musicDirectory.path), [])
 
-        let singleImport = await service.importSingleFile(sourceURL)
-        XCTAssertNil(singleImport)
+        await service.executeImportPipeline(urls: [sourceURL])
         XCTAssertEqual(service.importErrors.last?.error as? ImportServiceError, .readOnly)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: musicDirectory.path), [])
     }
@@ -173,6 +175,114 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertFalse(service.isImporting)
         XCTAssertFalse(service.isImportComplete)
         XCTAssertEqual(service.importOutcome, .cancelled(sessionID: sessionID))
+    }
+
+    func testDiscoveryCountsEveryFileWhileTheImportQueueIsFull() async throws {
+        // One worker holds the first file, so the bounded queue (four files per
+        // worker) cannot take more. Discovery must still count the whole folder.
+        let metadataExtractor = ControlledMetadataExtractor()
+        let environment = try makeImportTestEnvironment(
+            metadataExtractor: metadataExtractor,
+            fileProcessingConcurrency: 1
+        )
+        let service = environment.service
+        let files = try makeTemporaryAudioFiles(count: 24, testCase: self)
+        let directory = try XCTUnwrap(files.first?.deletingLastPathComponent())
+
+        service.importFiles(from: [directory])
+        try await waitUntil({ !service.isDiscoveringFiles && service.totalFiles == files.count }, timeout: 5)
+
+        XCTAssertTrue(service.isImporting)
+        XCTAssertEqual(service.filesProcessed, 0)
+        XCTAssertEqual(service.importProgress, 0)
+
+        await metadataExtractor.releaseAll()
+        try await waitUntil({ !service.isImporting }, timeout: 10)
+        XCTAssertEqual(service.totalFiles, files.count)
+        XCTAssertEqual(service.filesProcessed, files.count)
+        XCTAssertEqual(service.importProgress, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(service.isDiscoveringFiles)
+    }
+
+    func testProgressIsPublishedInBatchesWithExactFinalCounts() async throws {
+        let environment = try makeImportTestEnvironment(progressPublishInterval: .seconds(60))
+        let service = environment.service
+        let files = try makeTemporaryAudioFiles(count: 12, testCase: self)
+        var processedUpdates: [Int] = []
+        let observation = service.$filesProcessed.dropFirst().sink { processedUpdates.append($0) }
+        defer { observation.cancel() }
+
+        await service.executeImportPipeline(urls: files)
+
+        XCTAssertEqual(service.filesProcessed, files.count)
+        XCTAssertEqual(service.totalFiles, files.count)
+        XCTAssertEqual(service.importedTrackCount, files.count)
+        XCTAssertEqual(service.importProgress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(processedUpdates.last, files.count)
+        XCTAssertLessThan(processedUpdates.count, files.count, "Progress is not published once per file")
+    }
+
+    func testThrottledProgressCatchesUpWhileTheNextFileIsSlow() async throws {
+        // Two files finish within one throttle interval, then the third blocks.
+        // The skipped update must still be published once the interval passes.
+        let extractor = PassThenBlockMetadataExtractor(passCount: 2)
+        let environment = try makeImportTestEnvironment(
+            metadataExtractor: extractor,
+            fileProcessingConcurrency: 1,
+            progressPublishInterval: .milliseconds(300)
+        )
+        let service = environment.service
+        let files = try makeTemporaryAudioFiles(count: 3, testCase: self)
+
+        service.importFiles(from: files)
+        try await waitUntil({ service.filesProcessed == 2 }, timeout: 3)
+        XCTAssertTrue(service.isImporting)
+
+        await extractor.releaseAll()
+        try await waitUntil({ !service.isImporting }, timeout: 5)
+        XCTAssertEqual(service.filesProcessed, 3)
+    }
+
+    func testCancelDuringACopyStopsThatCopyAndCleansUp() async throws {
+        let root = try makeTemporaryTestDirectory(named: "cancel-during-copy", testCase: self)
+        let managedDirectory = root.appendingPathComponent("Music", isDirectory: true)
+        let source = root.appendingPathComponent("Long Song.wav")
+        try makeValidPCMTestWAVData(frameCount: 44_100).write(to: source)
+        let container = try ModelContainer(for: Schema([Track.self]), configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let trackActor = TrackDataActor(modelContainer: container)
+        let progress = CopyProgress()
+        let processor = FileImportProcessor(
+            trackDataActor: trackActor,
+            metadataExtractor: TestMetadataExtractor(),
+            musicContainerURL: managedDirectory,
+            coordinatedCopy: { source, destination in
+                try FileImportProcessor.copyFileContents(
+                    from: source, to: destination, chunkSize: 4_096, allowsClone: false
+                ) { _ in
+                    progress.recordChunk()
+                    // Hold the copy mid-file until the import is cancelled.
+                    let deadline = Date().addingTimeInterval(5)
+                    while !Task.isCancelled, Date() < deadline { usleep(2_000) }
+                }
+            }
+        )
+        let service = LibraryImportService(fileProcessor: processor, fileProcessingConcurrency: 1)
+
+        service.importFiles(from: [source])
+        try await waitUntil({ progress.chunks > 0 }, timeout: 3)
+        guard case let .running(sessionID) = service.importOutcome else {
+            XCTFail("Expected a running import")
+            return
+        }
+        service.cancelImport()
+        try await waitForCancellation(service, timeout: 3)
+
+        XCTAssertEqual(service.importOutcome, .cancelled(sessionID: sessionID))
+        XCTAssertEqual(progress.chunks, 1, "The copy stops at the next chunk instead of finishing the file")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        let trackCount = try await trackActor.getTracksCount()
+        XCTAssertEqual(trackCount, 0)
     }
 
     func testImportPipelineStreamsDiscoveryCounts() async throws {
@@ -249,7 +359,7 @@ final class LibraryImportServiceTests: XCTestCase {
 
         XCTAssertEqual(service.totalFiles, scenario.totalFiles)
         XCTAssertEqual(service.filesProcessed, scenario.totalFiles)
-        XCTAssertEqual(service.recentlyImported.count, scenario.totalFiles)
+        XCTAssertEqual(service.importedTrackCount, scenario.totalFiles)
         XCTAssertTrue(service.importErrors.isEmpty)
         XCTAssertEqual(environment.invalidationCount(), 1)
         XCTAssertEqual(service.importProgress, 1.0, accuracy: 0.0001)
@@ -302,7 +412,7 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertFalse(events.contains { $0.counter == .importsFailed })
     }
 
-    func testImportMetricsEmitsFailureWithTruncatedReason() async throws {
+    func testImportMetricsEmitsFailureWithUserFacingReason() async throws {
         let files = try makeTemporaryAudioFiles(count: 2, testCase: self)
         guard let failingFile = files.last else {
             XCTFail("Expected at least one file")
@@ -339,7 +449,9 @@ final class LibraryImportServiceTests: XCTestCase {
 
         XCTAssertEqual(failure.metadata["file"], failingFile.lastPathComponent)
         if let reason = failure.metadata["reason"] {
-            XCTAssertTrue(reason.hasSuffix("…"))
+            // The reason is the short user-facing text, not the internal error,
+            // and stays within the metrics truncation limit.
+            XCTAssertEqual(reason, ImportFailureText.generic)
             XCTAssertLessThanOrEqual(reason.count, 61)
         } else {
             XCTFail("Expected failure reason metadata")
@@ -364,20 +476,43 @@ private struct PartiallyFailingMetadataExtractor: MetadataExtracting {
         }
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 private struct SyntheticMetadataError: LocalizedError {
     var errorDescription: String? {
         String(repeating: "x", count: 80)
+    }
+}
+
+private final class CopyProgress: Sendable {
+    private let storage = Mutex(0)
+    var chunks: Int { storage.withLock { $0 } }
+    func recordChunk() { storage.withLock { $0 += 1 } }
+}
+
+/// Lets the first `passCount` files through, then holds the rest until released.
+private actor PassThenBlockMetadataExtractor: MetadataExtracting {
+    private let passCount: Int
+    private var started = 0
+    private var isReleased = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(passCount: Int) {
+        self.passCount = passCount
+    }
+
+    func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
+        started += 1
+        if started > passCount, !isReleased {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        return try await TestMetadataExtractor().extractTrackMetadata(from: url)
+    }
+
+    func releaseAll() {
+        isReleased = true
+        waiters.forEach { $0.resume() }
+        waiters = []
     }
 }
 
@@ -404,15 +539,6 @@ private actor ControlledMetadataExtractor: MetadataExtracting {
 
         try Task.checkCancellation()
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var metadata: [TrackMetadata] = []
-        metadata.reserveCapacity(urls.count)
-        for url in urls {
-            metadata.append(try await extractTrackMetadata(from: url))
-        }
-        return metadata
     }
 
     func releaseAll() {

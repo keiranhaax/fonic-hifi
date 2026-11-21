@@ -12,6 +12,9 @@ public actor AudioPlaybackSettingsStore {
         static let transitionMode = "audio.transitionMode"
         static let outputSampleRatePolicy = "audio.outputSampleRatePolicy"
         static let fixedOutputSampleRate = "audio.fixedOutputSampleRate"
+        static let positiveGainEnabled = "audio.positiveGainEnabled"
+        static let headroomEnabled = "audio.headroomEnabled"
+        static let performanceMode = "audio.performanceMode"
     }
 
     private let defaults: UserDefaults
@@ -53,8 +56,20 @@ public actor AudioPlaybackSettingsStore {
             .with(outputSampleRatePolicy: outputSampleRatePolicy())
             .with(fixedOutputSampleRate: fixedOutputSampleRate())
 
+        // Stores written before these settings existed keep both off.
+        config = config
+            .with(positiveGainEnabled: isPositiveGainEnabled())
+            .with(headroomEnabled: isHeadroomEnabled())
+
         // Apply gapless setting (defaults to true if not explicitly set)
         config = config.with(enableGapless: isGaplessEnabled())
+
+        // Stores written before the performance mode was persisted keep the
+        // base configuration's mode.
+        if let storedMode = defaults.string(forKey: Keys.performanceMode),
+           let mode = PerformanceMode(rawValue: storedMode) {
+            config = config.with(performanceMode: mode)
+        }
 
         // Engine selection must see the persisted EQ capability requirement,
         // otherwise an AudioKit preference can win before the facade applies
@@ -66,6 +81,10 @@ public actor AudioPlaybackSettingsStore {
 
     public func setCrossfadeDuration(_ duration: TimeInterval) {
         defaults.set(duration, forKey: Keys.crossfadeDuration)
+    }
+
+    public func setPerformanceMode(_ mode: PerformanceMode) {
+        defaults.set(mode.rawValue, forKey: Keys.performanceMode)
     }
 
     public func setReplayGainMode(_ mode: ReplayGainMode) {
@@ -128,6 +147,24 @@ public actor AudioPlaybackSettingsStore {
             return stored
         }
         return AudioEngineConfiguration.default.fixedOutputSampleRate
+    }
+
+    public func setPositiveGainEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Keys.positiveGainEnabled)
+    }
+
+    public func isPositiveGainEnabled() -> Bool {
+        defaults.object(forKey: Keys.positiveGainEnabled) as? Bool
+            ?? AudioEngineConfiguration.default.positiveGainEnabled
+    }
+
+    public func setHeadroomEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Keys.headroomEnabled)
+    }
+
+    public func isHeadroomEnabled() -> Bool {
+        defaults.object(forKey: Keys.headroomEnabled) as? Bool
+            ?? AudioEngineConfiguration.default.headroomEnabled
     }
 
     public func setGaplessEnabled(_ enabled: Bool) {

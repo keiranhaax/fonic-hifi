@@ -214,6 +214,10 @@ public actor AudioFormatDetectionManager: FormatDetectionService {
         let declaredSize = header[4 ..< 8].enumerated().reduce(UInt64(0)) { size, byte in
             size | (UInt64(byte.element) << (8 * byte.offset))
         }
+        // An encoder writing to a pipe cannot seek back to fill in the size, so
+        // it leaves 0 or 0xFFFFFFFF as an unknown-length placeholder. The
+        // extent cannot be checked then; the decoder judges the file.
+        guard declaredSize != 0, declaredSize != 0xFFFF_FFFF else { return }
         guard declaredSize >= 4, declaredSize + 8 <= UInt64(fileSize) else {
             throw DetectionError.invalidFile(reason: "Incomplete WAV payload")
         }

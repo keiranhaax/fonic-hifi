@@ -66,7 +66,7 @@ public struct MachProcessMetricsProvider: ProcessMetricsProviding {
     }
 }
 
-/// Counts forward gaps in the render timeline delivered to the monitoring tap.
+/// Counts forward gaps in the render timeline delivered to the output tap.
 /// A gap means main-mixer frames were never rendered, the observable signature
 /// of a dropped render cycle. Player starvation renders silence without a gap
 /// and is not visible here. Lock-free so the tap block never blocks, logs, or
@@ -76,9 +76,27 @@ final class RenderDiscontinuityCounter: Sendable {
 
     private let count = Atomic<Int>(0)
     private let expectedSampleTime = Atomic<AVAudioFramePosition>(RenderDiscontinuityCounter.unknownSampleTime)
+    private let isRecording: Atomic<Bool>
+
+    /// - Parameter isRecording: whether buffers are recorded. The output tap
+    ///   also runs for the over counter while processing is active, and
+    ///   discontinuities are reported only while runtime monitoring is.
+    init(isRecording: Bool = true) {
+        self.isRecording = Atomic(isRecording)
+    }
+
+    /// Start or stop recording. Buffers skipped while stopped leave the
+    /// expected position stale, so recording restarts on a fresh timeline.
+    func setRecording(_ recording: Bool) {
+        if recording, !isRecording.load(ordering: .relaxed) {
+            resetTimeline()
+        }
+        isRecording.store(recording, ordering: .relaxed)
+    }
 
     /// Record one tap buffer that starts at `sampleTime` on the render timeline.
     func record(sampleTime: AVAudioFramePosition, frameLength: AVAudioFramePosition) {
+        guard isRecording.load(ordering: .relaxed) else { return }
         let expected = expectedSampleTime.load(ordering: .relaxed)
         if expected != Self.unknownSampleTime, sampleTime > expected {
             count.wrappingAdd(1, ordering: .relaxed)
@@ -106,8 +124,10 @@ final class RenderDiscontinuityCounter: Sendable {
 /// The production graph remains owned by `AVAudioEngineAdapter`.
 struct AudioChainFormatsForTesting {
     let primaryTimePitchInput: AVAudioFormat
+    let primaryLimiterInput: AVAudioFormat
     let primaryGainInput: AVAudioFormat
     let secondaryTimePitchInput: AVAudioFormat
+    let secondaryLimiterInput: AVAudioFormat
     let secondaryGainInput: AVAudioFormat
     let submixPrimaryInput: AVAudioFormat
     let submixSecondaryInput: AVAudioFormat
@@ -122,9 +142,11 @@ struct AudioNodeConnectionForTesting: Equatable {
 struct AudioChainTopologyForTesting {
     let primaryPlayerNode: ObjectIdentifier
     let primaryTimePitchNode: ObjectIdentifier
+    let primaryLimiterNode: ObjectIdentifier
     let primaryGainNode: ObjectIdentifier
     let secondaryPlayerNode: ObjectIdentifier
     let secondaryTimePitchNode: ObjectIdentifier
+    let secondaryLimiterNode: ObjectIdentifier
     let secondaryGainNode: ObjectIdentifier
     let submixNode: ObjectIdentifier
     let eqNode: ObjectIdentifier
@@ -132,12 +154,24 @@ struct AudioChainTopologyForTesting {
 
     let primaryPlayerOutputs: [AudioNodeConnectionForTesting]
     let primaryTimePitchOutputs: [AudioNodeConnectionForTesting]
+    let primaryLimiterOutputs: [AudioNodeConnectionForTesting]
     let primaryGainOutputs: [AudioNodeConnectionForTesting]
     let secondaryPlayerOutputs: [AudioNodeConnectionForTesting]
     let secondaryTimePitchOutputs: [AudioNodeConnectionForTesting]
+    let secondaryLimiterOutputs: [AudioNodeConnectionForTesting]
     let secondaryGainOutputs: [AudioNodeConnectionForTesting]
     let submixOutputs: [AudioNodeConnectionForTesting]
     let eqOutputs: [AudioNodeConnectionForTesting]
+}
+
+/// One chain's peak limiter as its node reports it, for the focused adapter
+/// regression tests.
+struct PeakLimiterStateForTesting: Equatable {
+    let isBypassed: Bool
+    let attackTime: AUValue
+    let releaseTime: AUValue
+    let maximumReleaseTime: AUValue
+    let preGainDB: AUValue
 }
 
 /// AVAudioEngine-based implementation of AudioEngineService for standard audio formats
@@ -166,8 +200,26 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private let primaryGainNode = AVAudioMixerNode()
     private let secondaryGainNode = AVAudioMixerNode()
 
+    /// Per-chain peak limiters between time-pitch and the gain node. Each one
+    /// stays connected and bypassed, a measured sample-identical passthrough
+    /// with no delay, unless its chain's track is boosted.
+    private let primaryLimiterNode = PeakLimiter.makeNode()
+    private let secondaryLimiterNode = PeakLimiter.makeNode()
+
+    /// The boost each chain's limiter renders, in dB; 0 keeps it bypassed.
+    /// A node can lag this while an engagement change waits for its chain to
+    /// fall silent.
+    private var primaryLimiterBoostDB: Float = 0
+    private var secondaryLimiterBoostDB: Float = 0
+    /// Lookahead clears per chain, which the focused tests observe.
+    private var limiterResetCounts = (primary: 0, secondary: 0)
+    #if DEBUG
+        private var hasLoggedLimiterConfiguration = false
+        private var hasLoggedEngagedLimiter = false
+    #endif
+
     /// 10-band parametric equalizer
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 10)
+    private let eqNode = AVAudioUnitEQ(numberOfBands: EqualizerConfiguration.engineBandCount)
 
     /// Submix node for combining both player chains before EQ
     private let submixNode = AVAudioMixerNode()
@@ -189,9 +241,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// Tracks which player is currently active (true = primary)
     private var isPrimaryActive = true
 
-    /// File prepared for gapless playback on secondary player
-    private var preparedFile: AVAudioFile?
-
     /// Whether a next track has been prepared for gapless playback
     public private(set) var hasNextPrepared = false
 
@@ -208,10 +257,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     ///
     /// `AVAudioPlayerNode.playerTime(forNodeTime:)` reports time relative to the
     /// scheduled segment, so a seek must retain its source-frame base.
-    private var scheduledStartFrame: AVAudioFramePosition = 0
+    private var scheduledStartFrame: AVAudioFramePosition = 0 {
+        // A new schedule base invalidates a position observed on the old one.
+        didSet { lastRenderedPlaybackFrame = nil }
+    }
 
-    /// Last render time for tracking playback position
-    private var lastRenderTime: AVAudioTime?
+    /// Last absolute source frame read from the rendering player.
+    /// AVAudioEngine stops before it reports a configuration change or
+    /// interruption, after which the player has no render time; transport
+    /// falls back to this observation rather than to the schedule's start.
+    private var lastRenderedPlaybackFrame: AVAudioFramePosition?
 
     private struct PreparedGaplessTransition {
         let url: URL
@@ -220,24 +275,32 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let nextGeneration: UUID
         let nextPlayerIsPrimary: Bool
         let boundaryHostTime: UInt64
+        /// When the armed chain starts: the boundary less the overlap, shifted
+        /// by the two chains' latency difference.
+        let startHostTime: UInt64
         /// Seconds before the boundary at which the armed chain starts and
         /// the equal-power ramp runs; zero for a plain gapless boundary.
         let overlap: TimeInterval
-        /// Gain of the incoming track, applied to the armed chain.
-        let targetGainDB: Float
+        /// Gain stage of the incoming track, applied to the armed chain.
+        let targetGainStage: GainStagePlan
     }
 
     private var playbackGeneration: UUID?
     private var preparedTransition: PreparedGaplessTransition?
     private var unconsumedPreparedURL: URL?
+    /// Generation of an armed incoming chain that finished before the source
+    /// boundary committed it.
+    private var earlyCompletedIncomingGeneration: UUID?
 
-    private var currentGainDB: Float = 0
+    /// The plan the active chain renders: what `applyGainStage` received,
+    /// less any boost this graph cannot render.
+    private var activeGainStage: GainStagePlan = .unity
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
     private var crossfadeSourceGeneration: UUID?
     private var crossfadeTargetGeneration: UUID?
     private var crossfadeTargetFile: AVAudioFile?
-    private var crossfadeTargetGainDB: Float = 0
+    private var crossfadeTargetGainStage: GainStagePlan = .unity
     private var crossfadeTargetCompleted = false
     private var crossfadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
@@ -253,9 +316,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// Identity of the transport fade in progress. A play, pause, seek, load,
     /// stop, or crossfade replaces it, which stops the superseded ramp.
     private var transportFadeGeneration: UUID?
+    /// The generation of the latest pause fade: a limiter change waits behind
+    /// it and supersedes any other fade.
+    private var pauseFadeGeneration: UUID?
     private var transportFadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
+
+    /// Starts the engine; a test replaces it to make the start fail.
+    private var engineStarter: @MainActor (AVAudioEngine) throws -> Void = {
+        try $0.start()
+    }
+
+    /// Formats the processing chain refuses to connect; set only by tests.
+    private var rejectsChainFormatForTesting: ((AVAudioFormat) -> Bool)?
 
     /// True when pause() suspended a node that still owns its unrendered schedule.
     /// A resume must not schedule the file again because doing so appends a second
@@ -277,18 +351,19 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private let logger = Log.logger(.audioEngine)
 
-    /// Current configuration
-    private var configuration: AudioEngineConfiguration = .init()
-
     /// Completion handler for when playback finishes
     private var completionHandler: (() -> Void)?
 
     /// Performance metrics collector
-    private var metricsStartTime: Date?
-    private let renderDiscontinuities = RenderDiscontinuityCounter()
+    private let renderDiscontinuities = RenderDiscontinuityCounter(isRecording: false)
 
-    /// Whether runtime diagnostics monitoring is active. The monitoring tap is
-    /// installed only while this is true and a track is loaded.
+    /// Samples above full scale at the main mixer's output for the sounding
+    /// track. Reset at load and at transition commit, not on seek.
+    private let outputOvers = OutputOverCounter()
+
+    /// Whether runtime diagnostics monitoring is active. The output tap is
+    /// installed while this is true or processing is active, and a track is
+    /// loaded (`updateOutputTap()`).
     private var isRuntimeMonitoringActive = false
 
     /// Coalesces configuration-change bursts before restarting the graph.
@@ -300,7 +375,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private let configurationRecoveryFailureHandler: ConfigurationRecoveryFailureHandler?
     private var pendingConfigurationRecoveryFrame: AVAudioFramePosition?
     private var pendingConfigurationRecoveryWasPlaying: Bool?
-    private var monitoringTapInstalled = false
+    private var outputTapInstalled = false
 
     // MARK: - Initialization
 
@@ -327,7 +402,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             let absoluteFrame = currentAbsolutePlaybackFrame()
             let visibleFrame: AVAudioFramePosition
             if let suspendedPlaybackFrame {
+                // With no schedule at all (a failed rebuild) the recorded
+                // frame is the position itself, not a floor to catch up to.
                 if !isSuspendedWithPendingSchedule,
+                   playbackGeneration != nil,
                    absoluteFrame >= suspendedPlaybackFrame {
                     self.suspendedPlaybackFrame = nil
                     visibleFrame = absoluteFrame
@@ -346,19 +424,25 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         guard audioFile != nil else { return 0 }
 
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
-        let nodeSampleTime: AVAudioFramePosition
-        if let renderTime = activePlayer.lastRenderTime,
-           let playerTime = activePlayer.playerTime(forNodeTime: renderTime) {
-            nodeSampleTime = playerTime.sampleTime
-        } else {
-            nodeSampleTime = 0
+        guard let renderTime = activePlayer.lastRenderTime,
+              let playerTime = activePlayer.playerTime(forNodeTime: renderTime)
+        else {
+            // No render time: the schedule has not started rendering, or the
+            // engine stopped under the player.
+            return lastRenderedPlaybackFrame ?? Self.absolutePlaybackFrame(
+                scheduledStartFrame: scheduledStartFrame,
+                nodeSampleTime: 0,
+                totalFrames: totalFrames
+            )
         }
 
-        return Self.absolutePlaybackFrame(
+        let frame = Self.absolutePlaybackFrame(
             scheduledStartFrame: scheduledStartFrame,
-            nodeSampleTime: nodeSampleTime,
+            nodeSampleTime: playerTime.sampleTime,
             totalFrames: totalFrames
         )
+        lastRenderedPlaybackFrame = frame
+        return frame
     }
 
     public var duration: TimeInterval {
@@ -394,9 +478,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             guard let file = audioFile else { return false }
             let outputFormat = engine.outputNode.outputFormat(forBus: 0)
 
+            // The rendered plan is graded, not the request: a positive request
+            // that renders at unity leaves the samples unchanged.
             return file.processingFormat.sampleRate == outputFormat.sampleRate &&
                 primaryPlayerNode.volume == 1.0 &&
-                abs(currentGainDB) < .ulpOfOne &&
+                activeGainStage.isUnity &&
                 !hasAudioProcessing()
         }
     }
@@ -410,8 +496,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             engineOutputSampleRate: outputFormat.sampleRate > 0 ? outputFormat.sampleRate : nil,
             engineOutputChannelCount: outputFormat.channelCount > 0 ? Int(outputFormat.channelCount) : nil,
             hasEngineProcessing: hasAudioProcessing(),
-            appliedGainDB: renderedGainDB,
-            crossfadeActive: crossfadeGeneration != nil
+            appliedGainDB: activeGainStage.appliedDB,
+            limiterEngaged: activeGainStage.limiterEngaged,
+            headroomDB: activeGainStage.headroomDB,
+            gainLimit: activeGainStage.limit,
+            crossfadeActive: crossfadeGeneration != nil,
+            outputOvers: audioFile == nil ? nil : outputOvers.summary(isCounting: outputTapInstalled)
         )
     }
 
@@ -423,30 +513,50 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         pendingConfigurationRecoveryFrame = nil
         pendingConfigurationRecoveryWasPlaying = nil
 
+        // Only a file that cannot be opened is the track's fault; queue
+        // navigation steps over a track that fails this way.
+        let file: AVAudioFile
         do {
-            // Create audio file
-            audioFile = try AVAudioFile(forReading: url)
-            guard let file = audioFile else {
-                throw AudioError.fileNotFound(url)
-            }
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            updateOutputTap()
+            throw AudioError.decodingFailed(reason: error.localizedDescription)
+        }
+        audioFile = file
 
-            // Store total frames for duration calculation
-            totalFrames = file.length
-            scheduledStartFrame = 0
+        // Store total frames for duration calculation
+        totalFrames = file.length
+        scheduledStartFrame = 0
 
+        do {
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
+        } catch is ProcessingGraphUnavailable {
+            updateOutputTap()
+            throw AudioError.engineInitializationFailed(reason: "The processing graph could not be rebuilt")
+        } catch {
+            // The graph rejected this file's processing format and still
+            // carries the previous one: the track's fault, so queue
+            // navigation steps over it.
+            updateOutputTap()
+            let format = file.processingFormat
+            throw AudioError.unsupportedFormat("\(Int(format.sampleRate)) Hz, \(format.channelCount) channels")
+        }
 
+        do {
             // Connect player node if needed
             if !engine.isRunning {
                 try startEngine()
             }
-            installMonitoringTapIfActive()
-
-            playbackState = .idle
-
         } catch {
-            throw AudioError.decodingFailed(reason: error.localizedDescription)
+            // The graph carries the file's format; the engine did not start.
+            // That is not the track's fault, so it must not mark a healthy
+            // track unplayable.
+            updateOutputTap()
+            throw AudioError.engineInitializationFailed(reason: error.localizedDescription)
         }
+        beginOutputTrack()
+
+        playbackState = .idle
     }
 
     public func play() async throws {
@@ -462,7 +572,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if transportFadeGeneration != nil, activePlayer.isPlaying {
             let generation = UUID()
             transportFadeGeneration = generation
-            await rampActiveGain(to: linearGain(for: currentGainDB), generation: generation)
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
             if transportFadeGeneration == generation {
                 transportFadeGeneration = nil
             }
@@ -470,6 +580,32 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
 
         // Audio session is managed by AudioSessionManager, not here
+
+        // The graph stopped under a captured or suspended transport: a route or
+        // hardware change whose debounced rebuild has not run yet, an
+        // interruption, or a failed rebuild, which leaves a recorded position
+        // with no schedule. The stop discarded the player's schedule, so
+        // rebuild from the recorded position now instead of resuming an empty
+        // node or restarting the track.
+        if pendingConfigurationRecoveryWasPlaying != nil
+            || (suspendedPlaybackFrame != nil && (!engine.isRunning || playbackGeneration == nil)) {
+            pendingConfigurationRecoveryWasPlaying = true
+            configurationRecoveryScheduler?.cancel()
+            let fadeGeneration = UUID()
+            transportFadeGeneration = fadeGeneration
+            activeGainNode.outputVolume = 0
+            do {
+                try performConfigurationRecovery()
+            } catch {
+                transportFadeGeneration = nil
+                throw error
+            }
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
+            if transportFadeGeneration == fadeGeneration {
+                transportFadeGeneration = nil
+            }
+            return
+        }
 
         // Start playback
         if !engine.isRunning {
@@ -482,6 +618,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         if isSuspendedWithPendingSchedule,
            playbackGeneration != nil,
            scheduledStartFrame <= totalFrames {
+            // Paused at the end (a seek there): nothing remains to render, so
+            // resuming finishes the track as a natural completion does.
+            guard scheduledStartFrame < totalFrames else {
+                settleAtTrackEnd(wasPlaying: true)
+                return
+            }
             // Resume fades the chain back in from the silence the pause left.
             let fadeGeneration = UUID()
             transportFadeGeneration = fadeGeneration
@@ -489,8 +631,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             try activePlayer.playAudio()
             isSuspendedWithPendingSchedule = false
             playbackState = await .playing(currentTime: currentTime, duration: duration)
-            metricsStartTime = Date()
-            await rampActiveGain(to: linearGain(for: currentGainDB), generation: fadeGeneration)
+            await rampActiveGain(to: linearGain(for: activeGainStage), generation: fadeGeneration)
             if transportFadeGeneration == fadeGeneration {
                 transportFadeGeneration = nil
             }
@@ -507,7 +648,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
         scheduledStartFrame = 0
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         activePlayer.scheduleFile(
             file,
@@ -521,8 +662,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         playbackState = await .playing(currentTime: currentTime, duration: duration)
 
         // Progress timer is managed by AudioEngineFacade
-        // Record metrics start time
-        metricsStartTime = Date()
         renderDiscontinuities.reset()
     }
 
@@ -534,14 +673,23 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // fade supersedes the pause, which then stands down.
         let fadeGeneration = UUID()
         transportFadeGeneration = fadeGeneration
+        pauseFadeGeneration = fadeGeneration
         let faded = await rampActiveGain(to: 0, generation: fadeGeneration)
         guard faded, transportFadeGeneration == fadeGeneration else { return }
         transportFadeGeneration = nil
         let activePlayer = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
         let hasPendingSchedule = audioFile != nil && playbackGeneration != nil
-        let pausedFrame = suspendedPlaybackFrame ?? currentAbsolutePlaybackFrame()
+        // While a configuration recovery is pending the stopped player has no
+        // render time; the captured position is authoritative.
+        let pausedFrame = suspendedPlaybackFrame ?? pendingConfigurationRecoveryFrame ?? currentAbsolutePlaybackFrame()
         isSuspendedWithPendingSchedule = hasPendingSchedule
-        suspendedPlaybackFrame = hasPendingSchedule ? pausedFrame : nil
+        if hasPendingSchedule {
+            suspendedPlaybackFrame = pausedFrame
+        } else if audioFile == nil {
+            suspendedPlaybackFrame = nil
+        }
+        // A loaded file with no schedule keeps any recorded frame: after a
+        // failed rebuild it is the position the next play() rebuilds from.
         // A pause that lands between a configuration change and its debounced
         // recovery (for example route loss) must not be resumed by that rebuild.
         if pendingConfigurationRecoveryWasPlaying != nil {
@@ -549,6 +697,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
         invalidateArmedInactivePlayer()
         activePlayer.pause()
+        applyLimiterState(primary: isPrimaryActive, reset: false)
+        updateOutputTap()
         playbackState = await .paused(currentTime: currentTime, duration: duration)
         // Progress timer is managed by AudioEngineFacade
     }
@@ -556,8 +706,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     public func stop() async {
         await unloadTrack()
         engine.stop()
-        removeMonitoringTap()
+        updateOutputTap()
         renderDiscontinuities.reset()
+        outputOvers.reset()
     }
 
     private func unloadTrack() async {
@@ -573,15 +724,15 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         audioFile = nil
         totalFrames = 0
         scheduledStartFrame = 0
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         playbackGeneration = nil
         hasNextPrepared = false
         isPrimaryActive = true
-        currentGainDB = 0
+        activeGainStage = .unity
         primaryGainNode.outputVolume = 1
         secondaryGainNode.outputVolume = 0
+        bypassLimiters()
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
         pendingConfigurationRecoveryFrame = nil
@@ -602,14 +753,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let sampleRate = file.processingFormat.sampleRate
         let fileDuration = Double(file.length) / sampleRate
         guard sampleRate > 0,
-              time.isFinite,
-              time >= 0,
-              time < fileDuration
+              !time.isNaN,
+              time >= 0
         else {
             throw AudioError.invalidSeekPosition(time)
         }
-        let framePosition = AVAudioFramePosition(time * sampleRate)
-        guard framePosition >= 0, framePosition < file.length else {
+        // A seek to or past the end (a scrubber dragged fully right, or
+        // +infinity) finishes the track rather than being rejected, as the
+        // AudioKit adapter does.
+        let framePosition = time < fileDuration ? AVAudioFramePosition(time * sampleRate) : file.length
+        guard framePosition >= 0 else {
             throw AudioError.invalidSeekPosition(time)
         }
 
@@ -618,7 +771,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activePlayer.stop()
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
-        preparedFile = nil
+        reapplyLimiterState()
+        updateOutputTap()
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -628,6 +782,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // configuration recovery.
         pendingConfigurationRecoveryFrame = nil
 
+        guard framePosition < file.length else {
+            activeGainNode.outputVolume = linearGain(for: activeGainStage)
+            inactiveGainNode.outputVolume = 0
+            settleAtTrackEnd(wasPlaying: wasPlaying)
+            return
+        }
+
         // Create new segment
         let framesToPlay = file.length - framePosition
 
@@ -635,7 +796,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let generation = UUID()
         playbackGeneration = generation
         scheduledStartFrame = framePosition
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         activePlayer.scheduleSegment(
             file,
@@ -662,16 +823,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         secondaryPlayerNode.volume = clampedVolume
     }
 
-    public func configure(with configuration: AudioEngineConfiguration) async throws {
-        self.configuration = configuration
-    }
+    /// The engine-level configuration is not rendered here: rate, gain, EQ
+    /// and transitions arrive through their own calls.
+    public func configure(with _: AudioEngineConfiguration) async throws {}
 
+    /// Arms a gapless boundary at unity: without a plan for the next track,
+    /// the current track's would boost or trim the wrong one.
     public func prepareNext(url: URL) async {
-        await armTransition(url: url, overlap: 0, gainDB: currentGainDB)
+        await armTransition(url: url, overlap: 0, gainStage: .unity)
     }
 
-    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainDB: Float) async {
-        await armTransition(url: url, overlap: overlap, gainDB: gainDB)
+    public func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
+        await armTransition(url: url, overlap: overlap, gainStage: gainStage)
     }
 
     /// Arm the inactive chain to start at the render boundary (gapless) or
@@ -679,23 +842,23 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// silent and a main-actor ramp fades the two chains with equal power
     /// across the window; the source's completion then commits the chain
     /// swap exactly as a gapless boundary does.
-    private func armTransition(url: URL, overlap: TimeInterval, gainDB: Float) async {
+    private func armTransition(url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
         cancelOverlapRamp()
         // Get the inactive player for gapless preparation
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
 
+        // Arming never starts the engine: a stale arm after stop(), or one
+        // that lands while a configuration change has stopped the graph, must
+        // not restart an idle engine. With no render time the next track is
+        // only prepared; load, play and recovery own the restart.
         do {
-            // Ensure engine is running
-            if !engine.isRunning {
-                try startEngine()
-            }
-
             // Load the next file
-            preparedFile = try AVAudioFile(forReading: url)
-            guard let file = preparedFile else { return }
+            let file = try AVAudioFile(forReading: url)
 
             inactivePlayer.stop()
             hasNextPrepared = true
+            let targetGainStage = renderableGainStage(gainStage, for: file)
+            configureIncomingLimiter(boostDB: targetGainStage.boostDB, for: file)
 
             guard let sourceFile = audioFile,
                   let sourceGeneration = playbackGeneration,
@@ -727,12 +890,19 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 sampleRate: sourceFile.processingFormat.sampleRate,
                 playbackRate: currentPlaybackRate
             )
-            let overlapSeconds = min(max(0, overlap), max(0, delay))
-            let startDelay = delay - overlapSeconds
+            let overlapSeconds = Self.armedOverlap(
+                requested: overlap,
+                sourceRemaining: delay,
+                incomingDuration: Self.gaplessBoundaryDelay(
+                    remainingFrames: file.length,
+                    sampleRate: file.processingFormat.sampleRate,
+                    playbackRate: currentPlaybackRate
+                )
+            )
+            guard let startDelay = latencyAlignedStartDelay(delay - overlapSeconds) else { return }
             let boundaryHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: delay)
             let startHostTime = renderTime.hostTime &+ AVAudioTime.hostTime(forSeconds: startDelay)
             let nextGeneration = UUID()
-            let targetGainDB = gainDB.isFinite ? gainDB : 0
 
             inactivePlayer.scheduleFile(
                 file,
@@ -743,7 +913,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                     generation: nextGeneration
                 )
             )
-            inactiveGainNode.outputVolume = overlapSeconds > 0 ? 0 : linearGain(for: targetGainDB)
+            inactiveGainNode.outputVolume = overlapSeconds > 0 ? 0 : linearGain(for: targetGainStage)
             try inactivePlayer.playAudio(at: AVAudioTime(hostTime: startHostTime))
 
             preparedTransition = PreparedGaplessTransition(
@@ -753,8 +923,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 nextGeneration: nextGeneration,
                 nextPlayerIsPrimary: !isPrimaryActive,
                 boundaryHostTime: boundaryHostTime,
+                startHostTime: startHostTime,
                 overlap: overlapSeconds,
-                targetGainDB: targetGainDB
+                targetGainStage: targetGainStage
             )
             if overlapSeconds > 0 {
                 startOverlapRamp(generation: nextGeneration, startDelay: startDelay, duration: overlapSeconds)
@@ -767,7 +938,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             )
         } catch {
             logger.error("Failed to prepare next track: \(error.localizedDescription, privacy: .private)")
-            preparedFile = nil
             preparedTransition = nil
             hasNextPrepared = false
         }
@@ -775,6 +945,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     public func invalidatePreparedTransition() async {
         invalidateArmedInactivePlayer()
+    }
+
+    /// The armed handover's overlap. An arm falls back to the normal
+    /// transition, and this reads `nil`, when the source has not started or
+    /// has no render time to place the boundary against, or when the next
+    /// track's processing format differs.
+    public var armedTransitionOverlap: TimeInterval? {
+        get async { preparedTransition?.overlap }
     }
 
     public func consumePreparedTransition(to url: URL) async -> PreparedTrackTransition {
@@ -841,6 +1019,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         engine.attach(secondaryPlayerNode)
         engine.attach(secondaryTimePitchNode)
 
+        engine.attach(primaryLimiterNode)
+        engine.attach(secondaryLimiterNode)
         engine.attach(primaryGainNode)
         engine.attach(secondaryGainNode)
         updateTimePitchBypass()
@@ -923,22 +1103,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             eqNode.bands[index].gain = 0
             eqNode.bands[index].bypass = true // Start bypassed (EQ disabled)
 
-            // Use shelf filters for edge bands for smoother response
-            switch index {
-            case 0:
-                eqNode.bands[index].filterType = .lowShelf
-            case 9:
-                eqNode.bands[index].filterType = .highShelf
-            default:
-                eqNode.bands[index].filterType = .parametric
-            }
+            // Shelf filters on the edge bands; the preamp model reads the same mapping
+            eqNode.bands[index].filterType = EqualizerConfiguration.bandShape(at: index).filterType
         }
     }
 
     private func startEngine() throws {
         if !engine.isRunning {
-            try engine.start()
+            try engineStarter(engine)
             renderDiscontinuities.resetTimeline()
+            #if DEBUG
+                logLimiterConfigurationOnce()
+            #endif
         }
     }
 
@@ -954,9 +1130,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         inactivePlayer.volume = primaryPlayerNode.volume
         inactiveGainNode.outputVolume = 0
         if hadOverlap, transportFadeGeneration == nil {
-            activeGainNode.outputVolume = linearGain(for: currentGainDB)
+            activeGainNode.outputVolume = linearGain(for: activeGainStage)
         }
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -987,8 +1162,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
     }
 
+    /// Record the transport the engine was in when it stopped. The first
+    /// capture of a notification burst is kept; later ones would only observe
+    /// the already stopped graph. A seek drops the captured position but not
+    /// the playing intent, so a later notification does not capture again.
     // Internal for deterministic contract tests.
     func captureConfigurationChangeTransport() {
+        guard audioFile != nil, pendingConfigurationRecoveryWasPlaying == nil else { return }
         pendingConfigurationRecoveryFrame = currentAbsolutePlaybackFrame()
         pendingConfigurationRecoveryWasPlaying = playbackState.isPlaying
     }
@@ -1010,6 +1190,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     // Internal for deterministic contract tests; production notifications
     // still enter through the debounced observer above.
     func recoverAfterConfigurationChange() {
+        // A failure has already been reported through the recovery handler.
+        try? performConfigurationRecovery()
+    }
+
+    private func performConfigurationRecovery() throws {
         guard let file = audioFile else { return }
 
         let wasPlaying = pendingConfigurationRecoveryWasPlaying ?? playbackState.isPlaying
@@ -1028,28 +1213,29 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let recoveryGeneration = UUID()
 
         do {
+            // A crossfade or an armed overlap cannot survive the restart. As
+            // with pause or seek, the source keeps ownership, a crossfade
+            // reports cancellation, and the source chain returns to its gain.
+            cancelCrossfade(rearmSourceCompletion: false)
+            invalidateArmedInactivePlayer()
             primaryPlayerNode.stop()
             secondaryPlayerNode.stop()
-            preparedFile = nil
-            preparedTransition = nil
-            unconsumedPreparedURL = nil
-            hasNextPrepared = false
 
             // The hardware format may have changed under the main mixer; the
-            // monitoring tap is reinstalled against the restarted graph.
-            removeMonitoringTap()
+            // output tap is reinstalled against the restarted graph.
+            removeOutputTap()
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
             engine.prepare()
             try startEngine()
-            installMonitoringTapIfActive()
+            reapplyLimiterState()
+            updateOutputTap()
 
             guard remainingFrames > 0 else {
-                playbackGeneration = nil
-                scheduledStartFrame = totalFrames
-                isSuspendedWithPendingSchedule = false
-                suspendedPlaybackFrame = nil
-                playbackState = .stopped
                 logger.info("AVAudioEngine configuration recovery reached track end")
+                // Nothing remains to render. Playing transport delivers the
+                // finish that the engine stop may have discarded, so the queue
+                // can advance; paused transport stays paused at the end.
+                settleAtTrackEnd(wasPlaying: wasPlaying)
                 return
             }
 
@@ -1097,6 +1283,27 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             logger.error(
                 "Failed to recover AVAudioEngine after configuration change: \(error.localizedDescription, privacy: .private)"
             )
+            throw error
+        }
+    }
+
+    /// Leave the transport at the end of the track with nothing scheduled.
+    /// Playing transport finishes as a natural completion does. Paused
+    /// transport keeps an empty schedule under its own generation, so it stays
+    /// paused at the end and the next play() finishes the track instead of
+    /// replaying it.
+    private func settleAtTrackEnd(wasPlaying: Bool) {
+        scheduledStartFrame = totalFrames
+        if wasPlaying {
+            isSuspendedWithPendingSchedule = false
+            suspendedPlaybackFrame = nil
+            playbackGeneration = nil
+            playbackState = .stopped
+            completionHandler?()
+        } else {
+            playbackGeneration = UUID()
+            isSuspendedWithPendingSchedule = true
+            suspendedPlaybackFrame = totalFrames
         }
     }
 
@@ -1117,14 +1324,17 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         do {
             try connectProcessingChain(format: fileFormat)
             activeChainFormat = fileFormat
+            applyEQPreamp()
         } catch {
             // A graph rebuild must not leave playback disconnected. Restore
             // the previous topology before surfacing the original failure.
             disconnectProcessingChain()
+            var restoredPreviousFormat = false
             if let previousFormat {
                 do {
                     try connectProcessingChain(format: previousFormat)
                     activeChainFormat = previousFormat
+                    restoredPreviousFormat = true
                 } catch {
                     logger.fault(
                         "Failed to roll back AVAudioEngine processing graph: \(error.localizedDescription, privacy: .private)"
@@ -1134,6 +1344,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             if wasRunning {
                 try? startEngine()
             }
+            // A graph that still carries the previous format rejected this
+            // one; a graph that carries none is the engine's failure.
+            guard restoredPreviousFormat else { throw ProcessingGraphUnavailable() }
             throw error
         }
 
@@ -1144,21 +1357,31 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             channels=\(fileFormat.channelCount, privacy: .public)
             """
         )
-
-        if wasRunning {
-            try startEngine()
-        }
+        // Callers start the engine afterwards, so a start failure is never
+        // mistaken for a format the graph rejected.
+        reapplyLimiterState()
     }
+
+    /// The processing graph could not be connected at any format.
+    private struct ProcessingGraphUnavailable: Error {}
+
+    /// Thrown by the test-only format rejection.
+    private struct ChainFormatRejectedForTesting: Error {}
 
     /// Connect every processing stage using one explicit chain format. The
     /// main mixer performs the only sample-rate conversion to hardware.
     private func connectProcessingChain(format: AVAudioFormat) throws {
+        if let rejectsChainFormatForTesting, rejectsChainFormatForTesting(format) {
+            throw ChainFormatRejectedForTesting()
+        }
         try engine.connectNode(primaryPlayerNode, to: primaryTimePitchNode, format: format)
-        try engine.connectNode(primaryTimePitchNode, to: primaryGainNode, format: format)
+        try engine.connectNode(primaryTimePitchNode, to: primaryLimiterNode, format: format)
+        try engine.connectNode(primaryLimiterNode, to: primaryGainNode, format: format)
         try engine.connectNode(primaryGainNode, to: submixNode, format: format)
 
         try engine.connectNode(secondaryPlayerNode, to: secondaryTimePitchNode, format: format)
-        try engine.connectNode(secondaryTimePitchNode, to: secondaryGainNode, format: format)
+        try engine.connectNode(secondaryTimePitchNode, to: secondaryLimiterNode, format: format)
+        try engine.connectNode(secondaryLimiterNode, to: secondaryGainNode, format: format)
         try engine.connectNode(secondaryGainNode, to: submixNode, format: format)
 
         if isEQInGraph {
@@ -1174,9 +1397,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private func disconnectProcessingChain() {
         engine.disconnectNodeOutput(primaryPlayerNode)
         engine.disconnectNodeOutput(primaryTimePitchNode)
+        engine.disconnectNodeOutput(primaryLimiterNode)
         engine.disconnectNodeOutput(primaryGainNode)
         engine.disconnectNodeOutput(secondaryPlayerNode)
         engine.disconnectNodeOutput(secondaryTimePitchNode)
+        engine.disconnectNodeOutput(secondaryLimiterNode)
         engine.disconnectNodeOutput(secondaryGainNode)
         engine.disconnectNodeOutput(submixNode)
         engine.disconnectNodeOutput(eqNode)
@@ -1193,11 +1418,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activeChainFormat
     }
 
+    /// Linear main-mixer volume, which carries the EQ preamp.
+    var mainMixerOutputVolumeForTesting: Float {
+        engine.mainMixerNode.outputVolume
+    }
+
     var processingChainFormatsForTesting: AudioChainFormatsForTesting {
         AudioChainFormatsForTesting(
             primaryTimePitchInput: primaryTimePitchNode.inputFormat(forBus: 0),
+            primaryLimiterInput: primaryLimiterNode.inputFormat(forBus: 0),
             primaryGainInput: primaryGainNode.inputFormat(forBus: 0),
             secondaryTimePitchInput: secondaryTimePitchNode.inputFormat(forBus: 0),
+            secondaryLimiterInput: secondaryLimiterNode.inputFormat(forBus: 0),
             secondaryGainInput: secondaryGainNode.inputFormat(forBus: 0),
             submixPrimaryInput: submixNode.inputFormat(forBus: 0),
             submixSecondaryInput: submixNode.inputFormat(forBus: 1),
@@ -1209,18 +1441,22 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         AudioChainTopologyForTesting(
             primaryPlayerNode: ObjectIdentifier(primaryPlayerNode),
             primaryTimePitchNode: ObjectIdentifier(primaryTimePitchNode),
+            primaryLimiterNode: ObjectIdentifier(primaryLimiterNode),
             primaryGainNode: ObjectIdentifier(primaryGainNode),
             secondaryPlayerNode: ObjectIdentifier(secondaryPlayerNode),
             secondaryTimePitchNode: ObjectIdentifier(secondaryTimePitchNode),
+            secondaryLimiterNode: ObjectIdentifier(secondaryLimiterNode),
             secondaryGainNode: ObjectIdentifier(secondaryGainNode),
             submixNode: ObjectIdentifier(submixNode),
             eqNode: ObjectIdentifier(eqNode),
             mainMixerNode: ObjectIdentifier(engine.mainMixerNode),
             primaryPlayerOutputs: outputConnectionsForTesting(from: primaryPlayerNode),
             primaryTimePitchOutputs: outputConnectionsForTesting(from: primaryTimePitchNode),
+            primaryLimiterOutputs: outputConnectionsForTesting(from: primaryLimiterNode),
             primaryGainOutputs: outputConnectionsForTesting(from: primaryGainNode),
             secondaryPlayerOutputs: outputConnectionsForTesting(from: secondaryPlayerNode),
             secondaryTimePitchOutputs: outputConnectionsForTesting(from: secondaryTimePitchNode),
+            secondaryLimiterOutputs: outputConnectionsForTesting(from: secondaryLimiterNode),
             secondaryGainOutputs: outputConnectionsForTesting(from: secondaryGainNode),
             submixOutputs: outputConnectionsForTesting(from: submixNode),
             eqOutputs: outputConnectionsForTesting(from: eqNode)
@@ -1243,28 +1479,46 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // Check if any effects or processing nodes are active
         // Time pitch node is active if rate is not 1.0
         // EQ and either gain/crossfade stage are active processing paths.
-        currentPlaybackRate != 1.0 ||
+        !limiterNode(primary: isPrimaryActive).bypass ||
+            currentPlaybackRate != 1.0 ||
             isEQEnabled ||
-            abs(renderedGainDB) >= .ulpOfOne ||
+            !activeGainStage.isUnity ||
             crossfadeGeneration != nil
     }
 
     // Progress timer functionality moved to AudioEngineFacade's ProgressTimerManager
     // This eliminates race conditions and centralizes progress updates
 
-    /// Monitoring is off by default in Release, so the render path carries no
-    /// tap unless diagnostics are active and a track is loaded.
+    /// Monitoring is off by default in Release. It installs the output tap
+    /// even on the unprocessed path, and turns discontinuity recording on.
     public func setRuntimeMonitoringActive(_ isActive: Bool) {
         isRuntimeMonitoringActive = isActive
-        if isActive {
-            installMonitoringTapIfActive()
+        updateOutputTap()
+    }
+
+    /// The one decision for the main-mixer output tap. The tap runs while a
+    /// track is loaded and either monitoring or processing is active, so the
+    /// unprocessed path in Release stays tap-free. Re-evaluated wherever
+    /// either can change: gain, EQ, playback rate, crossfade start, finish
+    /// and cancel, transition commit, monitoring, load, and stop.
+    private func updateOutputTap() {
+        renderDiscontinuities.setRecording(isRuntimeMonitoringActive)
+        if audioFile != nil, isRuntimeMonitoringActive || hasAudioProcessing() {
+            installOutputTap()
         } else {
-            removeMonitoringTap()
+            removeOutputTap()
         }
     }
 
-    private func installMonitoringTapIfActive() {
-        guard isRuntimeMonitoringActive, audioFile != nil, !monitoringTapInstalled else { return }
+    /// A new track is sounding (load or a committed transition): its overs
+    /// count from zero. A seek continues the same track's count.
+    private func beginOutputTrack() {
+        outputOvers.reset()
+        updateOutputTap()
+    }
+
+    private func installOutputTap() {
+        guard !outputTapInstalled else { return }
         let format = engine.mainMixerNode.outputFormat(forBus: 0)
         renderDiscontinuities.resetTimeline()
 
@@ -1273,41 +1527,66 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 onBus: 0,
                 bufferSize: 1024,
                 format: format,
-                tapProvider: Self.makeMonitoringTap(counter: renderDiscontinuities)
+                tapProvider: Self.makeOutputTap(
+                    discontinuities: renderDiscontinuities,
+                    overs: outputOvers
+                )
             )
-            monitoringTapInstalled = true
+            outputTapInstalled = true
         } catch {
             logger.warning(
-                "Render discontinuity monitoring is unavailable: \(error.localizedDescription, privacy: .private)"
+                "Output tap is unavailable; overs and discontinuities are not counted: \(error.localizedDescription, privacy: .private)"
             )
         }
     }
 
-    private func removeMonitoringTap() {
-        guard monitoringTapInstalled else { return }
+    private func removeOutputTap() {
+        guard outputTapInstalled else { return }
         engine.mainMixerNode.removeTap(onBus: 0)
-        monitoringTapInstalled = false
+        outputTapInstalled = false
     }
 
-    var isMonitoringTapInstalledForTesting: Bool {
-        monitoringTapInstalled
+    var isOutputTapInstalledForTesting: Bool {
+        outputTapInstalled
+    }
+
+    func recordOutputBufferForTesting(_ buffer: AVReadOnlyAudioPCMBuffer) {
+        outputOvers.record(buffer)
     }
 
     var isEngineRunningForTesting: Bool {
         engine.isRunning
     }
 
-    /// The tap only compares buffer timestamps against the expected render
-    /// position; it never allocates, logs, or publishes state per buffer.
-    private nonisolated static func makeMonitoringTap(
-        counter: RenderDiscontinuityCounter
+    /// Stops the engine the way a hardware or route change does before
+    /// AVAudioEngine posts its configuration-change notification.
+    func stopEngineForTesting() {
+        engine.stop()
+    }
+
+    func setEngineStarterForTesting(_ starter: @escaping @MainActor (AVAudioEngine) throws -> Void) {
+        engineStarter = starter
+    }
+
+    func setChainFormatRejectionForTesting(_ rejects: @escaping (AVAudioFormat) -> Bool) {
+        rejectsChainFormatForTesting = rejects
+    }
+
+    /// AVAudioEngine allows one tap per bus, so this one tap feeds both
+    /// counters: overs on every buffer, discontinuities while monitoring
+    /// (the counter's recording gate). It never allocates, logs, or publishes
+    /// state per buffer. Internal for the tap-placement contract test.
+    nonisolated static func makeOutputTap(
+        discontinuities: RenderDiscontinuityCounter,
+        overs: OutputOverCounter
     ) -> @Sendable (AVReadOnlyAudioPCMBuffer, AVAudioTime) -> Void {
         { buffer, when in
+            overs.record(buffer)
             guard when.isSampleTimeValid else {
-                counter.resetTimeline()
+                discontinuities.resetTimeline()
                 return
             }
-            counter.record(
+            discontinuities.record(
                 sampleTime: when.sampleTime,
                 frameLength: AVAudioFramePosition(buffer.frameLength)
             )
@@ -1323,6 +1602,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             return 0
         }
         return Double(remainingFrames) / sampleRate / playbackRate
+    }
+
+    /// The overlap an armed transition renders: what was asked for, within the
+    /// source's remaining time, and at most half the incoming track. The
+    /// incoming chain then keeps at least as much again after the boundary,
+    /// so its own completion arrives after the commit has handed it over.
+    static func armedOverlap(
+        requested: TimeInterval,
+        sourceRemaining: TimeInterval,
+        incomingDuration: TimeInterval
+    ) -> TimeInterval {
+        min(max(0, requested), max(0, sourceRemaining), max(0, incomingDuration) / 2)
     }
 
     static func absolutePlaybackFrame(
@@ -1352,16 +1643,29 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         isPrimaryActive ? secondaryGainNode : primaryGainNode
     }
 
-    private func linearGain(for gainDB: Float) -> Float {
-        // AVAudioMixerNode outputVolume is a linear scalar. Keep the stage in
-        // its documented range; positive replay gain is represented by the
-        // target ceiling rather than overflowing the node.
-        pow(10, AudioEngineFormatEvidence.renderedGainDB(forRequested: gainDB) / 20)
+    private func linearGain(for plan: GainStagePlan) -> Float {
+        // AVAudioMixerNode outputVolume is a linear scalar in a documented
+        // 0...1 range: the gain node renders the plan's trim, which is never
+        // positive. Boost belongs to the chain's limiter.
+        pow(10, plan.trimDB / 20)
     }
 
-    /// The gain the active chain renders, which eligibility grades.
-    private var renderedGainDB: Float {
-        AudioEngineFormatEvidence.renderedGainDB(forRequested: currentGainDB)
+    /// The plan a chain renders for `file`: its limiter takes the boost,
+    /// except for layouts wider than stereo, where the unit misbehaves and
+    /// only the trim is rendered.
+    private func renderableGainStage(_ plan: GainStagePlan, for file: AVAudioFile?) -> GainStagePlan {
+        guard plan.limiterEngaged,
+              let channelCount = file?.processingFormat.channelCount,
+              channelCount > PeakLimiter.maximumBoostChannelCount
+        else {
+            return plan
+        }
+        return plan.withoutBoost(.channelLayout)
+    }
+
+    /// Each chain has a peak limiter that renders a plan's boost.
+    public var supportsPositiveGain: Bool {
+        true
     }
 
     // MARK: - Playback Rate
@@ -1374,6 +1678,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         secondaryTimePitchNode.rate = Float(clampedRate)
         currentPlaybackRate = clampedRate
         updateTimePitchBypass()
+        updateOutputTap()
     }
 
     /// At unity rate a time-pitch unit passes samples through unchanged, so
@@ -1389,10 +1694,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         (primaryTimePitchNode.bypass, secondaryTimePitchNode.bypass)
     }
 
-    public func applyReplayGain(_ gainDB: Float) async {
-        currentGainDB = gainDB.isFinite ? gainDB : 0
-        guard crossfadeGeneration == nil else { return }
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+    public func applyGainStage(_ plan: GainStagePlan) async {
+        activeGainStage = renderableGainStage(plan, for: audioFile)
+        updateOutputTap()
+        // An engagement change on a sounding chain fades the gain node itself
+        // and ends at the new trim.
+        let gainNodeFaded = await applyLimiterBoost(activeGainStage.boostDB)
+        // The limiter's state is part of the tap rule.
+        updateOutputTap()
+        guard crossfadeGeneration == nil, !gainNodeFaded else { return }
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
     }
 
     /// Render a bounded equal-power transition on the two independent player
@@ -1403,13 +1714,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         to url: URL,
         duration: TimeInterval,
         playbackRate: Double,
-        gainDB: Float
+        gainStage: GainStagePlan
     ) async throws {
         try Task.checkCancellation()
         guard let sourceFile = audioFile else {
             try await load(url: url)
             await setPlaybackRate(playbackRate)
-            await applyReplayGain(gainDB)
+            await applyGainStage(gainStage)
             try await play()
             return
         }
@@ -1424,7 +1735,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             // established load/restart path instead.
             try await load(url: url)
             await setPlaybackRate(playbackRate)
-            await applyReplayGain(gainDB)
+            await applyGainStage(gainStage)
             try await play()
             return
         }
@@ -1437,6 +1748,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         inactivePlayer.stop()
         inactivePlayer.volume = primaryPlayerNode.volume
         inactiveGainNode.outputVolume = 0
+        configureIncomingLimiter(boostDB: renderableGainStage(gainStage, for: targetFile).boostDB, for: targetFile)
         inactivePlayer.scheduleFile(
             targetFile,
             at: nil,
@@ -1449,17 +1761,18 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         primaryTimePitchNode.rate = Float(currentPlaybackRate)
         secondaryTimePitchNode.rate = Float(currentPlaybackRate)
         updateTimePitchBypass()
-        let targetGainDB = gainDB.isFinite ? gainDB : 0
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        let targetGainStage = renderableGainStage(gainStage, for: targetFile)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         crossfadeSourceGeneration = sourceGeneration
         crossfadeTargetGeneration = targetGeneration
         crossfadeTargetFile = targetFile
-        crossfadeTargetGainDB = targetGainDB
+        crossfadeTargetGainStage = targetGainStage
         crossfadeTargetCompleted = false
         crossfadeGeneration = transitionGeneration
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
+        updateOutputTap()
 
         if duration <= 0 {
             finishCrossfade(generation: transitionGeneration)
@@ -1500,8 +1813,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             let progress = min(1, Double(step) / Double(steps))
             let sourceWeight = Float(cos(progress * .pi / 2))
             let targetWeight = Float(sin(progress * .pi / 2))
-            activeGainNode.outputVolume = linearGain(for: currentGainDB) * sourceWeight
-            inactiveGainNode.outputVolume = linearGain(for: crossfadeTargetGainDB) * targetWeight
+            activeGainNode.outputVolume = linearGain(for: activeGainStage) * sourceWeight
+            inactiveGainNode.outputVolume = linearGain(for: crossfadeTargetGainStage) * targetWeight
 
             try await crossfadeSleeper(.milliseconds(Int(stepDuration * 1_000)))
         }
@@ -1519,10 +1832,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         totalFrames = targetFile.length
         scheduledStartFrame = 0
         playbackGeneration = targetGeneration
-        currentGainDB = crossfadeTargetGainDB
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        // A position captured for a pending configuration recovery belongs to
+        // the outgoing file.
+        pendingConfigurationRecoveryFrame = nil
+        activeGainStage = crossfadeTargetGainStage
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
-        preparedFile = nil
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -1531,7 +1846,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeSourceGeneration = nil
         crossfadeTargetGeneration = nil
         crossfadeTargetFile = nil
-        crossfadeTargetGainDB = 0
+        crossfadeTargetGainStage = .unity
+        beginOutputTrack()
         let targetCompleted = crossfadeTargetCompleted
         crossfadeTargetCompleted = false
         playbackState = .playing(
@@ -1553,15 +1869,16 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeTargetFile = nil
         crossfadeSourceGeneration = nil
         crossfadeTargetGeneration = nil
-        crossfadeTargetGainDB = 0
+        crossfadeTargetGainStage = .unity
         crossfadeTargetCompleted = false
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
         inactiveGainNode.outputVolume = 0
         if !rearmSourceCompletion {
             playbackGeneration = nil
         }
+        updateOutputTap()
     }
 
     // MARK: - Equalizer
@@ -1582,16 +1899,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
             eqConfiguration = configuration
             isEQEnabled = true
-            for (index, band) in configuration.bands.enumerated() where index < 10 {
+            for (index, band) in configuration.bands.enumerated() where index < EqualizerConfiguration.engineBandCount {
                 eqNode.bands[index].frequency = band.frequency
                 eqNode.bands[index].bandwidth = band.bandwidth
                 eqNode.bands[index].gain = band.gain
                 eqNode.bands[index].bypass = false
             }
 
-            // Apply preamp gain to prevent clipping
-            let linearGain = pow(10, configuration.preampGain / 20)
-            engine.mainMixerNode.outputVolume = Float(linearGain)
+            applyEQPreamp()
         } else {
             // Remove EQ from graph for true bit-perfect bypass
             if isEQInGraph {
@@ -1605,6 +1920,17 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let enabledState = configuration.isEnabled ? "enabled" : "disabled"
         let presetName = LogPrivacy.truncated(configuration.presetName ?? "Custom", limit: 32)
         logger.debug("EQ \(enabledState, privacy: .public) with preset: \(presetName, privacy: .private)")
+        updateOutputTap()
+    }
+
+    /// Scale the main mixer so the enabled EQ's combined curve peaks at or
+    /// below 0 dB at the processing chain's sample rate. The chain rate changes
+    /// with the loaded file, so a reconnect at a new format reapplies it.
+    private func applyEQPreamp() {
+        guard isEQEnabled else { return }
+        let preamp = activeChainFormat.map { eqConfiguration.preampGain(sampleRate: $0.sampleRate) }
+            ?? eqConfiguration.preampGain
+        engine.mainMixerNode.outputVolume = pow(10, preamp / 20)
     }
 
     // MARK: - Completion Handler
@@ -1654,8 +1980,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 return
             }
             let weights = Self.overlapWeights(progress: Double(step) / Double(steps))
-            activeGainNode.outputVolume = linearGain(for: currentGainDB) * weights.source
-            inactiveGainNode.outputVolume = linearGain(for: transition.targetGainDB) * weights.target
+            activeGainNode.outputVolume = linearGain(for: activeGainStage) * weights.source
+            inactiveGainNode.outputVolume = linearGain(for: transition.targetGainStage) * weights.target
             do {
                 try await overlapSleeper(.milliseconds(Int(stepDuration * 1_000)))
             } catch {
@@ -1666,6 +1992,13 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     var preparedOverlapForTesting: TimeInterval? {
         preparedTransition?.overlap
+    }
+
+    /// Delivers the armed incoming chain's completion as if its file had
+    /// rendered shorter than its reported length.
+    func completeArmedIncomingChainForTesting() {
+        guard let generation = preparedTransition?.nextGeneration else { return }
+        handlePlaybackCompletion(generation: generation)
     }
 
     func setOverlapSleeperForTesting(
@@ -1722,6 +2055,254 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         crossfadeSleeper = sleeper
     }
 
+    // MARK: - Peak Limiter
+
+    /// Set the active chain's limiter boost, in dB; 0 or less bypasses it.
+    /// Files with more than two channels are never boosted. An engagement
+    /// change on a sounding chain is made at silence: the gain node fades out
+    /// with the transport fade, the limiter toggles and resets, and the gain
+    /// fades back to the active plan's trim. A Pre-Gain change that stays
+    /// engaged is a plain level step. During a crossfade or a pause fade, or
+    /// close to an armed handover's start, an engagement change waits for the
+    /// chain's next silent point: a pause applies it once the node has
+    /// stopped, and a commit retires the chain. Any other fade, an earlier
+    /// change's included, is superseded, so the latest plan lands.
+    /// Returns `true` when it faded the gain node, which then owns its level.
+    private func applyLimiterBoost(_ boostDB: Float) async -> Bool {
+        let primary = isPrimaryActive
+        let boost = PeakLimiter.admittedBoost(boostDB, channelCount: audioFile?.processingFormat.channelCount)
+        setLimiterBoostDB(boost, primary: primary)
+        let node = limiterNode(primary: primary)
+        let isEngaged = !node.bypass
+        guard isEngaged != (boost > 0) else {
+            if isEngaged {
+                PeakLimiter.setPreGain(of: node, dB: boost)
+            }
+            return false
+        }
+        let activePlayer = primary ? primaryPlayerNode : secondaryPlayerNode
+        guard activePlayer.isPlaying else {
+            applyLimiterState(primary: primary, reset: true)
+            return false
+        }
+        guard crossfadeGeneration == nil else { return false }
+        // A fade of its own would supersede a pause in flight, which would
+        // then never land; the pause applies the change at its silence.
+        if let fade = transportFadeGeneration, fade == pauseFadeGeneration {
+            return false
+        }
+        // An armed handover's start is aligned to this chain's latency, and
+        // inside an overlap the ramp owns both chains' gains.
+        guard !isArmedHandoverNear() else { return false }
+
+        let armedHandover = preparedTransition?.nextGeneration
+        let generation = UUID()
+        transportFadeGeneration = generation
+        guard await rampActiveGain(to: 0, generation: generation) else {
+            if transportFadeGeneration == generation {
+                transportFadeGeneration = nil
+            }
+            return true
+        }
+        // A handover armed during the fade-out was aligned to the chain as it
+        // still is: toggling now would move its boundary.
+        if preparedTransition?.nextGeneration == armedHandover {
+            applyLimiterState(primary: primary, reset: true)
+        }
+        await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
+        if transportFadeGeneration == generation {
+            transportFadeGeneration = nil
+        }
+        return true
+    }
+
+    /// Configure the inactive chain's limiter for the track about to be
+    /// scheduled on it. The chain is silent: its player has just stopped.
+    private func configureIncomingLimiter(boostDB: Float, for file: AVAudioFile) {
+        let primary = !isPrimaryActive
+        let boost = PeakLimiter.admittedBoost(boostDB, channelCount: file.processingFormat.channelCount)
+        setLimiterBoostDB(boost, primary: primary)
+        applyLimiterState(primary: primary, reset: true)
+    }
+
+    /// Write one chain's boost to its limiter node, clearing the lookahead
+    /// when engagement changes or `reset` is set. Call only while the chain is
+    /// silent: toggling a sounding limiter drops or zero-fills its latency.
+    private func applyLimiterState(primary: Bool, reset: Bool) {
+        let node = limiterNode(primary: primary)
+        let boost = limiterBoostDB(primary: primary)
+        let bypass = boost <= 0
+        PeakLimiter.setParameters(of: node, preGainDB: boost)
+        if reset || node.bypass != bypass {
+            node.reset()
+            if primary {
+                limiterResetCounts.primary += 1
+            } else {
+                limiterResetCounts.secondary += 1
+            }
+        }
+        node.bypass = bypass
+        #if DEBUG
+            if !bypass, !hasLoggedEngagedLimiter {
+                hasLoggedEngagedLimiter = true
+                logLimiterConfiguration(node, chain: primary ? "primary" : "secondary")
+            }
+        #endif
+    }
+
+    /// Reassert both chains' limiter state and clear their lookahead, where
+    /// both players are stopped: seek, a graph reconnect, and configuration
+    /// recovery. The AU instances survive a rebuild, but their state is not
+    /// relied on.
+    private func reapplyLimiterState() {
+        applyLimiterState(primary: true, reset: true)
+        applyLimiterState(primary: false, reset: true)
+    }
+
+    private func bypassLimiters() {
+        primaryLimiterBoostDB = 0
+        secondaryLimiterBoostDB = 0
+        reapplyLimiterState()
+    }
+
+    /// Silence the chain a boundary just retired, unless its limiter was
+    /// engaged: its lookahead then still holds the outgoing track's last
+    /// samples, which must pass. Its player has finished, so the chain renders
+    /// silence after them, and the next arm sets this gain again.
+    private func releaseOutgoingChainGain() {
+        guard limiterNode(primary: !isPrimaryActive).bypass else { return }
+        inactiveGainNode.outputVolume = 0
+    }
+
+    /// Processing latency of one chain, in seconds: the sum over its nodes
+    /// that are in the signal. A bypassed limiter still reports its attack
+    /// time as latency, so bypass decides, not the property. Both chains share
+    /// the time-pitch state, so it cancels between them.
+    func chainLatency(primary: Bool) -> TimeInterval {
+        let limiter = limiterNode(primary: primary)
+        let timePitch = primary ? primaryTimePitchNode : secondaryTimePitchNode
+        return (limiter.bypass ? 0 : limiter.latency) + (timePitch.bypass ? 0 : timePitch.latency)
+    }
+
+    /// The armed chain's start delay, shifted so its first sample leaves its
+    /// chain as the active chain's last one does; AVAudioEngine does not align
+    /// parallel branches of different latency. `nil`, after logging, when the
+    /// shifted start has already passed, so the caller keeps the honest
+    /// non-gapless fallback.
+    private func latencyAlignedStartDelay(_ startDelay: TimeInterval) -> TimeInterval? {
+        let aligned = Self.latencyAlignedStartDelay(
+            startDelay,
+            activeLatency: chainLatency(primary: isPrimaryActive),
+            incomingLatency: chainLatency(primary: !isPrimaryActive)
+        )
+        if aligned == nil {
+            logger.info("Limiter latency puts the prepared start in the past; using an honest non-gapless fallback")
+        }
+        return aligned
+    }
+
+    /// Whether an armed handover starts within `armedHandoverLimiterGuard`,
+    /// or already has, so its incoming chain may be about to sound.
+    private func isArmedHandoverNear() -> Bool {
+        guard let transition = preparedTransition else { return false }
+        let now = mach_absolute_time()
+        guard transition.startHostTime > now else { return true }
+        return AVAudioTime.seconds(forHostTime: transition.startHostTime - now) < Self.armedHandoverLimiterGuard
+    }
+
+    /// Wider than the controller's re-arm margin (one second before the
+    /// incoming start) plus a limiter change's own fade, so a change made
+    /// outside it is always followed by a re-arm against the new latency.
+    static let armedHandoverLimiterGuard: TimeInterval = 2
+
+    static func latencyAlignedStartDelay(
+        _ startDelay: TimeInterval,
+        activeLatency: TimeInterval,
+        incomingLatency: TimeInterval
+    ) -> TimeInterval? {
+        // Equal latencies cancel exactly, leaving an unboosted boundary as it was.
+        let aligned = startDelay + (activeLatency - incomingLatency)
+        return aligned >= 0 ? aligned : nil
+    }
+
+    private func limiterNode(primary: Bool) -> AVAudioUnitEffect {
+        primary ? primaryLimiterNode : secondaryLimiterNode
+    }
+
+    private func limiterBoostDB(primary: Bool) -> Float {
+        primary ? primaryLimiterBoostDB : secondaryLimiterBoostDB
+    }
+
+    private func setLimiterBoostDB(_ boostDB: Float, primary: Bool) {
+        if primary {
+            primaryLimiterBoostDB = boostDB
+        } else {
+            secondaryLimiterBoostDB = boostDB
+        }
+    }
+
+    #if DEBUG
+        /// For checking the unit on a device: each limiter's runtime parameter
+        /// ranges and defaults, the values in use, and its reported latency and
+        /// tail time. Logged once per chain after the first engine start
+        /// initializes the units, and once more when a limiter first engages.
+        private func logLimiterConfigurationOnce() {
+            guard !hasLoggedLimiterConfiguration else { return }
+            hasLoggedLimiterConfiguration = true
+            logLimiterConfiguration(primaryLimiterNode, chain: "primary")
+            logLimiterConfiguration(secondaryLimiterNode, chain: "secondary")
+        }
+
+        private func logLimiterConfiguration(_ node: AVAudioUnitEffect, chain: String) {
+            let defaults = PeakLimiter.makeUnconfiguredNode()
+            guard let attack = PeakLimiter.parameter(kLimiterParam_AttackTime, of: node),
+                  let release = PeakLimiter.parameter(kLimiterParam_DecayTime, of: node),
+                  let preGain = PeakLimiter.parameter(kLimiterParam_PreGain, of: node),
+                  let defaultAttack = PeakLimiter.parameter(kLimiterParam_AttackTime, of: defaults)?.value,
+                  let defaultRelease = PeakLimiter.parameter(kLimiterParam_DecayTime, of: defaults)?.value,
+                  let defaultPreGain = PeakLimiter.parameter(kLimiterParam_PreGain, of: defaults)?.value
+            else {
+                logger.error("Peak limiter \(chain, privacy: .public): parameter tree unavailable")
+                return
+            }
+            let tailTime = node.withAUAudioUnit { $0.tailTime }
+            logger.info(
+                """
+                Peak limiter \(chain, privacy: .public): bypassed=\(node.bypass, privacy: .public) \
+                latency_s=\(node.latency, privacy: .public) tail_s=\(tailTime, privacy: .public) \
+                attack_s=\(attack.value, privacy: .public) \
+                range=\(attack.minValue, privacy: .public)...\(attack.maxValue, privacy: .public) \
+                default=\(defaultAttack, privacy: .public) \
+                release_s=\(release.value, privacy: .public) \
+                range=\(release.minValue, privacy: .public)...\(release.maxValue, privacy: .public) \
+                default=\(defaultRelease, privacy: .public) \
+                pre_gain_db=\(preGain.value, privacy: .public) \
+                range=\(preGain.minValue, privacy: .public)...\(preGain.maxValue, privacy: .public) \
+                default=\(defaultPreGain, privacy: .public)
+                """
+            )
+        }
+    #endif
+
+    var limiterStatesForTesting: (primary: PeakLimiterStateForTesting, secondary: PeakLimiterStateForTesting) {
+        (limiterStateForTesting(primaryLimiterNode), limiterStateForTesting(secondaryLimiterNode))
+    }
+
+    var limiterResetCountsForTesting: (primary: Int, secondary: Int) {
+        limiterResetCounts
+    }
+
+    private func limiterStateForTesting(_ node: AVAudioUnitEffect) -> PeakLimiterStateForTesting {
+        let release = PeakLimiter.parameter(kLimiterParam_DecayTime, of: node)
+        return PeakLimiterStateForTesting(
+            isBypassed: node.bypass,
+            attackTime: PeakLimiter.parameter(kLimiterParam_AttackTime, of: node)?.value ?? .nan,
+            releaseTime: release?.value ?? .nan,
+            maximumReleaseTime: release?.maxValue ?? .nan,
+            preGainDB: PeakLimiter.parameter(kLimiterParam_PreGain, of: node)?.value ?? .nan
+        )
+    }
+
     private nonisolated static func makeCompletionCallback(
         owner: AVAudioEngineAdapter,
         generation: UUID
@@ -1734,6 +2315,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     private func handlePlaybackCompletion(generation: UUID) {
+        // AVAudioEngine stops, discarding player schedules, before it reports
+        // a configuration change or interruption. A callback observed while
+        // the graph is stopped is not a natural finish; recovery or the next
+        // play() reschedules from the recorded position under a new generation.
+        guard engine.isRunning else { return }
         // A crossfade owns both schedules until the transition commits. The
         // source callback is intentionally ignored (it only marks the old
         // node complete), while a target callback cannot supersede the
@@ -1747,15 +2333,30 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 return
             }
         }
+        // The armed incoming chain finished before the source boundary
+        // committed it, which only a file shorter than its reported length
+        // allows once the overlap is capped. Remember it for the boundary.
+        if let transition = preparedTransition, generation == transition.nextGeneration {
+            earlyCompletedIncomingGeneration = generation
+            return
+        }
         guard playbackGeneration == generation else { return }
         isSuspendedWithPendingSchedule = false
         suspendedPlaybackFrame = nil
 
         if let transition = preparedTransition,
            transition.sourceGeneration == generation {
-            commitPreparedTransition(transition)
-            completionHandler?()
-            return
+            guard earlyCompletedIncomingGeneration == transition.nextGeneration else {
+                commitPreparedTransition(transition)
+                completionHandler?()
+                return
+            }
+            // Adopting a chain with nothing left to render would leave
+            // transport playing with no completion to come, and a second
+            // completion now would land while this one is still being
+            // adopted. Disarm it and finish the source as a plain
+            // completion, so the next track starts through a normal load.
+            invalidateArmedInactivePlayer()
         }
 
         playbackState = .stopped
@@ -1771,28 +2372,39 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         sourcePlayer.stop()
         cancelOverlapRamp()
         isPrimaryActive = transition.nextPlayerIsPrimary
-        currentGainDB = transition.targetGainDB
-        activeGainNode.outputVolume = linearGain(for: currentGainDB)
-        inactiveGainNode.outputVolume = 0
+        activeGainStage = transition.targetGainStage
+        activeGainNode.outputVolume = linearGain(for: activeGainStage)
+        releaseOutgoingChainGain()
         audioFile = transition.file
         totalFrames = transition.file.length
         scheduledStartFrame = 0
         playbackGeneration = transition.nextGeneration
-        preparedFile = nil
         preparedTransition = nil
         hasNextPrepared = false
         unconsumedPreparedURL = transition.url
         playbackState = .playing(currentTime: 0, duration: Double(transition.file.length) / transition.file.processingFormat.sampleRate)
+        beginOutputTrack()
     }
 
     @MainActor deinit {
         crossfadeTask?.cancel()
         overlapRampTask?.cancel()
         configurationRecoveryScheduler?.cancel()
-        removeMonitoringTap()
+        removeOutputTap()
         engine.stop()
         if let configurationChangeObserver {
             NotificationCenter.default.removeObserver(configurationChangeObserver)
+        }
+    }
+}
+
+extension EQBandShape {
+    /// The `AVAudioUnitEQ` filter type the preamp model describes for this shape.
+    var filterType: AVAudioUnitEQFilterType {
+        switch self {
+        case .lowShelf: .lowShelf
+        case .peaking: .parametric
+        case .highShelf: .highShelf
         }
     }
 }

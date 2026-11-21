@@ -14,14 +14,47 @@ final class WidgetArtworkCacheTests: XCTestCase {
         )
 
         let key = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
-        let exists = await cache.hasArtwork(forKey: trackId.uuidString)
+        let cachedTrackIds = await cache.cachedTrackIds()
         let loadedData = try await cache.loadArtworkData(forKey: trackId.uuidString)
-        let size = await cache.cacheSize()
 
         XCTAssertEqual(key, trackId.uuidString)
-        XCTAssertTrue(exists)
+        XCTAssertEqual(cachedTrackIds, [trackId])
         XCTAssertNotNil(loadedData.flatMap(UIImage.init(data:)))
-        XCTAssertGreaterThan(size, 0)
+    }
+
+    func testStoredThumbnailsAreSizedForThreeTimesTheLargestCover() async throws {
+        let cache = makeCache()
+        let trackId = UUID()
+        let sourceData = try makeImageData(
+            color: .systemTeal,
+            size: CGSize(width: 1400, height: 1000)
+        )
+
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
+        let stored = try await cache.loadArtworkData(forKey: trackId.uuidString)
+
+        let image = try XCTUnwrap(stored.flatMap(UIImage.init(data:)))
+        let pixelSize = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        XCTAssertEqual(max(pixelSize.width, pixelSize.height), 360, accuracy: 0.5)
+    }
+
+    func testThumbnailsFromAnEarlierFormatAreDiscardedWhenTheCacheOpens() async throws {
+        let directory = makeCacheDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacyId = UUID()
+        let legacyData = try makeImageData(color: .brown, size: CGSize(width: 200, height: 200))
+        // Earlier releases wrote 200-pixel files and no format marker.
+        try legacyData.write(to: directory.appendingPathComponent("\(legacyId.uuidString).jpg"))
+
+        let cache = WidgetArtworkCache(cacheDirectory: directory)
+        let afterOpen = await cache.cachedTrackIds()
+        XCTAssertTrue(afterOpen.isEmpty)
+
+        let currentId = UUID()
+        _ = try await cache.storeArtworkData(legacyData, forTrackId: currentId)
+        let reopened = WidgetArtworkCache(cacheDirectory: directory)
+        let afterReopen = await reopened.cachedTrackIds()
+        XCTAssertEqual(afterReopen, [currentId], "Files in the current format survive a relaunch")
     }
 
     func testStoreArtworkDataRejectsInvalidImageData() async throws {
@@ -33,26 +66,6 @@ final class WidgetArtworkCacheTests: XCTestCase {
         XCTAssertNil(key)
     }
 
-    func testLoadArtworkDataForLiveActivityUsesSmallerPayload() async throws {
-        let cache = makeCache()
-        let trackId = UUID()
-        let sourceData = try makeImageData(
-            color: .systemRed,
-            size: CGSize(width: 1200, height: 1200)
-        )
-        _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
-
-        let normal = try await cache.loadArtworkData(forKey: trackId.uuidString)
-        let live = try await cache.loadArtworkData(
-            forKey: trackId.uuidString,
-            forLiveActivity: true
-        )
-
-        XCTAssertNotNil(normal)
-        XCTAssertNotNil(live)
-        XCTAssertLessThanOrEqual(live?.count ?? .max, normal?.count ?? .max)
-    }
-
     func testRemoveArtworkDeletesEntry() async throws {
         let cache = makeCache()
         let trackId = UUID()
@@ -62,17 +75,17 @@ final class WidgetArtworkCacheTests: XCTestCase {
         )
         _ = try await cache.storeArtworkData(sourceData, forTrackId: trackId)
 
-        let existedBeforeRemoval = await cache.hasArtwork(forKey: trackId.uuidString)
-        await cache.removeArtwork(forKey: trackId.uuidString)
-        let existsAfterRemoval = await cache.hasArtwork(forKey: trackId.uuidString)
+        let cachedBeforeRemoval = await cache.cachedTrackIds()
+        await cache.removeArtwork(forTrackIds: [trackId])
+        let cachedAfterRemoval = await cache.cachedTrackIds()
         let loadedAfterRemoval = try await cache.loadArtworkData(forKey: trackId.uuidString)
 
-        XCTAssertTrue(existedBeforeRemoval)
-        XCTAssertFalse(existsAfterRemoval)
+        XCTAssertEqual(cachedBeforeRemoval, [trackId])
+        XCTAssertTrue(cachedAfterRemoval.isEmpty)
         XCTAssertNil(loadedAfterRemoval)
     }
 
-    func testRemoveOrphanedArtworkKeepsOnlyValidTrackIds() async throws {
+    func testCachedTrackIdsListThumbnailsAndRemovalIsSelective() async throws {
         let cache = makeCache()
         let keepId = UUID()
         let removeId = UUID()
@@ -83,36 +96,41 @@ final class WidgetArtworkCacheTests: XCTestCase {
 
         _ = try await cache.storeArtworkData(sourceData, forTrackId: keepId)
         _ = try await cache.storeArtworkData(sourceData, forTrackId: removeId)
-        await cache.removeOrphanedArtwork(validTrackIds: [keepId])
+        let listed = await cache.cachedTrackIds()
+        await cache.removeArtwork(forTrackIds: [removeId])
 
-        let kept = await cache.hasArtwork(forKey: keepId.uuidString)
-        let removed = await cache.hasArtwork(forKey: removeId.uuidString)
-        XCTAssertTrue(kept)
-        XCTAssertFalse(removed)
+        let remaining = await cache.cachedTrackIds()
+        XCTAssertEqual(Set(listed), [keepId, removeId])
+        XCTAssertEqual(remaining, [keepId])
     }
 
-    func testClearCacheRemovesAllFiles() async throws {
-        let cache = makeCache()
-        let first = UUID()
-        let second = UUID()
-        let sourceData = try makeImageData(
-            color: .purple,
-            size: CGSize(width: 800, height: 800)
+    func testEvictionRemovesTheLeastRecentlyShownThumbnail() async throws {
+        let sourceData = try makePatternImageData()
+        let probeDirectory = makeCacheDirectory()
+        let probeId = UUID()
+        _ = try await WidgetArtworkCache(cacheDirectory: probeDirectory)
+            .storeArtworkData(sourceData, forTrackId: probeId)
+        let thumbnailSize = try XCTUnwrap(
+            probeDirectory.appendingPathComponent("\(probeId.uuidString).jpg")
+                .resourceValues(forKeys: [.fileSizeKey]).fileSize
         )
 
-        _ = try await cache.storeArtworkData(sourceData, forTrackId: first)
-        _ = try await cache.storeArtworkData(sourceData, forTrackId: second)
-        let sizeBeforeClear = await cache.cacheSize()
+        // Room for two thumbnails: the third write evicts down to three quarters,
+        // which removes exactly one.
+        let cache = WidgetArtworkCache(
+            cacheDirectory: makeCacheDirectory(),
+            maxCacheSize: Int64(thumbnailSize) * 28 / 10
+        )
+        let shownAgain = UUID()
+        let notShownSince = UUID()
+        let newest = UUID()
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: shownAgain)
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: notShownSince)
+        _ = await cache.existingArtworkKeys(for: [shownAgain])
+        _ = try await cache.storeArtworkData(sourceData, forTrackId: newest)
 
-        await cache.clearCache()
-
-        let firstExists = await cache.hasArtwork(forKey: first.uuidString)
-        let secondExists = await cache.hasArtwork(forKey: second.uuidString)
-        let sizeAfterClear = await cache.cacheSize()
-        XCTAssertGreaterThan(sizeBeforeClear, 0)
-        XCTAssertFalse(firstExists)
-        XCTAssertFalse(secondExists)
-        XCTAssertEqual(sizeAfterClear, 0)
+        let remaining = await cache.cachedTrackIds()
+        XCTAssertEqual(Set(remaining), [shownAgain, newest])
     }
 
     func testCacheFilesSurviveActorRelaunch() async throws {
@@ -127,10 +145,10 @@ final class WidgetArtworkCacheTests: XCTestCase {
         _ = try await firstInstance.storeArtworkData(sourceData, forTrackId: trackId)
 
         let relaunchedInstance = WidgetArtworkCache(cacheDirectory: directory)
-        let exists = await relaunchedInstance.hasArtwork(forKey: trackId.uuidString)
+        let cachedTrackIds = await relaunchedInstance.cachedTrackIds()
         let loaded = try await relaunchedInstance.loadArtworkData(forKey: trackId.uuidString)
 
-        XCTAssertTrue(exists)
+        XCTAssertEqual(cachedTrackIds, [trackId])
         XCTAssertNotNil(loaded)
     }
 
@@ -187,6 +205,24 @@ final class WidgetArtworkCacheTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
         return directory
+    }
+
+    /// A blocky multi-color image whose thumbnail is several kilobytes, so the
+    /// cache's small metadata file does not change eviction arithmetic.
+    private func makePatternImageData() throws -> Data {
+        let size = CGSize(width: 800, height: 800)
+        let cells = 40
+        let cell = size.width / CGFloat(cells)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            for row in 0 ..< cells {
+                for column in 0 ..< cells {
+                    let seed = CGFloat((row * 7 + column * 13) % 17) / 17
+                    UIColor(hue: seed, saturation: 0.8, brightness: 0.5 + seed / 2, alpha: 1).setFill()
+                    context.fill(CGRect(x: CGFloat(column) * cell, y: CGFloat(row) * cell, width: cell, height: cell))
+                }
+            }
+        }
+        return try XCTUnwrap(image.pngData())
     }
 
     private func makeImageData(color: UIColor, size: CGSize) throws -> Data {

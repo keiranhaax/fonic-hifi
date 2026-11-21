@@ -11,18 +11,21 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
             outputVolume: 0.5,
             mode: .voiceChat,
             hasSpatialAudioEnabled: true,
-            hasBluetoothOutput: false,
+            outputRoutes: [.usbAudio],
         )
 
         let detection = analyzer.detectProcessing(context: context)
         let detectedTypes = Set(detection.stages.map(\.type))
 
+        // The validator grades system volume once; the analyzer used to
+        // append a second volume stage, so it now only reports the level.
         XCTAssertTrue(detection.hasProcessing)
         XCTAssertTrue(detectedTypes.contains(.systemMixer))
-        XCTAssertTrue(detectedTypes.contains(.volumeControl))
+        XCTAssertFalse(detectedTypes.contains(.volumeControl))
         XCTAssertTrue(detectedTypes.contains(.voiceProcessing))
         XCTAssertTrue(detectedTypes.contains(.spatialAudio))
-        XCTAssertEqual(detection.stages.count, 4)
+        XCTAssertEqual(detection.stages.count, 3)
+        XCTAssertEqual(detection.systemVolume, 0.5)
         XCTAssertEqual(Set(detection.stages.map(\.quality)), [.high], "processing stages are high, never lossy")
     }
 
@@ -34,7 +37,7 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
                 outputVolume: 1.0,
                 mode: mode,
                 hasSpatialAudioEnabled: false,
-                hasBluetoothOutput: false,
+                outputRoutes: [.usbAudio],
             ))
             XCTAssertEqual(detection.stages.count, 1, "\(mode.rawValue)")
             XCTAssertEqual(detection.stages.first?.affectsBitPerfect, false, "\(mode.rawValue)")
@@ -49,7 +52,7 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
             outputVolume: 1.0,
             mode: .default,
             hasSpatialAudioEnabled: false,
-            hasBluetoothOutput: true,
+            outputRoutes: [.bluetooth],
         )
 
         let detection = analyzer.detectProcessing(context: context)
@@ -57,10 +60,29 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
         XCTAssertTrue(detection.hasProcessing)
         XCTAssertEqual(detection.stages.map(\.type), [.bluetoothCodec])
         XCTAssertEqual(detection.stages.map(\.quality), [.lossy])
+        XCTAssertEqual(detection.outputRoutes, [.bluetooth])
     }
 
-    func testDeviceManagerCachesDACCompatibility() async {
-        let manager = BitPerfectDeviceManager()
+    func testProcessingAnalyzerReportsTheRouteAndVolumeItGradedFrom() {
+        let analyzer = BitPerfectProcessingAnalyzer()
+        for route in OutputRouteClass.allCases where route != .bluetooth {
+            let detection = analyzer.detectProcessing(context: AudioSessionProcessingContext(
+                isOtherAudioPlaying: false,
+                outputVolume: 0.75,
+                mode: .default,
+                hasSpatialAudioEnabled: false,
+                outputRoutes: [route],
+            ))
+            XCTAssertEqual(detection.outputRoutes, [route])
+            XCTAssertEqual(detection.systemVolume, 0.75)
+            XCTAssertFalse(
+                detection.stages.contains { $0.type == .bluetoothCodec },
+                "only a lossy route adds the codec stage: \(route.rawValue)"
+            )
+        }
+    }
+
+    func testDeviceManagerReturnsOnlySuppliedDACRecords() async {
         let dacInfo = DACCompatibilityInfo(
             deviceIdentifier: "dac-test",
             manufacturer: "Acme",
@@ -69,106 +91,61 @@ final class BitPerfectCollaboratorsTests: XCTestCase {
             maxSampleRate: 192_000,
             maxBitDepth: 24,
         )
-
-        await manager.updateDACCompatibility(dacInfo)
-        let retrieved = await manager.dacCompatibility(for: "dac-test")
-
+        let supplied = BitPerfectDeviceManager(dacCompatibilityCache: ["dac-test": dacInfo])
+        let retrieved = await supplied.dacCompatibility(for: "dac-test")
         XCTAssertEqual(retrieved, dacInfo)
+
+        let shipped = BitPerfectDeviceManager()
+        for placeholder in ["apple_builtin", "generic_usb_dac", "dac-test"] {
+            let record = await shipped.dacCompatibility(for: placeholder)
+            XCTAssertNil(record, "no records ship with the app: \(placeholder)")
+        }
     }
 
-    func testDeviceManagerSupportsBitPerfectForHighQualityDevices() async {
-        let manager = BitPerfectDeviceManager()
-        let usbDevice = AudioDevice(
-            id: "usb",
-            name: "USB DAC",
-            type: .usb,
-            isOutput: true,
-            connectionType: .usb,
-            supportedSampleRates: [44100],
-            supportedBitDepths: [16],
-            supportsBitPerfect: true,
-        )
-        let builtInDevice = AudioDevice(
-            id: "builtin",
-            name: "Built-in Speaker",
-            type: .builtIn,
-            isOutput: true,
-            connectionType: .builtin,
-            supportedSampleRates: [44100],
-            supportedBitDepths: [16],
-            supportsBitPerfect: false,
-        )
-
-        let usbSupports = await manager.supportsBitPerfectPlayback(device: usbDevice)
-        let builtInSupports = await manager.supportsBitPerfectPlayback(device: builtInDevice)
-
-        XCTAssertTrue(usbSupports)
-        XCTAssertFalse(builtInSupports)
-    }
-
-    func testRecommendationEngineProducesOptimalSettings() {
+    func testValidationConfidenceFollowsTheDeviceAndSession() {
         let engine = BitPerfectRecommendationEngine()
-        let format = AudioFileInfo(
-            url: URL(fileURLWithPath: "/music/test.flac"),
-            format: .flac,
-            duration: 180,
-            bitDepth: 24,
-            sampleRate: 96000,
-            channels: 2,
-            fileSize: 42_000_000,
-        )
-        let capabilities = DeviceCapabilities(
-            supportedSampleRates: [44100, 48000, 96000],
-            maxBitDepth: 32,
-            maxChannels: 2,
-            supportsHardwareVolume: false,
-            bypassesSystemMixer: true,
-            bufferSizeRange: 128 ... 1024,
-            supportsExclusiveMode: true,
+        let optimal = AudioSessionAnalysis(isOptimal: true, currentSettings: [:], issues: [], recommendations: [])
+        let unknownDevice = DeviceValidationInfo(
+            id: "x", name: "x", type: .unknown, isDefault: true,
+            capabilities: DeviceCapabilities(supportedSampleRates: [44100], maxBitDepth: 16, maxChannels: 2),
+            connectionType: .unknown
         )
 
-        let settings = engine.recommendedSettings(sourceFormat: format, deviceCapabilities: capabilities)
-
-        XCTAssertEqual(settings.sampleRate, 96000)
-        XCTAssertEqual(settings.bitDepth, 24)
-        XCTAssertEqual(settings.bufferSize, 128)
-        XCTAssertTrue(settings.useExclusiveMode)
-        XCTAssertTrue(settings.bypassSystemVolume)
-        XCTAssertEqual(settings.sessionCategory, AVAudioSession.Category.playback.rawValue)
+        XCTAssertEqual(engine.validationConfidence(deviceInfo: nil, sessionAnalysis: optimal, hasKnownDAC: false), 0.8, accuracy: 0.0001)
+        XCTAssertEqual(engine.validationConfidence(deviceInfo: nil, sessionAnalysis: optimal, hasKnownDAC: true), 0.9, accuracy: 0.0001)
+        XCTAssertEqual(
+            engine.validationConfidence(deviceInfo: unknownDevice, sessionAnalysis: optimal, hasKnownDAC: false), 0.6, accuracy: 0.0001
+        )
     }
 
-    func testRecommendationEngineProvidesAlternativesAndConversionAnalysis() {
-        let engine = BitPerfectRecommendationEngine()
-        let format = AudioFileInfo(
-            url: URL(fileURLWithPath: "/music/highres.flac"),
-            format: .flac,
-            duration: 240,
-            bitDepth: 24,
-            sampleRate: 192_000,
-            channels: 2,
-            fileSize: 80_000_000,
-        )
-        let capabilities = DeviceCapabilities(
-            supportedSampleRates: [44100, 48000],
-            maxBitDepth: 16,
-            maxChannels: 2,
-        )
+    // The estimate was briefly 24-bit; an unmeasured estimate may only narrow
+    // eligibility, so wired headphones stay at the conservative 16 bits.
+    func testWiredHeadphoneBitDepthComesFromTheRouteClassNotThePortName() {
+        let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: .wiredHeadphones)
+        XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: .wiredHeadphones, capabilities: capabilities), 16)
+        XCTAssertEqual(capabilities.maxBitDepth, 16, "the table and the estimate agree")
+        XCTAssertEqual(capabilities.supportedSampleRates, [44100, 48000])
+    }
 
-        let alternatives = engine.alternatives(sourceFormat: format, deviceCapabilities: capabilities)
-        let analysis = engine.conversionAnalysis(sourceFormat: format, outputCapabilities: capabilities)
-        let processingStages = [
-            AudioProcessingStage(type: .volumeControl, description: "Volume", affectsBitPerfect: true, performanceImpact: 0.1),
-        ]
-        let impact = engine.performanceImpact(processingStages: processingStages, sourceFormat: format)
-        let improvement = engine.expectedImprovementDescription(for: [
-            ConfigurationChange(setting: "System Volume", currentValue: "80%", recommendedValue: "100%", reason: "Prevent scaling"),
-        ])
+    func testHDMIHasOneBitDepthEstimate() {
+        let hdmi = BitPerfectDeviceManager.estimatedCapabilities(for: .hdmi)
+        XCTAssertEqual(hdmi.maxBitDepth, 24)
+        XCTAssertEqual(
+            BitPerfectDeviceManager.estimatedOutputBitDepth(for: .hdmi, capabilities: hdmi),
+            hdmi.maxBitDepth,
+            "a 24-bit source no longer passes the depth check and fails device support"
+        )
+    }
 
-        XCTAssertFalse(alternatives.isEmpty)
-        XCTAssertTrue(analysis.conversionRequired)
-        XCTAssertTrue(analysis.conversionTypes.contains(.sampleRate))
-        XCTAssertTrue(analysis.conversionTypes.contains(.bitDepth))
-        XCTAssertEqual(impact, .high)
-        XCTAssertTrue(improvement.contains("remove digital volume scaling"))
+    func testEstimatedCapabilitiesKeepTheirPerRouteValues() {
+        for route in [OutputRouteClass.builtIn, .bluetooth] {
+            let capabilities = BitPerfectDeviceManager.estimatedCapabilities(for: route)
+            XCTAssertEqual(capabilities.supportedSampleRates, [44100, 48000], route.rawValue)
+            XCTAssertEqual(capabilities.maxBitDepth, 16, route.rawValue)
+            XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: route, capabilities: capabilities), 16)
+        }
+        let usb = BitPerfectDeviceManager.estimatedCapabilities(for: .usbAudio)
+        XCTAssertEqual(usb.supportedSampleRates, [44100, 48000, 88200, 96000, 176_400, 192_000])
+        XCTAssertEqual(BitPerfectDeviceManager.estimatedOutputBitDepth(for: .usbAudio, capabilities: usb), 24)
     }
 }

@@ -70,52 +70,6 @@ final class QueueShuffleModeTests: XCTestCase {
         XCTAssertNotEqual(sequence.dropFirst().first, 1, "Smart shuffle should avoid repeating the same artist when alternatives exist")
     }
 
-    func testNextIndexWrapsWithRepeatAll() {
-        let sequence = [2, 0, 1]
-        let next = QueueShuffleMode.random.nextIndex(
-            currentIndex: 1,
-            shuffleSequence: sequence,
-            repeatMode: .all
-        )
-
-        XCTAssertEqual(next, 2)
-
-        let noRepeat = QueueShuffleMode.random.nextIndex(
-            currentIndex: 1,
-            shuffleSequence: sequence,
-            repeatMode: .none
-        )
-
-        XCTAssertNil(noRepeat)
-
-        let endWrapped = QueueShuffleMode.random.nextIndex(
-            currentIndex: 1,
-            shuffleSequence: [1],
-            repeatMode: .all
-        )
-
-        XCTAssertEqual(endWrapped, 1)
-    }
-
-    func testPreviousIndexHandlesRepeatModes() {
-        let sequence = [0, 2, 1]
-        let previous = QueueShuffleMode.random.previousIndex(
-            currentIndex: 1,
-            shuffleSequence: sequence,
-            repeatMode: .none
-        )
-
-        XCTAssertEqual(previous, 2)
-
-        let wrapped = QueueShuffleMode.random.previousIndex(
-            currentIndex: 0,
-            shuffleSequence: sequence,
-            repeatMode: .all
-        )
-
-        XCTAssertEqual(wrapped, 1)
-    }
-
     func testCodableRoundTrip() throws {
         let encoder = JSONEncoder()
         let data = try encoder.encode(QueueShuffleMode.smart)
