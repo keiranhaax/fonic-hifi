@@ -781,14 +781,14 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let settingsTab = tabButton("Settings", in: app)
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 10), "Settings tab not found")
         settingsTab.tap()
-        let audioSettingsLink = app.staticTexts["Audio Engine"]
+        let audioSettingsLink = app.staticTexts["Audio Settings"]
         XCTAssertTrue(audioSettingsLink.waitForExistence(timeout: 5), "Audio settings link not found")
         audioSettingsLink.tap()
         XCTAssertTrue(app.navigationBars["Audio Settings"].waitForExistence(timeout: 5))
     }
 
     /// Scrolls the audio settings until `element` sits between the navigation
-    /// bar and the mini player, which would otherwise take the tap. Rows that
+    /// bar and the bottom bars, which would otherwise take the tap. Rows that
     /// are not on screen yet are looked for further down the list, or further
     /// up when `searchingUp` is false.
     private func revealAudioSetting(
@@ -796,20 +796,15 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         in app: XCUIApplication,
         searchingUp: Bool = true
     ) {
-        let miniPlayer = app.otherElements["MiniPlayer"]
-        let tabBar = app.tabBars.firstMatch
         for _ in 0..<8 {
             let top = app.navigationBars.firstMatch.frame.maxY
-            let bottom = miniPlayer.exists ? miniPlayer.frame.minY
-                : tabBar.exists ? tabBar.frame.minY
-                : app.windows.firstMatch.frame.maxY
             guard element.exists else {
                 searchingUp ? app.swipeUp() : app.swipeDown()
                 continue
             }
             if element.frame.minY < top {
                 app.swipeDown()
-            } else if element.frame.maxY > bottom {
+            } else if element.frame.maxY > app.bottomBarsMinY {
                 app.swipeUp()
             } else {
                 return
