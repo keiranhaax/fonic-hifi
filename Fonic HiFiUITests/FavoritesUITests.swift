@@ -24,8 +24,10 @@ final class FavoritesUITests: XCTestCase {
         if add.exists {
             add.tap()
         } else {
-            // Already a favorite: close the menu without changing anything.
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap()
+            // Already a favorite: close the menu without changing anything by
+            // tapping the dimmed backdrop over the navigation bar. A fixed
+            // screen point can land on the Dynamic Island, which keeps the tap.
+            app.navigationBars["Library"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
             XCTAssertTrue(remove.waitForNonExistence(timeout: 3))
         }
     }

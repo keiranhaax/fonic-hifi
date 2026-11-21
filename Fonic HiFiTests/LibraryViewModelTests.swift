@@ -421,7 +421,7 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertEqual(model.loadPhase(for: .tracks), .idle)
     }
 
-    // MARK: - Refresh keeps the shown items (L1)
+    // MARK: - Refresh keeps the shown items
 
     func testRefreshKeepsShownItemsUntilReplacementCommits() async {
         let repository = ControlledLibraryRepository()
@@ -630,7 +630,50 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.error(for: .tracks))
     }
 
-    // MARK: - Whole-list playback (L14)
+    func testRetryingAFailedFirstPageShowsLoadingRatherThanAnEmptySection() async {
+        let repository = ControlledLibraryRepository()
+        let viewModel = LibraryViewModel(repository: repository)
+        let first = Task { await viewModel.refresh(section: .tracks, query: nil) }
+        await repository.waitForTrackRequestCount(1)
+        await repository.failTrackRequest(query: nil)
+        await first.value
+        XCTAssertNotNil(viewModel.error(for: .tracks))
+        XCTAssertFalse(viewModel.hasLoaded(.tracks), "A failed first page proves nothing about the section being empty")
+
+        // Try Again clears the failure while its request runs. The library has
+        // tracks, so the section must not claim to be empty meanwhile.
+        let retry = Task { await viewModel.retry(section: .tracks) }
+        await repository.waitForTrackRequestCount(2)
+        XCTAssertNil(viewModel.error(for: .tracks))
+        XCTAssertEqual(
+            LibraryView.contentState(
+                for: .tracks,
+                isSectionEmpty: viewModel.tracks.isEmpty,
+                failure: viewModel.error(for: .tracks),
+                searchQuery: viewModel.query(for: .tracks),
+                libraryTrackCount: 12,
+                hasLoaded: viewModel.hasLoaded(.tracks)
+            ),
+            .loading
+        )
+        XCTAssertEqual(
+            LibraryView.loadingOverlayMessage(
+                selectedTab: .tracks,
+                phase: viewModel.loadPhase(for: .tracks),
+                isSectionEmpty: viewModel.tracks.isEmpty,
+                hasLoaded: viewModel.hasLoaded(.tracks)
+            ),
+            "Loading tracks…"
+        )
+
+        let track = makeTrackEntity(index: 0)
+        await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [track], hasMore: false, nextPage: 1))
+        await retry.value
+        XCTAssertEqual(viewModel.tracks.map(\.id), [track.id])
+        XCTAssertTrue(viewModel.hasLoaded(.tracks))
+    }
+
+    // MARK: - Whole-list playback
 
     func testPlaybackListIsTheWholeCollectionWhenPagesRemain() async throws {
         let repository = MockLibraryRepository()
@@ -668,7 +711,7 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertEqual(playable.map(\.title), ["Alpha", "Mike", "Zulu"])
     }
 
-    // MARK: - Sort persistence (L10)
+    // MARK: - Sort persistence
 
     func testLibrarySortChoiceSurvivesANewViewModel() async throws {
         let suite = "LibrarySortPreferencesTests.\(UUID().uuidString)"

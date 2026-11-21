@@ -103,7 +103,7 @@ final class PlaylistEditorPresentationTests: XCTestCase {
         XCTAssertNotNil(viewModel.alert)
     }
 
-    // MARK: - Snapshot Mutations (L18)
+    // MARK: - Snapshot Mutations
 
     private func makeStore(tracks: [PlaylistTrackSnapshot]) -> (UUID, PlaylistStoreStub) {
         let playlistID = UUID()

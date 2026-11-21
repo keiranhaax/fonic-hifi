@@ -72,8 +72,12 @@ final class LibraryViewModel: ObservableObject {
         /// The next page to request, in units of the configured page size.
         var nextPage: Int = 0
         var hasMore: Bool = true
-        /// What `items` were loaded with; `nil` until a first page commits.
+        /// What `items` were loaded with, or what a failed first page asked
+        /// for; `nil` until either happens.
         var loaded: RequestTarget?
+        /// False after a failed first page: its empty list proves nothing
+        /// about the section being empty.
+        var isCommitted = true
     }
 
     private struct FailedRequest {
@@ -197,9 +201,11 @@ final class LibraryViewModel: ObservableObject {
         state(for: section).loaded?.identity
     }
 
-    /// Whether a first page has committed for the section.
+    /// Whether a first page has committed for the section. A failed first
+    /// page has not, so a retry shows loading rather than an empty section.
     func hasLoaded(_ section: Section) -> Bool {
-        state(for: section).loaded != nil
+        let state = state(for: section)
+        return state.loaded != nil && state.isCommitted
     }
 
     func currentSort(for section: Section) -> LibrarySortOption {
@@ -458,7 +464,7 @@ final class LibraryViewModel: ObservableObject {
         // failed request, so the section shows the failure instead. A failed
         // refresh of the same content keeps what is already on screen.
         if request.isFirstPage, self[keyPath: stateKeyPath].loaded?.identity != request.target.identity {
-            self[keyPath: stateKeyPath] = PaginationState(hasMore: false, loaded: request.target)
+            self[keyPath: stateKeyPath] = PaginationState(hasMore: false, loaded: request.target, isCommitted: false)
             self[keyPath: publishedKeyPath] = []
         }
         let wrapped = LibraryViewModelError.fetchFailed(section: section, reason: error.localizedDescription)
@@ -502,17 +508,18 @@ final class LibraryViewModel: ObservableObject {
         count: Int,
         nextPage: Int,
         hasMore: Bool,
-        loaded: RequestTarget?
+        loaded: RequestTarget?,
+        isCommitted: Bool
     ) {
         switch section {
         case .tracks:
-            (trackState.items.count, trackState.nextPage, trackState.hasMore, trackState.loaded)
+            (trackState.items.count, trackState.nextPage, trackState.hasMore, trackState.loaded, trackState.isCommitted)
         case .albums:
-            (albumState.items.count, albumState.nextPage, albumState.hasMore, albumState.loaded)
+            (albumState.items.count, albumState.nextPage, albumState.hasMore, albumState.loaded, albumState.isCommitted)
         case .artists:
-            (artistState.items.count, artistState.nextPage, artistState.hasMore, artistState.loaded)
+            (artistState.items.count, artistState.nextPage, artistState.hasMore, artistState.loaded, artistState.isCommitted)
         case .playlists:
-            (playlistState.items.count, playlistState.nextPage, playlistState.hasMore, playlistState.loaded)
+            (playlistState.items.count, playlistState.nextPage, playlistState.hasMore, playlistState.loaded, playlistState.isCommitted)
         }
     }
 
