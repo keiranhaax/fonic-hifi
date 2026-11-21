@@ -2132,6 +2132,31 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testChangeWaitingBehindAPauseLandsWhenPlaySupersedesThePause() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            // A Raise Quiet Tracks change lands on the first pause-fade step
+            // and waits behind the pause; a play then supersedes the pause.
+            try await interrupter.interruptOnce {
+                await adapter.applyGainStage(.raised(byDB: 6))
+                try await adapter.play()
+            }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await adapter.pause()
+
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing, "The play that landed mid-fade owns the transport")
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "The waiting change lands with the play")
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "The fade ends at the trim")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1, "No second schedule was started")
+        await adapter.stop()
+    }
+
     func testQuickOffAndOnDuringALimiterFadeEndsWithTheLatestPlan() async throws {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))

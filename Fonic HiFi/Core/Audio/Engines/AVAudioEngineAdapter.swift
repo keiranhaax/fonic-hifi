@@ -570,6 +570,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // supersedes the pause: the node never stopped, so bring the gain
         // back instead of scheduling the file a second time.
         if transportFadeGeneration != nil, activePlayer.isPlaying {
+            // A limiter change that waited behind the superseded pause lands
+            // now, under its own fade from the current level.
+            if activeLimiterAwaitsChange {
+                transportFadeGeneration = nil
+                if await applyLimiterBoost(limiterBoostDB(primary: isPrimaryActive)) {
+                    return
+                }
+            }
             let generation = UUID()
             transportFadeGeneration = generation
             await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
@@ -2243,6 +2251,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private func limiterNode(primary: Bool) -> AVAudioUnitEffect {
         primary ? primaryLimiterNode : secondaryLimiterNode
+    }
+
+    /// Whether the sounding chain's limiter disagrees with its stored boost,
+    /// because a change is waiting for a silent point.
+    private var activeLimiterAwaitsChange: Bool {
+        limiterNode(primary: isPrimaryActive).bypass != (limiterBoostDB(primary: isPrimaryActive) <= 0)
     }
 
     private func limiterBoostDB(primary: Bool) -> Float {
