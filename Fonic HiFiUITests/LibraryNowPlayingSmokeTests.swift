@@ -951,12 +951,28 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         }
     }
 
+    /// Leaves Replay Gain, Raise Quiet Tracks and headroom off, their
+    /// defaults, for the tests that follow: audio settings persist between
+    /// launches. Raise Quiet Tracks shows only while Replay Gain is on, so
+    /// Replay Gain goes off last.
+    private func restoreDefaultVolumeSettings(in app: XCUIApplication) {
+        let cancel = app.alerts.buttons["Cancel"]
+        if cancel.exists { cancel.tap() }
+        selectReplayGainMode("Track", in: app)
+        for identifier in ["RaiseQuietTracksToggle", "HeadroomToggle"] {
+            let toggle = app.switches[identifier]
+            revealAudioSetting(toggle, in: app)
+            setSwitch(toggle, enabled: false)
+        }
+        selectReplayGainMode("Off", in: app)
+    }
+
     func testAudioSettingsResetTurnsOffRaiseQuietTracksAndHeadroom() throws {
         let app = launchPreviewApp()
         openAudioSettings(in: app)
-        // Leave Replay Gain at its default however the test ends.
+        // Leave all three at their defaults however the test ends.
         addTeardownBlock {
-            self.selectReplayGainMode("Off", in: app)
+            self.restoreDefaultVolumeSettings(in: app)
         }
         selectReplayGainMode("Track", in: app)
 
