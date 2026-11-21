@@ -761,8 +761,10 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertFalse(app.sliders["BufferSizeSlider"].exists)
         XCTAssertFalse(app.buttons["Sample Rate"].exists)
 
+        // The slider starts on the first screen, so after one swipe it is on
+        // screen or above it.
         let crossfade = app.sliders["CrossfadeDurationSlider"]
-        app.swipeUp()
+        revealAudioSetting(crossfade, in: app, searchingUp: false)
         XCTAssertTrue(crossfade.waitForExistence(timeout: 5), "Crossfade slider is not labeled")
         XCTAssertEqual(crossfade.label, "Crossfade Duration")
         let crossfadeValue = crossfade.value as? String
@@ -773,6 +775,216 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         reveal(transitionExplanation, in: app)
         XCTAssertTrue(transitionExplanation.exists)
         attachScreenshot(of: app, named: "audio-settings-transition-contract")
+    }
+
+    private func openAudioSettings(in app: XCUIApplication) {
+        let settingsTab = tabButton("Settings", in: app)
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 10), "Settings tab not found")
+        settingsTab.tap()
+        let audioSettingsLink = app.staticTexts["Audio Settings"]
+        XCTAssertTrue(audioSettingsLink.waitForExistence(timeout: 5), "Audio settings link not found")
+        audioSettingsLink.tap()
+        XCTAssertTrue(app.navigationBars["Audio Settings"].waitForExistence(timeout: 5))
+    }
+
+    /// Scrolls the audio settings until `element` sits between the navigation
+    /// bar and the bottom bars, which would otherwise take the tap. Rows that
+    /// are not on screen yet are looked for further down the list, or further
+    /// up when `searchingUp` is false.
+    private func revealAudioSetting(
+        _ element: XCUIElement,
+        in app: XCUIApplication,
+        searchingUp: Bool = true
+    ) {
+        for _ in 0..<8 {
+            let top = app.navigationBars.firstMatch.frame.maxY
+            guard element.exists else {
+                searchingUp ? app.swipeUp() : app.swipeDown()
+                continue
+            }
+            if element.frame.minY < top {
+                app.swipeDown()
+            } else if element.frame.maxY > app.bottomBarsMinY {
+                app.swipeUp()
+            } else {
+                return
+            }
+        }
+    }
+
+    /// The menu picker announces its label and the current choice, such as
+    /// "Replay Gain, Off".
+    private func replayGainMode(shownBy picker: XCUIElement) -> String? {
+        let prefix = "Replay Gain, "
+        guard picker.label.hasPrefix(prefix) else { return nil }
+        return String(picker.label.dropFirst(prefix.count))
+    }
+
+    private func selectReplayGainMode(_ mode: String, in app: XCUIApplication) {
+        let picker = app.buttons["ReplayGainModePicker"]
+        revealAudioSetting(picker, in: app)
+        XCTAssertTrue(picker.isHittable, "Replay Gain picker is not reachable")
+        picker.tap()
+        let option = app.buttons.matching(NSPredicate(format: "label == %@", mode)).firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 3), "Replay Gain option \(mode) not found")
+        option.tap()
+        let selected = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "Replay Gain, \(mode)"),
+            object: picker
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 3), .completed, "Replay Gain did not change to \(mode)")
+    }
+
+    func testAudioSettingsShowRaiseQuietTracksOnlyWithReplayGain() throws {
+        let app = launchPreviewApp()
+        openAudioSettings(in: app)
+
+        let picker = app.buttons["ReplayGainModePicker"]
+        revealAudioSetting(picker, in: app)
+        let startingMode = try XCTUnwrap(replayGainMode(shownBy: picker), "Replay Gain picker does not show its mode")
+        // Audio settings persist between launches; leave the mode as found.
+        addTeardownBlock {
+            self.selectReplayGainMode(startingMode, in: app)
+        }
+
+        let raiseQuietTracks = app.switches["RaiseQuietTracksToggle"]
+        let headroom = app.switches["HeadroomToggle"]
+        for (mode, showsRaiseQuietTracks) in [("Off", false), ("Track", true), ("Album", true), ("Off", false)] {
+            selectReplayGainMode(mode, in: app)
+            if showsRaiseQuietTracks {
+                XCTAssertTrue(
+                    raiseQuietTracks.waitForExistence(timeout: 3),
+                    "Raise Quiet Tracks is hidden with Replay Gain \(mode)"
+                )
+            } else {
+                XCTAssertTrue(
+                    raiseQuietTracks.waitForNonExistence(timeout: 3),
+                    "Raise Quiet Tracks is shown with Replay Gain \(mode)"
+                )
+            }
+            XCTAssertTrue(headroom.exists, "Headroom is hidden with Replay Gain \(mode)")
+        }
+
+        selectReplayGainMode("Track", in: app)
+        revealAudioSetting(headroom, in: app)
+        XCTAssertEqual(raiseQuietTracks.label, "Raise Quiet Tracks")
+        XCTAssertEqual(headroom.label, "Headroom")
+        assertMinimumTouchTarget(raiseQuietTracks)
+        assertMinimumTouchTarget(headroom)
+        let headroomExplanation = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "never peaks above the louder track")
+        ).firstMatch
+        XCTAssertTrue(headroomExplanation.exists, "Volume footer does not explain headroom")
+        attachScreenshot(of: app, named: "audio-settings-volume")
+    }
+
+    func testAudioSettingsVolumeControlsAtAccessibilityTextSize() throws {
+        let app = launchPreviewApp(arguments: ["-UITestAccessibilityText"])
+        openAudioSettings(in: app)
+
+        let picker = app.buttons["ReplayGainModePicker"]
+        revealAudioSetting(picker, in: app)
+        let startingMode = try XCTUnwrap(replayGainMode(shownBy: picker), "Replay Gain picker does not show its mode")
+        addTeardownBlock {
+            self.selectReplayGainMode(startingMode, in: app)
+        }
+        selectReplayGainMode("Track", in: app)
+
+        for identifier in ["RaiseQuietTracksToggle", "HeadroomToggle"] {
+            let toggle = app.switches[identifier]
+            revealAudioSetting(toggle, in: app)
+            XCTAssertTrue(toggle.isHittable, "\(identifier) is not reachable at the largest text size")
+            assertMinimumTouchTarget(toggle)
+            attachScreenshot(of: app, named: "audio-settings-volume-ax5-\(identifier)")
+        }
+    }
+
+    func testAudioSettingsVolumeTogglesSpeakTheirNameAndState() throws {
+        let app = launchPreviewApp()
+        openAudioSettings(in: app)
+        let picker = app.buttons["ReplayGainModePicker"]
+        revealAudioSetting(picker, in: app)
+        let startingMode = try XCTUnwrap(replayGainMode(shownBy: picker), "Replay Gain picker does not show its mode")
+        addTeardownBlock {
+            self.selectReplayGainMode(startingMode, in: app)
+        }
+        selectReplayGainMode("Track", in: app)
+        let headroom = app.switches["HeadroomToggle"]
+        revealAudioSetting(headroom, in: app)
+        let raiseQuietTracksIsOn = app.switches["RaiseQuietTracksToggle"].value as? String == "1"
+        let headroomIsOn = headroom.value as? String == "1"
+
+        let voiceOver = XCUIDevice.shared.voiceOverService
+        try voiceOver.enable()
+        // Registered last, so VoiceOver is off before the mode is restored.
+        addTeardownBlock {
+            try? voiceOver.disable()
+        }
+        // Footers mention both settings too, but only the toggles start with
+        // their names.
+        var raiseQuietTracksSpeech: String?
+        var headroomSpeech: String?
+        for _ in 0..<60 where headroomSpeech == nil {
+            let utterance = try voiceOver.moveForward().utterance
+            if utterance.hasPrefix("Raise Quiet Tracks") { raiseQuietTracksSpeech = utterance }
+            if utterance.hasPrefix("Headroom") { headroomSpeech = utterance }
+        }
+        let transcript = XCTAttachment(string: [raiseQuietTracksSpeech, headroomSpeech].compactMap(\.self).joined(separator: "\n"))
+        transcript.name = "voiceover-volume-toggles"
+        transcript.lifetime = .keepAlways
+        add(transcript)
+
+        for (speech, isOn) in [(raiseQuietTracksSpeech, raiseQuietTracksIsOn), (headroomSpeech, headroomIsOn)] {
+            let spoken = try XCTUnwrap(speech, "VoiceOver did not reach a volume toggle")
+            let words = Set(spoken.lowercased().split { !$0.isLetter }.map(String.init))
+            XCTAssertTrue(words.contains("switch"), "VoiceOver does not announce a switch: \(spoken)")
+            XCTAssertTrue(words.contains(isOn ? "on" : "off"), "VoiceOver does not announce the state: \(spoken)")
+        }
+    }
+
+    func testAudioSettingsResetTurnsOffRaiseQuietTracksAndHeadroom() throws {
+        let app = launchPreviewApp()
+        openAudioSettings(in: app)
+        // Leave Replay Gain at its default however the test ends.
+        addTeardownBlock {
+            self.selectReplayGainMode("Off", in: app)
+        }
+        selectReplayGainMode("Track", in: app)
+
+        let raiseQuietTracks = app.switches["RaiseQuietTracksToggle"]
+        let headroom = app.switches["HeadroomToggle"]
+        revealAudioSetting(headroom, in: app)
+        setSwitch(raiseQuietTracks, enabled: true)
+        setSwitch(headroom, enabled: true)
+
+        let resetButton = app.buttons["Reset to Defaults"]
+        revealAudioSetting(resetButton, in: app)
+        resetButton.tap()
+        XCTAssertTrue(
+            app.staticTexts["Reset audio settings?"].waitForExistence(timeout: 3),
+            "Reset confirmation title was not presented"
+        )
+        let resetScope = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Replay Gain, Raise Quiet Tracks, and headroom return to their defaults")
+        ).firstMatch
+        XCTAssertTrue(resetScope.exists, "Reset confirmation does not name Raise Quiet Tracks and headroom")
+        app.buttons["Cancel"].tap()
+        revealAudioSetting(headroom, in: app, searchingUp: false)
+        XCTAssertEqual(headroom.value as? String, "1", "Cancel changed headroom")
+        XCTAssertEqual(raiseQuietTracks.value as? String, "1", "Cancel changed Raise Quiet Tracks")
+
+        revealAudioSetting(resetButton, in: app)
+        resetButton.tap()
+        app.buttons["Reset Audio Settings"].tap()
+        revealAudioSetting(headroom, in: app, searchingUp: false)
+        let headroomOff = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "0"), object: headroom)
+        XCTAssertEqual(XCTWaiter.wait(for: [headroomOff], timeout: 5), .completed, "Reset did not turn headroom off")
+        XCTAssertTrue(raiseQuietTracks.waitForNonExistence(timeout: 5), "Reset did not turn Replay Gain off")
+
+        // Raise Quiet Tracks is off, not just hidden with Replay Gain.
+        selectReplayGainMode("Track", in: app)
+        XCTAssertTrue(raiseQuietTracks.waitForExistence(timeout: 3))
+        XCTAssertEqual(raiseQuietTracks.value as? String, "0", "Reset did not turn Raise Quiet Tracks off")
     }
 
     func testNowPlayingSlidersExposeLabelsAndUnits() throws {

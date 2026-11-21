@@ -107,12 +107,6 @@ struct AudioSettingsView: View {
                         .accessibilityIdentifier("CrossfadeDurationSlider")
                     }
                 }
-
-                Picker("Replay Gain", selection: replayGainModeBinding) {
-                    Text("Off").tag(ReplayGainMode.off)
-                    Text("Track").tag(ReplayGainMode.track)
-                    Text("Album").tag(ReplayGainMode.album)
-                }
             } header: {
                 Text("Playback Features")
             } footer: {
@@ -121,8 +115,43 @@ struct AudioSettingsView: View {
                 Crossfade overlaps compatible tracks for the chosen duration, with a normal transition when unsupported. \
                 Smart transitions overlap each pair by its own fade-out and fade-in from loudness analysis, keep album tracks \
                 gapless, and use the crossfade duration when a track has not been analyzed or is skipped by hand. \
-                Replay Gain adjusts volume from gain metadata, or from loudness analysis when a track has none. \
                 Audible continuity depends on the device and route.
+                """)
+            }
+
+            Section {
+                Picker("Replay Gain", selection: replayGainModeBinding) {
+                    Text("Off").tag(ReplayGainMode.off)
+                    Text("Track").tag(ReplayGainMode.track)
+                    Text("Album").tag(ReplayGainMode.album)
+                }
+                .accessibilityIdentifier("ReplayGainModePicker")
+
+                // Only Replay Gain can raise a track, so the toggle has no
+                // effect while it is off. Hiding it keeps the stored choice.
+                if audioService.replayGainMode != .off {
+                    Toggle("Raise Quiet Tracks", isOn: positiveGainEnabledBinding)
+                        .accessibilityIdentifier("RaiseQuietTracksToggle")
+                }
+
+                // The equalizer and playback speed engage headroom too.
+                Toggle("Headroom", isOn: headroomEnabledBinding)
+                    .accessibilityIdentifier("HeadroomToggle")
+            } header: {
+                Text("Volume")
+            } footer: {
+                Text("""
+                Replay Gain adjusts volume from gain metadata, or from loudness analysis when a track has none.
+
+                With Replay Gain on, Raise Quiet Tracks lets it turn tracks up as well as down. Tracks with a peak measured \
+                by loudness analysis are raised only as far as that peak allows; others are raised by up to 6 dB through \
+                a peak limiter, which may soften their loudest peaks. Raised tracks are processed, so they are not eligible \
+                for bit-perfect output. Only the native engine raises tracks, and only mono or stereo files; the AudioKit \
+                engine only turns tracks down.
+
+                Headroom plays audio 3 dB lower while Replay Gain, the equalizer, or a playback speed other than 1× is \
+                changing it, to leave room for peaks between samples. It also blends crossfades and overlaps so the mix \
+                never peaks above the louder track. Tracks that nothing changes play at their own level.
                 """)
             }
 
@@ -134,7 +163,8 @@ struct AudioSettingsView: View {
             } footer: {
                 Text("""
                 Measures each track's loudness on this device while the app is open, for smart transitions and for \
-                normalizing tracks without Replay Gain tags. The analysis reads your files locally; nothing is sent anywhere.
+                normalizing tracks without Replay Gain tags. It also measures each track's peak, so Raise Quiet Tracks \
+                can raise the track without limiting it. The analysis reads your files locally; nothing is sent anywhere.
                 """)
             }
 
@@ -155,8 +185,8 @@ struct AudioSettingsView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("""
-            The audio engine, output sample rate, gapless playback, transitions, crossfade, and Replay Gain \
-            return to their defaults. The equalizer and loudness analysis are not changed.
+            The audio engine, output sample rate, gapless playback, transitions, crossfade, Replay Gain, \
+            Raise Quiet Tracks, and headroom return to their defaults. The equalizer and loudness analysis are not changed.
             """)
         }
         .task {
@@ -271,6 +301,28 @@ struct AudioSettingsView: View {
         )
     }
 
+    private var positiveGainEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { audioService.isPositiveGainEnabled },
+            set: { enabled in
+                Task {
+                    await audioService.updatePositiveGainEnabled(enabled)
+                }
+            }
+        )
+    }
+
+    private var headroomEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { audioService.isHeadroomEnabled },
+            set: { enabled in
+                Task {
+                    await audioService.updateHeadroomEnabled(enabled)
+                }
+            }
+        )
+    }
+
     private func audioEngineDisplayName(
         _ engineType: AudioEngineType
     ) -> LocalizedStringResource {
@@ -309,6 +361,8 @@ struct AudioSettingsView: View {
             await audioService.updateTransitionMode(AudioEngineConfiguration.default.transitionMode)
             await audioService.updateCrossfadeDuration(AudioEngineConfiguration.default.crossfadeDuration)
             await audioService.updateReplayGainMode(AudioEngineConfiguration.default.replayGainMode)
+            await audioService.updatePositiveGainEnabled(AudioEngineConfiguration.default.positiveGainEnabled)
+            await audioService.updateHeadroomEnabled(AudioEngineConfiguration.default.headroomEnabled)
         }
     }
 }
