@@ -2,8 +2,9 @@
 import Foundation
 import XCTest
 
-/// `TransitionPlanner.transitionWeights` against the curve the native
-/// crossfade and overlap ramp render today, and the amplitude-safe contract.
+/// `TransitionPlanner.transitionWeights` against the equal-power curve the
+/// native crossfade and overlap ramp rendered before they used it, and the
+/// amplitude-safe contract.
 @MainActor
 final class TransitionWeightsTests: XCTestCase {
     private typealias Weights = (source: Float, target: Float)
@@ -25,16 +26,16 @@ final class TransitionWeightsTests: XCTestCase {
             for step in 1 ... steps {
                 let progress = min(1, Double(step) / Double(steps))
                 let weights = TransitionPlanner.transitionWeights(progress: progress, amplitudeSafe: false)
-                // `performCrossfade` computes its weights inline with this expression.
+                // `performCrossfade` computed its weights inline with this expression.
                 assertBitIdentical(
                     weights,
                     (Float(cos(progress * .pi / 2)), Float(sin(progress * .pi / 2))),
                     "crossfade \(duration)s, step \(step) of \(steps)"
                 )
-                // `performOverlapRamp` calls `overlapWeights`.
+                // `performOverlapRamp` called the adapter's clamped copy.
                 assertBitIdentical(
                     weights,
-                    AVAudioEngineAdapter.overlapWeights(progress: progress),
+                    Self.formerOverlapWeights(progress: progress),
                     "overlap \(duration)s, step \(step) of \(steps)"
                 )
             }
@@ -45,7 +46,7 @@ final class TransitionWeightsTests: XCTestCase {
         for progress in Self.grid + Self.belowRange + Self.aboveRangeOrNaN {
             assertBitIdentical(
                 TransitionPlanner.transitionWeights(progress: progress, amplitudeSafe: false),
-                AVAudioEngineAdapter.overlapWeights(progress: progress),
+                Self.formerOverlapWeights(progress: progress),
                 "progress \(progress)"
             )
         }
@@ -120,6 +121,13 @@ final class TransitionWeightsTests: XCTestCase {
                 XCTAssertEqual(weights.target, end.target, "amplitudeSafe \(amplitudeSafe), progress \(progress)")
             }
         }
+    }
+
+    /// The adapter's former `overlapWeights(progress:)`, kept verbatim as the
+    /// reference for what the native ramps rendered with headroom off.
+    private static func formerOverlapWeights(progress: Double) -> Weights {
+        let clamped = max(0, min(1, progress))
+        return (Float(cos(clamped * .pi / 2)), Float(sin(clamped * .pi / 2)))
     }
 
     /// Step count of `AVAudioEngineAdapter.performCrossfade` and

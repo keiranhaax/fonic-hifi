@@ -279,7 +279,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         /// by the two chains' latency difference.
         let startHostTime: UInt64
         /// Seconds before the boundary at which the armed chain starts and
-        /// the equal-power ramp runs; zero for a plain gapless boundary.
+        /// the overlap ramp runs; zero for a plain gapless boundary.
         let overlap: TimeInterval
         /// Gain stage of the incoming track, applied to the armed chain.
         let targetGainStage: GainStagePlan
@@ -295,6 +295,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// The plan the active chain renders: what `applyGainStage` received,
     /// less any boost this graph cannot render.
     private var activeGainStage: GainStagePlan = .unity
+    /// The headroom setting. While it is on, the crossfade and the overlap
+    /// ramp weight the chains with the amplitude-safe curve, so the mix
+    /// never exceeds the louder chain; while it is off, with equal power.
+    private var headroomEnabled = false
     private var crossfadeTask: Task<Void, Error>?
     private var crossfadeGeneration: UUID?
     private var crossfadeSourceGeneration: UUID?
@@ -307,7 +311,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     /// Main-actor task that waits for an armed overlap window to open and
-    /// then runs the equal-power ramp across it.
+    /// then runs the transition ramp across it.
     private var overlapRampTask: Task<Void, Never>?
     private var overlapSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
@@ -824,8 +828,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     }
 
     /// The engine-level configuration is not rendered here: rate, gain, EQ
-    /// and transitions arrive through their own calls.
-    public func configure(with _: AudioEngineConfiguration) async throws {}
+    /// and transitions arrive through their own calls. Only the headroom
+    /// setting is kept, because it chooses the transitions' curve.
+    public func configure(with configuration: AudioEngineConfiguration) async throws {
+        headroomEnabled = configuration.headroomEnabled
+    }
 
     /// Arms a gapless boundary at unity: without a plan for the next track,
     /// the current track's would boost or trim the wrong one.
@@ -839,9 +846,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     /// Arm the inactive chain to start at the render boundary (gapless) or
     /// `overlap` seconds before it. With an overlap the armed chain starts
-    /// silent and a main-actor ramp fades the two chains with equal power
-    /// across the window; the source's completion then commits the chain
-    /// swap exactly as a gapless boundary does.
+    /// silent and a main-actor ramp fades the two chains across the window
+    /// (`TransitionPlanner.transitionWeights`); the source's completion then
+    /// commits the chain swap exactly as a gapless boundary does.
     private func armTransition(url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
         cancelOverlapRamp()
         // Get the inactive player for gapless preparation
@@ -1706,10 +1713,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activeGainNode.outputVolume = linearGain(for: activeGainStage)
     }
 
-    /// Render a bounded equal-power transition on the two independent player
-    /// chains. The transition UUID is separate from each player schedule
-    /// generation, so a late callback from an abandoned target cannot commit
-    /// queue state or replace the source track.
+    /// Render a bounded transition on the two independent player chains,
+    /// weighted by `TransitionPlanner.transitionWeights`. The transition UUID
+    /// is separate from each player schedule generation, so a late callback
+    /// from an abandoned target cannot commit queue state or replace the
+    /// source track.
     public func crossfade(
         to url: URL,
         duration: TimeInterval,
@@ -1811,10 +1819,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             }
 
             let progress = min(1, Double(step) / Double(steps))
-            let sourceWeight = Float(cos(progress * .pi / 2))
-            let targetWeight = Float(sin(progress * .pi / 2))
-            activeGainNode.outputVolume = linearGain(for: activeGainStage) * sourceWeight
-            inactiveGainNode.outputVolume = linearGain(for: crossfadeTargetGainStage) * targetWeight
+            let weights = TransitionPlanner.transitionWeights(progress: progress, amplitudeSafe: headroomEnabled)
+            activeGainNode.outputVolume = linearGain(for: activeGainStage) * weights.source
+            inactiveGainNode.outputVolume = linearGain(for: crossfadeTargetGainStage) * weights.target
 
             try await crossfadeSleeper(.milliseconds(Int(stepDuration * 1_000)))
         }
@@ -1958,13 +1965,6 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         overlapRampTask = nil
     }
 
-    /// Equal-power weights across a transition window: the source follows a
-    /// cosine, the incoming chain a sine, so their powers sum to one.
-    static func overlapWeights(progress: Double) -> (source: Float, target: Float) {
-        let clamped = max(0, min(1, progress))
-        return (Float(cos(clamped * .pi / 2)), Float(sin(clamped * .pi / 2)))
-    }
-
     /// Fade the two chains across the armed overlap. The ramp stands down the
     /// moment the armed transition is dropped or a transport fade starts, so
     /// no two ramps ever write the same gain node.
@@ -1979,7 +1979,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             else {
                 return
             }
-            let weights = Self.overlapWeights(progress: Double(step) / Double(steps))
+            let weights = TransitionPlanner.transitionWeights(
+                progress: Double(step) / Double(steps),
+                amplitudeSafe: headroomEnabled
+            )
             activeGainNode.outputVolume = linearGain(for: activeGainStage) * weights.source
             inactiveGainNode.outputVolume = linearGain(for: transition.targetGainStage) * weights.target
             do {
