@@ -1160,20 +1160,17 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let settingsTab = tabButton("Settings", in: app)
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 10), "Settings tab not found")
         settingsTab.tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings did not open")
 
         let showExtensions = app.switches["Show File Extensions"]
-        reveal(showExtensions, in: app)
-        let miniPlayer = app.otherElements["MiniPlayer"]
-        for _ in 0..<6 where showExtensions.frame.maxY > miniPlayer.frame.minY {
-            app.swipeUp()
-        }
-        XCTAssertTrue(showExtensions.waitForExistence(timeout: 5), "File extension setting not found")
-        XCTAssertLessThanOrEqual(showExtensions.frame.maxY, miniPlayer.frame.minY)
+        revealSetting(showExtensions, in: app)
+        XCTAssertTrue(showExtensions.exists, "File extension setting not found")
+        XCTAssertLessThanOrEqual(showExtensions.frame.maxY, app.otherElements["MiniPlayer"].frame.minY)
         setSwitch(showExtensions, enabled: false)
         XCTAssertEqual(showExtensions.value as? String, "0", "Test precondition did not disable file extensions")
 
         let resetButton = app.buttons["Reset App Preferences"]
-        reveal(resetButton, in: app)
+        revealSetting(resetButton, in: app)
         XCTAssertTrue(resetButton.isHittable, "Reset button was not reachable")
         resetButton.tap()
 
@@ -1192,7 +1189,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         XCTAssertEqual(showExtensions.value as? String, "0", "Cancel changed the setting")
 
-        reveal(resetButton, in: app)
+        revealSetting(resetButton, in: app)
         resetButton.tap()
         app.buttons["Reset Preferences"].tap()
         XCTAssertEqual(showExtensions.value as? String, "1", "Confirmation did not restore the default")
