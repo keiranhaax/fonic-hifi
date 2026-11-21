@@ -790,13 +790,17 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
     /// Scrolls the audio settings until `element` sits between the navigation
     /// bar and the bottom bars, which would otherwise take the tap. Rows that
     /// are not on screen yet are looked for further down the list, or further
-    /// up when `searchingUp` is false.
+    /// up when `searchingUp` is false. At the largest accessibility size the
+    /// Volume footer alone runs several screens, more on a smaller phone.
     private func revealAudioSetting(
         _ element: XCUIElement,
         in app: XCUIApplication,
-        searchingUp: Bool = true
+        searchingUp: Bool = true,
+        file: StaticString = #filePath,
+        line: UInt = #line
     ) {
-        for _ in 0..<8 {
+        let maximumSwipes = 20
+        for _ in 0..<maximumSwipes {
             let top = app.navigationBars.firstMatch.frame.maxY
             guard element.exists else {
                 searchingUp ? app.swipeUp() : app.swipeDown()
@@ -810,6 +814,11 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
                 return
             }
         }
+        XCTFail(
+            "\(element) is not between the navigation bar and the bottom bars after \(maximumSwipes) swipes",
+            file: file,
+            line: line
+        )
     }
 
     /// The menu picker announces its label and the current choice, such as
@@ -942,12 +951,28 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         }
     }
 
+    /// Leaves Replay Gain, Raise Quiet Tracks and headroom off, their
+    /// defaults, for the tests that follow: audio settings persist between
+    /// launches. Raise Quiet Tracks shows only while Replay Gain is on, so
+    /// Replay Gain goes off last.
+    private func restoreDefaultVolumeSettings(in app: XCUIApplication) {
+        let cancel = app.alerts.buttons["Cancel"]
+        if cancel.exists { cancel.tap() }
+        selectReplayGainMode("Track", in: app)
+        for identifier in ["RaiseQuietTracksToggle", "HeadroomToggle"] {
+            let toggle = app.switches[identifier]
+            revealAudioSetting(toggle, in: app)
+            setSwitch(toggle, enabled: false)
+        }
+        selectReplayGainMode("Off", in: app)
+    }
+
     func testAudioSettingsResetTurnsOffRaiseQuietTracksAndHeadroom() throws {
         let app = launchPreviewApp()
         openAudioSettings(in: app)
-        // Leave Replay Gain at its default however the test ends.
+        // Leave all three at their defaults however the test ends.
         addTeardownBlock {
-            self.selectReplayGainMode("Off", in: app)
+            self.restoreDefaultVolumeSettings(in: app)
         }
         selectReplayGainMode("Track", in: app)
 
