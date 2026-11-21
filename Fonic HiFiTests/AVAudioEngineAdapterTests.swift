@@ -2290,6 +2290,31 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testChangeWaitingBehindAPauseLandsWhenPlaySupersedesThePause() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            // A Raise Quiet Tracks change lands on the first pause-fade step
+            // and waits behind the pause; a play then supersedes the pause.
+            try await interrupter.interruptOnce {
+                await adapter.applyGainStage(.raised(byDB: 6))
+                try await adapter.play()
+            }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await adapter.pause()
+
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing, "The play that landed mid-fade owns the transport")
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "The waiting change lands with the play")
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "The fade ends at the trim")
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 1, "No second schedule was started")
+        await adapter.stop()
+    }
+
     func testQuickOffAndOnDuringALimiterFadeEndsWithTheLatestPlan() async throws {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
@@ -2368,25 +2393,77 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         }
     }
 
-    func testHandoverArmedDuringALimiterFadeKeepsTheChainItWasAlignedTo() async throws {
+    func testHandoverArmedFarDuringALimiterFadeIsRearmedAgainstTheNewLatency() async throws {
         let sourceURL = try makePCMTestAudioFile(duration: 4, fileExtension: "wav", testCase: self)
         let targetURL = try makePCMTestAudioFile(duration: 1, fileExtension: "wav", testCase: self)
         let adapter = try AVAudioEngineAdapter()
-        adapter.setTransportFadeSleeperForTesting { _ in }
         try await adapter.load(url: sourceURL)
+        await adapter.applyGainStage(.raised(byDB: 6))
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        // A handover armed far from its start while the change fades out is
+        // aligned to the engaged chain. The change still lands, and that
+        // handover is re-armed against the bypassed chain's latency.
+        let armedDuringFade = ArmedStartLog()
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            try await interrupter.interruptOnce {
+                await adapter.scheduleTransition(to: targetURL, overlap: 0, gainStage: .unity)
+                armedDuringFade.startHostTime = adapter.armedStartHostTimeForTesting
+            }
+        }
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 0))
+
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "Far from the handover the change lands")
+        let armedStart = try XCTUnwrap(armedDuringFade.startHostTime, "A handover was armed during the fade-out")
+        let rearmedStart = try XCTUnwrap(adapter.armedStartHostTimeForTesting, "The handover is still armed")
+        XCTAssertEqual(
+            AVAudioTime.seconds(forHostTime: armedStart) - AVAudioTime.seconds(forHostTime: rearmedStart),
+            TimeInterval(PeakLimiter.attackTime),
+            accuracy: 0.001,
+            "Re-armed one lookahead earlier, for the bypassed chain"
+        )
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "The fade returns to the trim")
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing)
+        await adapter.stop()
+    }
+
+    func testHandoverDroppedDuringALimiterFadeLetsTheChangeLand() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 4, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 1, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        await adapter.applyGainStage(.raised(byDB: 6))
         try await adapter.play()
         await waitForCurrentTime(adapter, atLeast: 0.02)
         await adapter.scheduleTransition(to: targetURL, overlap: 0, gainStage: .unity)
-        XCTAssertNotNil(adapter.preparedOverlapForTesting, "Armed on the render timeline")
+        XCTAssertNotNil(adapter.preparedOverlapForTesting, "Armed far from its start")
 
-        // Far from the armed start a change flips the sounding chain, and the
-        // controller then re-arms the successor against the new latency.
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            try await interrupter.interruptOnce { await adapter.invalidatePreparedTransition() }
+        }
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 0))
+
+        XCTAssertNil(adapter.preparedOverlapForTesting)
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "With no handover left the change lands")
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001)
+        await adapter.stop()
+    }
+
+    func testHandoverArmedNearDuringALimiterFadeKeepsTheChainItWasAlignedTo() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 1.5, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 1, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
         await adapter.applyGainStage(.raised(byDB: 6))
-        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "Far from the handover the flip lands")
-        await adapter.scheduleTransition(to: targetURL, overlap: 0, gainStage: .unity)
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
 
-        // A handover armed while the next change fades out is aligned to the
-        // engaged chain: the change must not toggle the chain under it.
+        // A handover armed near its start while the change fades out keeps
+        // the chain it was aligned to; the change waits for the commit.
         let interrupter = FadeInterrupter()
         adapter.setTransportFadeSleeperForTesting { _ in
             try await interrupter.interruptOnce {
@@ -2404,8 +2481,6 @@ final class AVAudioEngineAdapterTests: XCTestCase {
             "The armed start's alignment still holds"
         )
         XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "The fade returns to the trim")
-        let playing = await adapter.isPlaying
-        XCTAssertTrue(playing)
         await adapter.stop()
     }
 
@@ -2881,6 +2956,12 @@ private final class TapObservations {
     func record(_ value: Bool) {
         values.append(value)
     }
+}
+
+/// The armed start a test records from inside a fade step.
+@MainActor
+private final class ArmedStartLog {
+    var startHostTime: UInt64?
 }
 
 @MainActor
