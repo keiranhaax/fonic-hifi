@@ -764,7 +764,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         // The slider starts on the first screen, so after one swipe it is on
         // screen or above it.
         let crossfade = app.sliders["CrossfadeDurationSlider"]
-        revealAudioSetting(crossfade, in: app, searchingUp: false)
+        revealSetting(crossfade, in: app, searchingUp: false)
         XCTAssertTrue(crossfade.waitForExistence(timeout: 5), "Crossfade slider is not labeled")
         XCTAssertEqual(crossfade.label, "Crossfade Duration")
         let crossfadeValue = crossfade.value as? String
@@ -787,38 +787,81 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Audio Settings"].waitForExistence(timeout: 5))
     }
 
-    /// Scrolls the audio settings until `element` sits between the navigation
-    /// bar and the bottom bars, which would otherwise take the tap. Rows that
-    /// are not on screen yet are looked for further down the list, or further
-    /// up when `searchingUp` is false. At the largest accessibility size the
-    /// Volume footer alone runs several screens, more on a smaller phone.
-    private func revealAudioSetting(
+    /// Scrolls a settings list until `element` sits between the navigation bar
+    /// and the bottom bars, which would otherwise take the tap.
+    ///
+    /// A swipe flings the list about as far as that gap is tall, so a row just
+    /// above the gap was thrown below it and back again, swipe after swipe.
+    /// Each step here measures how far the row is from the middle of the gap
+    /// and drags the list that far, so the row lands inside it. Rows the list
+    /// has not created yet are looked for further down first, or further up
+    /// first when `searchingUp` is false, and the other way once the list stops
+    /// moving at an end. At the largest accessibility size the Volume footer
+    /// alone runs several screens, more on a smaller phone.
+    private func revealSetting(
         _ element: XCUIElement,
         in app: XCUIApplication,
         searchingUp: Bool = true,
         file: StaticString = #filePath,
         line: UInt = #line
     ) {
-        let maximumSwipes = 20
-        for _ in 0..<maximumSwipes {
+        let maximumDrags = 30
+        var searchingUp = searchingUp
+        for _ in 0..<maximumDrags {
             let top = app.navigationBars.firstMatch.frame.maxY
-            guard element.exists else {
-                searchingUp ? app.swipeUp() : app.swipeDown()
-                continue
-            }
-            if element.frame.minY < top {
-                app.swipeDown()
-            } else if element.frame.maxY > app.bottomBarsMinY {
-                app.swipeUp()
+            let bottom = app.bottomBarsMinY
+            if element.exists {
+                let frame = element.frame
+                if frame.minY >= top, frame.maxY <= bottom { return }
+                dragList(in: app, by: frame.midY - (top + bottom) / 2, between: top, and: bottom)
             } else {
-                return
+                let textsBefore = textFrames(in: app, between: top, and: bottom)
+                dragList(in: app, by: searchingUp ? bottom - top : top - bottom, between: top, and: bottom)
+                if let textsBefore, textsBefore == textFrames(in: app, between: top, and: bottom) {
+                    searchingUp.toggle()
+                }
             }
         }
         XCTFail(
-            "\(element) is not between the navigation bar and the bottom bars after \(maximumSwipes) swipes",
+            "\(element) is not between the navigation bar and the bottom bars after \(maximumDrags) drags",
             file: file,
             line: line
         )
+    }
+
+    /// Drags the list up by `distance` points, or down when it is negative, at
+    /// most the height of the gap between `top` and `bottom` and within it.
+    /// The finger runs down the margin beside the inset rows, clear of every
+    /// control, and holds still before it lifts, so the list stops where the
+    /// finger does instead of coasting on.
+    private func dragList(in app: XCUIApplication, by distance: CGFloat, between top: CGFloat, and bottom: CGFloat) {
+        let inset: CGFloat = 20
+        let travel = min(abs(distance), bottom - top - 2 * inset)
+        let halfTravel = distance < 0 ? -travel / 2 : travel / 2
+        let middle = (top + bottom) / 2
+        let margin = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 10, dy: middle))
+        margin.withOffset(CGVector(dx: 0, dy: halfTravel)).press(
+            forDuration: 0.05,
+            thenDragTo: margin.withOffset(CGVector(dx: 0, dy: -halfTravel)),
+            withVelocity: .default,
+            thenHoldForDuration: 0.3
+        )
+    }
+
+    /// The frames of the texts that reach between `top` and `bottom`, even
+    /// a footer taller than the gap. They change whenever the list moves and
+    /// stay put once it rests at an end. `nil` when the app cannot be read.
+    private func textFrames(in app: XCUIApplication, between top: CGFloat, and bottom: CGFloat) -> [CGRect]? {
+        guard let root = try? app.snapshot() else { return nil }
+        var frames: [CGRect] = []
+        var pending = [root]
+        while let node = pending.popLast() {
+            if node.elementType == .staticText, node.frame.maxY > top, node.frame.minY < bottom {
+                frames.append(node.frame)
+            }
+            pending.append(contentsOf: node.children)
+        }
+        return frames
     }
 
     /// The menu picker announces its label and the current choice, such as
@@ -831,7 +874,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
     private func selectReplayGainMode(_ mode: String, in app: XCUIApplication) {
         let picker = app.buttons["ReplayGainModePicker"]
-        revealAudioSetting(picker, in: app)
+        revealSetting(picker, in: app)
         XCTAssertTrue(picker.isHittable, "Replay Gain picker is not reachable")
         picker.tap()
         let option = app.buttons.matching(NSPredicate(format: "label == %@", mode)).firstMatch
@@ -849,7 +892,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         openAudioSettings(in: app)
 
         let picker = app.buttons["ReplayGainModePicker"]
-        revealAudioSetting(picker, in: app)
+        revealSetting(picker, in: app)
         let startingMode = try XCTUnwrap(replayGainMode(shownBy: picker), "Replay Gain picker does not show its mode")
         // Audio settings persist between launches; leave the mode as found.
         addTeardownBlock {
@@ -875,7 +918,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         }
 
         selectReplayGainMode("Track", in: app)
-        revealAudioSetting(headroom, in: app)
+        revealSetting(headroom, in: app)
         XCTAssertEqual(raiseQuietTracks.label, "Raise Quiet Tracks")
         XCTAssertEqual(headroom.label, "Headroom")
         assertMinimumTouchTarget(raiseQuietTracks)
@@ -892,7 +935,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         openAudioSettings(in: app)
 
         let picker = app.buttons["ReplayGainModePicker"]
-        revealAudioSetting(picker, in: app)
+        revealSetting(picker, in: app)
         let startingMode = try XCTUnwrap(replayGainMode(shownBy: picker), "Replay Gain picker does not show its mode")
         addTeardownBlock {
             self.selectReplayGainMode(startingMode, in: app)
@@ -901,7 +944,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         for identifier in ["RaiseQuietTracksToggle", "HeadroomToggle"] {
             let toggle = app.switches[identifier]
-            revealAudioSetting(toggle, in: app)
+            revealSetting(toggle, in: app)
             XCTAssertTrue(toggle.isHittable, "\(identifier) is not reachable at the largest text size")
             assertMinimumTouchTarget(toggle)
             attachScreenshot(of: app, named: "audio-settings-volume-ax5-\(identifier)")
@@ -912,14 +955,14 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let app = launchPreviewApp()
         openAudioSettings(in: app)
         let picker = app.buttons["ReplayGainModePicker"]
-        revealAudioSetting(picker, in: app)
+        revealSetting(picker, in: app)
         let startingMode = try XCTUnwrap(replayGainMode(shownBy: picker), "Replay Gain picker does not show its mode")
         addTeardownBlock {
             self.selectReplayGainMode(startingMode, in: app)
         }
         selectReplayGainMode("Track", in: app)
         let headroom = app.switches["HeadroomToggle"]
-        revealAudioSetting(headroom, in: app)
+        revealSetting(headroom, in: app)
         let raiseQuietTracksIsOn = app.switches["RaiseQuietTracksToggle"].value as? String == "1"
         let headroomIsOn = headroom.value as? String == "1"
 
@@ -961,7 +1004,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         selectReplayGainMode("Track", in: app)
         for identifier in ["RaiseQuietTracksToggle", "HeadroomToggle"] {
             let toggle = app.switches[identifier]
-            revealAudioSetting(toggle, in: app)
+            revealSetting(toggle, in: app)
             setSwitch(toggle, enabled: false)
         }
         selectReplayGainMode("Off", in: app)
@@ -978,12 +1021,12 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         let raiseQuietTracks = app.switches["RaiseQuietTracksToggle"]
         let headroom = app.switches["HeadroomToggle"]
-        revealAudioSetting(headroom, in: app)
+        revealSetting(headroom, in: app)
         setSwitch(raiseQuietTracks, enabled: true)
         setSwitch(headroom, enabled: true)
 
         let resetButton = app.buttons["Reset to Defaults"]
-        revealAudioSetting(resetButton, in: app)
+        revealSetting(resetButton, in: app)
         resetButton.tap()
         XCTAssertTrue(
             app.staticTexts["Reset audio settings?"].waitForExistence(timeout: 3),
@@ -994,14 +1037,14 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         ).firstMatch
         XCTAssertTrue(resetScope.exists, "Reset confirmation does not name Raise Quiet Tracks and headroom")
         app.buttons["Cancel"].tap()
-        revealAudioSetting(headroom, in: app, searchingUp: false)
+        revealSetting(headroom, in: app, searchingUp: false)
         XCTAssertEqual(headroom.value as? String, "1", "Cancel changed headroom")
         XCTAssertEqual(raiseQuietTracks.value as? String, "1", "Cancel changed Raise Quiet Tracks")
 
-        revealAudioSetting(resetButton, in: app)
+        revealSetting(resetButton, in: app)
         resetButton.tap()
         app.buttons["Reset Audio Settings"].tap()
-        revealAudioSetting(headroom, in: app, searchingUp: false)
+        revealSetting(headroom, in: app, searchingUp: false)
         let headroomOff = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "0"), object: headroom)
         XCTAssertEqual(XCTWaiter.wait(for: [headroomOff], timeout: 5), .completed, "Reset did not turn headroom off")
         XCTAssertTrue(raiseQuietTracks.waitForNonExistence(timeout: 5), "Reset did not turn Replay Gain off")
