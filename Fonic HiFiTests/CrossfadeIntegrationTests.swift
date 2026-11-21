@@ -151,6 +151,52 @@ final class CrossfadeIntegrationTests: XCTestCase {
         }
     }
 
+    func testNativeCrossfadeIsAmplitudeSafeWithHeadroomOn() async throws {
+        let ramp = try await nativeCrossfadeVolumes(headroomSettings: [true])
+        assertNativeRampWeights(ramp, headroomEnabled: true)
+    }
+
+    func testNativeCrossfadeIsUnchangedWithHeadroomOff() async throws {
+        // On and off again: the setting reaches the engine both ways.
+        let ramp = try await nativeCrossfadeVolumes(headroomSettings: [true, false])
+        assertNativeRampWeights(ramp, headroomEnabled: false)
+    }
+
+    func testNativeOverlapRampIsAmplitudeSafeWithHeadroomOn() async throws {
+        let ramp = try await nativeOverlapVolumes(headroomSettings: [true])
+        assertNativeRampWeights(ramp, headroomEnabled: true)
+    }
+
+    func testNativeOverlapRampIsUnchangedWithHeadroomOff() async throws {
+        let ramp = try await nativeOverlapVolumes(headroomSettings: [true, false])
+        assertNativeRampWeights(ramp, headroomEnabled: false)
+    }
+
+    /// AudioKit's crossfade is linear, which already sums to one; headroom
+    /// does not change its curve.
+    func testAudioKitCrossfadeStaysLinearWithHeadroomOn() async throws {
+        let harness = try await makeHarness(.audioKitEngine)
+        let adapter = try XCTUnwrap(harness.engine as? AudioKitEngineAdapter)
+        await harness.facade.updateHeadroomEnabled(true)
+        XCTAssertTrue(harness.facade.isHeadroomEnabled)
+        let clock = ControlledTestClock()
+        harness.setSleeper { try await clock.sleep(for: $0) }
+
+        let transition = Task { try await harness.facade.playNext() }
+        let steps = 10
+        for step in 1 ... steps {
+            try await clock.waitUntilSleeperCount()
+            let gains = adapter.chainOutputGainsForTesting
+            let progress = Float(step) / Float(steps)
+            XCTAssertEqual(gains.active, 1 - progress, accuracy: 1e-6, "step \(step)")
+            XCTAssertEqual(gains.inactive, progress, accuracy: 1e-6, "step \(step)")
+            clock.advance(by: .milliseconds(20))
+        }
+        try await transition.value
+        await assertCoherent(harness, track: harness.tracks[1], playing: true)
+        await harness.facade.shutdown()
+    }
+
     private func exerciseCancellation(engineType: AudioEngineType, steps: Int) async throws {
         for stage in [0, steps / 2, steps - 1] {
             for action in ["pause", "seek", "replace", "next"] {
@@ -212,6 +258,112 @@ final class CrossfadeIntegrationTests: XCTestCase {
         XCTAssertEqual(harness.facade.queueManager.history.filter { $0.id == harness.tracks[1].id }.count, 1)
         await assertCoherent(harness, track: harness.tracks[2], playing: true)
         await harness.facade.shutdown()
+    }
+
+    /// A manual skip's crossfade on the native engine, after the headroom
+    /// setting has been set to each value in turn.
+    private func nativeCrossfadeVolumes(headroomSettings: [Bool]) async throws -> RampVolumes {
+        let harness = try await makeHarness(.avAudioEngine)
+        let adapter = try XCTUnwrap(harness.engine as? AVAudioEngineAdapter)
+        for enabled in headroomSettings {
+            await harness.facade.updateHeadroomEnabled(enabled)
+        }
+        XCTAssertEqual(harness.facade.isHeadroomEnabled, headroomSettings.last)
+        let clock = ControlledTestClock()
+        harness.setSleeper { try await clock.sleep(for: $0) }
+        let before = adapter.chainVolumesForTesting
+
+        let transition = Task { try await harness.facade.playNext() }
+        var steps: [(primary: Float, secondary: Float)] = []
+        for _ in 0 ..< 4 {
+            try await clock.waitUntilSleeperCount()
+            steps.append(adapter.chainVolumesForTesting)
+            clock.advance(by: .milliseconds(50))
+        }
+        try await transition.value
+        await assertCoherent(harness, track: harness.tracks[1], playing: true)
+        await harness.facade.shutdown()
+        return RampVolumes(before: before, steps: steps)
+    }
+
+    /// Crossfade mode's armed overlap on the native engine, after the
+    /// headroom setting has been set to each value in turn. The ramp runs on
+    /// a controlled clock; the source is far longer than the test, so the
+    /// boundary never commits.
+    private func nativeOverlapVolumes(headroomSettings: [Bool]) async throws -> RampVolumes {
+        let harness = try await makeHarness(.avAudioEngine)
+        let adapter = try XCTUnwrap(harness.engine as? AVAudioEngineAdapter)
+        for enabled in headroomSettings {
+            await harness.facade.updateHeadroomEnabled(enabled)
+        }
+        XCTAssertEqual(harness.facade.isHeadroomEnabled, headroomSettings.last)
+        let clock = ControlledTestClock()
+        adapter.setOverlapSleeperForTesting { try await clock.sleep(for: $0) }
+        // Re-arm against a rendering source, so the ramp starts on the
+        // controlled clock: a duration change re-plans the armed handover.
+        let wallClock = ContinuousClock()
+        let renderDeadline = wallClock.now + .seconds(5)
+        var rendered: TimeInterval = 0
+        while rendered < 0.05, wallClock.now < renderDeadline {
+            rendered = await harness.engine.currentTime
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await harness.facade.updateCrossfadeDuration(0.5)
+        XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.5, accuracy: 0.001)
+
+        // The ramp waits for the window to open.
+        try await clock.waitUntilSleeperCount()
+        let before = adapter.chainVolumesForTesting
+        clock.advance(by: .seconds(60))
+        var steps: [(primary: Float, secondary: Float)] = []
+        for _ in 0 ..< 10 {
+            try await clock.waitUntilSleeperCount()
+            steps.append(adapter.chainVolumesForTesting)
+            clock.advance(by: .milliseconds(50))
+        }
+        XCTAssertEqual(adapter.currentFileURLForTesting, harness.tracks[0].url, "the boundary has not committed")
+        await harness.facade.shutdown()
+        return RampVolumes(before: before, steps: steps)
+    }
+
+    /// The fixtures play at unity, so each chain volume is its weight. With
+    /// headroom on the weights are the amplitude-safe curve: they sum to one
+    /// at every step and end exactly on the incoming chain. With it off they
+    /// are, bit for bit, the equal-power expression the native ramps rendered
+    /// before headroom chose their curve.
+    private func assertNativeRampWeights(
+        _ ramp: RampVolumes,
+        headroomEnabled: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(ramp.before.primary, 1, "the source starts at its own gain", file: file, line: line)
+        XCTAssertEqual(ramp.before.secondary, 0, "the incoming chain starts silent", file: file, line: line)
+        XCTAssertFalse(ramp.steps.isEmpty, file: file, line: line)
+        for (index, volumes) in ramp.steps.enumerated() {
+            let progress = min(1, Double(index + 1) / Double(ramp.steps.count))
+            let label = "step \(index + 1) of \(ramp.steps.count)"
+            if headroomEnabled {
+                let expected = TransitionPlanner.transitionWeights(progress: progress, amplitudeSafe: true)
+                XCTAssertEqual(volumes.primary, expected.source, label, file: file, line: line)
+                XCTAssertEqual(volumes.secondary, expected.target, label, file: file, line: line)
+                XCTAssertEqual(
+                    Double(volumes.primary) + Double(volumes.secondary),
+                    1,
+                    accuracy: Double(Float.ulpOfOne),
+                    "the weights sum to one, \(label)",
+                    file: file,
+                    line: line
+                )
+            } else {
+                XCTAssertEqual(volumes.primary.bitPattern, Float(cos(progress * .pi / 2)).bitPattern, label, file: file, line: line)
+                XCTAssertEqual(volumes.secondary.bitPattern, Float(sin(progress * .pi / 2)).bitPattern, label, file: file, line: line)
+            }
+        }
+        if headroomEnabled, let end = ramp.steps.last {
+            XCTAssertEqual(end.primary, 0, "the ramp ends exactly on the incoming chain", file: file, line: line)
+            XCTAssertEqual(end.secondary, 1, "the ramp ends exactly on the incoming chain", file: file, line: line)
+        }
     }
 
     private func makeHarness(
@@ -284,6 +436,13 @@ final class CrossfadeIntegrationTests: XCTestCase {
         let deadline = clock.now.advanced(by: .seconds(seconds))
         while !predicate(), clock.now < deadline { await Task.yield() }
         XCTAssertTrue(predicate(), "Expected transition state before deadline")
+    }
+
+    /// Source (primary) and incoming (secondary) chain volumes before a native
+    /// ramp's first step and after each step.
+    private struct RampVolumes {
+        let before: (primary: Float, secondary: Float)
+        let steps: [(primary: Float, secondary: Float)]
     }
 
     @MainActor

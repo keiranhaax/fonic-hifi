@@ -436,6 +436,7 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
         XCTAssertTrue(facade.isHeadroomEnabled)
         let stored = await store.isHeadroomEnabled()
         XCTAssertTrue(stored)
+        XCTAssertEqual(engine.configurations.last?.headroomEnabled, true, "the engine chooses its transition curve from it")
         XCTAssertEqual(engine.gainStages.last?.isUnity, true, "headroom alone leaves a unity path untouched")
 
         var equalizer = EqualizerConfiguration.default
@@ -449,6 +450,7 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
 
         await facade.updateHeadroomEnabled(false)
         XCTAssertFalse(facade.isHeadroomEnabled)
+        XCTAssertEqual(engine.configurations.last?.headroomEnabled, false)
     }
 
     func testEqualizerChangeWithDefaultSettingsDoesNotTouchTheGainStage() async {

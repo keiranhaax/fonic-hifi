@@ -1051,15 +1051,173 @@ final class AVAudioEngineAdapterTests: XCTestCase {
     }
 
     func testOverlapWeightsSumToUnityPower() {
-        let start = AVAudioEngineAdapter.overlapWeights(progress: 0)
+        let start = TransitionPlanner.transitionWeights(progress: 0, amplitudeSafe: false)
         XCTAssertEqual(start.source, 1, accuracy: 0.0001)
         XCTAssertEqual(start.target, 0, accuracy: 0.0001)
-        let mid = AVAudioEngineAdapter.overlapWeights(progress: 0.5)
+        let mid = TransitionPlanner.transitionWeights(progress: 0.5, amplitudeSafe: false)
         XCTAssertEqual(mid.source * mid.source + mid.target * mid.target, 1, accuracy: 0.0001)
         XCTAssertEqual(mid.source, mid.target, accuracy: 0.0001)
-        let end = AVAudioEngineAdapter.overlapWeights(progress: 1)
+        let end = TransitionPlanner.transitionWeights(progress: 1, amplitudeSafe: false)
         XCTAssertEqual(end.source, 0, accuracy: 0.0001)
         XCTAssertEqual(end.target, 1, accuracy: 0.0001)
+    }
+
+    func testCrossfadeIsAmplitudeSafeOnlyWithHeadroomOn() async throws {
+        for headroomEnabled in [false, true] {
+            let context = GainStagePolicy.Context.make(headroomEnabled: headroomEnabled)
+            let sourcePlan = GainStagePolicy.plan(requestedDB: -6, truePeakDBTP: nil, context: context)
+            let targetPlan = GainStagePolicy.plan(requestedDB: -2, truePeakDBTP: nil, context: context)
+            let adapter = try AVAudioEngineAdapter()
+            try await adapter.configure(with: AudioEngineConfiguration(headroomEnabled: headroomEnabled))
+            let clock = ControlledTestClock()
+            adapter.setCrossfadeSleeperForTesting { try await clock.sleep(for: $0) }
+            try await adapter.load(url: makePCMTestAudioFile(duration: 1, testCase: self))
+            await adapter.applyGainStage(sourcePlan)
+            try await adapter.play()
+            let targetURL = try makePCMTestAudioFile(duration: 1, testCase: self)
+
+            let transition = Task {
+                try await adapter.crossfade(to: targetURL, duration: 0.2, playbackRate: 1, gainStage: targetPlan)
+            }
+            var rendered: [(primary: Float, secondary: Float)] = []
+            for _ in 1 ... 4 {
+                try await clock.waitUntilSleeperCount()
+                rendered.append(adapter.chainVolumesForTesting)
+                clock.advance(by: .milliseconds(50))
+            }
+            try await transition.value
+
+            assertRampRendersTransitionWeights(
+                rendered,
+                sourcePlan: sourcePlan,
+                targetPlan: targetPlan,
+                headroomEnabled: headroomEnabled
+            )
+            XCTAssertEqual(adapter.chainVolumesForTesting.secondary, Self.chainGain(targetPlan), "headroom \(headroomEnabled)")
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, 0, "headroom \(headroomEnabled)")
+            await adapter.stop()
+        }
+    }
+
+    func testOverlapRampIsAmplitudeSafeOnlyWithHeadroomOn() async throws {
+        for headroomEnabled in [false, true] {
+            let context = GainStagePolicy.Context.make(headroomEnabled: headroomEnabled)
+            let sourcePlan = GainStagePolicy.plan(requestedDB: -6, truePeakDBTP: nil, context: context)
+            let targetPlan = GainStagePolicy.plan(requestedDB: -2, truePeakDBTP: nil, context: context)
+            let adapter = try AVAudioEngineAdapter()
+            try await adapter.configure(with: AudioEngineConfiguration(headroomEnabled: headroomEnabled))
+            let clock = ControlledTestClock()
+            adapter.setOverlapSleeperForTesting { try await clock.sleep(for: $0) }
+            try await adapter.load(url: makePCMTestAudioFile(duration: 6, fileExtension: "wav", testCase: self))
+            await adapter.applyGainStage(sourcePlan)
+            try await adapter.play()
+            await waitForCurrentTime(adapter, atLeast: 0.02)
+            let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+            await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: targetPlan)
+            XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.5, accuracy: 0.001)
+
+            // Until the window opens the source plays at its gain and the armed
+            // chain is silent.
+            try await clock.waitUntilSleeperCount()
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, Self.chainGain(sourcePlan), "headroom \(headroomEnabled)")
+            XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, "headroom \(headroomEnabled)")
+            clock.advance(by: .seconds(60))
+            var rendered: [(primary: Float, secondary: Float)] = []
+            for _ in 1 ... 10 {
+                try await clock.waitUntilSleeperCount()
+                rendered.append(adapter.chainVolumesForTesting)
+                clock.advance(by: .milliseconds(50))
+            }
+
+            assertRampRendersTransitionWeights(
+                rendered,
+                sourcePlan: sourcePlan,
+                targetPlan: targetPlan,
+                headroomEnabled: headroomEnabled
+            )
+            await adapter.stop()
+        }
+    }
+
+    /// From its first step until the boundary commits, the overlap ramp owns
+    /// both chains' gain. A plan change late in the ramp (an EQ change or a
+    /// setting that re-plans the sounding track) lands weighted at the next
+    /// step; written at full gain, the outgoing chain would sum with the
+    /// incoming one well above either.
+    func testGainStageChangeLateInAnOverlapKeepsTheRampWeighting() async throws {
+        for headroomEnabled in [false, true] {
+            let context = GainStagePolicy.Context.make(headroomEnabled: headroomEnabled)
+            let sourcePlan = GainStagePolicy.plan(requestedDB: -1, truePeakDBTP: nil, context: context)
+            let changedPlan = GainStagePolicy.plan(requestedDB: -4, truePeakDBTP: nil, context: context)
+            let targetPlan = GainStagePolicy.plan(requestedDB: 0, truePeakDBTP: nil, context: context)
+            let adapter = try AVAudioEngineAdapter()
+            try await adapter.configure(with: AudioEngineConfiguration(headroomEnabled: headroomEnabled))
+            let clock = ControlledTestClock()
+            adapter.setOverlapSleeperForTesting { try await clock.sleep(for: $0) }
+            let sourceURL = try makePCMTestAudioFile(duration: 6, fileExtension: "wav", testCase: self)
+            try await adapter.load(url: sourceURL)
+            await adapter.applyGainStage(sourcePlan)
+            try await adapter.play()
+            await waitForCurrentTime(adapter, atLeast: 0.02)
+            let targetURL = try makePCMTestAudioFile(duration: 3, fileExtension: "wav", testCase: self)
+            await adapter.scheduleTransition(to: targetURL, overlap: 0.5, gainStage: targetPlan)
+            XCTAssertEqual(adapter.preparedOverlapForTesting ?? -1, 0.5, accuracy: 0.001)
+            let label = "headroom \(headroomEnabled)"
+            func weights(atStep step: Int) -> (source: Float, target: Float) {
+                TransitionPlanner.transitionWeights(progress: Double(step) / 10, amplitudeSafe: headroomEnabled)
+            }
+            // The incoming track plays at unity, the louder chain. With headroom
+            // on, the amplitude-safe weights hold the mix at or below it.
+            func assertMixAtOrBelowTheLouderChain(_ message: String) {
+                guard headroomEnabled else { return }
+                let volumes = adapter.chainVolumesForTesting
+                XCTAssertLessThanOrEqual(volumes.primary + volumes.secondary, 1 + 1e-6, message)
+            }
+
+            // Open the window and run the ramp to its eighth step of ten.
+            try await clock.waitUntilSleeperCount()
+            clock.advance(by: .seconds(60))
+            for _ in 1 ..< 8 {
+                try await clock.waitUntilSleeperCount()
+                clock.advance(by: .milliseconds(50))
+            }
+            try await clock.waitUntilSleeperCount()
+            let weighted = Self.chainGain(sourcePlan) * weights(atStep: 8).source
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, weighted, label)
+
+            await adapter.applyGainStage(changedPlan)
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, weighted, "the ramp keeps the outgoing weight, \(label)")
+            assertMixAtOrBelowTheLouderChain("after the change, \(label)")
+            clock.advance(by: .milliseconds(50))
+            try await clock.waitUntilSleeperCount()
+            XCTAssertEqual(
+                adapter.chainVolumesForTesting.primary,
+                Self.chainGain(changedPlan) * weights(atStep: 9).source,
+                "the next step renders the new plan, \(label)"
+            )
+
+            // After the last step the outgoing chain stays faded out until the
+            // boundary commits.
+            clock.advance(by: .milliseconds(50))
+            try await clock.waitUntilSleeperCount()
+            clock.advance(by: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(20))
+            await adapter.applyGainStage(sourcePlan)
+            XCTAssertEqual(
+                adapter.chainVolumesForTesting.primary,
+                Self.chainGain(changedPlan) * weights(atStep: 10).source,
+                "the ramp still owns the gain after its last step, \(label)"
+            )
+            XCTAssertEqual(adapter.chainVolumesForTesting.secondary, Self.chainGain(targetPlan), label)
+            assertMixAtOrBelowTheLouderChain("after the ramp, \(label)")
+            XCTAssertEqual(adapter.currentFileURLForTesting, sourceURL, "the boundary has not committed, \(label)")
+
+            // Dropping the handover returns the source to the latest plan.
+            await adapter.invalidatePreparedTransition()
+            XCTAssertEqual(adapter.chainVolumesForTesting.primary, Self.chainGain(sourcePlan), label)
+            XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 0, label)
+            await adapter.stop()
+        }
     }
 
     func testPauseFadesOutBeforePausingAndResumeFadesBackToGain() async throws {
@@ -2497,6 +2655,48 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let playing = await adapter.isPlaying
         XCTAssertTrue(playing)
         await adapter.stop()
+    }
+
+    /// The linear gain a chain renders for `plan`, computed as the adapter does.
+    private static func chainGain(_ plan: GainStagePlan) -> Float {
+        pow(10, plan.trimDB / 20)
+    }
+
+    /// Each step of a native ramp renders the plan's gain times the step's
+    /// weight. With headroom off the weights are bit for bit the equal-power
+    /// expression the ramps used before headroom chose the curve; with it on
+    /// they are the amplitude-safe curve, which sums to one at every step and
+    /// ends exactly on the incoming chain.
+    private func assertRampRendersTransitionWeights(
+        _ rendered: [(primary: Float, secondary: Float)],
+        sourcePlan: GainStagePlan,
+        targetPlan: GainStagePlan,
+        headroomEnabled: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let sourceGain = Self.chainGain(sourcePlan)
+        let targetGain = Self.chainGain(targetPlan)
+        XCTAssertFalse(rendered.isEmpty, file: file, line: line)
+        for (index, volumes) in rendered.enumerated() {
+            let progress = min(1, Double(index + 1) / Double(rendered.count))
+            let label = "headroom \(headroomEnabled), step \(index + 1) of \(rendered.count)"
+            let weights: (source: Float, target: Float) = headroomEnabled
+                ? TransitionPlanner.transitionWeights(progress: progress, amplitudeSafe: true)
+                : (Float(cos(progress * .pi / 2)), Float(sin(progress * .pi / 2)))
+            XCTAssertEqual(volumes.primary, sourceGain * weights.source, label, file: file, line: line)
+            XCTAssertEqual(volumes.secondary, targetGain * weights.target, label, file: file, line: line)
+            let weightSum = Double(volumes.primary / sourceGain) + Double(volumes.secondary / targetGain)
+            if headroomEnabled {
+                XCTAssertEqual(weightSum, 1, accuracy: 1e-6, label, file: file, line: line)
+            } else if progress > 0, progress < 1 {
+                XCTAssertGreaterThan(weightSum, 1 + 1e-3, "equal power sums above one mid-ramp, \(label)", file: file, line: line)
+            }
+        }
+        if headroomEnabled, let end = rendered.last {
+            XCTAssertEqual(end.primary, 0, "the ramp ends exactly on the incoming chain", file: file, line: line)
+            XCTAssertEqual(end.secondary, targetGain, "the ramp ends exactly on the incoming chain", file: file, line: line)
+        }
     }
 
     private func waitForCurrentTime(

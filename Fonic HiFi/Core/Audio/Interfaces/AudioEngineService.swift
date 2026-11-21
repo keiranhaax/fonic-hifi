@@ -188,7 +188,8 @@ public protocol AudioEngineService: Sendable {
     func prepareNext(url: URL) async
 
     /// Arm the next track to start `overlap` seconds before the current one
-    /// ends and fade across that window with equal-power weights. An overlap
+    /// ends and fade across that window (`TransitionPlanner.transitionWeights`:
+    /// equal power, or amplitude-safe while headroom is on). An overlap
     /// of zero is the gapless render-boundary preparation. `gainStage` is the
     /// incoming track's plan. An engine that cannot render the overlap
     /// prepares its honest fallback instead.
