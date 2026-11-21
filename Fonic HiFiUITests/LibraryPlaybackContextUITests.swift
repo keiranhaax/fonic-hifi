@@ -62,6 +62,7 @@ final class LibraryPlaybackContextUITests: XCTestCase {
 
         let chosen = app.buttons["Play Mirrors"]
         XCTAssertTrue(chosen.waitForExistence(timeout: 5))
+        app.scrollAboveBottomBars(chosen, in: app.scrollViews["AlbumDetailScroll"])
         chosen.tap()
         waitForValue("Playing", on: chosen, timeout: 10)
 

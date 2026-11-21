@@ -73,7 +73,7 @@ final class TrackRowMenuUITests: XCTestCase {
 
         let more = app.buttons["More actions for Mirrors"]
         XCTAssertTrue(more.waitForExistence(timeout: 5))
-        if !more.isHittable { app.scrollViews["AlbumDetailScroll"].swipeUp() }
+        app.scrollAboveBottomBars(more, in: app.scrollViews["AlbumDetailScroll"])
         more.tap()
         assertSharedItems(in: app)
         app.buttons["Track Info"].tap()
