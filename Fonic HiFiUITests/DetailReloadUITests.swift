@@ -48,12 +48,17 @@ final class DetailReloadUITests: XCTestCase {
         let album = app.buttons["Open album Semantic Album by Semantic Artist"]
         XCTAssertTrue(album.waitForExistence(timeout: 10))
         album.tap()
+        let more = app.buttons["More actions for Mirrors"]
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        app.scrollAboveBottomBars(more, in: app.scrollViews["AlbumDetailScroll"])
 
         favorite("Mirrors", in: app)
         assertNoSpinner("Loading tracks…", in: app)
         XCTAssertTrue(app.buttons["Play Mirrors"].exists)
 
-        app.buttons["More actions for Mirrors"].tap()
+        // The reload keeps the scroll position, so the row is still clear.
+        app.assertAboveBottomBars(more)
+        more.tap()
         XCTAssertTrue(app.buttons["Remove from Favorites"].waitForExistence(timeout: 5), "The reloaded row carries the new flag")
     }
 
