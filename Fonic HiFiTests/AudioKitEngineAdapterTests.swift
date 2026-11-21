@@ -64,6 +64,12 @@ final class AudioKitEngineAdapterTests: XCTestCase {
         await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         let notBitPerfect = await adapter.isBitPerfect
         XCTAssertFalse(notBitPerfect)
+
+        // Raise Quiet Tracks off (the default): a positive request renders at
+        // unity, and the rendered plan is what is graded.
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 4.5))
+        let positiveRequestAtUnity = await adapter.isBitPerfect
+        XCTAssertTrue(positiveRequestAtUnity)
     }
 
     func testPauseFadesOutBeforePausingAndResumeFadesBackToGain() async throws {

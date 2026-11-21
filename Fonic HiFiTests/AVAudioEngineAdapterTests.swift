@@ -448,14 +448,14 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertEqual(evidence?.gainLimit, .positiveGainOff)
     }
 
-    func testAdapterCannotBoostAndRendersOnlyTheTrimOfABoostedPlan() async throws {
+    func testBoostedPlanRendersBoostInTheLimiterAndTrimInTheGainNode() async throws {
         let url = try makePCMTestAudioFile(testCase: self)
         let adapter = try AVAudioEngineAdapter()
-        XCTAssertFalse(adapter.supportsPositiveGain, "no limiter yet, so no boost")
+        XCTAssertTrue(adapter.supportsPositiveGain)
         try await adapter.load(url: url)
 
-        // A plan resolved as if the engine could boost: +6 dB through the
-        // limiter, headroom after it. Only the trim reaches the gain node.
+        // Unknown peak with headroom: +6 dB through the limiter, the
+        // headroom after it in the gain node.
         let boosted = GainStagePolicy.plan(
             requestedDB: 9,
             truePeakDBTP: nil,
@@ -464,12 +464,40 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.applyGainStage(boosted)
 
         XCTAssertEqual(adapter.chainVolumesForTesting.primary, pow(10, -3 / 20), accuracy: 0.0001)
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed)
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
         let evidence = await adapter.playbackFormatEvidence()
-        XCTAssertEqual(evidence?.limiterEngaged, false)
-        XCTAssertEqual(evidence?.appliedGainDB, 0)
+        XCTAssertEqual(evidence?.limiterEngaged, true)
+        XCTAssertEqual(evidence?.appliedGainDB, 6)
         XCTAssertEqual(evidence?.headroomDB, -3)
-        XCTAssertEqual(evidence?.gainLimit, .unsupported(.engine))
+        XCTAssertEqual(evidence?.gainLimit, .unknownPeak(capDB: 6))
         XCTAssertEqual(evidence?.hasEngineProcessing, true)
+    }
+
+    func testIsBitPerfectGradesTheRenderedPlanNotTheRequest() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        guard let outputSampleRate = await adapter.playbackFormatEvidence()?.engineOutputSampleRate else {
+            return XCTFail("The engine output format must be readable")
+        }
+        try await adapter.load(url: makePCMTestAudioFile(sampleRate: outputSampleRate, testCase: self))
+
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 0))
+        let unity = await adapter.isBitPerfect
+        XCTAssertTrue(unity)
+
+        // Raise Quiet Tracks off (the default): a positive request renders at
+        // unity, so the samples are unchanged.
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 4.5))
+        let positiveRequestAtUnity = await adapter.isBitPerfect
+        XCTAssertTrue(positiveRequestAtUnity)
+
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
+        let attenuated = await adapter.isBitPerfect
+        XCTAssertFalse(attenuated)
+
+        await adapter.applyGainStage(.raised(byDB: 4.5))
+        let boosted = await adapter.isBitPerfect
+        XCTAssertFalse(boosted)
     }
 
     func testHeadroomTrimIsRenderedAndReported() async throws {
@@ -1082,14 +1110,15 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
-    func testLimiterBoostOnASilentChainEngagesWithoutAFade() async throws {
+    func testBoostedPlanOnASilentChainEngagesWithoutAFadeAndIsReported() async throws {
         let adapter = try AVAudioEngineAdapter()
+        XCTAssertTrue(adapter.supportsPositiveGain, "Each chain's limiter renders a plan's boost")
         let sleeps = FadeSleepLog()
         adapter.setTransportFadeSleeperForTesting { duration in sleeps.record(duration) }
         try await adapter.load(url: makePCMTestAudioFile(testCase: self))
         let resetsBefore = adapter.limiterResetCountsForTesting.primary
 
-        await adapter.applyLimiterBoost(4.5)
+        await adapter.applyGainStage(.raised(byDB: 4.5))
 
         let states = adapter.limiterStatesForTesting
         XCTAssertFalse(states.primary.isBypassed)
@@ -1100,16 +1129,27 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertTrue(sleeps.durations.isEmpty, "A silent chain toggles without a fade")
         XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.0001, "The boost lives in the limiter")
         let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.limiterEngaged, true)
+        XCTAssertEqual(evidence?.appliedGainDB ?? 0, 4.5, accuracy: 0.0001)
+        XCTAssertEqual(evidence?.gainLimit, GainStagePlan.Limit.none)
         XCTAssertEqual(evidence?.hasEngineProcessing, true, "An engaged limiter is processing")
         let bitPerfect = await adapter.isBitPerfect
         XCTAssertFalse(bitPerfect)
 
         for request: Float in [0, -3, .nan, .infinity] {
-            await adapter.applyLimiterBoost(6)
-            await adapter.applyLimiterBoost(request)
+            await adapter.applyGainStage(.raised(byDB: 6))
+            await adapter.applyGainStage(.defaultSettings(requestedDB: request))
             XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "\(request) dB renders no boost")
             XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 0)
+            let unboosted = await adapter.playbackFormatEvidence()
+            XCTAssertEqual(unboosted?.limiterEngaged, false)
         }
+        XCTAssertEqual(
+            adapter.chainVolumesForTesting.primary,
+            1,
+            accuracy: 0.0001,
+            "A non-finite request reads as 0 dB"
+        )
         XCTAssertTrue(sleeps.durations.isEmpty)
     }
 
@@ -1126,10 +1166,12 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
         await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         try await adapter.play()
-        let trim = Float(pow(10.0, -6.0 / 20.0))
         let resetsBefore = adapter.limiterResetCountsForTesting.primary
+        // Unknown peak with headroom: +6 dB through the limiter, -3 dB after it.
+        let raiseWithHeadroom = GainStagePolicy.Context.make(positiveGainEnabled: true, headroomEnabled: true)
+        let boosted = GainStagePolicy.plan(requestedDB: 9, truePeakDBTP: nil, context: raiseWithHeadroom)
 
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(boosted)
 
         guard probe.samples.count == TransportFade.steps * 2 else {
             return XCTFail("Fade out, toggle, fade back; saw \(probe.samples.count) fade steps")
@@ -1139,20 +1181,28 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertEqual(probe.samples[TransportFade.steps].volume, 0, "The toggle lands at zero volume")
         XCTAssertEqual(adapter.limiterResetCountsForTesting.primary, resetsBefore + 1)
         XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
-        XCTAssertEqual(adapter.chainVolumesForTesting.primary, trim, accuracy: 0.001, "The fade returns to the trim")
+        let headroomTrim = Float(pow(10.0, -3.0 / 20.0))
+        XCTAssertEqual(
+            adapter.chainVolumesForTesting.primary,
+            headroomTrim,
+            accuracy: 0.001,
+            "The fade returns to the new plan's trim"
+        )
 
-        await adapter.applyLimiterBoost(3)
+        let smallerBoost = GainStagePolicy.plan(requestedDB: 4, truePeakDBTP: nil, context: raiseWithHeadroom)
+        await adapter.applyGainStage(smallerBoost)
         XCTAssertEqual(probe.samples.count, TransportFade.steps * 2, "A Pre-Gain change while engaged is a level step")
-        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 3, accuracy: 0.0001)
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 4, accuracy: 0.0001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, headroomTrim, accuracy: 0.001)
 
-        await adapter.applyLimiterBoost(0)
+        await adapter.applyGainStage(.defaultSettings(requestedDB: -6))
         guard probe.samples.count == TransportFade.steps * 4 else {
             return XCTFail("Returning to bypass fades too; saw \(probe.samples.count) fade steps")
         }
         XCTAssertTrue(probe.samples[(TransportFade.steps * 2) ..< (TransportFade.steps * 3)].allSatisfy { !$0.bypassed })
         XCTAssertTrue(probe.samples[(TransportFade.steps * 3)...].allSatisfy(\.bypassed))
         XCTAssertEqual(probe.samples[TransportFade.steps * 3].volume, 0)
-        XCTAssertEqual(adapter.chainVolumesForTesting.primary, trim, accuracy: 0.001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, pow(10, -6 / 20), accuracy: 0.001)
         let playing = await adapter.isPlaying
         XCTAssertTrue(playing)
         await adapter.stop()
@@ -1174,7 +1224,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         }
         try await clock.waitUntilSleeperCount()
 
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "The crossfade owns the sounding chain")
 
         await adapter.pause()
@@ -1184,10 +1234,58 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testEngagementChangeDuringAPauseFadeLetsThePauseLand() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            // A Raise Quiet Tracks change lands on the first pause-fade step.
+            // It must not supersede the pause with a fade of its own.
+            try await interrupter.interruptOnce { await adapter.applyGainStage(.raised(byDB: 6)) }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        try await adapter.play()
+
+        await adapter.pause()
+
+        let paused = await adapter.isPlaying
+        XCTAssertFalse(paused, "The pause lands")
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 0, accuracy: 0.0001)
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "The change lands at the pause's silence")
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 6, accuracy: 0.0001)
+
+        try await adapter.play()
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "Resume fades back to the new trim")
+        let resumed = await adapter.isPlaying
+        XCTAssertTrue(resumed)
+        await adapter.stop()
+    }
+
+    func testCrossfadeEngagesTheIncomingLimiterAndReportsTheTargetPlan() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        try await adapter.play()
+        let resetsBefore = adapter.limiterResetCountsForTesting.secondary
+
+        try await adapter.crossfade(to: targetURL, duration: 0, playbackRate: 1, gainStage: .raised(byDB: 4.5))
+
+        let states = adapter.limiterStatesForTesting
+        XCTAssertFalse(states.secondary.isBypassed, "The incoming chain renders the target's boost")
+        XCTAssertEqual(states.secondary.preGainDB, 4.5, accuracy: 0.0001)
+        XCTAssertEqual(adapter.limiterResetCountsForTesting.secondary, resetsBefore + 1)
+        XCTAssertTrue(states.primary.isBypassed)
+        XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 1, accuracy: 0.0001, "The boost lives in the limiter")
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.limiterEngaged, true)
+        XCTAssertEqual(evidence?.appliedGainDB ?? 0, 4.5, accuracy: 0.0001)
+        await adapter.stop()
+    }
+
     func testSeekClearsBothLimitersAndKeepsTheBoost() async throws {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: makePCMTestAudioFile(duration: 1, testCase: self))
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         try await adapter.play()
         let before = adapter.limiterResetCountsForTesting
 
@@ -1205,7 +1303,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let url = try makePCMTestAudioFile(testCase: self)
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: url)
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         let before = adapter.limiterResetCountsForTesting.primary
 
         try await adapter.load(url: url)
@@ -1213,7 +1311,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertGreaterThan(adapter.limiterResetCountsForTesting.primary, before)
         assertLimitersAreBypassedWithTheChosenParameters(adapter)
 
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         await adapter.stop()
         assertLimitersAreBypassedWithTheChosenParameters(adapter)
     }
@@ -1223,14 +1321,18 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let adapter = try AVAudioEngineAdapter()
 
         try await adapter.load(url: surroundURL)
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "A 5.1 file renders no boost")
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.gainLimit, .unsupported(.channelLayout))
+        XCTAssertEqual(evidence?.limiterEngaged, false)
+        XCTAssertEqual(evidence?.appliedGainDB, 0)
 
         await adapter.scheduleTransition(to: surroundURL, overlap: 0, gainStage: .raised(byDB: 6))
         XCTAssertTrue(adapter.limiterStatesForTesting.secondary.isBypassed, "An armed 5.1 file renders no boost")
 
         try await adapter.load(url: makePCMTestAudioFile(channels: 1, testCase: self))
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "Mono may be boosted")
     }
 
@@ -1238,7 +1340,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: makePCMTestAudioFile(testCase: self))
 
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         let attack = TimeInterval(PeakLimiter.attackTime)
         XCTAssertEqual(adapter.chainLatency(primary: true), attack, accuracy: 1 / 44_100)
         XCTAssertEqual(adapter.chainLatency(primary: false), 0, "A bypassed limiter counts as zero")
@@ -1263,7 +1365,7 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         let targetURL = try makePCMTestAudioFile(duration: 0.4, fileExtension: "wav", testCase: self)
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: sourceURL)
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         try await adapter.play()
         await waitForCurrentTime(adapter, atLeast: 0.02)
         let resetsBefore = adapter.limiterResetCountsForTesting.secondary
@@ -1289,13 +1391,16 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         )
         XCTAssertEqual(adapter.chainVolumesForTesting.secondary, 1, accuracy: 0.0001)
         XCTAssertFalse(adapter.limiterStatesForTesting.secondary.isBypassed, "The incoming boost survives the swap")
+        let evidence = await adapter.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.limiterEngaged, true, "The committed track reports the plan it was armed with")
+        XCTAssertEqual(evidence?.appliedGainDB ?? 0, 3, accuracy: 0.0001)
         await adapter.stop()
     }
 
     func testRecoveryReappliesLimiterStateTheNodeLost() async throws {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: makePCMTestAudioFile(duration: 0.6, testCase: self))
-        await adapter.applyLimiterBoost(6)
+        await adapter.applyGainStage(.raised(byDB: 6))
         try await adapter.play()
         await waitForCurrentTime(adapter, atLeast: 0.05)
         let limiter = try limiterNodes(from: adapter).primary

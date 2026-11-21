@@ -17,7 +17,15 @@ enum PeakLimiter {
     static let maximumBoostChannelCount: AVAudioChannelCount = 2
 
     static func makeNode() -> AVAudioUnitEffect {
-        let node = AVAudioUnitEffect(
+        let node = makeUnconfiguredNode()
+        node.bypass = true
+        setParameters(of: node, preGainDB: 0)
+        return node
+    }
+
+    /// The unit with Apple's defaults, engaged.
+    static func makeUnconfiguredNode() -> AVAudioUnitEffect {
+        AVAudioUnitEffect(
             audioComponentDescription: AudioComponentDescription(
                 componentType: kAudioUnitType_Effect,
                 componentSubType: kAudioUnitSubType_PeakLimiter,
@@ -26,9 +34,6 @@ enum PeakLimiter {
                 componentFlagsMask: 0
             )
         )
-        node.bypass = true
-        setParameters(of: node, preGainDB: 0)
-        return node
     }
 
     /// The boost a chain may render, in dB: a positive, finite request for a

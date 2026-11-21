@@ -212,7 +212,7 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
         let targetURL = try makePCMTestAudioFile(duration: trackDuration, fileExtension: "wav", testCase: self)
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: sourceURL)
-        await adapter.applyLimiterBoost(sourceBoostDB)
+        await adapter.applyGainStage(.raised(byDB: sourceBoostDB))
 
         let captureNode = try XCTUnwrap(
             Mirror(reflecting: adapter).children
