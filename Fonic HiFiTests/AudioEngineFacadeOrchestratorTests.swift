@@ -1165,6 +1165,55 @@ struct AudioEngineFacadeOrchestratorTests {
         await facade.shutdown()
     }
 
+    @Test("A track started while library tracks are removed keeps the queue and the surface")
+    @MainActor
+    func removingLibraryTracksLeavesATrackStartedDuringTheStopAlone() async throws {
+        let suiteName = "RemoveLibraryTrackDuringStart.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let urls = try ["removed", "started", "following"].map {
+            try makeValidPCMTestAudioFile(name: "remove-during-start-\($0)", fileExtension: "wav")
+        }
+        defer { urls.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let removed = Track(url: urls[0], title: "Removed", artist: "Artist", album: "Album", audioFormat: "WAV", duration: 0.25)
+        let started = Track(url: urls[1], title: "Started", artist: "Artist", album: "Album", audioFormat: "WAV", duration: 0.25)
+        let following = Track(url: urls[2], title: "Following", artist: "Artist", album: "Album", audioFormat: "WAV", duration: 0.25)
+        let persister = HeldQueueSavePersister()
+        let queueManager = AudioQueueManager(queueStatePersister: persister)
+        let facade = AudioEngineFacade(
+            configuration: .default.with(performanceMode: .efficiency),
+            stateManager: PlaybackStateManager(enableTransitionValidation: false),
+            queueManager: queueManager,
+            monitor: FacadeMonitorStub(),
+            playbackSettingsStore: AudioPlaybackSettingsStore(suiteName: suiteName),
+            runtimeMonitoringEnabled: false
+        )
+        try await facade.initialize()
+        facade.setCurrentEngine(FacadeEngineStub(durationValue: 0.25), type: .avAudioEngine, format: .wav)
+        try await facade.playCollection([removed], startIndex: 0, shuffled: false)
+        #expect(facade.isPlaying)
+
+        // Nothing follows the removed track, so the removal stops playback.
+        // The stop is held where it saves the queue, after the engine stopped.
+        persister.holdNextSave()
+        let removal = Task { await facade.removeLibraryTracks([removed.id]) }
+        defer { persister.releaseHeldSave() }
+        await persister.waitUntilASaveIsHeld()
+        #expect(!facade.isPlaying)
+
+        // The listener starts another list before the removal finishes.
+        try await facade.playCollection([started, following], startIndex: 0, shuffled: false)
+        let startedEntryID = try #require(queueManager.currentTrack?.entryID)
+        #expect(facade.currentTrack?.id == started.id)
+
+        persister.releaseHeldSave()
+        await removal.value
+
+        #expect(queueManager.currentTrack?.entryID == startedEntryID, "The queue stays on the track that started")
+        #expect(facade.currentTrack?.id == started.id, "The playback surface keeps showing it")
+        #expect(queueManager.tracks.map(\.id) == [started.id, following.id])
+        await facade.shutdown()
+    }
+
     @Test("Removing the paused current library track shows the next entry, paused")
     @MainActor
     func removingThePausedCurrentLibraryTrackPresentsTheNextEntry() async throws {
@@ -1464,4 +1513,53 @@ private final class FacadeEngineStub: AudioEngineService {
     var metricsAvailability: AudioMetricsAvailability { .available }
     func availableMetrics() async -> AudioMetrics? { .empty }
     func collectMetrics() async {}
+}
+
+/// Holds the next explicit queue save until the test releases it, so a test
+/// can act while a stop is persisting the queue. Nothing is stored.
+private final class HeldQueueSavePersister: QueueStatePersisting {
+    private var holdsNextSave = false
+    private var heldSave: CheckedContinuation<Void, Never>?
+    private var holdWaiter: CheckedContinuation<Void, Never>?
+
+    func holdNextSave() {
+        holdsNextSave = true
+    }
+
+    /// Returns once a save is held. A save that never comes is recorded as an
+    /// issue after ten seconds, so a broken test fails instead of hanging.
+    func waitUntilASaveIsHeld() async {
+        guard heldSave == nil else { return }
+        let timeout = Task { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(10))) != nil, let self, let waiter = holdWaiter else { return }
+            holdWaiter = nil
+            Issue.record("No queue save arrived to hold")
+            waiter.resume()
+        }
+        await withCheckedContinuation { continuation in
+            holdWaiter = continuation
+        }
+        timeout.cancel()
+    }
+
+    func releaseHeldSave() {
+        heldSave?.resume()
+        heldSave = nil
+    }
+
+    func requestSave(_: QueueState) {}
+
+    func save(_: QueueState) async {
+        guard holdsNextSave else { return }
+        holdsNextSave = false
+        await withCheckedContinuation { continuation in
+            heldSave = continuation
+            holdWaiter?.resume()
+            holdWaiter = nil
+        }
+    }
+
+    func load() async -> QueueState? { nil }
+    func clear() async {}
+    func flush() async {}
 }

@@ -113,6 +113,34 @@ final class GenreTrackListModelTests: XCTestCase {
         XCTAssertEqual(model.phase, .loaded)
     }
 
+    func testRefreshWhileAPageIsLoadingKeepsThatPageToo() async throws {
+        let pageHeld = expectation(description: "The second page is held")
+        let repository = PageHoldingRepository(
+            base: try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]),
+            onHold: { pageHeld.fulfill() }
+        )
+        let model = makeModel(repository)
+        await model.reload()
+        let paging = Task { await model.loadMoreIfNeeded(currentIndex: 1) }
+        await fulfillment(of: [pageHeld], timeout: 5)
+        XCTAssertTrue(model.isLoadingMore)
+
+        // A library change lands while the second page is still loading.
+        await model.reload()
+
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"], "The page that was loading belongs to the refresh")
+        XCTAssertFalse(model.isLoadingMore)
+        await repository.releaseHeldPage()
+        await paging.value
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"], "The superseded page is dropped")
+
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D", "E"], "Paging continues after the refreshed pages")
+        let requests = await repository.genreRequests
+        XCTAssertEqual(requests.map(\.page), [0, 1, 0, 2])
+        XCTAssertEqual(requests.map(\.pageSize), [2, 2, 4, 2], "The refresh reloads the shown page and the loading one together")
+    }
+
     func testSortNamesAreLocalizedResources() {
         XCTAssertEqual(GenreTrackListModel.sortTitle(.titleAscending).key, "Title")
         XCTAssertEqual(GenreTrackListModel.sortTitle(.recentlyPlayed).key, "Recently Played")
@@ -170,4 +198,69 @@ private struct FailingLibraryRepository: LibraryRepository {
     func tracks(inGenre _: String, page _: Int, pageSize _: Int, sort _: LibrarySortOption) async throws -> Page<TrackEntity> {
         throw Failure()
     }
+}
+
+/// Forwards to a real repository, but holds the first genre request for a
+/// page after the first until the test releases it, so a refresh can run
+/// while that page is still loading.
+private actor PageHoldingRepository: LibraryRepository {
+    struct GenreRequest {
+        let page: Int
+        let pageSize: Int
+    }
+
+    private let base: SwiftDataLibraryRepository
+    private let onHold: @Sendable () -> Void
+    private var holdsNextPage = true
+    private var heldPage: CheckedContinuation<Void, Never>?
+    private(set) var genreRequests: [GenreRequest] = []
+
+    init(base: SwiftDataLibraryRepository, onHold: @escaping @Sendable () -> Void) {
+        self.base = base
+        self.onHold = onHold
+    }
+
+    func releaseHeldPage() {
+        heldPage?.resume()
+        heldPage = nil
+    }
+
+    func tracks(inGenre genre: String, page: Int, pageSize: Int, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        genreRequests.append(GenreRequest(page: page, pageSize: pageSize))
+        if page > 0, holdsNextPage {
+            holdsNextPage = false
+            await withCheckedContinuation { continuation in
+                heldPage = continuation
+                onHold()
+            }
+        }
+        return try await base.tracks(inGenre: genre, page: page, pageSize: pageSize, sort: sort)
+    }
+
+    func tracks(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        try await base.tracks(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func albums(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<AlbumEntity> {
+        try await base.albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func artists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<ArtistEntity> {
+        try await base.artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func playlists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<PlaylistEntity> {
+        try await base.playlists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func tracks(inAlbum albumId: UUID) async throws -> [TrackEntity] { try await base.tracks(inAlbum: albumId) }
+    func album(id: UUID) async throws -> AlbumEntity? { try await base.album(id: id) }
+    func artist(id: UUID) async throws -> ArtistEntity? { try await base.artist(id: id) }
+    func albums(by artist: String) async throws -> [AlbumEntity] { try await base.albums(by: artist) }
+    func tracks(by artist: String) async throws -> [TrackEntity] { try await base.tracks(by: artist) }
+    func recentAdditions(limit: Int) async throws -> [TrackEntity] { try await base.recentAdditions(limit: limit) }
+    func libraryStatistics() async throws -> LibraryStatisticsEntity { try await base.libraryStatistics() }
+    func uniqueGenres() async throws -> [String] { try await base.uniqueGenres() }
+    func track(id: UUID) async throws -> TrackEntity? { try await base.track(id: id) }
+    func lyrics(forTrack id: UUID) async throws -> String? { try await base.lyrics(forTrack: id) }
 }
