@@ -698,6 +698,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         invalidateArmedInactivePlayer()
         activePlayer.pause()
         applyLimiterState(primary: isPrimaryActive, reset: false)
+        updateOutputTap()
         playbackState = await .paused(currentTime: currentTime, duration: duration)
         // Progress timer is managed by AudioEngineFacade
     }
@@ -771,6 +772,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let inactivePlayer = isPrimaryActive ? secondaryPlayerNode : primaryPlayerNode
         inactivePlayer.stop()
         reapplyLimiterState()
+        updateOutputTap()
         preparedTransition = nil
         unconsumedPreparedURL = nil
         hasNextPrepared = false
@@ -1223,8 +1225,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             try reconnectPlayerNodesIfNeeded(for: file.processingFormat)
             engine.prepare()
             try startEngine()
-            updateOutputTap()
             reapplyLimiterState()
+            updateOutputTap()
 
             guard remainingFrames > 0 else {
                 logger.info("AVAudioEngine configuration recovery reached track end")

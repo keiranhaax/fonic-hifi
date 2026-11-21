@@ -2138,6 +2138,59 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testLimiterChangeThatLandsAtAPauseUpdatesTheOutputTap() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { _ in
+            // Raise Quiet Tracks off lands on the first pause-fade step.
+            try await interrupter.interruptOnce { await adapter.applyGainStage(.defaultSettings(requestedDB: 0)) }
+        }
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        await adapter.applyGainStage(.raised(byDB: 6))
+        try await adapter.play()
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting, "An engaged limiter is processing")
+
+        await adapter.pause()
+
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "The change lands at the pause's silence")
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "The unity path is tap-free again")
+        await adapter.stop()
+    }
+
+    func testLimiterChangeThatLandsAtASeekOrRecoveryUpdatesTheOutputTap() async throws {
+        for silentPoint in ["seek", "recovery"] {
+            let sourceURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+            let targetURL = try makePCMTestAudioFile(duration: 0.4, testCase: self)
+            let adapter = try AVAudioEngineAdapter()
+            adapter.setTransportFadeSleeperForTesting { _ in }
+            try await adapter.load(url: sourceURL)
+            await adapter.applyGainStage(.raised(byDB: 6))
+            try await adapter.play()
+            let clock = ControlledTestClock()
+            adapter.setCrossfadeSleeperForTesting { duration in
+                try await clock.sleep(for: duration)
+            }
+            let transition = Task {
+                try await adapter.crossfade(to: targetURL, duration: 0.1, playbackRate: 1, gainStage: .unity)
+            }
+            try await clock.waitUntilSleeperCount()
+            // Raise Quiet Tracks off during the crossfade: the change waits.
+            await adapter.applyGainStage(.defaultSettings(requestedDB: 0))
+            XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed, "\(silentPoint): the crossfade owns it")
+
+            if silentPoint == "seek" {
+                try await adapter.seek(to: 0.1)
+            } else {
+                adapter.recoverAfterConfigurationChange()
+            }
+            _ = await transition.result
+
+            XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "\(silentPoint): the change lands")
+            XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "\(silentPoint): the unity path is tap-free again")
+            await adapter.stop()
+        }
+    }
+
     func testHandoverArmedDuringALimiterFadeKeepsTheChainItWasAlignedTo() async throws {
         let sourceURL = try makePCMTestAudioFile(duration: 4, fileExtension: "wav", testCase: self)
         let targetURL = try makePCMTestAudioFile(duration: 1, fileExtension: "wav", testCase: self)
