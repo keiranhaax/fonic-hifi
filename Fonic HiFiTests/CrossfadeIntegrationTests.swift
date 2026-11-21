@@ -197,6 +197,77 @@ final class CrossfadeIntegrationTests: XCTestCase {
         await harness.facade.shutdown()
     }
 
+    /// Raise Quiet Tracks and Headroom, set the way Settings sets them, reach
+    /// the native chains: the sounding chain's limiter takes the boost and its
+    /// gain node the headroom, and the armed successor is re-armed with its
+    /// own raised plan. Turning both off returns both chains to unity.
+    func testNativeRaiseQuietTracksAndHeadroomReachTheChains() async throws {
+        let harness = try await makeHarness(.avAudioEngine, replayGainDB: 4.5)
+        let adapter = try XCTUnwrap(harness.engine as? AVAudioEngineAdapter)
+        // Engaging the sounding chain's limiter fades its gain node.
+        adapter.setTransportFadeSleeperForTesting { _ in }
+        await harness.facade.updateReplayGainMode(.track)
+        XCTAssertNotNil(adapter.preparedOverlapForTesting, "crossfade mode arms the successor")
+
+        var evidence = await harness.engine.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.appliedGainDB, 0)
+        XCTAssertEqual(evidence?.gainLimit, .positiveGainOff, "with the setting off a quiet track is not raised")
+        var limiters = adapter.limiterStatesForTesting
+        XCTAssertTrue(limiters.primary.isBypassed)
+        XCTAssertTrue(limiters.secondary.isBypassed)
+
+        await harness.facade.updatePositiveGainEnabled(true)
+        evidence = await harness.engine.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.appliedGainDB, 4.5)
+        XCTAssertEqual(evidence?.limiterEngaged, true)
+        XCTAssertEqual(evidence?.gainLimit, .unknownPeak(capDB: GainStagePolicy.unknownPeakBoostCapDB))
+        limiters = adapter.limiterStatesForTesting
+        XCTAssertFalse(limiters.primary.isBypassed, "the sounding chain's limiter takes the boost")
+        XCTAssertEqual(limiters.primary.preGainDB, 4.5, accuracy: 0.001)
+        XCTAssertFalse(limiters.secondary.isBypassed, "the armed successor is re-armed raised")
+        XCTAssertEqual(limiters.secondary.preGainDB, 4.5, accuracy: 0.001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, "without headroom the gain node stays at unity")
+
+        await harness.facade.updateHeadroomEnabled(true)
+        evidence = await harness.engine.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.headroomDB, GainStagePolicy.headroomDB)
+        XCTAssertEqual(
+            adapter.chainVolumesForTesting.primary,
+            pow(10, GainStagePolicy.headroomDB / 20),
+            accuracy: 1e-6,
+            "the gain node renders the headroom"
+        )
+        XCTAssertEqual(adapter.limiterStatesForTesting.primary.preGainDB, 4.5, accuracy: 0.001)
+
+        await harness.facade.updateHeadroomEnabled(false)
+        await harness.facade.updatePositiveGainEnabled(false)
+        evidence = await harness.engine.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.appliedGainDB, 0)
+        XCTAssertEqual(evidence?.headroomDB, 0)
+        limiters = adapter.limiterStatesForTesting
+        XCTAssertTrue(limiters.primary.isBypassed)
+        XCTAssertTrue(limiters.secondary.isBypassed)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1)
+        await harness.facade.shutdown()
+    }
+
+    /// AudioKit has no limiter, so with Raise Quiet Tracks on a quiet track
+    /// still plays at unity, as the Settings footer says.
+    func testAudioKitKeepsAQuietTrackAtUnityWithRaiseQuietTracksOn() async throws {
+        let harness = try await makeHarness(.audioKitEngine, replayGainDB: 4.5)
+        let adapter = try XCTUnwrap(harness.engine as? AudioKitEngineAdapter)
+        await harness.facade.updateReplayGainMode(.track)
+        await harness.facade.updatePositiveGainEnabled(true)
+        XCTAssertTrue(harness.facade.isPositiveGainEnabled)
+
+        let evidence = await harness.engine.playbackFormatEvidence()
+        XCTAssertEqual(evidence?.appliedGainDB, 0)
+        XCTAssertEqual(evidence?.limiterEngaged, false)
+        XCTAssertEqual(evidence?.gainLimit, .unsupported(.engine))
+        XCTAssertEqual(adapter.chainOutputGainsForTesting.active, 1)
+        await harness.facade.shutdown()
+    }
+
     private func exerciseCancellation(engineType: AudioEngineType, steps: Int) async throws {
         for stage in [0, steps / 2, steps - 1] {
             for action in ["pause", "seek", "replace", "next"] {
@@ -370,6 +441,7 @@ final class CrossfadeIntegrationTests: XCTestCase {
         _ engineType: AudioEngineType, rates: [Double] = [44_100, 44_100, 44_100],
         sourceDuration: TimeInterval = 20,
         targetDuration: TimeInterval = 20,
+        replayGainDB: Float? = nil,
         artworkDataProvider: PlaybackArtworkDataProvider? = nil
     ) async throws -> Harness {
         let suite = "crossfade-integration-\(UUID().uuidString)"
@@ -406,6 +478,7 @@ final class CrossfadeIntegrationTests: XCTestCase {
             let track = Track(url: url, title: "Transition \(index)", artist: "Fixture",
                               album: "Closeout", audioFormat: "WAV", duration: duration)
             track.sampleRate = rate
+            track.replayGainTrack = replayGainDB
             return track
         }
         facade.queueManager.replaceQueue(with: tracks.map { $0.toAudioTrack() }, startIndex: 0)
