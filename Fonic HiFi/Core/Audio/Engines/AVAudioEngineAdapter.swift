@@ -275,6 +275,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         let nextGeneration: UUID
         let nextPlayerIsPrimary: Bool
         let boundaryHostTime: UInt64
+        /// When the armed chain starts: the boundary less the overlap, shifted
+        /// by the two chains' latency difference.
+        let startHostTime: UInt64
         /// Seconds before the boundary at which the armed chain starts and
         /// the equal-power ramp runs; zero for a plain gapless boundary.
         let overlap: TimeInterval
@@ -912,6 +915,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
                 nextGeneration: nextGeneration,
                 nextPlayerIsPrimary: !isPrimaryActive,
                 boundaryHostTime: boundaryHostTime,
+                startHostTime: startHostTime,
                 overlap: overlapSeconds,
                 targetGainStage: targetGainStage
             )
@@ -2051,8 +2055,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// with the transport fade, the limiter toggles and resets, and the gain
     /// fades back to the active plan's trim. A Pre-Gain change that stays
     /// engaged is a plain level step. During a crossfade or a transport fade,
-    /// an engagement change waits for the chain's next silent point; a pause
-    /// applies it once the node has stopped.
+    /// or close to an armed handover's start, an engagement change waits for
+    /// the chain's next silent point: a pause applies it once the node has
+    /// stopped, and a commit retires the chain.
     /// Returns `true` when it faded the gain node, which then owns its level.
     private func applyLimiterBoost(_ boostDB: Float) async -> Bool {
         let primary = isPrimaryActive
@@ -2075,7 +2080,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // A fade of its own would supersede a pause in flight, which would
         // then never land.
         guard transportFadeGeneration == nil else { return false }
+        // An armed handover's start is aligned to this chain's latency, and
+        // inside an overlap the ramp owns both chains' gains.
+        guard !isArmedHandoverNear() else { return false }
 
+        let armedHandover = preparedTransition?.nextGeneration
         let generation = UUID()
         transportFadeGeneration = generation
         guard await rampActiveGain(to: 0, generation: generation) else {
@@ -2084,7 +2093,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             }
             return true
         }
-        applyLimiterState(primary: primary, reset: true)
+        // A handover armed during the fade-out was aligned to the chain as it
+        // still is: toggling now would move its boundary.
+        if preparedTransition?.nextGeneration == armedHandover {
+            applyLimiterState(primary: primary, reset: true)
+        }
         await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
         if transportFadeGeneration == generation {
             transportFadeGeneration = nil
@@ -2176,6 +2189,20 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
         return aligned
     }
+
+    /// Whether an armed handover starts within `armedHandoverLimiterGuard`,
+    /// or already has, so its incoming chain may be about to sound.
+    private func isArmedHandoverNear() -> Bool {
+        guard let transition = preparedTransition else { return false }
+        let now = mach_absolute_time()
+        guard transition.startHostTime > now else { return true }
+        return AVAudioTime.seconds(forHostTime: transition.startHostTime - now) < Self.armedHandoverLimiterGuard
+    }
+
+    /// Wider than the controller's re-arm margin (one second before the
+    /// incoming start) plus a limiter change's own fade, so a change made
+    /// outside it is always followed by a re-arm against the new latency.
+    static let armedHandoverLimiterGuard: TimeInterval = 2
 
     static func latencyAlignedStartDelay(
         _ startDelay: TimeInterval,

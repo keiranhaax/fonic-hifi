@@ -196,6 +196,106 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
         try await assertLimiterBoundary(sourceBoostDB: 6, targetBoostDB: 3, name: "boosted-to-boosted")
     }
 
+    /// Raise Quiet Tracks turned off while the boosted track's handover is
+    /// armed: the boundary was aligned to the engaged chain's latency, so the
+    /// change must not move it.
+    func testGainStageChangeAfterArmingKeepsTheBoundaryAligned() async throws {
+        try await assertLimiterBoundary(
+            sourceBoostDB: 6,
+            targetBoostDB: 0,
+            name: "boosted-to-unity-changed-after-arming",
+            sourceGainStageAfterArming: .defaultSettings(requestedDB: 0)
+        )
+    }
+
+    func testGainStageChangeDuringAnArmedOverlapKeepsTheMixBelowFullScale() async throws {
+        // Constant-level fixtures make the mix the level times the sum of the
+        // two chain gains. Along the equal-power ramp two 0.6 chains peak at
+        // 0.85; a chain that leaves the ramp at full gain passes full scale.
+        let level: Float = 0.6
+        let sourceURL = try makeConstantTestAudioFile(level: level, duration: 1.2)
+        let targetURL = try makeConstantTestAudioFile(level: level, duration: 1)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+
+        let captureNode = try XCTUnwrap(
+            Mirror(reflecting: adapter).children
+                .first(where: { $0.label == "submixNode" })?
+                .value as? AVAudioMixerNode,
+            "The waveform probe requires the native engine's mixed player output"
+        )
+        let captureFormat = captureNode.outputFormat(forBus: 0)
+        let (sampleStream, sampleContinuation) = AsyncStream<[Float]>.makeStream()
+        let sampleCollector = Task {
+            var collected: [Float] = []
+            for await chunk in sampleStream {
+                collected.append(contentsOf: chunk)
+            }
+            return collected
+        }
+        try captureNode.installAudioTap(
+            onBus: 0,
+            bufferSize: 256,
+            format: captureFormat,
+            tapProvider: Self.makeCaptureTap(continuation: sampleContinuation)
+        )
+        var tapIsInstalled = true
+        defer {
+            if tapIsInstalled {
+                captureNode.removeTap(onBus: 0)
+                sampleContinuation.finish()
+            }
+        }
+
+        let completions = expectation(description: "Both scheduled files completed")
+        completions.expectedFulfillmentCount = 2
+        adapter.setCompletionHandler {
+            completions.fulfill()
+        }
+
+        try await adapter.play()
+        for _ in 0 ..< 100 {
+            if await adapter.currentTime > 0.02 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await adapter.scheduleTransition(to: targetURL, overlap: 0.4, gainStage: .unity)
+        let armedOverlap = await adapter.armedTransitionOverlap
+        XCTAssertEqual(armedOverlap ?? 0, 0.4, accuracy: 0.001, "The overlap must be armed")
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while adapter.chainVolumesForTesting.secondary < 0.05, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertGreaterThanOrEqual(adapter.chainVolumesForTesting.secondary, 0.05, "The overlap ramp must be running")
+
+        // Raise Quiet Tracks turned on mid-overlap.
+        await adapter.applyGainStage(.raised(byDB: 6))
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed, "The armed handover owns both chains")
+
+        await fulfillment(of: [completions], timeout: 4)
+        try await Task.sleep(for: .milliseconds(100))
+        await adapter.stop()
+
+        captureNode.removeTap(onBus: 0)
+        tapIsInstalled = false
+        sampleContinuation.finish()
+        let samples = await sampleCollector.value
+        let peak = samples.map(abs).max() ?? 0
+        let report = """
+        engine_path=AVAudioEngineAdapter.armedOverlap level=\(level) overlap_s=0.4
+        capture_sample_rate=\(captureFormat.sampleRate) captured_frames=\(samples.count) mix_peak=\(peak)
+        """
+        let reportAttachment = XCTAttachment(string: report)
+        reportAttachment.name = "AVAudioEngine overlap gain-change report"
+        reportAttachment.lifetime = .keepAlways
+        add(reportAttachment)
+
+        XCTAssertGreaterThan(peak, level, "The capture must hold the overlap\n\(report)")
+        XCTAssertLessThanOrEqual(peak, 1, "The overlapped mix must not pass full scale\n\(report)")
+    }
+
     /// Render a prepared boundary with each chain's limiter set through the
     /// adapter seam, then compare the mixed chain output with the two fixtures
     /// scaled by their boosts, back to back. The tones stay below the
@@ -205,7 +305,8 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
     private func assertLimiterBoundary(
         sourceBoostDB: Float,
         targetBoostDB: Float,
-        name: String
+        name: String,
+        sourceGainStageAfterArming: GainStagePlan? = nil
     ) async throws {
         let trackDuration: TimeInterval = 0.5
         let sourceURL = try makePCMTestAudioFile(duration: trackDuration, fileExtension: "wav", testCase: self)
@@ -258,6 +359,9 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
         }
         await adapter.scheduleTransition(to: targetURL, overlap: 0, gainStage: .raised(byDB: targetBoostDB))
         XCTAssertNotNil(adapter.preparedOverlapForTesting, "The boundary must be armed on the render timeline")
+        if let sourceGainStageAfterArming {
+            await adapter.applyGainStage(sourceGainStageAfterArming)
+        }
         let outgoingLatency = adapter.chainLatency(primary: true)
         let incomingLatency = adapter.chainLatency(primary: false)
         await fulfillment(of: [completions], timeout: 3)
@@ -277,19 +381,21 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
         )
         let sourceStart = Self.bestAlignment(of: expectedSource, in: samples, near: firstActive - 1)
         let boundary = sourceStart + expectedSource.count
-        let targetStart = Self.bestAlignment(of: expectedTarget, in: samples, near: boundary)
+        let targetStart = Self.bestAlignment(of: expectedTarget, in: samples, near: boundary, radius: 512)
         let tailFrames = Int((0.005 * captureFormat.sampleRate).rounded(.up))
         let expectedTail = Array(expectedSource.suffix(tailFrames))
         let sourceError = Self.maximumError(of: expectedSource, in: samples, at: sourceStart)
         let tailError = Self.maximumError(of: expectedTail, in: samples, at: boundary - tailFrames)
         let targetError = Self.maximumError(of: expectedTarget, in: samples, at: targetStart)
+        let boundaryWindow = max(0, boundary - 512) ... min(samples.count - 1, boundary + 512)
+        let boundarySilence = longestSilenceRun(samples: samples, range: boundaryWindow, threshold: 0.0001)
         let report = """
         engine_path=AVAudioEngineAdapter.renderBoundary limiter_pair=\(name)
         source_boost_db=\(sourceBoostDB) target_boost_db=\(targetBoostDB)
         outgoing_chain_latency=\(outgoingLatency) incoming_chain_latency=\(incomingLatency)
         capture_sample_rate=\(captureFormat.sampleRate) captured_frames=\(samples.count)
         source_start=\(sourceStart) expected_boundary=\(boundary) target_start=\(targetStart)
-        boundary_offset_frames=\(targetStart - boundary)
+        boundary_offset_frames=\(targetStart - boundary) longest_silence_run_at_boundary=\(boundarySilence)
         source_max_error=\(sourceError) last_5ms_max_error=\(tailError) target_max_error=\(targetError)
         last_5ms_expected_peak=\(expectedTail.map(abs).max() ?? 0)
         """
@@ -306,6 +412,29 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
             (-1 ... 2).contains(targetStart - boundary),
             "The boundary must not insert silence or overlap the tracks\n\(report)"
         )
+        XCTAssertLessThanOrEqual(boundarySilence, 2, "No silence run around the boundary\n\(report)")
+    }
+
+    /// A stereo PCM WAV whose every sample is `level`, so a mix of such
+    /// files reads directly as the sum of their chains' gains.
+    private func makeConstantTestAudioFile(level: Float, duration: TimeInterval) throws -> URL {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let frames = AVAudioFrameCount(duration * format.sampleRate)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+        buffer.frameLength = frames
+        let channels = try XCTUnwrap(buffer.floatChannelData)
+        for channel in 0 ..< Int(format.channelCount) {
+            channels[channel].update(repeating: level, count: Int(frames))
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let url = directory.appendingPathComponent("constant-level.wav")
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        try file.write(from: buffer)
+        return url
     }
 
     private static func linearGain(_ decibels: Float) -> Float {
@@ -322,11 +451,16 @@ final class AVAudioEngineGaplessWaveformTests: XCTestCase {
         return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
 
-    /// The capture index near `index` where the first 2,048 expected samples
-    /// match best.
-    private static func bestAlignment(of expected: [Float], in samples: [Float], near index: Int) -> Int {
+    /// The capture index within `radius` frames of `index` where the first
+    /// 2,048 expected samples match best.
+    private static func bestAlignment(
+        of expected: [Float],
+        in samples: [Float],
+        near index: Int,
+        radius: Int = 4
+    ) -> Int {
         let prefix = Array(expected.prefix(2_048))
-        return (max(0, index - 4) ... index + 4).min { lhs, rhs in
+        return (max(0, index - radius) ... index + radius).min { lhs, rhs in
             maximumError(of: prefix, in: samples, at: lhs) < maximumError(of: prefix, in: samples, at: rhs)
         } ?? index
     }

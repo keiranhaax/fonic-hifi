@@ -1137,6 +1137,53 @@ struct PlaybackControllerTests {
         #expect(harness.engine.scheduledTransitions.count == 2)
     }
 
+    @Test("a limiter change on the sounding track re-arms its successor unless the boundary may be sounding")
+    @MainActor
+    func ownerLimiterChangeRearmsTheSuccessor() async throws {
+        // The engine aligns the armed start to the latency of the owner's
+        // chain, which its limiter sets. The successor's own plan, an
+        // attenuation, renders the same whether Raise Quiet Tracks is on or off.
+        let states: [(name: String, position: TimeInterval, rearms: Bool)] = [
+            ("well before the boundary", 10, true),
+            ("inside the margin", 119, false),
+        ]
+        for state in states {
+            let label = Comment(rawValue: state.name)
+            var first = makeAudioTrack(name: "limiter-owner", duration: 120)
+            first.replayGainTrack = 4.5
+            var second = makeAudioTrack(name: "limiter-next", duration: 200)
+            second.replayGainTrack = -4
+            let harness = makeSmartHarness(
+                tracks: [first, second],
+                crossfadeDuration: 0,
+                mode: .off,
+                replayGainMode: .track,
+                positiveGainEnabled: true
+            )
+            harness.engine.supportsPositiveGainValue = true
+            try await harness.controller.play(track: makeDisplayTrack(from: first), queueEntry: first)
+            #expect(harness.engine.appliedGainStages.last?.limiterEngaged == true, label)
+            let armed = try #require(harness.engine.scheduledTransitions.last, label)
+            #expect(armed.gainStage.trimDB == -4, label)
+
+            harness.engine.currentTimeValue = state.position
+            await harness.engineManager.updateConfiguration(
+                harness.engineManager.configuration.with(positiveGainEnabled: false)
+            )
+            await harness.controller.reapplyPlaybackParameters()
+
+            #expect(harness.engine.appliedGainStages.last?.limiterEngaged == false, label)
+            #expect(harness.engine.scheduledTransitions.count == (state.rearms ? 2 : 1), label)
+            #expect(harness.engine.invalidateCallCount == (state.rearms ? 1 : 0), label)
+            if state.rearms {
+                // The re-armed successor records the owner's new limiter
+                // state, so a second reapply leaves it armed.
+                await harness.controller.reapplyPlaybackParameters()
+                #expect(harness.engine.scheduledTransitions.count == 2, label)
+            }
+        }
+    }
+
     @Test("a rate change re-arms the successor on the new clock unless its boundary may be sounding")
     @MainActor
     func rateChangeRearmsTheSuccessor() async throws {

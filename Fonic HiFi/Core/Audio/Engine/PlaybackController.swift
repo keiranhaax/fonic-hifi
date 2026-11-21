@@ -86,6 +86,9 @@ final class PlaybackController {
         let gainStage: ResolvedGainStage
         /// Seconds the incoming chain starts before the boundary; 0 when gapless.
         let overlap: TimeInterval
+        /// Whether the owner's chain rendered through its limiter: the engine
+        /// aligned the incoming start to that chain's latency.
+        let ownerLimiterEngaged: Bool
         /// The owner's engine duration and position, the clock and the rate
         /// when the successor was armed: the engine scheduled the incoming
         /// chain against them.
@@ -1280,6 +1283,7 @@ final class PlaybackController {
             transition: transition.plan,
             gainStage: transition.nextGainStage,
             overlap: armedOverlap,
+            ownerLimiterEngaged: ownerLimiterEngaged(ownerID),
             ownerDuration: ownerDuration,
             ownerPosition: ownerPosition,
             armedAt: armedAt,
@@ -1707,8 +1711,10 @@ final class PlaybackController {
     }
 
     /// Re-arms the successor when a setting changed what it would render
-    /// (its trim or boost), the handover itself, or the playback rate, and
-    /// only while its chain is certainly still silent. The engine schedules
+    /// (its trim or boost), whether the owner's limiter is engaged (the armed
+    /// start is aligned to the owner chain's latency), the handover itself,
+    /// or the playback rate, and only while its chain is certainly still
+    /// silent. The engine schedules
     /// the incoming chain against the clock at the rate it was armed with,
     /// so a rate change moves the real boundary away from that schedule. A
     /// new request or limit that renders the same keeps the armed chain, and
@@ -1730,6 +1736,7 @@ final class PlaybackController {
         let replanned = await transitionPlan(from: prepared.ownerID, to: next, engine: engine)
         guard replanned.plan != prepared.transition
             || !Self.rendersAlike(replanned.nextGainStage.plan, prepared.gainStage.plan)
+            || ownerLimiterEngaged(prepared.ownerID) != prepared.ownerLimiterEngaged
             || prepared.playbackRate != engineManager.configuration.playbackRate,
             preparedSuccessor == prepared
         else {
@@ -1741,6 +1748,13 @@ final class PlaybackController {
             return
         }
         await refreshPreparedTransition(replanning: true)
+    }
+
+    /// Whether the plan of `ownerID`, while it owns transport, engages the
+    /// limiter on its chain.
+    private func ownerLimiterEngaged(_ ownerID: UUID) -> Bool {
+        guard let activeGainStage, activeGainStage.trackID == ownerID else { return false }
+        return activeGainStage.plan.limiterEngaged
     }
 
     private static func rendersAlike(_ lhs: GainStagePlan, _ rhs: GainStagePlan) -> Bool {
