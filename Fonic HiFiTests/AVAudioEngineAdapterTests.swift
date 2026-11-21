@@ -2135,6 +2135,18 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testReturnToUnityAfterABoostRemovesTheOutputTap() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: makePCMTestAudioFile(testCase: self))
+        await adapter.applyGainStage(.raised(byDB: 6))
+        XCTAssertTrue(adapter.isOutputTapInstalledForTesting, "An engaged limiter is processing")
+
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 0))
+
+        XCTAssertTrue(adapter.limiterStatesForTesting.primary.isBypassed)
+        XCTAssertFalse(adapter.isOutputTapInstalledForTesting, "Once the limiter is bypassed the unity path is tap-free")
+    }
+
     func testSeekClearsBothLimitersAndKeepsTheBoost() async throws {
         let adapter = try AVAudioEngineAdapter()
         try await adapter.load(url: makePCMTestAudioFile(duration: 1, testCase: self))
