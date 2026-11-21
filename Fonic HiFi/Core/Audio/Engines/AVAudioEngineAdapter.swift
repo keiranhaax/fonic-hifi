@@ -570,6 +570,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // supersedes the pause: the node never stopped, so bring the gain
         // back instead of scheduling the file a second time.
         if transportFadeGeneration != nil, activePlayer.isPlaying {
+            // A limiter change that waited behind the superseded pause lands
+            // now, under its own fade from the current level.
+            if activeLimiterAwaitsChange {
+                transportFadeGeneration = nil
+                if await applyLimiterBoost(limiterBoostDB(primary: isPrimaryActive)) {
+                    return
+                }
+            }
             let generation = UUID()
             transportFadeGeneration = generation
             await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
@@ -1994,6 +2002,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         preparedTransition?.overlap
     }
 
+    var armedStartHostTimeForTesting: UInt64? {
+        preparedTransition?.startHostTime
+    }
+
     /// Delivers the armed incoming chain's completion as if its file had
     /// rendered shorter than its reported length.
     func completeArmedIncomingChainForTesting() {
@@ -2104,10 +2116,22 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             }
             return true
         }
-        // A handover armed during the fade-out was aligned to the chain as it
-        // still is: toggling now would move its boundary.
-        if preparedTransition?.nextGeneration == armedHandover {
+        // A different handover armed during the fade-out was aligned to the
+        // chain as it still is. Near its start the change waits for the
+        // commit; farther out the change lands and that handover is re-armed
+        // against the new latency. A commit during the fade-out has retired
+        // this chain, whose state then no longer matters.
+        let armedDuringFade = preparedTransition.flatMap { $0.nextGeneration == armedHandover ? nil : $0 }
+        if primary == isPrimaryActive, armedDuringFade == nil || !isArmedHandoverNear() {
             applyLimiterState(primary: primary, reset: true)
+            if let armedDuringFade {
+                invalidateArmedInactivePlayer()
+                await armTransition(
+                    url: armedDuringFade.url,
+                    overlap: armedDuringFade.overlap,
+                    gainStage: armedDuringFade.targetGainStage
+                )
+            }
         }
         await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
         if transportFadeGeneration == generation {
@@ -2227,6 +2251,12 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
 
     private func limiterNode(primary: Bool) -> AVAudioUnitEffect {
         primary ? primaryLimiterNode : secondaryLimiterNode
+    }
+
+    /// Whether the sounding chain's limiter disagrees with its stored boost,
+    /// because a change is waiting for a silent point.
+    private var activeLimiterAwaitsChange: Bool {
+        limiterNode(primary: isPrimaryActive).bypass != (limiterBoostDB(primary: isPrimaryActive) <= 0)
     }
 
     private func limiterBoostDB(primary: Bool) -> Float {
