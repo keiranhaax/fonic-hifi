@@ -1772,6 +1772,25 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         XCTAssertFalse(adapter.isEngineRunningForTesting)
     }
 
+    func testPrepareNextArmsTheNextTrackAtUnity() async throws {
+        let sourceURL = try makePCMTestAudioFile(duration: 0.5, fileExtension: "wav", testCase: self)
+        let targetURL = try makePCMTestAudioFile(duration: 0.5, fileExtension: "wav", testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: sourceURL)
+        await adapter.applyGainStage(.raised(byDB: 6))
+        try await adapter.play()
+        await waitForCurrentTime(adapter, atLeast: 0.02)
+
+        await adapter.prepareNext(url: targetURL)
+
+        XCTAssertNotNil(adapter.preparedOverlapForTesting, "Armed on the render timeline")
+        XCTAssertTrue(
+            adapter.limiterStatesForTesting.secondary.isBypassed,
+            "The next track's plan is unknown here, so the current track's boost is not carried over"
+        )
+        await adapter.stop()
+    }
+
     func testStaleArmAfterStopDoesNotRestartTheEngine() async throws {
         let sourceURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)
         let targetURL = try makePCMTestAudioFile(duration: 0.8, fileExtension: "wav", testCase: self)

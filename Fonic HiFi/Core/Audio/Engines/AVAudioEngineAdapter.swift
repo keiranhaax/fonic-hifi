@@ -827,8 +827,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// and transitions arrive through their own calls.
     public func configure(with _: AudioEngineConfiguration) async throws {}
 
+    /// Arms a gapless boundary at unity: without a plan for the next track,
+    /// the current track's would boost or trim the wrong one.
     public func prepareNext(url: URL) async {
-        await armTransition(url: url, overlap: 0, gainStage: activeGainStage)
+        await armTransition(url: url, overlap: 0, gainStage: .unity)
     }
 
     public func scheduleTransition(to url: URL, overlap: TimeInterval, gainStage: GainStagePlan) async {
