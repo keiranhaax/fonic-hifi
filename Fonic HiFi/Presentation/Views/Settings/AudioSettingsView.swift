@@ -141,7 +141,8 @@ struct AudioSettingsView: View {
                 Text("Volume")
             } footer: {
                 Text("""
-                Replay Gain adjusts volume from gain metadata, or from loudness analysis when a track has none.
+                Replay Gain adjusts volume from gain metadata. In Track mode, a track without it is adjusted from loudness \
+                analysis instead; Album mode uses gain metadata only.
 
                 With Replay Gain on, Raise Quiet Tracks lets it turn tracks up as well as down. Tracks with a peak measured \
                 by loudness analysis are raised only as far as that peak allows; others are raised by up to 6 dB through \
