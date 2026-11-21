@@ -1994,6 +1994,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         preparedTransition?.overlap
     }
 
+    var armedStartHostTimeForTesting: UInt64? {
+        preparedTransition?.startHostTime
+    }
+
     /// Delivers the armed incoming chain's completion as if its file had
     /// rendered shorter than its reported length.
     func completeArmedIncomingChainForTesting() {
@@ -2104,10 +2108,22 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             }
             return true
         }
-        // A handover armed during the fade-out was aligned to the chain as it
-        // still is: toggling now would move its boundary.
-        if preparedTransition?.nextGeneration == armedHandover {
+        // A different handover armed during the fade-out was aligned to the
+        // chain as it still is. Near its start the change waits for the
+        // commit; farther out the change lands and that handover is re-armed
+        // against the new latency. A commit during the fade-out has retired
+        // this chain, whose state then no longer matters.
+        let armedDuringFade = preparedTransition.flatMap { $0.nextGeneration == armedHandover ? nil : $0 }
+        if primary == isPrimaryActive, armedDuringFade == nil || !isArmedHandoverNear() {
             applyLimiterState(primary: primary, reset: true)
+            if let armedDuringFade {
+                invalidateArmedInactivePlayer()
+                await armTransition(
+                    url: armedDuringFade.url,
+                    overlap: armedDuringFade.overlap,
+                    gainStage: armedDuringFade.targetGainStage
+                )
+            }
         }
         await rampActiveGain(to: linearGain(for: activeGainStage), generation: generation)
         if transportFadeGeneration == generation {
