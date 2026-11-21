@@ -123,11 +123,10 @@ public final class AudioKitEngineAdapter: NSObject, AudioEngineService {
             // Performance mode is a preference, not signal-path evidence.
             guard let file = currentFile else { return false }
             let outputSampleRate = engine.avEngine.outputNode.outputFormat(forBus: 0).sampleRate
-            // A non-zero request reads as processing even when it renders at
-            // unity, as it did before gain plans existed.
+            // The rendered plan is graded, not the request: a positive request
+            // that renders at unity leaves the samples unchanged.
             return file.processingFormat.sampleRate == outputSampleRate &&
                 currentPlaybackRate == 1 &&
-                abs(activeGainStage.requestedDB) < .ulpOfOne &&
                 activeGainStage.isUnity &&
                 _volume == 1
         }
