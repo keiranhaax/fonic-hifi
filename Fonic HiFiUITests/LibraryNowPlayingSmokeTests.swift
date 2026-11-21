@@ -772,7 +772,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let transitionExplanation = app.staticTexts.matching(
             NSPredicate(format: "label CONTAINS %@", "AudioKit uses a preloaded stop/start fallback")
         ).firstMatch
-        reveal(transitionExplanation, in: app)
+        revealSetting(transitionExplanation, in: app)
         XCTAssertTrue(transitionExplanation.exists)
         attachScreenshot(of: app, named: "audio-settings-transition-contract")
     }
@@ -1021,9 +1021,13 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         let raiseQuietTracks = app.switches["RaiseQuietTracksToggle"]
         let headroom = app.switches["HeadroomToggle"]
-        revealSetting(headroom, in: app)
-        setSwitch(raiseQuietTracks, enabled: true)
-        setSwitch(headroom, enabled: true)
+        XCTAssertTrue(raiseQuietTracks.waitForExistence(timeout: 3), "Raise Quiet Tracks is hidden with Replay Gain Track")
+        // Each toggle is brought between the bars before it is tapped: with
+        // only its neighbor revealed it can sit under the navigation bar.
+        for toggle in [raiseQuietTracks, headroom] {
+            revealSetting(toggle, in: app)
+            setSwitch(toggle, enabled: true)
+        }
 
         let resetButton = app.buttons["Reset to Defaults"]
         revealSetting(resetButton, in: app)
