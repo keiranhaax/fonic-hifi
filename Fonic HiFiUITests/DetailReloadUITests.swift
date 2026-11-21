@@ -72,8 +72,8 @@ final class DetailReloadUITests: XCTestCase {
         XCTAssertTrue(scroll.waitForExistence(timeout: 5))
         scroll.buttons["All Tracks"].tap()
         let song = scroll.buttons["Play Mirrors"]
-        for _ in 0 ..< 4 where !song.isHittable { scroll.swipeUp() }
-        XCTAssertTrue(song.isHittable)
+        XCTAssertTrue(song.waitForExistence(timeout: 5))
+        app.scrollAboveBottomBars(song, in: scroll)
 
         favorite("Mirrors", in: app)
         assertNoSpinner("Loading artist…", in: app)
