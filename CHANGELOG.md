@@ -37,6 +37,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   monitoring is active; peaks between samples and processing after Fonic are
   not measured. Opening the Signal Path, or pulling to refresh, measures again
 - The Signal Path lists what would clear each issue
+- A Volume section in Audio Settings, which now holds the Replay Gain setting,
+  with two new options, Raise Quiet Tracks and Headroom. Both are off by
+  default, Reset to Defaults turns them off again, and both have been tested
+  only in the simulator: how raised tracks, the limiter, and Headroom's blend
+  sound still needs listening validation on real hardware
+- Raise Quiet Tracks, shown while Replay Gain is on, lets Replay Gain turn
+  tracks up as well as down. Only the native engine raises tracks, and only
+  mono and stereo files, through a peak limiter: a track whose true peak has
+  been measured by loudness analysis is raised only as far as that peak
+  allows, and at most 12 dB; any other track is raised by at most 6 dB, and
+  the limiter may soften its loudest peaks. The AudioKit engine only turns
+  tracks down. The Signal Path lists the limiter as a processing stage, so a
+  raised track does not grade eligible
+- Turning Raise Quiet Tracks on or off while a track it raises is playing
+  briefly fades the track out and back in as the limiter switches. A switch
+  during a pause fade takes effect once the pause is silent, and one during a
+  crossfade, an overlap, or the last 2 seconds before the next track starts
+  can wait until a later pause, seek, or track, so it neither cancels the
+  pause nor moves the next track's start
+- Headroom plays audio 3 dB lower while Replay Gain, the equalizer, or a
+  playback speed other than 1x changes it, to leave room for peaks between
+  samples; tracks that nothing changes play at their own level. On the native
+  engine, Headroom also blends crossfades and Smart overlaps so the two
+  tracks together never rise above the louder one, where the usual
+  equal-power blend can rise up to 3 dB above it when the tracks are alike.
+  In exchange, the middle of a fade between unrelated tracks can be up to
+  3 dB lower than with the equal-power blend. The AudioKit engine's linear
+  crossfade is unchanged
 - A Favorites list, opened from the Library's More menu or the row above your
   playlists, an Add to Favorites or Remove from Favorites item in every track
   menu, and a Home Favorites card built from the tracks you have hearted
@@ -153,6 +181,10 @@ validation on real hardware.
 - A-B loop points are taken at the engine's position
 - On AudioKit, a seek or crossfade during a pause fade restores the full
   level
+- On the native engine, changing Replay Gain or the playback speed while a
+  Crossfade or Smart overlap plays into the next track no longer brings the
+  outgoing track back to its unfaded level, which could push loud material
+  past full scale; the overlap applies the change at its next step
 
 #### Queue
 
@@ -179,6 +211,9 @@ validation on real hardware.
 - The Library, album and artist pages, and the File Manager keep their items
   and scroll position while they refresh, and a page opened during a refresh
   stays open
+- A Library section whose first page failed to load shows that it is loading
+  while it tries again, after Try Again or when you return to it, instead of
+  an empty section or the empty library's offer to import music
 - Returning to the Library shows current play counts, favorites, and
   playlist changes
 - Loudness analysis continues past files it cannot read
