@@ -316,6 +316,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// Identity of the transport fade in progress. A play, pause, seek, load,
     /// stop, or crossfade replaces it, which stops the superseded ramp.
     private var transportFadeGeneration: UUID?
+    /// The generation of the latest pause fade: a limiter change waits behind
+    /// it and supersedes any other fade.
+    private var pauseFadeGeneration: UUID?
     private var transportFadeSleeper: @MainActor (Swift.Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }
@@ -670,6 +673,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         // fade supersedes the pause, which then stands down.
         let fadeGeneration = UUID()
         transportFadeGeneration = fadeGeneration
+        pauseFadeGeneration = fadeGeneration
         let faded = await rampActiveGain(to: 0, generation: fadeGeneration)
         guard faded, transportFadeGeneration == fadeGeneration else { return }
         transportFadeGeneration = nil
@@ -2054,10 +2058,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     /// change on a sounding chain is made at silence: the gain node fades out
     /// with the transport fade, the limiter toggles and resets, and the gain
     /// fades back to the active plan's trim. A Pre-Gain change that stays
-    /// engaged is a plain level step. During a crossfade or a transport fade,
-    /// or close to an armed handover's start, an engagement change waits for
-    /// the chain's next silent point: a pause applies it once the node has
-    /// stopped, and a commit retires the chain.
+    /// engaged is a plain level step. During a crossfade or a pause fade, or
+    /// close to an armed handover's start, an engagement change waits for the
+    /// chain's next silent point: a pause applies it once the node has
+    /// stopped, and a commit retires the chain. Any other fade, an earlier
+    /// change's included, is superseded, so the latest plan lands.
     /// Returns `true` when it faded the gain node, which then owns its level.
     private func applyLimiterBoost(_ boostDB: Float) async -> Bool {
         let primary = isPrimaryActive
@@ -2078,8 +2083,10 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         }
         guard crossfadeGeneration == nil else { return false }
         // A fade of its own would supersede a pause in flight, which would
-        // then never land.
-        guard transportFadeGeneration == nil else { return false }
+        // then never land; the pause applies the change at its silence.
+        if let fade = transportFadeGeneration, fade == pauseFadeGeneration {
+            return false
+        }
         // An armed handover's start is aligned to this chain's latency, and
         // inside an overlap the ramp owns both chains' gains.
         guard !isArmedHandoverNear() else { return false }

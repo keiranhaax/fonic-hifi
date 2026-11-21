@@ -2113,6 +2113,31 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testQuickOffAndOnDuringALimiterFadeEndsWithTheLatestPlan() async throws {
+        let adapter = try AVAudioEngineAdapter()
+        try await adapter.load(url: makePCMTestAudioFile(duration: 2, testCase: self))
+        await adapter.applyGainStage(.raised(byDB: 6))
+        try await adapter.play()
+        XCTAssertFalse(adapter.limiterStatesForTesting.primary.isBypassed)
+
+        // Raise Quiet Tracks off, then on again while the first change fades
+        // back in after its toggle: the second change supersedes that fade.
+        let interrupter = FadeInterrupter()
+        adapter.setTransportFadeSleeperForTesting { [weak adapter] _ in
+            guard let adapter, adapter.limiterStatesForTesting.primary.isBypassed else { return }
+            try await interrupter.interruptOnce { await adapter.applyGainStage(.raised(byDB: 6)) }
+        }
+        await adapter.applyGainStage(.defaultSettings(requestedDB: 0))
+
+        let state = adapter.limiterStatesForTesting.primary
+        XCTAssertFalse(state.isBypassed, "The chain renders the latest plan's boost")
+        XCTAssertEqual(state.preGainDB, 6, accuracy: 0.0001)
+        XCTAssertEqual(adapter.chainVolumesForTesting.primary, 1, accuracy: 0.001, "The last fade ends at the trim")
+        let playing = await adapter.isPlaying
+        XCTAssertTrue(playing)
+        await adapter.stop()
+    }
+
     func testHandoverArmedDuringALimiterFadeKeepsTheChainItWasAlignedTo() async throws {
         let sourceURL = try makePCMTestAudioFile(duration: 4, fileExtension: "wav", testCase: self)
         let targetURL = try makePCMTestAudioFile(duration: 1, fileExtension: "wav", testCase: self)
