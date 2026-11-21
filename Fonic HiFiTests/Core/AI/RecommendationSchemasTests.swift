@@ -21,7 +21,6 @@ struct RecommendationSchemasTests {
     @Test("Generated greeting carries request-local candidate tokens")
     func generatedGreetingProperties() {
         let result = GeneratedTimeBasedGreeting(
-            greeting: "Good Evening",
             candidateTokens: ["T01", "T02"],
             moodDescription: "A mellow evening mix"
         )

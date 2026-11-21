@@ -20,64 +20,6 @@ final class WidgetPlaybackStateTests: XCTestCase {
         try await super.tearDown()
     }
 
-    func testComputedPropertiesClampAndClassifyState() {
-        let recent = WidgetPlaybackState(
-            isPlaying: true,
-            currentTime: 50,
-            duration: 200,
-            shuffleEnabled: true,
-            repeatMode: "all",
-            hasNext: true,
-            hasPrevious: true
-        )
-
-        XCTAssertEqual(recent.progress, 0.25, accuracy: 0.0001)
-        XCTAssertEqual(recent.remainingTime, 150, accuracy: 0.0001)
-        XCTAssertFalse(recent.isAtBeginning)
-        XCTAssertFalse(recent.isNearEnd)
-        XCTAssertFalse(recent.isStale)
-    }
-
-    func testComputedPropertiesHandleBoundaryValues() {
-        let beginning = WidgetPlaybackState(
-            isPlaying: true,
-            currentTime: -5,
-            duration: 0,
-            shuffleEnabled: false,
-            repeatMode: "none",
-            hasNext: false,
-            hasPrevious: false
-        )
-        XCTAssertEqual(beginning.progress, 0)
-        XCTAssertEqual(beginning.remainingTime, 5)
-        XCTAssertTrue(beginning.isAtBeginning)
-
-        let ending = WidgetPlaybackState(
-            isPlaying: true,
-            currentTime: 195,
-            duration: 198,
-            shuffleEnabled: false,
-            repeatMode: "one",
-            hasNext: false,
-            hasPrevious: true
-        )
-        XCTAssertTrue(ending.isNearEnd)
-
-        let staleTimestamp = Date().addingTimeInterval(-301)
-        let stale = WidgetPlaybackState(
-            isPlaying: false,
-            currentTime: 0,
-            duration: 10,
-            shuffleEnabled: false,
-            repeatMode: "none",
-            hasNext: false,
-            hasPrevious: false,
-            timestamp: staleTimestamp
-        )
-        XCTAssertTrue(stale.isStale)
-        XCTAssertGreaterThan(stale.age, 300)
-    }
-
     func testSaveAndLoadRoundTrip() {
         let expected = WidgetPlaybackState(
             isPlaying: true,
@@ -90,7 +32,7 @@ final class WidgetPlaybackStateTests: XCTestCase {
             playbackRate: 1.25
         )
 
-        expected.save(to: defaults)
+        XCTAssertTrue(expected.save(to: defaults))
 
         guard let loaded = WidgetPlaybackState.load(from: defaults) else {
             XCTFail("Expected persisted playback state")

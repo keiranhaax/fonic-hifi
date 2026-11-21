@@ -105,6 +105,30 @@ final class MusicBrainzClientTests: XCTestCase {
         XCTAssertNil(result?.artwork)
     }
 
+    func testReleaseWithoutCoverArtIsUnavailableRatherThanFailed() async throws {
+        let noFront = try JSONSerialization.data(withJSONObject: ["images": [
+            ["front": false, "approved": true, "thumbnails": ["500": "https://ia800000.us.archive.org/back.jpg"]],
+        ]])
+        let responses: [Result<Data, any Error>] = [.failure(AudioDBClient.Failure.http(404)), .success(noFront)]
+        for response in responses {
+            let fixture = try makeClient(releases: [release()], cover: response)
+            var target = target()
+            target.needsArtwork = true
+            let result = try await fixture.client.fetch(target)
+            XCTAssertEqual(result?.providerIDs["MusicBrainzRelease"], releaseID)
+            XCTAssertTrue(result?.artworkUnavailable == true)
+            XCTAssertFalse(result?.artworkFailed == true, "A release without art is not a download failure")
+            XCTAssertNil(result?.artwork)
+        }
+
+        let outage = try makeClient(releases: [release()], cover: .failure(AudioDBClient.Failure.http(500)))
+        var target = target()
+        target.needsArtwork = true
+        let failed = try await outage.client.fetch(target)
+        XCTAssertTrue(failed?.artworkFailed == true)
+        XCTAssertFalse(failed?.artworkUnavailable == true)
+    }
+
     func testArtistLookupRequiresReleaseOrUserEstablishedIdentity() async throws {
         let fixture = try makeClient(releases: [])
         let artist = MetadataEnrichmentTarget(id: UUID(), kind: .artist, artist: "Fixture Artist", title: "", year: nil, needsArtwork: true, songs: [])
@@ -174,10 +198,12 @@ final class MusicBrainzClientTests: XCTestCase {
          "label-info": [["label": ["name": "Fixture Label"], "catalog-number": "FIX-001"]], "media": medium()]
     }
 
-    private func makeClient(releases: [[String: Any]], count: Int? = nil, detail: [String: Any]? = nil) throws -> (client: MusicBrainzClient, transport: MBFixtureTransport) {
+    private func makeClient(
+        releases: [[String: Any]], count: Int? = nil, detail: [String: Any]? = nil, cover: Result<Data, any Error>? = nil
+    ) throws -> (client: MusicBrainzClient, transport: MBFixtureTransport) {
         let search = try JSONSerialization.data(withJSONObject: ["count": count ?? releases.count, "releases": releases])
         let detail = try JSONSerialization.data(withJSONObject: detail ?? releases.first ?? [:])
-        let transport = MBFixtureTransport(search: search, detail: detail)
+        let transport = MBFixtureTransport(search: search, detail: detail, cover: cover)
         return (MusicBrainzClient(interval: .zero, transport: { request, _ in try await transport.data(request) }), transport)
     }
 }
@@ -185,10 +211,18 @@ final class MusicBrainzClientTests: XCTestCase {
 private actor MBFixtureTransport {
     let search: Data
     let detail: Data
+    /// The Cover Art Archive answer; without one, that host is unreachable.
+    let cover: Result<Data, any Error>?
     var requests: [URLRequest] = []
-    init(search: Data, detail: Data) { self.search = search; self.detail = detail }
+    init(search: Data, detail: Data, cover: Result<Data, any Error>? = nil) {
+        self.search = search
+        self.detail = detail
+        self.cover = cover
+    }
+
     func data(_ request: URLRequest) throws -> Data {
         requests.append(request)
+        if request.url?.host == "coverartarchive.org", let cover { return try cover.get() }
         guard request.url?.host == "musicbrainz.org" else { throw URLError(.networkConnectionLost) }
         return request.url?.query?.contains("query=") == true ? search : detail
     }

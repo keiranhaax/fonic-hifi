@@ -62,6 +62,51 @@ final class LibraryTrackPresentationTests: XCTestCase {
         )
     }
 
+    func testRowTapQueueIsTheShownListWithArtworkOnTheChosenTrack() throws {
+        let tracks = (0 ..< 4).map { _ in makeEntity(channels: 2, bitrate: nil) }
+        let artwork = Data([0xFF, 0xD8, 0xFF])
+
+        let queue = LibraryCollectionPlayback.queue(for: tracks, startIndex: 2, artwork: artwork)
+
+        XCTAssertEqual(queue.map(\.id), tracks.map(\.id), "Playback continues through the rest of the shown list")
+        XCTAssertEqual(queue[2].artwork, artwork)
+        XCTAssertEqual(queue.enumerated().filter { $0.offset != 2 }.compactMap(\.element.artwork), [])
+        let start = try PlaylistPlaybackRequest(startTrackID: tracks[2].id, shuffled: false)
+            .startIndex(in: tracks.map(\.id))
+        XCTAssertEqual(start, 2)
+    }
+
+    func testRowValueSpeaksThePlayingStateBeforeDetailsAndDuration() {
+        let duration = Duration.seconds(245).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+
+        XCTAssertEqual(TrackRowPlaybackState.accessibilityValue(.notCurrent, duration: 245), duration)
+        XCTAssertEqual(TrackRowPlaybackState.accessibilityValue(.playing, duration: 245), "Now playing, \(duration)")
+        XCTAssertEqual(
+            TrackRowPlaybackState.accessibilityValue(.paused, details: ["Hi-Res"], duration: 245),
+            "Paused, Hi-Res, \(duration)",
+            "A paused current row is announced, not only tinted"
+        )
+        XCTAssertEqual(TrackRowPlaybackState(isCurrent: true, isPlaying: false), .paused)
+        XCTAssertEqual(TrackRowPlaybackState(isCurrent: false, isPlaying: true), .notCurrent)
+    }
+
+    func testTrackActionTargetFromASnapshotQueuesAndDescribesThatTrack() {
+        let entity = makeEntity(channels: 2, bitrate: 320)
+        let target = TrackActionTarget(entity)
+
+        XCTAssertEqual(target.id, entity.id)
+        XCTAssertEqual(target.title, "Signal")
+        XCTAssertEqual(target.queueTrack().id, entity.id)
+        XCTAssertEqual(target.details(), TrackDetailPresentation(track: entity))
+    }
+
+    func testRemovalConfirmationNamesWhatIsDeletedAndWhatIsKept() {
+        let message = String(localized: TrackRemovalCopy.message)
+        XCTAssertTrue(message.contains("playlists"))
+        XCTAssertTrue(message.contains("copy is deleted"))
+        XCTAssertTrue(message.contains("stay where they are"))
+    }
+
     private func makeEntity(channels: Int, bitrate: Int?) -> TrackEntity {
         TrackEntity(
             id: UUID(),

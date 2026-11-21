@@ -1,0 +1,173 @@
+@testable import Fonic_HiFi
+import Foundation
+import SwiftData
+import XCTest
+
+@MainActor
+final class GenreTrackListModelTests: XCTestCase {
+    private func makeRepository(jazzTitles: [String], otherGenre: Int = 2) throws -> SwiftDataLibraryRepository {
+        let schema = Schema(versionedSchema: SchemaV3.self)
+        let configuration = ModelConfiguration(
+            schema: schema,
+            isStoredInMemoryOnly: true,
+            allowsSave: true,
+            cloudKitDatabase: .none
+        )
+        let container = try ModelContainer(for: schema, configurations: [configuration])
+        for (index, title) in jazzTitles.enumerated() {
+            let track = Track(
+                url: URL(fileURLWithPath: "/tmp/jazz-\(index).flac"),
+                title: title,
+                artist: "Artist \(jazzTitles.count - index)",
+                audioFormat: "FLAC"
+            )
+            track.genre = "Jazz"
+            container.mainContext.insert(track)
+        }
+        for index in 0 ..< otherGenre {
+            let track = Track(
+                url: URL(fileURLWithPath: "/tmp/rock-\(index).flac"),
+                title: "Rock \(index)",
+                artist: "Artist",
+                audioFormat: "FLAC"
+            )
+            track.genre = "Rock"
+            container.mainContext.insert(track)
+        }
+        try container.mainContext.save()
+        return SwiftDataLibraryRepository(container: container)
+    }
+
+    private func makeModel(_ repository: any LibraryRepository, pageSize: Int = 2) -> GenreTrackListModel {
+        GenreTrackListModel(
+            genre: "Jazz",
+            repository: repository,
+            configuration: LibraryPaginationConfiguration(pageSize: pageSize, prefetchThreshold: 1)
+        )
+    }
+
+    func testFirstPageShowsOnlyTheGenreWithItsTotal() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+
+        await model.reload()
+
+        XCTAssertEqual(model.phase, .loaded)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B"])
+        XCTAssertEqual(model.totalCount, 5)
+    }
+
+    func testRowsNearTheEndLoadTheNextPage() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+
+        await model.loadMoreIfNeeded(currentIndex: 0)
+        XCTAssertEqual(model.tracks.count, 2, "A row far from the end loads nothing")
+
+        await model.loadMoreIfNeeded(currentIndex: 1)
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        await model.loadMoreIfNeeded(currentIndex: 4)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D", "E"])
+        XCTAssertFalse(model.isLoadingMore)
+    }
+
+    func testRowThatScrollsAwayStillDeliversItsPage() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+
+        // The row's task is cancelled as it scrolls off; the page must still land.
+        let row = Task { await model.loadMoreIfNeeded(currentIndex: 1) }
+        row.cancel()
+        await row.value
+
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"], "Paging stalled after a cancelled row")
+        XCTAssertFalse(model.isLoadingMore)
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        XCTAssertEqual(model.tracks.count, 5)
+    }
+
+    func testLibraryChangeRefreshKeepsEveryLoadedPage() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+        await model.loadMoreIfNeeded(currentIndex: 1)
+        XCTAssertEqual(model.tracks.count, 4)
+
+        // An import or a favorite change bumps the revision; the list must not
+        // shrink back to the first page.
+        await model.reload()
+
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"])
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D", "E"], "Paging continues after the refresh")
+    }
+
+    func testScheduledRefreshesCollapseAndKeepTheList() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
+        await model.reload()
+        await model.loadMoreIfNeeded(currentIndex: 1)
+
+        model.scheduleRefresh()
+        model.scheduleRefresh()
+        try await Task.sleep(for: .milliseconds(700))
+
+        XCTAssertEqual(model.tracks.count, 4)
+        XCTAssertEqual(model.phase, .loaded)
+    }
+
+    func testSortNamesAreLocalizedResources() {
+        XCTAssertEqual(GenreTrackListModel.sortTitle(.titleAscending).key, "Title")
+        XCTAssertEqual(GenreTrackListModel.sortTitle(.recentlyPlayed).key, "Recently Played")
+        XCTAssertEqual(GenreTrackListModel.sortTitle(.mostPlayed).key, "Most Played")
+    }
+
+    func testSortChangeReloadsInTheNewOrder() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["A", "B", "C"]), pageSize: 10)
+        await model.reload()
+
+        await model.reload(sort: .artistAscending)
+
+        XCTAssertEqual(model.sort, .artistAscending)
+        XCTAssertEqual(model.tracks.map(\.title), ["C", "B", "A"])
+    }
+
+    func testPlayAndShuffleReceiveTheWholeGenre() async throws {
+        let titles = (0 ..< 7).map { String(format: "Track %02d", $0) }
+        let model = makeModel(try makeRepository(jazzTitles: titles.reversed()))
+        await model.reload()
+        XCTAssertEqual(model.tracks.count, 2)
+
+        let all = try await model.allTracks()
+
+        XCTAssertEqual(all.map(\.title), titles)
+    }
+
+    func testFailedFirstPageIsShownAndRetryable() async {
+        let model = makeModel(FailingLibraryRepository())
+
+        await model.reload()
+
+        XCTAssertEqual(model.phase, .failed)
+        XCTAssertTrue(model.tracks.isEmpty)
+    }
+}
+
+private struct FailingLibraryRepository: LibraryRepository {
+    struct Failure: Error {}
+
+    func tracks(page _: Int, pageSize _: Int, searchQuery _: String?, sort _: LibrarySortOption) async throws -> Page<TrackEntity> { throw Failure() }
+    func albums(page _: Int, pageSize _: Int, searchQuery _: String?, sort _: LibrarySortOption) async throws -> Page<AlbumEntity> { throw Failure() }
+    func artists(page _: Int, pageSize _: Int, searchQuery _: String?, sort _: LibrarySortOption) async throws -> Page<ArtistEntity> { throw Failure() }
+    func playlists(page _: Int, pageSize _: Int, searchQuery _: String?, sort _: LibrarySortOption) async throws -> Page<PlaylistEntity> { throw Failure() }
+    func tracks(inAlbum _: UUID) async throws -> [TrackEntity] { throw Failure() }
+    func album(id _: UUID) async throws -> AlbumEntity? { throw Failure() }
+    func artist(id _: UUID) async throws -> ArtistEntity? { throw Failure() }
+    func albums(by _: String) async throws -> [AlbumEntity] { throw Failure() }
+    func tracks(by _: String) async throws -> [TrackEntity] { throw Failure() }
+    func recentAdditions(limit _: Int) async throws -> [TrackEntity] { throw Failure() }
+    func libraryStatistics() async throws -> LibraryStatisticsEntity { throw Failure() }
+    func uniqueGenres() async throws -> [String] { throw Failure() }
+    func track(id _: UUID) async throws -> TrackEntity? { throw Failure() }
+    func lyrics(forTrack _: UUID) async throws -> String? { throw Failure() }
+    func tracks(inGenre _: String, page _: Int, pageSize _: Int, sort _: LibrarySortOption) async throws -> Page<TrackEntity> {
+        throw Failure()
+    }
+}

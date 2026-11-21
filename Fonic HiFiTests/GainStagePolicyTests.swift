@@ -200,11 +200,13 @@ struct GainStagePolicyTests {
         }
     }
 
-    @Test("a non-finite true peak reads as unknown")
-    func nonFiniteTruePeakIsUnknown() {
-        let plan = GainStagePolicy.plan(requestedDB: 9, truePeakDBTP: .nan, context: raise)
+    @Test("a non-finite true peak reads as unknown", arguments: [Float.nan, .infinity, -.infinity])
+    func nonFiniteTruePeakIsUnknown(truePeak: Float) {
+        let plan = GainStagePolicy.plan(requestedDB: 9, truePeakDBTP: truePeak, context: raise)
         #expect(plan.limit == .unknownPeak(capDB: 6))
+        #expect(plan.appliedDB == 6)
         #expect(plan.boostDB == 6)
+        #expect(plan.trimDB == 0, "an unknown peak is never folded into one net gain")
     }
 
     @Test("a +15 dB tag is capped at 6 dB with an unknown peak and 12 dB with room")

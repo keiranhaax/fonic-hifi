@@ -524,6 +524,12 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertTrue(track.waitForExistence(timeout: 5))
         track.tap()
 
+        // The failure shows while the queue sheet is still open.
+        XCTAssertTrue(
+            app.otherElements["QueuePlaybackErrorBanner"].waitForExistence(timeout: 5),
+            "A failed queue-row tap must show its error inside the queue sheet"
+        )
+
         let done = queueNavigation.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 5))
         done.tap()
@@ -550,7 +556,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         settingsTab.tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5), "Settings screen did not appear")
 
-        let audioEngineRow = app.staticTexts["Audio Engine"]
+        let audioEngineRow = app.staticTexts["Audio Settings"]
         if audioEngineRow.waitForExistence(timeout: 5) {
             audioEngineRow.tap()
             let backButton = app.navigationBars.buttons["Settings"].firstMatch
@@ -620,6 +626,19 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         return band
     }
 
+    /// Leaves the persisted equalizer flat and off for the tests that follow.
+    /// Reset to Flat keeps the switch as it is, so the switch goes off first.
+    private func restoreFlatDisabledEqualizer(_ enableSwitch: XCUIElement, in app: XCUIApplication) {
+        for _ in 0 ..< 3 where enableSwitch.exists && !enableSwitch.isHittable {
+            app.swipeDown()
+        }
+        if enableSwitch.exists, enableSwitch.isHittable {
+            setSwitch(enableSwitch, enabled: false)
+        }
+        let reset = app.buttons["Reset to Flat"]
+        if reset.exists { reset.tap() }
+    }
+
     /// The band's gain in decibels, read from its VoiceOver value.
     private func equalizerGain(of band: XCUIElement) -> Double? {
         guard let value = band.value as? String,
@@ -646,13 +665,13 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let app = launchPreviewApp()
         let band = openEqualizerBand(in: app)
         // The equalizer persists between launches, so start from whatever
-        // gain the band has. Reset to Flat afterwards restores the default,
-        // which is flat and off, for the tests that follow.
-        addTeardownBlock {
-            let reset = app.buttons["Reset to Flat"]
-            if reset.exists { reset.tap() }
-        }
+        // gain the band has. Afterwards, switching it off and Reset to Flat
+        // (which keeps the switch as it is) restore the default, flat and off,
+        // for the tests that follow.
         let enableSwitch = app.switches["Enable Equalizer"]
+        addTeardownBlock {
+            self.restoreFlatDisabledEqualizer(enableSwitch, in: app)
+        }
         XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5), "Equalizer enable switch not found")
         setSwitch(enableSwitch, enabled: true)
 
@@ -694,12 +713,41 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertGreaterThan(band.frame.minY, startMinY + 20, "A swipe on the bands did not scroll the list")
     }
 
+    func testReopeningTheEqualizerKeepsADisabledPresetOff() throws {
+        let app = launchPreviewApp()
+        _ = openEqualizerBand(in: app)
+        let enableSwitch = app.switches["Enable Equalizer"]
+        XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5), "Equalizer enable switch not found")
+        addTeardownBlock {
+            self.restoreFlatDisabledEqualizer(enableSwitch, in: app)
+        }
+        setSwitch(enableSwitch, enabled: true)
+
+        let preset = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Preset")).firstMatch
+        XCTAssertTrue(preset.waitForExistence(timeout: 5), "Preset picker not found")
+        preset.tap()
+        let rock = app.buttons["Rock"]
+        XCTAssertTrue(rock.waitForExistence(timeout: 3), "Rock preset not offered")
+        rock.tap()
+        setSwitch(enableSwitch, enabled: false)
+        XCTAssertEqual(enableSwitch.value as? String, "0")
+
+        // Leave and reopen: showing the saved Rock preset must not switch the DSP back on.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let equalizerLink = app.staticTexts["Equalizer"]
+        XCTAssertTrue(equalizerLink.waitForExistence(timeout: 5))
+        equalizerLink.tap()
+        XCTAssertTrue(enableSwitch.waitForExistence(timeout: 5))
+        XCTAssertEqual(enableSwitch.value as? String, "0", "Opening the Equalizer turned a disabled preset back on")
+        XCTAssertFalse(app.staticTexts["DSP Active"].exists)
+    }
+
     func testAudioSettingsExposeOnlyAppliedPlaybackControls() throws {
         let app = launchPreviewApp()
 
         app.buttons["Settings"].tap()
         XCTAssertFalse(app.switches["Bit-Perfect Mode"].exists)
-        let audioSettingsLink = app.staticTexts["Audio Engine"]
+        let audioSettingsLink = app.staticTexts["Audio Settings"]
         XCTAssertTrue(audioSettingsLink.waitForExistence(timeout: 5))
         audioSettingsLink.tap()
         let engineExplanation = app.staticTexts.matching(
@@ -840,13 +888,13 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         setSwitch(showExtensions, enabled: false)
         XCTAssertEqual(showExtensions.value as? String, "0", "Test precondition did not disable file extensions")
 
-        let resetButton = app.buttons["Reset All Settings"]
+        let resetButton = app.buttons["Reset App Preferences"]
         reveal(resetButton, in: app)
         XCTAssertTrue(resetButton.isHittable, "Reset button was not reachable")
         resetButton.tap()
 
         XCTAssertTrue(
-            app.staticTexts["Reset all settings?"].waitForExistence(timeout: 3),
+            app.staticTexts["Reset app preferences?"].waitForExistence(timeout: 3),
             "Reset confirmation title was not presented"
         )
         let preservedDataMessage = app.staticTexts.matching(
@@ -862,7 +910,7 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
 
         reveal(resetButton, in: app)
         resetButton.tap()
-        app.buttons["Reset Settings"].tap()
+        app.buttons["Reset Preferences"].tap()
         XCTAssertEqual(showExtensions.value as? String, "1", "Confirmation did not restore the default")
     }
 
@@ -1120,8 +1168,9 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         let searchField = app.searchFields.firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 5))
         searchField.tap()
-        searchField.typeText("Semantic")
-        app.keyboards.buttons["search"].tap()
+        // Return submits the search whether or not the software keyboard is on
+        // screen (it is hidden while a hardware keyboard is connected).
+        searchField.typeText("Semantic\n")
 
         XCTAssertTrue(app.buttons["Play Semantic Track by Semantic Artist"].waitForExistence(timeout: 5))
         let album = app.buttons["Open album Semantic Album by Semantic Artist"]
@@ -1131,17 +1180,22 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertTrue(artist.exists)
         XCTAssertTrue(playlist.exists)
 
+        // Each sheet finishes closing before the next result opens; a tap
+        // during the dismissal is dropped.
         album.tap()
         XCTAssertTrue(app.navigationBars["Semantic Album"].waitForExistence(timeout: 3))
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Semantic Album"].waitForNonExistence(timeout: 3))
 
         artist.tap()
         XCTAssertTrue(app.navigationBars["Artist"].waitForExistence(timeout: 3))
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Artist"].waitForNonExistence(timeout: 3))
 
         playlist.tap()
         XCTAssertTrue(app.navigationBars["Semantic Playlist"].waitForExistence(timeout: 3))
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.navigationBars["Semantic Playlist"].waitForNonExistence(timeout: 3))
 
         let play = app.buttons["Play Semantic Track by Semantic Artist"]
         for _ in 0..<4 where !play.isHittable {

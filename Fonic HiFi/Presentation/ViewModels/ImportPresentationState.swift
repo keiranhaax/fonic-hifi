@@ -16,7 +16,7 @@ enum ImportPickerSurface: Equatable, Sendable {
         case .fileSelection:
             String(localized: "Unable to Select Files")
         case .fileManager:
-            String(localized: "Unable to Import Files")
+            String(localized: "Unable to Copy Files")
         }
     }
 
@@ -25,7 +25,7 @@ enum ImportPickerSurface: Equatable, Sendable {
         case .fileSelection:
             String(localized: "The file picker could not complete your selection. Try again.")
         case .fileManager:
-            String(localized: "The file picker could not complete the import request. Try again.")
+            String(localized: "The file picker could not complete the copy. Try again.")
         }
     }
 }
@@ -123,6 +123,9 @@ struct ImportProgressPresentationState: Equatable {
     let isImportComplete: Bool
     let errors: [ImportError]
     let outcome: ImportSessionOutcome
+    /// Discovery is still finding files, so `totalFiles` can still grow and
+    /// `progress` is not yet meaningful.
+    let isDiscovering: Bool
 
     @MainActor
     init(importService: LibraryImportService) {
@@ -134,7 +137,8 @@ struct ImportProgressPresentationState: Equatable {
             isImporting: importService.isImporting,
             isImportComplete: importService.isImportComplete,
             errors: importService.importErrors,
-            outcome: importService.importOutcome
+            outcome: importService.importOutcome,
+            isDiscovering: importService.isDiscoveringFiles
         )
     }
 
@@ -146,7 +150,8 @@ struct ImportProgressPresentationState: Equatable {
         isImporting: Bool,
         isImportComplete: Bool,
         errors: [ImportError],
-        outcome: ImportSessionOutcome? = nil
+        outcome: ImportSessionOutcome,
+        isDiscovering: Bool = false
     ) {
         self.progress = progress
         self.filesProcessed = filesProcessed
@@ -155,13 +160,8 @@ struct ImportProgressPresentationState: Equatable {
         self.isImporting = isImporting
         self.isImportComplete = isImportComplete
         self.errors = errors
-        self.outcome = outcome ?? Self.legacyOutcome(
-            statusMessage: statusMessage,
-            totalFiles: totalFiles,
-            isImporting: isImporting,
-            isImportComplete: isImportComplete,
-            errors: errors
-        )
+        self.isDiscovering = isDiscovering
+        self.outcome = outcome
     }
 
     init(
@@ -195,6 +195,12 @@ struct ImportProgressPresentationState: Equatable {
         errors.count
     }
 
+    /// A determinate fraction needs a final total. While discovery runs the
+    /// total keeps growing, so a bar would jump backward.
+    var showsDeterminateProgress: Bool {
+        !isDiscovering && totalFiles > 0
+    }
+
     var phase: ImportOverlayPhase {
         switch outcome {
         case .idle:
@@ -219,33 +225,5 @@ struct ImportProgressPresentationState: Equatable {
     var shouldAutoDismiss: Bool {
         guard case let .completed(_, _, _, failed) = outcome else { return false }
         return failed == 0
-    }
-
-    private static func legacyOutcome(
-        statusMessage: String,
-        totalFiles: Int,
-        isImporting: Bool,
-        isImportComplete: Bool,
-        errors: [ImportError]
-    ) -> ImportSessionOutcome {
-        let sessionID = UUID()
-        if isImporting {
-            return .running(sessionID: sessionID)
-        }
-        if isImportComplete {
-            return .completed(
-                sessionID: sessionID,
-                imported: max(0, totalFiles - errors.count),
-                skipped: 0,
-                failed: errors.count
-            )
-        }
-        if statusMessage.localizedCaseInsensitiveContains("cancel") {
-            return .cancelled(sessionID: sessionID)
-        }
-        if statusMessage.localizedCaseInsensitiveContains("no audio") {
-            return .noFilesFound(sessionID: sessionID)
-        }
-        return .idle
     }
 }

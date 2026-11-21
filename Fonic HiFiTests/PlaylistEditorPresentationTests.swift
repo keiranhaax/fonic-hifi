@@ -102,15 +102,107 @@ final class PlaylistEditorPresentationTests: XCTestCase {
         XCTAssertEqual(viewModel.savedChangeCount, 1)
         XCTAssertNotNil(viewModel.alert)
     }
+
+    // MARK: - Snapshot Mutations (L18)
+
+    private func makeStore(tracks: [PlaylistTrackSnapshot]) -> (UUID, PlaylistStoreStub) {
+        let playlistID = UUID()
+        let state = PlaylistEditorState(
+            playlist: PlaylistMutationSnapshot(id: playlistID, name: "Mix", playlistDescription: nil, isSmart: false, tracks: tracks),
+            libraryTracks: [alpha, beta, gamma]
+        )
+        return (playlistID, PlaylistStoreStub(state: state))
+    }
+
+    func testEditorLoadsTheLibraryListOnlyForThePicker() async {
+        let (playlistID, store) = makeStore(tracks: [alpha])
+        let viewModel = PlaylistEditorViewModel(playlistID: playlistID, store: store)
+
+        await viewModel.load()
+        _ = await viewModel.addTracks([beta.id])
+        await viewModel.removeTracks(at: IndexSet(integer: 0))
+        var candidateLoads = await store.candidateLoads
+        let libraryReloads = await store.libraryReloadingCalls
+        XCTAssertEqual(candidateLoads, 0, "Mutations return the playlist only")
+        XCTAssertEqual(libraryReloads, 0)
+        XCTAssertTrue(viewModel.availableTracks.isEmpty)
+
+        await viewModel.loadCandidates()
+        candidateLoads = await store.candidateLoads
+        XCTAssertEqual(candidateLoads, 1)
+        XCTAssertEqual(viewModel.playlist?.tracks.map(\.id), [beta.id])
+        XCTAssertEqual(viewModel.availableTracks.map(\.id), [alpha.id, gamma.id], "Members are not offered again")
+    }
+
+    func testFailedPickerListShowsItsFailureAndRetryRecovers() async {
+        let (playlistID, store) = makeStore(tracks: [alpha])
+        let viewModel = PlaylistEditorViewModel(playlistID: playlistID, store: store)
+        await viewModel.load()
+        await store.setFailsCandidates(true)
+
+        await viewModel.loadCandidates()
+        XCTAssertNil(viewModel.candidates)
+        XCTAssertNotNil(viewModel.candidateLoadFailure, "The picker leaves its spinner for a failure it can retry")
+        XCTAssertNil(viewModel.alert)
+
+        await store.setFailsCandidates(false)
+        await viewModel.loadCandidates()
+        XCTAssertNil(viewModel.candidateLoadFailure)
+        XCTAssertEqual(viewModel.availableTracks.map(\.id), [beta.id, gamma.id])
+    }
+
+    func testMoveAnchorIsTheFirstUnmovedRowAtOrAfterTheDrop() {
+        let ids = [alpha.id, beta.id, gamma.id]
+        XCTAssertNil(PlaylistEditorViewModel.moveAnchor(movingOffsets: [0], toOffset: 3, in: ids))
+        XCTAssertEqual(PlaylistEditorViewModel.moveAnchor(movingOffsets: [2], toOffset: 0, in: ids), alpha.id)
+        XCTAssertEqual(PlaylistEditorViewModel.moveAnchor(movingOffsets: [0], toOffset: 0, in: ids), beta.id)
+    }
+
+    func testMoveAfterADeleteNamesTheRowsShownNotStaleOffsets() async {
+        let (playlistID, store) = makeStore(tracks: [alpha, beta, gamma])
+        let viewModel = PlaylistEditorViewModel(playlistID: playlistID, store: store)
+        await viewModel.load()
+
+        await viewModel.removeTracks(at: IndexSet(integer: 0))
+        await viewModel.moveTracks(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+
+        let move = await store.lastMove
+        XCTAssertEqual(move?.trackIDs, [gamma.id])
+        XCTAssertEqual(move?.anchor, beta.id)
+        XCTAssertEqual(viewModel.playlist?.tracks.map(\.id), [gamma.id, beta.id])
+    }
+
+    func testFailedMoveRestoresTheStoredOrder() async {
+        let (playlistID, store) = makeStore(tracks: [alpha, beta])
+        let viewModel = PlaylistEditorViewModel(playlistID: playlistID, store: store)
+        await viewModel.load()
+        await store.setFailsMutations(true)
+
+        await viewModel.moveTracks(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+
+        XCTAssertEqual(viewModel.playlist?.tracks.map(\.id), [alpha.id, beta.id])
+        XCTAssertNotNil(viewModel.alert)
+    }
 }
 
 private actor PlaylistStoreStub: PlaylistMutationStore {
     private let state: PlaylistEditorState
+    private var playlist: PlaylistMutationSnapshot
     private var failsMutations = false
     private(set) var lastAddedTrackIDs: [UUID] = []
+    private(set) var lastMove: (trackIDs: [UUID], anchor: UUID?)?
+    private(set) var candidateLoads = 0
+    private var failsCandidates = false
+
+    func setFailsCandidates(_ fails: Bool) {
+        failsCandidates = fails
+    }
+    /// Calls to the editor-state variants that reload the whole library.
+    private(set) var libraryReloadingCalls = 0
 
     init(state: PlaylistEditorState) {
         self.state = state
+        playlist = state.playlist
     }
 
     func setFailsMutations(_ fails: Bool) {
@@ -122,26 +214,71 @@ private actor PlaylistStoreStub: PlaylistMutationStore {
         description _: String?,
         isSmart _: Bool
     ) async throws -> PlaylistMutationSnapshot {
-        state.playlist
+        playlist
     }
 
     func playlistEditorState(playlistID _: UUID) async throws -> PlaylistEditorState {
-        state
+        libraryReloadingCalls += 1
+        return state
+    }
+
+    func renamePlaylist(playlistID _: UUID, to _: String) async throws -> PlaylistMutationSnapshot {
+        try checkFailure()
+        return playlist
+    }
+
+    func deletePlaylist(playlistID _: UUID) async throws {
+        try checkFailure()
+    }
+
+    func playlistSnapshot(playlistID _: UUID) async throws -> PlaylistMutationSnapshot {
+        playlist
+    }
+
+    func playlistCandidateTracks() async throws -> [PlaylistTrackSnapshot] {
+        candidateLoads += 1
+        if failsCandidates {
+            throw PlaylistMutationError.invalidMove
+        }
+        return state.libraryTracks
+    }
+
+    func addTracks(_ trackIDs: [UUID], toPlaylist _: UUID) async throws -> PlaylistMutationSnapshot {
+        try checkFailure()
+        lastAddedTrackIDs = trackIDs
+        let added = state.libraryTracks.filter { trackIDs.contains($0.id) }
+        return replaceTracks(playlist.tracks + added)
+    }
+
+    func removeTracks(_ trackIDs: [UUID], fromPlaylist _: UUID) async throws -> PlaylistMutationSnapshot {
+        try checkFailure()
+        return replaceTracks(playlist.tracks.filter { !trackIDs.contains($0.id) })
+    }
+
+    func moveTracks(_ trackIDs: [UUID], inPlaylist _: UUID, before anchor: UUID?) async throws -> PlaylistMutationSnapshot {
+        try checkFailure()
+        lastMove = (trackIDs, anchor)
+        let moving = playlist.tracks.filter { trackIDs.contains($0.id) }
+        var rest = playlist.tracks.filter { !trackIDs.contains($0.id) }
+        let insertion = anchor.flatMap { id in rest.firstIndex { $0.id == id } } ?? rest.endIndex
+        rest.insert(contentsOf: moving, at: insertion)
+        return replaceTracks(rest)
     }
 
     func addTracks(
-        trackIDs: [UUID],
+        trackIDs _: [UUID],
         toPlaylist _: UUID
     ) async throws -> PlaylistEditorState {
-        lastAddedTrackIDs = trackIDs
-        return try mutationResult()
+        libraryReloadingCalls += 1
+        return state
     }
 
     func removeTracks(
         trackIDs _: [UUID],
         fromPlaylist _: UUID
     ) async throws -> PlaylistEditorState {
-        try mutationResult()
+        libraryReloadingCalls += 1
+        return state
     }
 
     func movePlaylistTracks(
@@ -149,13 +286,24 @@ private actor PlaylistStoreStub: PlaylistMutationStore {
         fromOffsets _: [Int],
         toOffset _: Int
     ) async throws -> PlaylistEditorState {
-        try mutationResult()
+        libraryReloadingCalls += 1
+        return state
     }
 
-    private func mutationResult() throws -> PlaylistEditorState {
+    private func checkFailure() throws {
         if failsMutations {
             throw PlaylistMutationError.invalidMove
         }
-        return state
+    }
+
+    private func replaceTracks(_ tracks: [PlaylistTrackSnapshot]) -> PlaylistMutationSnapshot {
+        playlist = PlaylistMutationSnapshot(
+            id: playlist.id,
+            name: playlist.name,
+            playlistDescription: playlist.playlistDescription,
+            isSmart: playlist.isSmart,
+            tracks: tracks
+        )
+        return playlist
     }
 }

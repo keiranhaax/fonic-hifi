@@ -11,6 +11,7 @@ import SwiftUI
 struct ArtistsSection: View {
     let artists: [Artist]
     let onArtistTap: (Artist) -> Void
+    @State private var shelfWidth: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -20,7 +21,7 @@ struct ArtistsSection: View {
                 HStack(spacing: 16) {
                     ForEach(artists) { artist in
                         Button { onArtistTap(artist) } label: {
-                            ArtistAvatarView(artist: artist)
+                            ArtistAvatarView(artist: artist, availableWidth: shelfWidth)
                         }
                         .buttonStyle(.plain)
                         .accessibilityElement(children: .combine)
@@ -29,17 +30,28 @@ struct ArtistsSection: View {
                 }
                 .padding(.horizontal)
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         }
     }
 }
 
 private struct ArtistAvatarView: View {
     let artist: Artist
+    /// The shelf's visible width; 0 until measured.
+    let availableWidth: CGFloat
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The avatar and its name column grow with the text size.
+    @ScaledMetric(relativeTo: .caption) private var scaledSize: CGFloat = 80
+
+    /// Capped to the shelf less its side padding (16 each side).
+    private var avatarSize: CGFloat {
+        HomeCardMetrics.cappedWidth(scaled: scaledSize, available: availableWidth, inset: 32)
+    }
 
     var body: some View {
-        VStack(spacing: 8) {
-            LazyArtworkView(artistId: artist.id, size: 80, cornerRadius: 40)
-                .frame(width: 80, height: 80)
+        VStack(spacing: DesignTokens.Spacing.small) {
+            LazyArtworkView(artistId: artist.id, size: avatarSize, cornerRadius: avatarSize / 2)
+                .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay {
                     Circle()
@@ -48,11 +60,11 @@ private struct ArtistAvatarView: View {
 
             Text(artist.name)
                 .font(.caption)
-                .lineLimit(1)
-                .frame(width: 80)
+                .multilineTextAlignment(.center)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                .frame(width: avatarSize)
         }
     }
-
 }
 
 #Preview {

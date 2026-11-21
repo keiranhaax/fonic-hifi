@@ -22,10 +22,6 @@ public extension DataManager {
         try await recentSearchesActor.clearAllSearches()
     }
 
-    func updateSearchResultCount(query: String, count: Int) async throws {
-        try await recentSearchesActor.updateResultCount(for: query, count: count)
-    }
-
     func getRecentlyAddedTracks(limit: Int = 50) async throws -> [Track] {
         var descriptor = FetchDescriptor<Track>(
             sortBy: [SortDescriptor(\.dateAdded, order: .reverse)],
@@ -87,6 +83,30 @@ public extension DataManager {
             return try mainContext.fetch(descriptor)
         } catch {
             logger.error("Failed to get favorite albums: \(error.localizedDescription, privacy: .private)")
+            throw DataManagerError.fetchFailed(error)
+        }
+    }
+
+    /// Hearted tracks, most recently added first, as Sendable entities for the
+    /// Home Favorites card. `Track.isFavorite` is what the Now Playing heart
+    /// sets; `getFavoriteAlbums` reads the separate album flag.
+    func getFavoriteTracks(limit: Int = 50) async throws -> [TrackEntity] {
+        guard limit > 0 else { return [] }
+        return try await getFavoriteTracks(page: 0, pageSize: limit).items
+    }
+
+    /// One page of hearted tracks, for a Favorites list.
+    func getFavoriteTracks(
+        page: Int,
+        pageSize: Int,
+        sort: LibrarySortOption = .recentlyAdded
+    ) async throws -> Page<TrackEntity> {
+        do {
+            return try await swiftDataLibraryRepository.favoriteTracks(page: page, pageSize: pageSize, sort: sort)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            logger.error("Failed to get favorite tracks: \(error.localizedDescription, privacy: .private)")
             throw DataManagerError.fetchFailed(error)
         }
     }

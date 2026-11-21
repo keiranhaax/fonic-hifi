@@ -32,56 +32,18 @@ final class RecentSearchesActorTests: XCTestCase {
         XCTAssertEqual(results.last?.query, "query-5")
     }
 
-    func testUpdateResultCountPersists() async throws {
-        try await actor.addSearch("ambient")
-        try await actor.updateResultCount(for: "ambient", count: 42)
-
-        let results = try await actor.getRecentSearches(limit: 1)
-        XCTAssertEqual(results.first?.resultCount, 42)
-    }
-
     func testAddSearchUpsertsNormalizedQueryAndMovesItToFront() async throws {
         try await actor.addSearch("Ambient")
-        try await actor.updateResultCount(for: "ambient", count: 12)
         try await actor.addSearch("Focus")
         try await actor.addSearch("  AMBIENT\n")
 
         let results = try await actor.getRecentSearches(limit: 10)
         XCTAssertEqual(results.count, 2)
         XCTAssertEqual(results.map(\.query), ["Ambient", "Focus"])
-        XCTAssertEqual(results.first?.resultCount, 12)
     }
 
     func testAddSearchIgnoresEmptyNormalizedQuery() async throws {
         try await actor.addSearch(" \n\t ")
-
-        let results = try await actor.getRecentSearches(limit: 10)
-        XCTAssertTrue(results.isEmpty)
-    }
-
-    func testRemoveSearchDeletesMatchingEntry() async throws {
-        try await actor.addSearch("first")
-        try await actor.addSearch("second")
-
-        var all = try await actor.getRecentSearches(limit: 10)
-        XCTAssertEqual(all.count, 2)
-
-        if let first = all.last { // most recent is "second"
-            try await actor.removeSearch(first)
-        }
-
-        all = try await actor.getRecentSearches(limit: 10)
-        XCTAssertEqual(all.count, 1)
-        XCTAssertEqual(all.first?.query, "second")
-    }
-
-    func testRemoveSearchUsesPersistentIdentityAfterUpsert() async throws {
-        try await actor.addSearch("Ambient")
-        let initialResults = try await actor.getRecentSearches(limit: 1)
-        let original = try XCTUnwrap(initialResults.first)
-
-        try await actor.addSearch(" ambient ")
-        try await actor.removeSearch(original)
 
         let results = try await actor.getRecentSearches(limit: 10)
         XCTAssertTrue(results.isEmpty)

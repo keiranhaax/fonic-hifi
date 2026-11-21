@@ -16,7 +16,8 @@ func makeImportTestEnvironment(
     metadataExtractor: MetadataExtracting = TestMetadataExtractor(),
     fileProcessingConcurrency: Int = 2,
     isStoredInMemoryOnly: Bool = true,
-    musicContainerURL: URL? = nil
+    musicContainerURL: URL? = nil,
+    progressPublishInterval: Duration = LibraryImportService.defaultProgressPublishInterval
 ) throws -> ImportTestEnvironment {
     let schema = Schema([Track.self])
     let configuration = ModelConfiguration(isStoredInMemoryOnly: isStoredInMemoryOnly)
@@ -32,6 +33,7 @@ func makeImportTestEnvironment(
     let service = LibraryImportService(
         fileProcessor: fileProcessor,
         fileProcessingConcurrency: fileProcessingConcurrency,
+        progressPublishInterval: progressPublishInterval,
         statisticsInvalidator: { invalidations += 1 }
     )
 
@@ -225,15 +227,6 @@ struct TestMetadataExtractor: MetadataExtracting {
             isLossless: true
         )
     }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
-    }
 }
 
 struct SlowMetadataExtractor: MetadataExtracting {
@@ -242,14 +235,5 @@ struct SlowMetadataExtractor: MetadataExtracting {
     func extractTrackMetadata(from url: URL) async throws -> TrackMetadata {
         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
         return try await TestMetadataExtractor().extractTrackMetadata(from: url)
-    }
-
-    func extractMetadata(from urls: [URL], maxConcurrentTasks: Int) async throws -> [TrackMetadata] {
-        var results: [TrackMetadata] = []
-        results.reserveCapacity(urls.count)
-        for url in urls {
-            results.append(try await extractTrackMetadata(from: url))
-        }
-        return results
     }
 }

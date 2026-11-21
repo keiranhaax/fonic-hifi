@@ -5,6 +5,7 @@
 //  iOS 26+ Home tab with data-driven sections
 //
 
+import Combine
 import OSLog
 import SwiftData
 import SwiftUI
@@ -27,6 +28,27 @@ struct HomeLoadRequestGate {
     }
 }
 
+/// Decides when a library change reloads Home. Each load records the revision
+/// it reads, so the publisher's replay of that revision is skipped. Every newer
+/// revision reloads, on screen or not: Home holds live models, and one that
+/// another context deleted stays readable (and stale) in Home's state until a
+/// reload replaces it.
+struct HomeLibraryRevisionTracker: Equatable {
+    private(set) var loadedRevision: UInt64?
+
+    mutating func recordLoad(at revision: UInt64) {
+        loadedRevision = revision
+    }
+
+    /// Whether a quiet reload should follow `revision`. Nothing reloads before
+    /// the first load has started, since that load reads the current library.
+    mutating func shouldReload(for revision: UInt64) -> Bool {
+        guard let loadedRevision, revision != loadedRevision else { return false }
+        self.loadedRevision = revision
+        return true
+    }
+}
+
 struct HomeLoadFailure: Equatable {
     enum Context: Equatable {
         case initial
@@ -38,18 +60,21 @@ struct HomeLoadFailure: Equatable {
     var title: String {
         switch context {
         case .initial:
-            "Couldn't Load Home"
+            String(localized: "Couldn't Load Home", comment: "Home load failure title when nothing could be shown")
         case .refresh:
-            "Home Couldn't Refresh"
+            String(localized: "Home Couldn't Refresh", comment: "Home refresh failure title over existing content")
         }
     }
 
     var message: String {
         switch context {
         case .initial:
-            "Your library couldn't be loaded. Try again."
+            String(localized: "Your library couldn't be loaded. Try again.", comment: "Home load failure message")
         case .refresh:
-            "Your existing music is still available. Try refreshing again."
+            String(
+                localized: "Your existing music is still available. Try refreshing again.",
+                comment: "Home refresh failure message; the shown content stays"
+            )
         }
     }
 }
@@ -120,7 +145,8 @@ struct HomeView: View {
     // Active library state (existing)
     @State private var recentlyPlayed: [Track] = []
     @State private var mostListened: [Track] = []
-    @State private var favoriteAlbums: [Album] = []
+    /// Hearted tracks, as display copies of the data layer's favorite query.
+    @State private var favoriteTracks: [Track] = []
 
     // History-based sections
     @State private var continueListening: [Track] = []
@@ -138,6 +164,8 @@ struct HomeView: View {
     @State private var loadPresentation = HomeLoadPresentationState()
     @State private var loadRequestGate = HomeLoadRequestGate()
     @State private var refreshTask: Task<Void, Never>?
+    @State private var revisionTracker = HomeLibraryRevisionTracker()
+    @State private var isVisible = false
     @State private var selectedArtist: Artist?
     @State private var selectedAlbum: Album?
     @State private var selectedGenre: GenreSelection?
@@ -166,6 +194,8 @@ struct HomeView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Home's track rows present the shared menu's sheets from here.
+            .trackActionsHost()
             .background { HomeArtworkBackground() }
             .navigationTitle("Home")
             .toolbarTitleDisplayMode(.inlineLarge)
@@ -193,30 +223,33 @@ struct HomeView: View {
                 hasLoadedOnce = true
             }
             .onAppear {
+                isVisible = true
                 guard hasLoadedOnce else { return }
                 refreshTask?.cancel()
                 refreshTask = Task {
                     await loadData(showLoading: false)
                 }
             }
+            // An import or library edit (for example from the empty state's
+            // Import Music, or a removal elsewhere) refreshes Home in place.
+            // Hidden Home reloads too, so it never comes back showing albums,
+            // artists or tracks that were deleted meanwhile.
+            .onReceive(libraryRevisionPublisher) { revision in
+                guard revisionTracker.shouldReload(for: revision) else { return }
+                scheduleLibraryChangeRefresh()
+            }
             .sheet(item: $selectedArtist) { artist in
-                ArtistDetailView(artist: artist, onTrackTap: playTrack, onPlay: playAlbum, onShuffle: shuffleAlbum)
+                ArtistDetailView(artist: artist, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
             .sheet(item: $selectedAlbum) { album in
-                AlbumSheetView(
-                    album: album,
-                    onTrackTap: { track in
-                        playTrack(track)
-                    },
-                    onPlay: playAlbum,
-                    onShuffle: shuffleAlbum
-                )
+                AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
             }
             .sheet(item: $selectedGenre) { selection in
-                GenreTracksView(genre: selection.name, onPlay: playAlbum, onShuffle: shuffleAlbum)
+                GenreTracksView(genre: selection.name)
             }
         }
         .onDisappear {
+            isVisible = false
             refreshTask?.cancel()
             refreshTask = nil
             greetingTask?.cancel()
@@ -227,13 +260,13 @@ struct HomeView: View {
 
     private var isEmpty: Bool {
         recentlyAdded.isEmpty && artists.isEmpty && genres.isEmpty && albums.isEmpty &&
-        recentlyPlayed.isEmpty && mostListened.isEmpty && favoriteAlbums.isEmpty &&
+        recentlyPlayed.isEmpty && mostListened.isEmpty && favoriteTracks.isEmpty &&
         continueListening.isEmpty && rediscoverTracks.isEmpty
     }
 
     /// Every library set appears once: the newest additions lead the
     /// spotlight and the shelf continues after them, while most played,
-    /// favorite album, and rediscover tracks live only in Made for You.
+    /// favorite, and rediscover tracks live only in Made for You.
     @ViewBuilder
     private var contentView: some View {
         let recentAdditions = HomeRecentAdditions(
@@ -244,7 +277,7 @@ struct HomeView: View {
         )
         let collections = HomeCollection.madeForYou(
             mostListened: mostListened,
-            favoriteAlbums: favoriteAlbums,
+            favorites: favoriteTracks,
             rediscover: rediscoverTracks
         )
 
@@ -339,6 +372,25 @@ struct HomeView: View {
         }
     }
 
+    private var libraryRevisionPublisher: AnyPublisher<UInt64, Never> {
+        guard let dataManager else { return Empty(completeImmediately: false).eraseToAnyPublisher() }
+        return dataManager.$libraryRevision.eraseToAnyPublisher()
+    }
+
+    /// Imports and enrichment change the library in bursts, so a short pause
+    /// lets one quiet reload cover the burst.
+    private func scheduleLibraryChangeRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(400))
+            } catch {
+                return
+            }
+            await loadData(showLoading: false)
+        }
+    }
+
     private func loadData(showLoading: Bool) async {
         let request = loadRequestGate.begin()
         let hasContent = !isEmpty
@@ -358,6 +410,7 @@ struct HomeView: View {
             }
             return
         }
+        revisionTracker.recordLoad(at: dataManager.libraryRevision)
 
         do {
             // Fresh library data
@@ -368,7 +421,8 @@ struct HomeView: View {
             // Active library data
             let loadedRecentlyPlayed = try await dataManager.getRecentlyPlayedTracks(limit: 10)
             let loadedMostListened = try await dataManager.getMostListenedTracks(limit: 10)
-            let loadedFavoriteAlbums = try await dataManager.getFavoriteAlbums(limit: 10)
+            let loadedFavoriteTracks = try await dataManager.getFavoriteTracks(limit: 10)
+                .map { $0.asTrackRepresentation() }
 
             guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
 
@@ -377,7 +431,7 @@ struct HomeView: View {
             albums = loadedAlbums
             recentlyPlayed = loadedRecentlyPlayed
             mostListened = loadedMostListened
-            favoriteAlbums = loadedFavoriteAlbums
+            favoriteTracks = loadedFavoriteTracks
             loadPhase.finishLibraryLoad()
 
             scheduleGreetingLoad(
@@ -393,12 +447,6 @@ struct HomeView: View {
             genres = loadedGenres
             continueListening = loadedContinueListening
             rediscoverTracks = loadedRediscoverTracks
-
-            // Pre-cache visible album artwork colors for smoother overlay theming work.
-            let albumsToPrewarm = Array((loadedAlbums + loadedFavoriteAlbums).prefix(12))
-            Task(priority: .utility) {
-                await DominantColorService.shared.prewarmColorCache(for: albumsToPrewarm)
-            }
         } catch is CancellationError {
             return
         } catch {
@@ -427,16 +475,41 @@ struct HomeView: View {
                 let candidates = try await dataManager.trackDataActor.getRecommendationCandidates(limit: 20)
                 let localGreeting = recommendationService.fallbackTimeBasedGreeting(candidates: candidates)
                 let localTracks = try dataManager.fetchTracks(by: localGreeting.trackIDs)
+                let modelAvailable = localTracks.isEmpty
+                    ? false
+                    : await recommendationService.isFoundationModelsAvailable()
                 guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
 
-                timeBasedGreeting = localTracks.isEmpty ? nil : localGreeting
-                greetingTracks = localTracks
-
-                guard !localTracks.isEmpty,
-                      await recommendationService.isFoundationModelsAvailable()
-                else {
-                    return
+                // A result already generated for this part of the day and these
+                // candidates is shown as is, with no second swap.
+                if modelAvailable,
+                   let cached = recommendationService.cachedTimeBasedGreeting(candidates: candidates) {
+                    let cachedTracks = try dataManager.fetchTracks(by: cached.trackIDs)
+                    if !cachedTracks.isEmpty {
+                        timeBasedGreeting = cached
+                        greetingTracks = cachedTracks
+                        return
+                    }
                 }
+
+                // The local mix shows at once when there is no card yet or the
+                // model can't run. Otherwise the current card stays until the
+                // new one is ready, with its tracks read again so a track
+                // deleted meanwhile is neither shown nor played.
+                let keptTracks = try timeBasedGreeting.map { try dataManager.fetchTracks(by: $0.trackIDs) } ?? []
+                let interim = HomeGreetingCard.interim(
+                    current: timeBasedGreeting,
+                    keptTracks: keptTracks,
+                    local: localGreeting,
+                    localTracks: localTracks,
+                    modelAvailable: modelAvailable
+                )
+                timeBasedGreeting = interim.greeting
+                greetingTracks = interim.tracks
+
+                // The model runs only for Home on screen; a hidden reload keeps
+                // the local or cached card until Home appears again.
+                guard modelAvailable, isVisible else { return }
 
                 let sessions = try await dataManager.trackDataActor.getListeningSessions(limit: 50)
                 let greeting = try await recommendationService.generateTimeBasedGreeting(
@@ -621,6 +694,7 @@ private struct CarouselView: View {
                         TrackCardView(track: track)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Play \(track.title) by \(track.artist)")
                 }

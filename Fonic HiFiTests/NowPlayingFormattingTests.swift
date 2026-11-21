@@ -79,6 +79,54 @@ final class NowPlayingFormattingTests: XCTestCase {
         )
     }
 
+    func testEligibilityBesideThePillBelongsToTheTrackOnScreen() {
+        let current = UUID()
+        let previous = UUID()
+
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.eligible, measuredFor: current, currentTrackID: current),
+            .eligible
+        )
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.eligible, measuredFor: previous, currentTrackID: current),
+            .unavailable,
+            "A verdict left from the previous track must not show after a track change"
+        )
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.ineligible, measuredFor: nil, currentTrackID: current),
+            .unavailable
+        )
+        XCTAssertEqual(
+            NowPlayingContent.signalPathEligibility(.eligible, measuredFor: current, currentTrackID: nil),
+            .unavailable
+        )
+    }
+
+    func testProgressValueNamesTheABLoop() {
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(
+                progress: 0.5,
+                duration: 240,
+                loop: ABLoopState(isEnabled: true, pointA: 65, pointB: 130),
+                locale: english
+            ),
+            "2 minutes of 4 minutes, loop from 1 minute, 5 seconds to 2 minutes, 10 seconds"
+        )
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(
+                progress: 0.5,
+                duration: 240,
+                loop: ABLoopState(pointA: 30),
+                locale: english
+            ),
+            "2 minutes of 4 minutes, loop starts at 30 seconds"
+        )
+        XCTAssertEqual(
+            CustomProgressSlider.accessibilityValue(progress: 0.5, duration: 240, loop: ABLoopState(), locale: english),
+            "2 minutes of 4 minutes"
+        )
+    }
+
     func testProgressValueFallsBackToPercentWithoutDuration() {
         for duration in [nil, 0, -1, .nan, .infinity] as [TimeInterval?] {
             XCTAssertEqual(

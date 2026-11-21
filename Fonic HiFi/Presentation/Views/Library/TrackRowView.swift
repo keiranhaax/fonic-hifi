@@ -38,7 +38,8 @@ struct TrackRowView: View {
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
     @Environment(\.themePalette) private var theme
-    @State private var playlistRequest: AddToPlaylistRequest?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let logger = Log.logger(.library)
 
@@ -49,9 +50,9 @@ struct TrackRowView: View {
         self.onPlay = onPlay
     }
 
-    init(track: TrackEntity) {
+    init(track: TrackEntity, onPlay: (() -> Void)? = nil) {
         source = .snapshot(track)
-        onPlay = nil
+        self.onPlay = onPlay
     }
 
     /// The track number column's text; files without a number show a dash.
@@ -62,19 +63,24 @@ struct TrackRowView: View {
 
     var body: some View {
         let track = source.metadata
-        let isCurrentlyPlaying = audioService.currentTrack?.id == track.id
+        let isCurrent = audioService.currentTrack?.id == track.id
+        let playback = TrackRowPlaybackState(isCurrent: isCurrent, isPlaying: audioService.isPlaying)
         let availabilityPresentation = TrackRowAvailabilityPresentation(isAvailable: track.isAvailable)
+        let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
         return Button(action: play) {
-            HStack(spacing: 12) {
-                // Track number or playing indicator
+            HStack(alignment: isAccessibilitySize ? .top : .center, spacing: 12) {
+                // Track number, or the current-track marker: a waveform that
+                // moves while playing and rests when paused, so the current
+                // row is not marked by its tint alone.
                 ZStack {
                     if let unavailableSymbol = availabilityPresentation.systemImage {
                         Image(systemName: unavailableSymbol)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else if isCurrentlyPlaying, audioService.isPlaying {
-                        Image(systemName: "speaker.wave.2.fill")
+                    } else if playback != .notCurrent {
+                        Image(systemName: "waveform")
                             .font(.caption)
+                            .symbolEffect(.variableColor.iterative, isActive: playback == .playing && !reduceMotion)
                             .foregroundStyle(theme.legibleAccent)
                     } else {
                         Text(verbatim: Self.trackNumberText(track.trackNumber))
@@ -84,62 +90,63 @@ struct TrackRowView: View {
                 }
                 .frame(width: 24)
 
-                // Track info
+                // Track info. Accessibility text sizes wrap rather than
+                // truncate, and the duration moves under the title.
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
                         .font(.body)
-                        .lineLimit(1)
+                        .lineLimit(isAccessibilitySize ? nil : 1)
 
                     Text(track.artist)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(isAccessibilitySize ? 3 : 1)
 
                     if let statusText = availabilityPresentation.statusText {
                         Text(statusText)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(isAccessibilitySize ? nil : 1)
+                    }
+
+                    if isAccessibilitySize {
+                        durationText(track.duration)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                // Duration
-                Text(formatDuration(track.duration))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                if !isAccessibilitySize {
+                    durationText(track.duration)
+                }
             }
             .contentShape(Rectangle())
-            .background(isCurrentlyPlaying ? theme.subtle : Color.clear)
+            .background(isCurrent ? theme.subtle : Color.clear)
         }
         .buttonStyle(.plain)
         .disabled(!availabilityPresentation.isPlaybackEnabled)
         .contextMenu {
-            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
-                queue(playNext: true)
-            }
-            Button("Add to Queue", systemImage: "text.badge.plus") {
-                queue(playNext: false)
-            }
-            Button("Add to Playlist…", systemImage: "music.note.list") {
-                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
-            }
-            .disabled(dataManager?.mutationPolicy != .normal)
+            TrackActionsMenu(track: actionTarget)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(availabilityPresentation.accessibilityLabel(
             title: track.title,
             artist: track.artist
         ))
+        // The label replaces the combined children, so the playing state and
+        // the duration are spoken through the value.
+        .accessibilityValue(TrackRowPlaybackState.accessibilityValue(playback, duration: track.duration))
         .accessibilityHint(availabilityPresentation.accessibilityHint)
         // Only an unavailable file dims; a row whose engine is still starting
         // stays fully legible because tapping it already works.
         .opacity(availabilityPresentation.isPlaybackEnabled ? 1.0 : 0.6)
-        .sheet(item: $playlistRequest) { request in
-            AddToPlaylistSheet(trackIDs: request.trackIDs)
-        }
+    }
+
+    private func durationText(_ duration: TimeInterval) -> some View {
+        Text(formatDuration(duration))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
     }
 
     private func formatDuration(_ duration: TimeInterval) -> String {
@@ -163,17 +170,10 @@ struct TrackRowView: View {
         return selected
     }
 
-    private func queue(playNext: Bool) {
-        do {
-            let track = try resolvedTrack()
-            if playNext {
-                audioService.enqueueNext(track)
-            } else {
-                audioService.enqueue([track])
-            }
-        } catch {
-            logger.error("Selected track could not be queued: \(error.localizedDescription, privacy: .private)")
-            audioService.reportPlaybackControlError(error)
+    private var actionTarget: TrackActionTarget {
+        switch source {
+        case let .model(track): TrackActionTarget(track)
+        case let .snapshot(track): TrackActionTarget(track)
         }
     }
 
@@ -217,6 +217,32 @@ struct TrackRowView: View {
     }
 }
 
+/// Whether a track row is the current track, and whether it is playing.
+enum TrackRowPlaybackState: Equatable {
+    case notCurrent
+    case playing
+    case paused
+
+    init(isCurrent: Bool, isPlaying: Bool) {
+        self = isCurrent ? (isPlaying ? .playing : .paused) : .notCurrent
+    }
+
+    /// What VoiceOver reads after a row's label: the playing state, any
+    /// extra details such as the quality badge, then the duration in words
+    /// ("3 minutes, 5 seconds") rather than the clock text.
+    static func accessibilityValue(_ state: Self, details: [String] = [], duration: TimeInterval) -> String {
+        let seconds = duration.isFinite ? max(0, duration) : 0
+        let spokenDuration = Duration.seconds(seconds)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
+        let playback: String? = switch state {
+        case .notCurrent: nil
+        case .playing: String(localized: "Now playing")
+        case .paused: String(localized: "Paused")
+        }
+        return ([playback].compactMap(\.self) + details + [spokenDuration]).joined(separator: ", ")
+    }
+}
+
 struct TrackRowAvailabilityPresentation: Equatable {
     let isPlaybackEnabled: Bool
     let statusText: String?
@@ -232,20 +258,20 @@ struct TrackRowAvailabilityPresentation: Equatable {
             isPlaybackEnabled = true
             statusText = nil
             systemImage = nil
-            accessibilityHint = "Plays this track"
+            accessibilityHint = String(localized: "Plays this track")
         } else {
             isPlaybackEnabled = false
-            statusText = "File unavailable"
+            statusText = String(localized: "File unavailable")
             systemImage = "exclamationmark.triangle"
-            accessibilityHint = "The file is temporarily unavailable. Fonic HiFi will check again later."
+            accessibilityHint = String(localized: "The file is temporarily unavailable. Fonic HiFi will check again later.")
         }
     }
 
     func accessibilityLabel(title: String, artist: String) -> String {
         if isPlaybackEnabled {
-            "Play \(title) by \(artist)"
+            String(localized: "Play \(title) by \(artist)")
         } else {
-            "Unavailable: \(title) by \(artist)"
+            String(localized: "Unavailable: \(title) by \(artist)")
         }
     }
 }

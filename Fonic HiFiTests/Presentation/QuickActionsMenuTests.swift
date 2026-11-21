@@ -42,4 +42,13 @@ struct QuickActionAvailabilityTests {
         #expect(!availability.isImportDisabled)
         #expect(!availability.isCreatePlaylistDisabled)
     }
+
+    @Test("Contexts compare by availability, not by their action closure")
+    func contextEqualityIgnoresTheActionClosure() {
+        let idle = QuickActionAvailability(isReadOnly: false, isImporting: false, isSurpriseMeRunning: false)
+        let importing = QuickActionAvailability(isReadOnly: false, isImporting: true, isSurpriseMeRunning: false)
+
+        #expect(QuickActionsContext(availability: idle, select: { _ in }) == QuickActionsContext(availability: idle, select: { _ in }))
+        #expect(QuickActionsContext(availability: idle, select: { _ in }) != QuickActionsContext(availability: importing, select: { _ in }))
+    }
 }

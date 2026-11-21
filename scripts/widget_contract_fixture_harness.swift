@@ -172,10 +172,8 @@ private enum WidgetContractFixtureHarness {
         try require(WidgetConstants.WidgetKind.nowPlaying == "NowPlayingWidget", "Widget kind changed")
         try require(WidgetConstants.ArtworkCache.directoryName == "WidgetArtwork", "Artwork directory changed")
         try require(WidgetConstants.ArtworkCache.maxCacheSize == 50 * 1024 * 1024, "Artwork cache size changed")
-        try require(WidgetConstants.ArtworkCache.thumbnailSize == 200, "Artwork thumbnail size changed")
+        try require(WidgetConstants.ArtworkCache.thumbnailSize == 360, "Artwork thumbnail size changed")
         try require(WidgetConstants.ArtworkCache.compressionQuality == 0.7, "Artwork compression changed")
-        try require(WidgetConstants.ArtworkCache.liveActivityThumbnailSize == 100, "Live Activity thumbnail size changed")
-        try require(WidgetConstants.ArtworkCache.liveActivityCompressionQuality == 0.6, "Live Activity compression changed")
         try require(WidgetConstants.Timeline.minimumRefreshInterval == 60, "Timeline refresh interval changed")
         try require(WidgetConstants.Timeline.debounceInterval == 0.5, "Timeline debounce interval changed")
 
@@ -196,9 +194,9 @@ private enum WidgetContractFixtureHarness {
         let defaults = try isolatedDefaults()
         defer { clear(defaults) }
 
-        FixtureValues.currentPlaybackState.save()
-        FixtureValues.currentTrackInfo.save()
-        FixtureValues.currentUpNextTracks.saveAsUpNext()
+        try require(FixtureValues.currentPlaybackState.save(to: defaults), "Playback state failed to encode")
+        try require(FixtureValues.currentTrackInfo.save(to: defaults), "Track info failed to encode")
+        try require(FixtureValues.currentUpNextTracks.saveAsUpNext(to: defaults), "Up-next tracks failed to encode")
         defaults.synchronize()
 
         try require(defaults.object(forKey: WidgetConstants.Keys.lastUpdated) is Date, "Playback save omitted lastUpdated")

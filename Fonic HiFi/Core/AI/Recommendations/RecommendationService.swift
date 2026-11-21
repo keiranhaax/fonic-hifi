@@ -8,12 +8,23 @@ import OSLog
 public final class RecommendationService {
     typealias AvailabilityCheck = @MainActor () async -> Bool
     typealias GenerationProviderFactory = @MainActor () -> any RecommendationGenerationProviding
+    typealias TimePeriodProvider = @MainActor () -> ListeningPatternAnalyzer.TimePeriod
+
+    /// What a validated model result was generated for. The same part of the
+    /// day and the same offered candidates reuse it instead of running the
+    /// model again on every visit to Home.
+    private struct GreetingCacheKey: Equatable {
+        let timePeriod: ListeningPatternAnalyzer.TimePeriod
+        let candidateIDs: [UUID]
+    }
 
     private let logger = Log.logger(.recommendations)
     private let availabilityCheck: AvailabilityCheck
     private let generationProviderFactory: GenerationProviderFactory
+    private let timePeriodProvider: TimePeriodProvider
     private var generationProvider: (any RecommendationGenerationProviding)?
     private let generationGate = AsyncSemaphore(value: 1)
+    private var cachedGreeting: (key: GreetingCacheKey, greeting: TimeBasedGreeting)?
 
     public convenience init() {
         self.init(
@@ -33,10 +44,12 @@ public final class RecommendationService {
 
     init(
         availabilityCheck: @escaping AvailabilityCheck,
-        generationProviderFactory: @escaping GenerationProviderFactory
+        generationProviderFactory: @escaping GenerationProviderFactory,
+        timePeriodProvider: @escaping TimePeriodProvider = { ListeningPatternAnalyzer.currentTimePeriod }
     ) {
         self.availabilityCheck = availabilityCheck
         self.generationProviderFactory = generationProviderFactory
+        self.timePeriodProvider = timePeriodProvider
     }
 
     public func isFoundationModelsAvailable() async -> Bool {
@@ -57,9 +70,13 @@ public final class RecommendationService {
             logger.info("Foundation Models unavailable, using local greeting")
             return fallback
         }
+        let timePeriod = timePeriodProvider()
+        let cacheKey = GreetingCacheKey(timePeriod: timePeriod, candidateIDs: offeredCandidates.map(\.trackID))
+        if let cachedGreeting, cachedGreeting.key == cacheKey {
+            return cachedGreeting.greeting
+        }
 
         do {
-            let timePeriod = ListeningPatternAnalyzer.currentTimePeriod
             let listeningContext = ListeningPatternAnalyzer.buildContext(from: sessions)
             let recentlyPlayedTrackIDs = Set(sessions.prefix(10).map(\.trackId))
             let trackContext = ListeningPatternAnalyzer.buildTrackContext(
@@ -76,9 +93,9 @@ public final class RecommendationService {
 
             \(AIUntrustedData.section(.availableTracks, content: trackContext))
 
-            Generate a personalized \(timePeriod.rawValue) greeting and choose exactly 5 tracks
-            that match the mood and listening patterns. Return ONLY candidate tokens from the
-            provided list, preserving your preferred order.
+            Describe the mood of a \(timePeriod.rawValue) mix in a few words and choose exactly
+            5 tracks that match the mood and listening patterns. Return ONLY candidate tokens from
+            the provided list, preserving your preferred order.
             """
 
             let generatedResult = try await generateGreetingSerially(
@@ -94,6 +111,10 @@ public final class RecommendationService {
             )
 
             logger.info("Generated AI greeting with \(validatedResult.trackIDs.count, privacy: .public) validated tracks")
+            // Only validated model output is reused; a fallback is retried next time.
+            if validatedResult.source == .onDeviceModel {
+                cachedGreeting = (cacheKey, validatedResult)
+            }
             return validatedResult
         } catch is CancellationError {
             throw CancellationError()
@@ -130,10 +151,22 @@ public final class RecommendationService {
         }
     }
 
+    /// The validated model result generated for this part of the day and
+    /// these candidates, so Home can show it without waiting or swapping cards.
+    /// `nil` when the model has produced nothing for them yet.
+    public func cachedTimeBasedGreeting(candidates: [RecommendationCandidateData]) -> TimeBasedGreeting? {
+        let key = GreetingCacheKey(
+            timePeriod: timePeriodProvider(),
+            candidateIDs: Self.promptCandidates(from: candidates).map(\.trackID)
+        )
+        guard let cachedGreeting, cachedGreeting.key == key else { return nil }
+        return cachedGreeting.greeting
+    }
+
     public func fallbackTimeBasedGreeting(
         candidates: [RecommendationCandidateData]
     ) -> TimeBasedGreeting {
-        let timePeriod = ListeningPatternAnalyzer.currentTimePeriod
+        let timePeriod = timePeriodProvider()
         return TimeBasedGreeting(
             greeting: timePeriod.greeting,
             trackIDs: Array(candidates.prefix(5).map(\.trackID)),
@@ -196,7 +229,7 @@ public final class RecommendationService {
         trackIDs.append(contentsOf: fallback.trackIDs.lazy.filter { !selectedTrackIDs.contains($0) })
 
         return TimeBasedGreeting(
-            greeting: generatedResult.greeting,
+            greeting: fallback.greeting,
             trackIDs: Array(trackIDs.prefix(5)),
             moodDescription: generatedResult.moodDescription,
             source: .onDeviceModel

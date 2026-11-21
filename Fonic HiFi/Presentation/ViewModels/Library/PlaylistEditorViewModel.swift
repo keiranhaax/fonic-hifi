@@ -8,7 +8,13 @@ import Foundation
 
 @MainActor
 final class PlaylistEditorViewModel: ObservableObject {
-    @Published private(set) var state: PlaylistEditorState?
+    /// The playlist and its ordered tracks. Mutations return only this, not
+    /// the whole library.
+    @Published private(set) var playlist: PlaylistMutationSnapshot?
+    /// The library tracks the Add Tracks picker offers, loaded when it opens.
+    @Published private(set) var candidates: [PlaylistTrackSnapshot]?
+    /// Why the picker's list could not load; the picker offers Try Again.
+    @Published private(set) var candidateLoadFailure: String?
     @Published private(set) var isLoading = false
     @Published private(set) var isSaving = false
     /// Increments after each saved change, so observers such as the Library's
@@ -25,53 +31,97 @@ final class PlaylistEditorViewModel: ObservableObject {
         self.store = store
     }
 
+    /// Picker candidates not already in the playlist, in library order.
     var availableTracks: [PlaylistTrackSnapshot] {
-        state?.availableTracks ?? []
+        guard let candidates else { return [] }
+        let memberIDs = Set(playlist?.tracks.map(\.id) ?? [])
+        return candidates.filter { !memberIDs.contains($0.id) }
     }
 
     func load() async {
-        guard state == nil, !isLoading else { return }
+        guard playlist == nil, !isLoading else { return }
+        await reload()
+    }
+
+    /// Loads the playlist again, for example after it was renamed.
+    func reload() async {
         isLoading = true
         defer { isLoading = false }
 
         do {
-            state = try await store.playlistEditorState(playlistID: playlistID)
+            playlist = try await store.playlistSnapshot(playlistID: playlistID)
         } catch {
             present(error)
         }
     }
 
+    /// Loads the picker's library list. Called when the picker opens, so the
+    /// list is current and mutations never fetch it.
+    func loadCandidates() async {
+        candidateLoadFailure = nil
+        do {
+            candidates = try await store.playlistCandidateTracks()
+        } catch is CancellationError {
+            return
+        } catch {
+            candidateLoadFailure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
     func addTracks(_ trackIDs: [UUID]) async -> Bool {
         await performMutation {
-            try await store.addTracks(trackIDs: trackIDs, toPlaylist: playlistID)
+            try await store.addTracks(trackIDs, toPlaylist: playlistID)
         }
     }
 
     func removeTracks(at offsets: IndexSet) async {
-        guard let state else { return }
+        guard let playlist else { return }
         let trackIDs = offsets.compactMap { offset in
-            state.playlist.tracks.indices.contains(offset) ? state.playlist.tracks[offset].id : nil
+            playlist.tracks.indices.contains(offset) ? playlist.tracks[offset].id : nil
         }
         guard !trackIDs.isEmpty else { return }
 
         _ = await performMutation {
-            try await store.removeTracks(trackIDs: trackIDs, fromPlaylist: playlistID)
+            try await store.removeTracks(trackIDs, fromPlaylist: playlistID)
         }
     }
 
+    /// Moves rows named by track ID, so a removal saved between the gesture
+    /// and this call cannot make the move land on the wrong row. The new
+    /// order shows at once; a failed save reloads the stored order.
     func moveTracks(fromOffsets: IndexSet, toOffset: Int) async {
-        guard !fromOffsets.isEmpty else { return }
-        _ = await performMutation {
-            try await store.movePlaylistTracks(
-                playlistID: playlistID,
-                fromOffsets: Array(fromOffsets),
-                toOffset: toOffset
-            )
+        guard let playlist, !fromOffsets.isEmpty else { return }
+        let trackIDs = playlist.tracks.map(\.id)
+        let moving = fromOffsets.sorted().compactMap { trackIDs.indices.contains($0) ? trackIDs[$0] : nil }
+        guard !moving.isEmpty else { return }
+        let anchor = Self.moveAnchor(movingOffsets: fromOffsets, toOffset: toOffset, in: trackIDs)
+
+        var reordered = playlist.tracks
+        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        self.playlist = PlaylistMutationSnapshot(
+            id: playlist.id,
+            name: playlist.name,
+            playlistDescription: playlist.playlistDescription,
+            isSmart: playlist.isSmart,
+            tracks: reordered
+        )
+
+        let saved = await performMutation {
+            try await store.moveTracks(moving, inPlaylist: playlistID, before: anchor)
         }
+        if !saved {
+            await reload()
+        }
+    }
+
+    /// The row the moved rows land before: the first unmoved row at or after
+    /// the drop offset, or `nil` for the end.
+    static func moveAnchor(movingOffsets: IndexSet, toOffset: Int, in trackIDs: [UUID]) -> UUID? {
+        trackIDs.indices.first { $0 >= toOffset && !movingOffsets.contains($0) }.map { trackIDs[$0] }
     }
 
     private func performMutation(
-        _ operation: () async throws -> PlaylistEditorState
+        _ operation: () async throws -> PlaylistMutationSnapshot
     ) async -> Bool {
         do {
             try await mutationGate.acquire()
@@ -82,7 +132,7 @@ final class PlaylistEditorViewModel: ObservableObject {
         isSaving = true
 
         do {
-            state = try await operation()
+            playlist = try await operation()
             await mutationGate.release()
             isSaving = false
             savedChangeCount += 1

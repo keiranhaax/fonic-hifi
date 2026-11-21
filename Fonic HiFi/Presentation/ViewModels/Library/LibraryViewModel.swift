@@ -29,6 +29,14 @@ final class LibraryViewModel: ObservableObject {
         case pagination
     }
 
+    /// What a section's items were loaded with. Views use it as the list's
+    /// identity, so a new query or sort starts at the top while a refresh of
+    /// the same content keeps the scroll position.
+    struct ContentIdentity: Hashable, Sendable {
+        let query: String?
+        let sort: LibrarySortOption
+    }
+
     @Published private(set) var tracks: [TrackEntity] = []
     @Published private(set) var albums: [AlbumEntity] = []
     @Published private(set) var artists: [ArtistEntity] = []
@@ -47,12 +55,30 @@ final class LibraryViewModel: ObservableObject {
     @Published private(set) var sectionErrors: [Section: LibraryViewModelError] = [:]
     @Published private var loadPhases: [Section: LoadPhase] = [:]
 
+    /// The query, sort and library revision a request loads.
+    private struct RequestTarget: Equatable, Sendable {
+        let query: String?
+        let sort: LibrarySortOption
+        /// `nil` when the caller does not track library revisions.
+        let libraryRevision: UInt64?
+
+        var identity: ContentIdentity {
+            ContentIdentity(query: query, sort: sort)
+        }
+    }
+
     private struct PaginationState<Item: Sendable> {
         var items: [Item] = []
+        /// The next page to request, in units of the configured page size.
         var nextPage: Int = 0
         var hasMore: Bool = true
-        var lastQuery: String?
-        var lastSort: LibrarySortOption = .recentlyAdded
+        /// What `items` were loaded with; `nil` until a first page commits.
+        var loaded: RequestTarget?
+    }
+
+    private struct FailedRequest {
+        let target: RequestTarget
+        let isFirstPage: Bool
     }
 
     private var trackState = PaginationState<TrackEntity>()
@@ -60,39 +86,95 @@ final class LibraryViewModel: ObservableObject {
     private var artistState = PaginationState<ArtistEntity>()
     private var playlistState = PaginationState<PlaylistEntity>()
     private var requestGenerations: [Section: UInt] = [:]
-    private var requestTasks: [Section: Task<Void, Never>] = [:]
+    private var requestCancellations: [Section: @MainActor () -> Void] = [:]
+    /// First-page requests in flight, so a repeated refresh joins rather than restarts them.
+    private var pendingTargets: [Section: RequestTarget] = [:]
+    private var failedRequests: [Section: FailedRequest] = [:]
+    /// The newest library revision a caller reported.
+    private var libraryRevision: UInt64?
 
     private let configuration: LibraryPaginationConfiguration
     private let repository: LibraryRepository
+    private let sortPreferences: LibrarySortPreferences?
     private let logger = Log.logger(.library)
 
-    init(repository: LibraryRepository, configuration: LibraryPaginationConfiguration = .init()) {
+    /// - Parameter sortPreferences: Where the Library keeps each section's
+    ///   sort across launches; `nil` for a screen, such as Search, whose sort
+    ///   is not the listener's Library choice.
+    init(
+        repository: LibraryRepository,
+        configuration: LibraryPaginationConfiguration = .init(),
+        sortPreferences: LibrarySortPreferences? = nil
+    ) {
         self.configuration = configuration
         self.repository = repository
+        self.sortPreferences = sortPreferences
+        for section in Section.allCases {
+            if let saved = sortPreferences?.sort(for: section) {
+                sortOptions[section] = saved
+            }
+        }
     }
 
     // MARK: - Public API
 
+    /// Reloads the section's first page. The current items stay visible until
+    /// the replacement commits.
     func refresh(section: Section, query: String?) async {
-        await fetch(section: section, query: normalized(query), reset: true)
+        await loadFirstPage(section: section, target: target(for: section, query: normalized(query)))
+    }
+
+    /// Reloads the section in the background, keeping its items and scroll
+    /// position until the replacement commits, for example when the listener
+    /// returns to the tab or switches sections. Play counts, last-played
+    /// dates, favorites and playlist counts change without a library revision,
+    /// so a section that looks current is still fetched again; only a request
+    /// already in flight for the same query, sort and revision is joined.
+    func refreshInBackground(section: Section, query: String?, libraryRevision revision: UInt64) async {
+        libraryRevision = max(libraryRevision ?? revision, revision)
+        let target = RequestTarget(
+            query: normalized(query),
+            sort: currentSort(for: section),
+            libraryRevision: revision
+        )
+        if loadPhase(for: section) == .initial, pendingTargets[section] == target {
+            return
+        }
+        await loadFirstPage(section: section, target: target)
     }
 
     /// Reloads one section with the query and sort it was last loaded with,
     /// for example after a playlist edit, leaving the other sections alone.
     func reload(section: Section) async {
-        await fetch(section: section, query: state(for: section).lastQuery, reset: true)
+        let query = pendingTargets[section]?.query ?? state(for: section).loaded?.query
+        await loadFirstPage(section: section, target: target(for: section, query: query))
+    }
+
+    /// Repeats the section's last failed request: its first page, or the next
+    /// page after the items already shown.
+    func retry(section: Section) async {
+        guard let failed = failedRequests[section] else {
+            await reload(section: section)
+            return
+        }
+        if failed.isFirstPage {
+            await loadFirstPage(section: section, target: target(for: section, query: failed.target.query))
+        } else {
+            await loadNextPage(section: section)
+        }
     }
 
     func loadNextPageIfNeeded(section: Section, currentItemIndex: Int, query: String?) async {
         let state = state(for: section)
         guard state.hasMore else { return }
         guard loadPhase(for: section) == .idle else { return }
-        guard state.lastQuery == normalized(query) else { return }
-        guard state.lastSort == currentSort(for: section) else { return }
+        guard state.loaded?.identity == ContentIdentity(query: normalized(query), sort: currentSort(for: section)) else {
+            return
+        }
 
         let thresholdIndex = max(0, state.count - configuration.prefetchThreshold)
         if currentItemIndex >= thresholdIndex {
-            await fetch(section: section, query: normalized(query), reset: false)
+            await loadNextPage(section: section)
         }
     }
 
@@ -106,7 +188,18 @@ final class LibraryViewModel: ObservableObject {
 
     /// The search query the section's current items were loaded with.
     func query(for section: Section) -> String? {
-        state(for: section).lastQuery
+        state(for: section).loaded?.query
+    }
+
+    /// The query and sort the section's current items were loaded with, or
+    /// `nil` before its first page commits.
+    func contentIdentity(for section: Section) -> ContentIdentity? {
+        state(for: section).loaded?.identity
+    }
+
+    /// Whether a first page has committed for the section.
+    func hasLoaded(_ section: Section) -> Bool {
+        state(for: section).loaded != nil
     }
 
     func currentSort(for section: Section) -> LibrarySortOption {
@@ -118,11 +211,9 @@ final class LibraryViewModel: ObservableObject {
         guard currentSort(for: section) != option else { return }
 
         sortOptions[section] = option
-        await fetch(
-            section: section,
-            query: state(for: section).lastQuery,
-            reset: true
-        )
+        sortPreferences?.setSort(option, for: section)
+        let query = pendingTargets[section]?.query ?? state(for: section).loaded?.query
+        await loadFirstPage(section: section, target: target(for: section, query: query))
     }
 
     func albumTracks(albumId: UUID) async throws -> [TrackEntity] {
@@ -146,14 +237,25 @@ final class LibraryViewModel: ObservableObject {
         try await repository.tracks(by: artist)
     }
 
+    /// Every track in the Tracks section's list, in its current search and
+    /// sort, for a row tap that plays the whole list. The loaded items serve
+    /// when every page is loaded; otherwise the repository reads the rest off
+    /// the main actor.
+    func allTracksForPlayback() async throws -> [TrackEntity] {
+        let state = state(for: .tracks)
+        guard let loaded = state.loaded, state.hasMore else { return tracks }
+        return try await repository.allTracks(searchQuery: loaded.query, sort: loaded.sort)
+    }
+
     func hasMoreResults(in section: Section) -> Bool {
         state(for: section).hasMore
     }
 
+    /// Empties every section, for a search screen that starts over.
     func clearSearch() {
         for section in Section.allCases {
             cancelRequest(for: section)
-            resetState(for: section, query: nil, sort: .titleAscending)
+            resetState(for: section)
         }
         resetErrors()
     }
@@ -170,9 +272,10 @@ final class LibraryViewModel: ObservableObject {
         _ = await (tracks, albums, artists, playlists)
     }
 
+    /// Stops the section's request. Items already shown stay.
     func cancelRequest(for section: Section) {
-        requestTasks[section]?.cancel()
-        requestTasks[section] = nil
+        requestCancellations.removeValue(forKey: section)?()
+        pendingTargets[section] = nil
         requestGenerations[section, default: 0] &+= 1
         loadPhases[section] = .idle
     }
@@ -206,235 +309,170 @@ final class LibraryViewModel: ObservableObject {
     func resetErrors() {
         lastError = nil
         sectionErrors = [:]
+        failedRequests = [:]
     }
 
     // MARK: - Internal Fetching
 
-    private func fetch(section: Section, query: String?, reset: Bool) async {
+    private func target(for section: Section, query: String?) -> RequestTarget {
+        RequestTarget(
+            query: query?.isEmpty == true ? nil : query,
+            sort: currentSort(for: section),
+            libraryRevision: libraryRevision
+        )
+    }
+
+    /// Replaces the section's items with a fresh first page. A refresh of the
+    /// same query and sort reloads every page already shown in one request,
+    /// so the list keeps its length and the listener's place in it.
+    private func loadFirstPage(section: Section, target: RequestTarget) async {
         guard !Task.isCancelled else { return }
-        let effectiveQuery = query?.isEmpty == true ? nil : query
-        let effectiveSort = currentSort(for: section)
-        let currentState = state(for: section)
+        cancelRequest(for: section)
 
-        if reset || currentState.lastQuery != effectiveQuery || currentState.lastSort != effectiveSort {
-            cancelRequest(for: section)
-            resetState(for: section, query: effectiveQuery, sort: effectiveSort)
-        } else {
-            guard loadPhase(for: section) == .idle else { return }
+        let state = state(for: section)
+        let loadedPages = state.loaded?.identity == target.identity ? max(1, state.nextPage) : 1
+        pendingTargets[section] = target
+        await request(section: section, target: target, page: 0, pageCount: loadedPages)
+    }
+
+    private func loadNextPage(section: Section) async {
+        guard !Task.isCancelled else { return }
+        guard loadPhase(for: section) == .idle else { return }
+        let state = state(for: section)
+        guard state.hasMore, let loaded = state.loaded else { return }
+        await request(section: section, target: loaded, page: state.nextPage, pageCount: 1)
+    }
+
+    private typealias PageLoader<Item: Sendable> = @Sendable (
+        _ page: Int, _ pageSize: Int, _ query: String?, _ sort: LibrarySortOption
+    ) async throws -> Page<Item>
+
+    /// Requests `pageCount` configured pages starting at `page`.
+    private func request(section: Section, target: RequestTarget, page: Int, pageCount: Int) async {
+        let repository = repository
+        switch section {
+        case .tracks:
+            let load: PageLoader<TrackEntity> = { page, pageSize, query, sort in
+                try await repository.tracks(page: page, pageSize: pageSize, searchQuery: query, sort: sort)
+            }
+            await request(section: section, state: \.trackState, published: \.tracks, target: target, page: page, pageCount: pageCount, load: load)
+        case .albums:
+            let load: PageLoader<AlbumEntity> = { page, pageSize, query, sort in
+                try await repository.albums(page: page, pageSize: pageSize, searchQuery: query, sort: sort)
+            }
+            await request(section: section, state: \.albumState, published: \.albums, target: target, page: page, pageCount: pageCount, load: load)
+        case .artists:
+            let load: PageLoader<ArtistEntity> = { page, pageSize, query, sort in
+                try await repository.artists(page: page, pageSize: pageSize, searchQuery: query, sort: sort)
+            }
+            await request(section: section, state: \.artistState, published: \.artists, target: target, page: page, pageCount: pageCount, load: load)
+        case .playlists:
+            let load: PageLoader<PlaylistEntity> = { page, pageSize, query, sort in
+                try await repository.playlists(page: page, pageSize: pageSize, searchQuery: query, sort: sort)
+            }
+            await request(section: section, state: \.playlistState, published: \.playlists, target: target, page: page, pageCount: pageCount, load: load)
         }
+    }
 
-        guard state(for: section).hasMore else { return }
-
-        let targetPage = state(for: section).nextPage
+    private func request<Item: Sendable>(
+        section: Section,
+        state stateKeyPath: ReferenceWritableKeyPath<LibraryViewModel, PaginationState<Item>>,
+        published publishedKeyPath: ReferenceWritableKeyPath<LibraryViewModel, [Item]>,
+        target: RequestTarget,
+        page: Int,
+        pageCount: Int,
+        load: @escaping PageLoader<Item>
+    ) async {
         let generation = nextRequestGeneration(for: section)
         if sectionErrors[section] != nil {
             sectionErrors[section] = nil
         }
-        loadPhases[section] = targetPage == 0 ? .initial : .pagination
+        failedRequests[section] = nil
+        loadPhases[section] = page == 0 ? .initial : .pagination
 
-        let task: Task<Void, Never>
-        let repository = repository
-        let pageSize = configuration.pageSize
-        switch section {
-        case .tracks:
-            task = Task { [weak self] in
-                do {
-                    let page = try await repository.tracks(
-                        page: targetPage,
-                        pageSize: pageSize,
-                        searchQuery: effectiveQuery,
-                        sort: effectiveSort
-                    )
-                    try Task.checkCancellation()
-                    self?.commitTracks(
-                        page,
-                        targetPage: targetPage,
-                        query: effectiveQuery,
-                        sort: effectiveSort,
-                        generation: generation
-                    )
-                } catch is CancellationError {
-                    self?.finishCancelledRequest(section: .tracks, generation: generation)
-                } catch {
-                    self?.finishFailedRequest(section: .tracks, generation: generation, error: error)
-                }
+        // One request of several pages reads the same rows as those pages
+        // requested one by one, because the offset is page times page size.
+        let pageSize = configuration.pageSize * pageCount
+        let requestPage = page / pageCount
+        let task = Task { try await load(requestPage, pageSize, target.query, target.sort) }
+        requestCancellations[section] = { task.cancel() }
+
+        let result: Page<Item>
+        do {
+            result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
             }
-        case .albums:
-            task = Task { [weak self] in
-                do {
-                    let page = try await repository.albums(
-                        page: targetPage,
-                        pageSize: pageSize,
-                        searchQuery: effectiveQuery,
-                        sort: effectiveSort
-                    )
-                    try Task.checkCancellation()
-                    self?.commitAlbums(
-                        page,
-                        targetPage: targetPage,
-                        query: effectiveQuery,
-                        sort: effectiveSort,
-                        generation: generation
-                    )
-                } catch is CancellationError {
-                    self?.finishCancelledRequest(section: .albums, generation: generation)
-                } catch {
-                    self?.finishFailedRequest(section: .albums, generation: generation, error: error)
-                }
-            }
-        case .artists:
-            task = Task { [weak self] in
-                do {
-                    let page = try await repository.artists(
-                        page: targetPage,
-                        pageSize: pageSize,
-                        searchQuery: effectiveQuery,
-                        sort: effectiveSort
-                    )
-                    try Task.checkCancellation()
-                    self?.commitArtists(
-                        page,
-                        targetPage: targetPage,
-                        query: effectiveQuery,
-                        sort: effectiveSort,
-                        generation: generation
-                    )
-                } catch is CancellationError {
-                    self?.finishCancelledRequest(section: .artists, generation: generation)
-                } catch {
-                    self?.finishFailedRequest(section: .artists, generation: generation, error: error)
-                }
-            }
-        case .playlists:
-            task = Task { [weak self] in
-                do {
-                    let page = try await repository.playlists(
-                        page: targetPage,
-                        pageSize: pageSize,
-                        searchQuery: effectiveQuery,
-                        sort: effectiveSort
-                    )
-                    try Task.checkCancellation()
-                    self?.commitPlaylists(
-                        page,
-                        targetPage: targetPage,
-                        query: effectiveQuery,
-                        sort: effectiveSort,
-                        generation: generation
-                    )
-                } catch is CancellationError {
-                    self?.finishCancelledRequest(section: .playlists, generation: generation)
-                } catch {
-                    self?.finishFailedRequest(section: .playlists, generation: generation, error: error)
-                }
-            }
+            try Task.checkCancellation()
+        } catch is CancellationError {
+            finishRequest(section: section, generation: generation)
+            return
+        } catch {
+            finishFailedRequest(
+                section: section,
+                generation: generation,
+                error: error,
+                request: FailedRequest(target: target, isFirstPage: page == 0),
+                state: stateKeyPath,
+                published: publishedKeyPath
+            )
+            return
         }
 
-        requestTasks[section] = task
-        await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    private func commitTracks(
-        _ page: Page<TrackEntity>,
-        targetPage: Int,
-        query: String?,
-        sort: LibrarySortOption,
-        generation: UInt
-    ) {
-        guard ownsRequest(section: .tracks, query: query, sort: sort, generation: generation) else { return }
-        update(&trackState, with: page, targetPage: targetPage)
-        tracks = trackState.items
-        finishRequest(section: .tracks, generation: generation)
-    }
-
-    private func commitAlbums(
-        _ page: Page<AlbumEntity>,
-        targetPage: Int,
-        query: String?,
-        sort: LibrarySortOption,
-        generation: UInt
-    ) {
-        guard ownsRequest(section: .albums, query: query, sort: sort, generation: generation) else { return }
-        update(&albumState, with: page, targetPage: targetPage)
-        albums = albumState.items
-        finishRequest(section: .albums, generation: generation)
-    }
-
-    private func commitArtists(
-        _ page: Page<ArtistEntity>,
-        targetPage: Int,
-        query: String?,
-        sort: LibrarySortOption,
-        generation: UInt
-    ) {
-        guard ownsRequest(section: .artists, query: query, sort: sort, generation: generation) else { return }
-        update(&artistState, with: page, targetPage: targetPage)
-        artists = artistState.items
-        finishRequest(section: .artists, generation: generation)
-    }
-
-    private func commitPlaylists(
-        _ page: Page<PlaylistEntity>,
-        targetPage: Int,
-        query: String?,
-        sort: LibrarySortOption,
-        generation: UInt
-    ) {
-        guard ownsRequest(section: .playlists, query: query, sort: sort, generation: generation) else { return }
-        update(&playlistState, with: page, targetPage: targetPage)
-        playlists = playlistState.items
-        finishRequest(section: .playlists, generation: generation)
-    }
-
-    private func ownsRequest(
-        section: Section,
-        query: String?,
-        sort: LibrarySortOption,
-        generation: UInt
-    ) -> Bool {
-        requestGenerations[section] == generation &&
-            state(for: section).lastQuery == query &&
-            state(for: section).lastSort == sort
-    }
-
-    private func update<Item: Sendable>(
-        _ state: inout PaginationState<Item>,
-        with page: Page<Item>,
-        targetPage: Int
-    ) {
-        if targetPage == 0 {
-            state.items = page.items
+        guard requestGenerations[section] == generation else { return }
+        if page == 0 {
+            self[keyPath: stateKeyPath] = PaginationState(
+                items: result.items,
+                nextPage: pageCount,
+                hasMore: result.hasMore,
+                loaded: target
+            )
         } else {
-            state.items.append(contentsOf: page.items)
+            guard self[keyPath: stateKeyPath].loaded == target else {
+                finishRequest(section: section, generation: generation)
+                return
+            }
+            self[keyPath: stateKeyPath].items.append(contentsOf: result.items)
+            self[keyPath: stateKeyPath].nextPage = page + pageCount
+            self[keyPath: stateKeyPath].hasMore = result.hasMore
         }
-        state.nextPage = page.nextPage
-        state.hasMore = page.hasMore
-    }
-
-    private func finishCancelledRequest(section: Section, generation: UInt) {
+        self[keyPath: publishedKeyPath] = self[keyPath: stateKeyPath].items
         finishRequest(section: section, generation: generation)
     }
 
-    private func finishFailedRequest(section: Section, generation: UInt, error: Error) {
+    private func finishFailedRequest<Item: Sendable>(
+        section: Section,
+        generation: UInt,
+        error: Error,
+        request: FailedRequest,
+        state stateKeyPath: ReferenceWritableKeyPath<LibraryViewModel, PaginationState<Item>>,
+        published publishedKeyPath: ReferenceWritableKeyPath<LibraryViewModel, [Item]>
+    ) {
         guard requestGenerations[section] == generation else { return }
         guard !Task.isCancelled else {
             finishRequest(section: section, generation: generation)
             return
         }
+        // Items loaded for another query or sort would misrepresent the
+        // failed request, so the section shows the failure instead. A failed
+        // refresh of the same content keeps what is already on screen.
+        if request.isFirstPage, self[keyPath: stateKeyPath].loaded?.identity != request.target.identity {
+            self[keyPath: stateKeyPath] = PaginationState(hasMore: false, loaded: request.target)
+            self[keyPath: publishedKeyPath] = []
+        }
         let wrapped = LibraryViewModelError.fetchFailed(section: section, reason: error.localizedDescription)
         lastError = wrapped
         sectionErrors[section] = wrapped
+        failedRequests[section] = request
         logger.error("Failed to fetch section \(String(describing: section), privacy: .public): \(error.localizedDescription, privacy: .private)")
         finishRequest(section: section, generation: generation)
     }
 
     private func finishRequest(section: Section, generation: UInt) {
         guard requestGenerations[section] == generation else { return }
-        requestTasks[section] = nil
+        requestCancellations[section] = nil
+        pendingTargets[section] = nil
         loadPhases[section] = .idle
     }
 
@@ -443,19 +481,19 @@ final class LibraryViewModel: ObservableObject {
         return requestGenerations[section, default: 0]
     }
 
-    private func resetState(for section: Section, query: String?, sort: LibrarySortOption) {
+    private func resetState(for section: Section) {
         switch section {
         case .tracks:
-            trackState = PaginationState(lastQuery: query, lastSort: sort)
+            trackState = PaginationState()
             tracks = []
         case .albums:
-            albumState = PaginationState(lastQuery: query, lastSort: sort)
+            albumState = PaginationState()
             albums = []
         case .artists:
-            artistState = PaginationState(lastQuery: query, lastSort: sort)
+            artistState = PaginationState()
             artists = []
         case .playlists:
-            playlistState = PaginationState(lastQuery: query, lastSort: sort)
+            playlistState = PaginationState()
             playlists = []
         }
     }
@@ -464,42 +502,17 @@ final class LibraryViewModel: ObservableObject {
         count: Int,
         nextPage: Int,
         hasMore: Bool,
-        lastQuery: String?,
-        lastSort: LibrarySortOption
+        loaded: RequestTarget?
     ) {
         switch section {
         case .tracks:
-            (
-                trackState.items.count,
-                trackState.nextPage,
-                trackState.hasMore,
-                trackState.lastQuery,
-                trackState.lastSort
-            )
+            (trackState.items.count, trackState.nextPage, trackState.hasMore, trackState.loaded)
         case .albums:
-            (
-                albumState.items.count,
-                albumState.nextPage,
-                albumState.hasMore,
-                albumState.lastQuery,
-                albumState.lastSort
-            )
+            (albumState.items.count, albumState.nextPage, albumState.hasMore, albumState.loaded)
         case .artists:
-            (
-                artistState.items.count,
-                artistState.nextPage,
-                artistState.hasMore,
-                artistState.lastQuery,
-                artistState.lastSort
-            )
+            (artistState.items.count, artistState.nextPage, artistState.hasMore, artistState.loaded)
         case .playlists:
-            (
-                playlistState.items.count,
-                playlistState.nextPage,
-                playlistState.hasMore,
-                playlistState.lastQuery,
-                playlistState.lastSort
-            )
+            (playlistState.items.count, playlistState.nextPage, playlistState.hasMore, playlistState.loaded)
         }
     }
 
@@ -528,21 +541,16 @@ enum LibraryViewModelError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case let .fetchFailed(section, reason):
-            "Failed to load \(section.displayName) – \(reason)"
+        case let .fetchFailed(.tracks, reason):
+            String(localized: "Failed to load tracks – \(reason)")
+        case let .fetchFailed(.albums, reason):
+            String(localized: "Failed to load albums – \(reason)")
+        case let .fetchFailed(.artists, reason):
+            String(localized: "Failed to load artists – \(reason)")
+        case let .fetchFailed(.playlists, reason):
+            String(localized: "Failed to load playlists – \(reason)")
         case let .statistics(reason):
-            "Failed to load library statistics – \(reason)"
-        }
-    }
-}
-
-private extension LibraryViewModel.Section {
-    var displayName: String {
-        switch self {
-        case .tracks: "tracks"
-        case .albums: "albums"
-        case .artists: "artists"
-        case .playlists: "playlists"
+            String(localized: "Failed to load library statistics – \(reason)")
         }
     }
 }

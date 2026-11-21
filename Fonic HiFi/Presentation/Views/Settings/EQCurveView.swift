@@ -9,6 +9,7 @@ import SwiftUI
 
 struct EQCurveView: View {
     let configuration: EqualizerConfiguration
+    @Environment(\.locale) private var locale
 
     private let minFreq: Float = 20
     private let maxFreq: Float = 20000
@@ -28,7 +29,45 @@ struct EQCurveView: View {
         }
         .frame(height: 120)
         .background(Color.black.opacity(0.2))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.small))
+        // The sliders carry each band; the curve reads as one summary.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Frequency response curve")
+        .accessibilityValue(Self.accessibilitySummary(for: configuration, locale: locale))
+        .accessibilityAddTraits(.isImage)
+    }
+
+    /// The curve's shape in three regions, such as "Bass +4 decibels, mids
+    /// -1 decibels, treble +3.5 decibels", or "Flat".
+    nonisolated static func accessibilitySummary(
+        for configuration: EqualizerConfiguration,
+        locale: Locale = .current,
+        bundle: Bundle = .main
+    ) -> String {
+        let bands = configuration.bands
+        guard bands.contains(where: { $0.gain != 0 }) else {
+            return String(localized: "Flat", bundle: bundle, locale: locale, comment: "Equalizer curve with every band at 0 dB")
+        }
+        func average(_ range: Range<Float>) -> String {
+            let gains = bands.filter { range.contains($0.frequency) }.map(\.gain)
+            let mean = gains.isEmpty ? 0 : gains.reduce(0, +) / Float(gains.count)
+            let rounded = (Double(mean) * 2).rounded() / 2
+            return rounded.formatted(
+                .number
+                    .precision(.fractionLength(0 ... 1))
+                    .sign(strategy: .always(includingZero: false))
+                    .locale(locale)
+            )
+        }
+        let bass = average(0 ..< 250)
+        let mids = average(250 ..< 4000)
+        let treble = average(4000 ..< 30000)
+        return String(
+            localized: "Bass \(bass) decibels, mids \(mids) decibels, treble \(treble) decibels",
+            bundle: bundle,
+            locale: locale,
+            comment: "VoiceOver summary of the equalizer curve. Each placeholder is an average gain."
+        )
     }
 
     private func drawGrid(context: GraphicsContext, size: CGSize) {
