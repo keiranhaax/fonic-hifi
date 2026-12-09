@@ -80,7 +80,7 @@ custom_rules:
     excluded:
       - "/Fonic HiFiTests/"
       - "/Fonic HiFiUITests/"
-    regex: "\\bTask\\s*(?:<[^\\n{}]*>)?\\s*\\.\\s*detached\\b|=\\s*\\.detached\\s*[({]|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+(?:Swift\\s*\\.\\s*)?Sendable\\b"
+    regex: "\\bTask\\s*(?:<[^\\n{}]*>)?\\s*\\.\\s*detached\\b|\\bTask\\b[^\\n;=]*=\\s*\\.detached\\s*[({]|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+(?:Swift\\s*\\.\\s*)?Sendable\\b"
     excluded_match_kinds:
       - comment
       - comment.mark
@@ -99,7 +99,7 @@ custom_rules:
       - "/Fonic HiFi Widget/"
       - "/Fonic HiFiTests/"
       - "/Fonic HiFiUITests/"
-    regex: "\\bLogger\\s*(?:\\.\\s*init\\s*)?\\(|\\bOSLog\\s*(?:\\.\\s*init\\s*)?\\(|\\bos_log\\s*\\(|\\bNSLogv?\\s*\\(|\\b(?:Logger|OSLog)\\s*=\\s*\\.init\\s*\\("
+    regex: "\\bLogger\\s*(?:\\.\\s*init\\s*)?\\(|\\bOSLog\\s*(?:\\.\\s*init\\s*)?\\(|\\bos_log\\s*\\(|\\bNSLogv?\\s*\\(|\\b(?:Logger|OSLog)\\??\\s*=\\s*\\.init\\s*\\("
     excluded_match_kinds:
       - comment
       - comment.mark
@@ -112,7 +112,9 @@ custom_rules:
 
   presentation_no_model_context:
     name: "ModelContext in Presentation"
-    included: "/Fonic HiFi/Presentation/"
+    included:
+      - "/Fonic HiFi/Presentation/"
+      - "/Fonic HiFi/ContentView\\.swift$"
     regex: "\\b[Mm]odelContext\\b|\\bmainContext\\b|\\b[Mm]odelContainer\\b"
     excluded_match_kinds:
       - comment
@@ -126,7 +128,9 @@ custom_rules:
 
   presentation_no_engine_internals:
     name: "Playback internals in Presentation"
-    included: "/Fonic HiFi/Presentation/"
+    included:
+      - "/Fonic HiFi/Presentation/"
+      - "/Fonic HiFi/ContentView\\.swift$"
     regex: "\\b(AVAudioEngineAdapter|AudioKitEngineAdapter|AudioEngineService|AudioEngineManager|AudioEngineFactory|PlaybackController|AudioSessionManager|AudioSessionService|AudioQueueManager|QueueCoordinator|StateCoordinator)\\b"
     excluded_match_kinds:
       - comment
