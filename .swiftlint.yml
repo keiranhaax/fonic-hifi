@@ -99,7 +99,7 @@ custom_rules:
       - "/Fonic HiFi Widget/"
       - "/Fonic HiFiTests/"
       - "/Fonic HiFiUITests/"
-    regex: "\\bLogger\\s*(?:\\.\\s*init\\s*)?\\(|\\bOSLog\\s*(?:\\.\\s*init\\s*)?\\(|\\bos_log\\s*\\(|\\bNSLogv?\\s*\\("
+    regex: "\\bLogger\\s*(?:\\.\\s*init\\s*)?\\(|\\bOSLog\\s*(?:\\.\\s*init\\s*)?\\(|\\bos_log\\s*\\(|\\bNSLogv?\\s*\\(|\\b(?:Logger|OSLog)\\s*=\\s*\\.init\\s*\\("
     excluded_match_kinds:
       - comment
       - comment.mark
