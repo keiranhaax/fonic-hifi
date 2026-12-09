@@ -71,12 +71,16 @@ custom_rules:
     message: "Use Logger instead of print()"
     severity: error
 
+
   no_concurrency_escape_hatches:
     name: "Concurrency escape hatch"
     included:
       - "/Fonic HiFi/"
       - "/Fonic HiFi Widget/"
-    regex: "\\bTask\\.detached\\b|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+Sendable\\b"
+    excluded:
+      - "/Fonic HiFiTests/"
+      - "/Fonic HiFiUITests/"
+    regex: "\\bTask\\s*(?:<[^\\n{}]*>)?\\s*\\.\\s*detached\\b|=\\s*\\.detached\\s*[({]|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+(?:Swift\\s*\\.\\s*)?Sendable\\b"
     excluded_match_kinds:
       - comment
       - comment.mark
@@ -89,11 +93,13 @@ custom_rules:
 
   log_through_log_logger:
     name: "Logging outside Log.logger"
-    included:
-      - "/Fonic HiFi/"
+    included: "/Fonic HiFi/"
+    excluded:
+      - "/Fonic HiFi/Utils/Logging/"
       - "/Fonic HiFi Widget/"
-    excluded: "/Fonic HiFi/Utils/Logging/"
-    regex: "\\bLogger\\s*\\(|\\bos_log\\s*\\(|\\bNSLog\\s*\\("
+      - "/Fonic HiFiTests/"
+      - "/Fonic HiFiUITests/"
+    regex: "\\bLogger\\s*(?:\\.\\s*init\\s*)?\\(|\\bOSLog\\s*(?:\\.\\s*init\\s*)?\\(|\\bos_log\\s*\\(|\\bNSLogv?\\s*\\("
     excluded_match_kinds:
       - comment
       - comment.mark
@@ -101,13 +107,13 @@ custom_rules:
       - doccomment
       - doccomment.field
       - string
-    message: "Log through Log.logger(_:) so categories and LogPrivacy apply; do not create Logger, os_log or NSLog calls directly."
+    message: "In the app target, log through Log.logger(_:) so categories and LogPrivacy apply; do not create Logger, OSLog, os_log or NSLog calls directly."
     severity: error
 
   presentation_no_model_context:
     name: "ModelContext in Presentation"
     included: "/Fonic HiFi/Presentation/"
-    regex: "\\b[Mm]odelContext\\b"
+    regex: "\\b[Mm]odelContext\\b|\\bmainContext\\b|\\b[Mm]odelContainer\\b"
     excluded_match_kinds:
       - comment
       - comment.mark
@@ -115,13 +121,13 @@ custom_rules:
       - doccomment
       - doccomment.field
       - string
-    message: "Views write through TrackDataActor, DataManager or LibraryRepository, not a ModelContext."
+    message: "Views write through TrackDataActor, DataManager or LibraryRepository, not a ModelContext, mainContext or ModelContainer."
     severity: error
 
   presentation_no_engine_internals:
     name: "Playback internals in Presentation"
     included: "/Fonic HiFi/Presentation/"
-    regex: "\\b(AVAudioEngineAdapter|AudioKitEngineAdapter|AudioEngineManager|AudioEngineFactory|PlaybackController|AudioSessionManager)\\b"
+    regex: "\\b(AVAudioEngineAdapter|AudioKitEngineAdapter|AudioEngineService|AudioEngineManager|AudioEngineFactory|PlaybackController|AudioSessionManager|AudioSessionService|AudioQueueManager|QueueCoordinator|StateCoordinator)\\b"
     excluded_match_kinds:
       - comment
       - comment.mark
@@ -129,5 +135,5 @@ custom_rules:
       - doccomment
       - doccomment.field
       - string
-    message: "Views drive playback through AudioEngineFacade, not engine adapters, the engine manager or factory, PlaybackController or AudioSessionManager."
+    message: "Views drive playback through AudioEngineFacade, not engine adapters or AudioEngineService, the engine manager or factory, PlaybackController, the session, queue or state coordinators."
     severity: error
