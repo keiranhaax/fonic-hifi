@@ -14,7 +14,5 @@
 
 ## Observability Checklist
 
-1. Select an existing `LogCategory` (see `Utils/Logging/Log.swift`) or add a new entry within the matching domain namespace when necessary.
-2. Redact filesystem details with `LogPrivacy.filename(_:)` and clamp long metadata via `LogPrivacy.truncated(_:limit:)` before logging.
-3. Wrap optional counters with `Metrics.increment` only after calling `Metrics.enable(true)` (e.g., in debug builds or test harnesses).
-4. Document instrumentation changes alongside their source and tests, including data-redaction boundaries. Do not publish raw logs or private operational records.
+1. Wrap optional counters with `Metrics.increment` only after calling `Metrics.enable(true)` (e.g., in debug builds or test harnesses).
+2. Do not publish raw logs or private operational records.
