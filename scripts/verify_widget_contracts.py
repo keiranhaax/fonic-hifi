@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import difflib
 import os
 from pathlib import Path
@@ -24,25 +25,37 @@ APP_CONTRACT_ROOT = Path("Fonic HiFi/Shared")
 WIDGET_CONTRACT_ROOT = Path("Fonic HiFi Widget/Shared")
 APP_SOURCE_ROOT = Path("Fonic HiFi")
 WIDGET_SOURCE_ROOT = Path("Fonic HiFi Widget")
-# Intent metadata that decides how the system presents and routes an intent.
+# Intent metadata that decides how the system presents, routes and runs an intent.
 INTENT_MEMBERS = (
     "title",
     "description",
     "openAppWhenRun",
     "supportedModes",
+    "allowedExecutionTargets",
     "parameterSummary",
     "authenticationPolicy",
     "isDiscoverable",
 )
 # Configuration intents that live only in the widget extension have no app counterpart.
 WIDGET_LOCAL_INTENT_PROTOCOLS = {"WidgetConfigurationIntent", "ControlConfigurationIntent"}
-TYPE_DECLARATION = re.compile(r"\b(?:struct|extension)\s+(\w+)\b([^{]*)\{")
+LEXICAL_START = re.compile(r'//|/\*|#*"')
+BLOCK_COMMENT_TOKEN = re.compile(r"/\*|\*/")
+RAW_STRING_START = re.compile(r'#+"')
+DIRECTIVE = re.compile(r"^[ \t]*#(if|elseif|else|endif)\b([^\n]*)", re.MULTILINE)
+TYPE_DECLARATION = re.compile(r"\b(struct|class|enum|actor|protocol|extension)\s+(\w+(?:\s*\.\s*\w+)*)([^{]*)\{")
+NOT_TYPE_NAMES = {"func", "var", "let", "subscript", "init", "deinit"}
 STATIC_MEMBER = re.compile(r"\bstatic\s+(?:let|var)\s+(\w+)\b")
-PARAMETER_ATTRIBUTE = re.compile(r"@Parameter\b")
+PARAMETER_ATTRIBUTE = re.compile(r"@(?:AppIntents\s*\.\s*)?(?:Parameter|IntentParameter)\b")
+ATTRIBUTE = re.compile(r"@\w+(?:\s*\.\s*\w+)*")
 PARAMETER_VARIABLE = re.compile(
-    r"\s*(?:@\w+\s*)*(?:(?:public|internal|fileprivate|private)\s+)?var\s+(\w+)\s*:"
+    r"(?:(?:public|internal|fileprivate|private|package)(?:\s*\(\s*set\s*\))?\s+|nonisolated\s+)*var\s+(\w+)\s*:"
 )
+GETTER = re.compile(r"get\s*\{")
+RETURN = re.compile(r"return\b")
+CODE_PUNCTUATION = re.compile(r" ?([()\[\]{},:.]) ?")
 BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+CONTINUATION_CHARACTERS = set(".+-*/%&|^?:=<>")
+WHITESPACE = " \t\r\n"
 # Direct swiftc invocation under prerelease Xcode otherwise inherits the host OS
 # as its minimum target, which can make the toolchain's standard library unloadable.
 HOST_DEPLOYMENT_TARGET = "15.0"
@@ -146,50 +159,137 @@ def verify_semantic_mirrors(
         raise VerificationFailure(f"Semantic widget contract drift in {filename}:\n{difference}")
 
 
-def strip_comments(text: str) -> tuple[str, str]:
-    """Remove Swift comments. Return the code and a same-length mask whose string literal
-    contents are blanked, so brackets inside strings do not count."""
-    code: list[str] = []
-    mask: list[str] = []
-    index, length = 0, len(text)
-    while index < length:
-        if text.startswith("//", index):
-            end = text.find("\n", index)
-            index = length if end == -1 else end
+def block_comment_end(text: str, start: int) -> int:
+    depth = 0
+    for token in BLOCK_COMMENT_TOKEN.finditer(text, start):
+        depth += 1 if token.group() == "/*" else -1
+        if depth == 0:
+            return token.end()
+    raise VerificationFailure("Unterminated block comment")
+
+
+def string_literal_end(text: str, start: int) -> int:
+    """End of the string literal at start, including raw, multi-line and interpolated forms."""
+    hashes = 0
+    while text.startswith("#", start + hashes):
+        hashes += 1
+    quote = '"""' if text.startswith('"""', start + hashes) else '"'
+    closing = quote + "#" * hashes
+    escape = "\\" + "#" * hashes
+    index = start + hashes + len(quote)
+    while index < len(text):
+        if text.startswith(escape, index):
+            after = index + len(escape)
+            index = interpolation_end(text, after) if text.startswith("(", after) else after + 1
+        elif text.startswith(closing, index):
+            return index + len(closing)
+        elif quote == '"' and text[index] == "\n":
+            break
+        else:
+            index += 1
+    raise VerificationFailure("Unterminated string literal")
+
+
+def interpolation_end(text: str, start: int) -> int:
+    depth = 0
+    index = start
+    while index < len(text):
+        if text[index] == '"' or RAW_STRING_START.match(text, index):
+            index = string_literal_end(text, index)
             continue
-        if text.startswith("/*", index):
-            depth = 0
-            while index < length:
-                if text.startswith("/*", index):
-                    depth += 1
-                    index += 2
-                elif text.startswith("*/", index):
-                    depth -= 1
-                    index += 2
-                    if depth == 0:
-                        break
-                else:
-                    index += 1
-            code.append(" ")
-            mask.append(" ")
-            continue
-        if text[index] == '"':
-            delimiter = '"""' if text.startswith('"""', index) else '"'
-            end = index + len(delimiter)
-            while end < length and not text.startswith(delimiter, end):
-                if delimiter == '"' and text[end] == "\n":
-                    break
-                end += 2 if text[end] == "\\" else 1
-            end = min(end + len(delimiter), length)
-            literal = text[index:end]
-            code.append(literal)
-            mask.append(literal[0] + " " * (len(literal) - 2) + literal[-1] if len(literal) >= 2 else " ")
-            index = end
-            continue
-        code.append(text[index])
-        mask.append(text[index])
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index + 1
         index += 1
-    return "".join(code), "".join(mask)
+    raise VerificationFailure("Unterminated string interpolation")
+
+
+class SwiftSource:
+    """A Swift file with comments removed. The mask keeps only the quotes of each string literal so
+    brackets and keywords inside literals never count; literal flags let normalization keep literal
+    text exactly. #if branches are recorded so members can be compared branch by branch."""
+
+    def __init__(self, path: Path, text: str) -> None:
+        self.path = path
+        code: list[str] = []
+        mask: list[str] = []
+        literal: list[str] = []
+        index = 0
+        while index < len(text):
+            match = LEXICAL_START.search(text, index)
+            stop = len(text) if match is None else match.start()
+            chunk = text[index:stop]
+            code.append(chunk)
+            mask.append(chunk)
+            literal.append("0" * len(chunk))
+            if match is None:
+                break
+            token = match.group()
+            if token == "//":
+                newline = text.find("\n", stop)
+                index = len(text) if newline == -1 else newline
+            elif token == "/*":
+                index = block_comment_end(text, stop)
+                code.append(" ")
+                mask.append(" ")
+                literal.append("0")
+            else:
+                try:
+                    index = string_literal_end(text, stop)
+                except VerificationFailure as error:
+                    raise VerificationFailure(f"{error} in {path}") from None
+                code.append(text[stop:index])
+                mask.append('"' + " " * (index - stop - 2) + '"')
+                literal.append("1" * (index - stop))
+        self.code = "".join(code)
+        self.mask = "".join(mask)
+        self.literal = "".join(literal)
+        self.condition_marks = [0]
+        self.condition_paths: list[tuple[str, ...]] = [()]
+        branches: list[list[str]] = []
+        for directive in DIRECTIVE.finditer(self.mask):
+            keyword, condition = directive.group(1), " ".join(directive.group(2).split())
+            if keyword == "if":
+                branches.append([condition])
+            elif not branches:
+                raise VerificationFailure(f"Unbalanced #{keyword} in {path}")
+            elif keyword == "endif":
+                branches.pop()
+            else:
+                branches[-1].append(condition if keyword == "elseif" else "else")
+            self.condition_marks.append(directive.end())
+            self.condition_paths.append(tuple(" / ".join(branch) for branch in branches))
+        if branches:
+            raise VerificationFailure(f"Unterminated #if in {path}")
+
+    def condition(self, position: int) -> tuple[str, ...]:
+        return self.condition_paths[bisect.bisect_right(self.condition_marks, position) - 1]
+
+    def normalized(self, start: int, end: int) -> str:
+        """Collapse whitespace outside string literals and keep literal text exactly."""
+        parts = []
+        index = start
+        while index < end:
+            in_literal = self.literal[index] == "1"
+            stop = self.literal.find("0" if in_literal else "1", index, end)
+            stop = end if stop == -1 else stop
+            segment = self.code[index:stop]
+            parts.append(segment if in_literal else CODE_PUNCTUATION.sub(r"\1", re.sub(r"\s+", " ", segment)))
+            index = stop
+        return "".join(parts).strip()
+
+
+def conditional_key(name: str, condition: tuple[str, ...]) -> str:
+    return f"{name} [#if {' > '.join(condition)}]" if condition else name
+
+
+def skip_whitespace(text: str, index: int, end: int) -> int:
+    while index < end and text[index] in WHITESPACE:
+        index += 1
+    return index
 
 
 def closing_bracket(mask: str, start: int, context: str) -> int:
@@ -206,9 +306,9 @@ def closing_bracket(mask: str, start: int, context: str) -> int:
     raise VerificationFailure(f"Unterminated declaration while reading {context}")
 
 
-def bracket_depth(mask: str, end: int) -> int:
+def bracket_depth(mask: str, start: int, position: int) -> int:
     depth = 0
-    for character in mask[:end]:
+    for character in mask[start:position]:
         if character in BRACKET_PAIRS:
             depth += 1
         elif character in ")]}":
@@ -216,10 +316,12 @@ def bracket_depth(mask: str, end: int) -> int:
     return depth
 
 
-def expression_end(mask: str, start: int) -> int:
-    """End of an expression that starts at `start`: a newline or closing bracket at depth 0."""
+def expression_end(mask: str, start: int, end: int) -> int:
+    """End of the expression at start: a semicolon, a closing bracket or a line break at depth 0,
+    unless the next line continues the expression or this line ends with an operator."""
     depth = 0
-    for index in range(start, len(mask)):
+    index = start
+    while index < end:
         character = mask[index]
         if character in BRACKET_PAIRS:
             depth += 1
@@ -227,153 +329,305 @@ def expression_end(mask: str, start: int) -> int:
             if depth == 0:
                 return index
             depth -= 1
-        elif character in "\n;" and depth == 0:
+        elif depth == 0 and character == ";":
             return index
-    return len(mask)
-
-
-def normalized(source: str) -> str:
-    collapsed = re.sub(r"\s+", " ", source).strip()
-    return re.sub(r"\s*([()\[\],:])\s*", r"\1", collapsed)
-
-
-def skip_whitespace(mask: str, index: int) -> int:
-    while index < len(mask) and mask[index].isspace():
+        elif depth == 0 and character == "\n":
+            following = skip_whitespace(mask, index, end)
+            previous = mask[start:index].rstrip()[-1:]
+            if (following < end and mask[following] in CONTINUATION_CHARACTERS) or (
+                previous and previous in CONTINUATION_CHARACTERS
+            ):
+                index = following
+                continue
+            return index
         index += 1
-    return index
+    return end
 
 
-def member_value(code: str, mask: str, start: int, context: str) -> str:
-    """Initializer or computed body of a declaration whose name ends at `start`."""
-    index = start
-    while index < len(mask):
+def computed_value(source: SwiftSource, open_index: int, close_index: int, context: str) -> str:
+    """A computed body as its single returned expression when it has one, else the whole body."""
+    mask = source.mask
+    start = skip_whitespace(mask, open_index + 1, close_index)
+    stop = close_index
+    while stop > start and mask[stop - 1] in WHITESPACE:
+        stop -= 1
+    getter = GETTER.match(mask, start)
+    if getter:
+        inner_close = closing_bracket(mask, getter.end() - 1, context)
+        if skip_whitespace(mask, inner_close + 1, close_index) == close_index:
+            return computed_value(source, getter.end() - 1, inner_close, context)
+    returned = RETURN.match(mask, start)
+    if returned:
+        start = skip_whitespace(mask, returned.end(), stop)
+    if expression_end(mask, start, stop) < stop:
+        return source.normalized(open_index, close_index + 1)
+    return source.normalized(start, stop)
+
+
+def member_value(source: SwiftSource, index: int, end: int, context: str) -> str:
+    """Initializer or computed body of the declaration whose name ends at index."""
+    mask = source.mask
+    while index < end:
         character = mask[index]
         if character == "=" and not mask.startswith("==", index):
-            value_start = skip_whitespace(mask, index + 1)
-            return normalized(code[value_start:expression_end(mask, value_start)])
+            value_start = skip_whitespace(mask, index + 1, end)
+            return source.normalized(value_start, expression_end(mask, value_start, end))
         if character == "{":
-            return normalized(code[index:closing_bracket(mask, index, context) + 1])
+            return computed_value(source, index, closing_bracket(mask, index, context), context)
         if character in "([":
             index = closing_bracket(mask, index, context) + 1
             continue
-        if character in "\n;}":
+        if character in "\n;":
+            following = skip_whitespace(mask, index, end)
+            if following < end and mask[following] in "={":
+                index = following
+                continue
+            return ""
+        if character == "}":
             return ""
         index += 1
     return ""
 
 
-def intent_members(code: str, mask: str, context: str) -> Dict[str, str]:
-    members: Dict[str, str] = {}
-    for match in STATIC_MEMBER.finditer(mask):
+def intent_members(
+    source: SwiftSource, start: int, end: int, relative: int, context: str, members: Dict[str, str]
+) -> None:
+    for match in STATIC_MEMBER.finditer(source.mask, start, end):
         name = match.group(1)
-        if name not in INTENT_MEMBERS or bracket_depth(mask, match.start()) != 0:
+        if name not in INTENT_MEMBERS or bracket_depth(source.mask, start, match.start()) != 0:
             continue
-        value = member_value(code, mask, match.end(), f"{context}.{name}")
+        value = member_value(source, match.end(), end, f"{context}.{name}")
         if not value:
             raise VerificationFailure(f"Cannot read the value of {context}.{name}")
-        members[name] = value
-    return members
+        key = conditional_key(name, source.condition(match.start())[relative:])
+        if key in members:
+            raise VerificationFailure(f"{context}.{key} is declared twice")
+        members[key] = value
 
 
-def intent_parameters(code: str, mask: str, context: str) -> list[tuple[str, str, str, str]]:
-    parameters = []
-    for match in PARAMETER_ATTRIBUTE.finditer(mask):
-        if bracket_depth(mask, match.start()) != 0:
+def intent_parameters(source: SwiftSource, start: int, end: int, relative: int, context: str, parameters: list) -> None:
+    mask = source.mask
+    for match in PARAMETER_ATTRIBUTE.finditer(mask, start, end):
+        if bracket_depth(mask, start, match.start()) != 0:
             continue
-        index = skip_whitespace(mask, match.end())
+        index = skip_whitespace(mask, match.end(), end)
         arguments = ""
-        if index < len(mask) and mask[index] == "(":
+        if index < end and mask[index] == "(":
             close = closing_bracket(mask, index, f"{context} @Parameter")
-            arguments = normalized(code[index:close + 1])
+            arguments = source.normalized(index, close + 1)
             index = close + 1
+        attributes = []
+        while True:
+            index = skip_whitespace(mask, index, end)
+            attribute = ATTRIBUTE.match(mask, index)
+            if attribute is None:
+                break
+            attribute_end = attribute.end()
+            after = skip_whitespace(mask, attribute_end, end)
+            if after < end and mask[after] == "(":
+                attribute_end = closing_bracket(mask, after, f"{context} attribute") + 1
+            attributes.append(source.normalized(index, attribute_end))
+            index = attribute_end
         variable = PARAMETER_VARIABLE.match(mask, index)
         if variable is None:
             raise VerificationFailure(f"Cannot read an @Parameter declaration in {context}")
-        type_start = variable.end()
+        type_start = skip_whitespace(mask, variable.end(), end)
         type_end = type_start
-        while type_end < len(mask) and mask[type_end] not in "=\n{;":
+        while type_end < end and mask[type_end] not in "={;\n":
             type_end = closing_bracket(mask, type_end, context) + 1 if mask[type_end] in "([" else type_end + 1
+        type_text = source.normalized(type_start, type_end)
+        if not type_text:
+            raise VerificationFailure(f"Cannot read the type of @Parameter {variable.group(1)} in {context}")
         default = ""
-        if type_end < len(mask) and mask[type_end] == "=":
-            value_start = skip_whitespace(mask, type_end + 1)
-            default = normalized(code[value_start:expression_end(mask, value_start)])
-        parameters.append((variable.group(1), normalized(code[type_start:type_end]), arguments, default))
-    return parameters
+        following = skip_whitespace(mask, type_end, end)
+        if following < end and mask[following] == "=":
+            value_start = skip_whitespace(mask, following + 1, end)
+            default = source.normalized(value_start, expression_end(mask, value_start, end))
+        key = conditional_key(variable.group(1), source.condition(match.start())[relative:])
+        parameters.append((key, type_text, arguments, default, tuple(attributes)))
 
 
-def conformance_list(clause: str) -> list[str]:
-    clause = clause.strip()
-    if clause.startswith("<"):
-        clause = clause[clause.find(">") + 1:].strip() if ">" in clause else ""
-    if not clause.startswith(":"):
-        return []
-    clause = re.split(r"\bwhere\b", clause[1:])[0]
-    return [normalized(part) for part in clause.split(",") if part.strip()]
+def split_top_level(text: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for character in text:
+        if character in "<([":
+            depth += 1
+        elif character in ">)]":
+            depth -= 1
+        if character == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(character)
+    parts.append("".join(current))
+    return [" ".join(part.split()) for part in parts if part.strip()]
 
 
-def intent_declarations(sources: Iterable[Path], names: set[str] | None) -> Dict[str, Dict[str, object]]:
-    """Merge struct and extension declarations per type: conformances, intent metadata, @Parameters."""
-    declarations: Dict[str, Dict[str, object]] = {}
+def parse_header(header: str) -> tuple[bool, list[str]]:
+    """Whether a type header is generic or constrained, and the conformances it lists."""
+    header = " ".join(header.split())
+    generic = header.startswith("<")
+    if generic:
+        depth = 0
+        for index, character in enumerate(header):
+            depth += {"<": 1, ">": -1}.get(character, 0)
+            if depth == 0:
+                header = header[index + 1:].strip()
+                break
+    where = re.search(r"\bwhere\b", header)
+    if where:
+        generic = True
+        header = header[:where.start()].strip()
+    if not header.startswith(":"):
+        return generic, []
+    names = [re.sub(r"\s*\.\s*", ".", part) for part in split_top_level(header[1:])]
+    return generic, [re.sub(r"^AppIntents\.", "", name) for name in names]
+
+
+def base_name(name: str) -> str:
+    return re.sub(r"<.*", "", name).split(" ")[-1]
+
+
+def scan_declarations(sources: Iterable[SwiftSource], declarations: Dict[str, dict]) -> None:
+    """Record type declarations by qualified name (struct and extension merged) and protocol inheritance."""
+    types, protocols = declarations["types"], declarations["protocols"]
     for source in sources:
-        text = source.read_text(encoding="utf-8")
-        if names is None and "Intent" not in text:
-            continue
-        if names is not None and not any(re.search(rf"\b(?:struct|extension)\s+{name}\b", text) for name in names):
-            continue
-        code, mask = strip_comments(text)
-        for match in TYPE_DECLARATION.finditer(mask):
-            name = match.group(1)
-            if names is not None and name not in names:
+        scopes: list[tuple[int, str]] = []
+        for match in TYPE_DECLARATION.finditer(source.mask):
+            kind, name = match.group(1), re.sub(r"\s+", "", match.group(2))
+            if name in NOT_TYPE_NAMES:
                 continue
-            context = f"{source.name}:{name}"
             open_index = match.end() - 1
-            close_index = closing_bracket(mask, open_index, context)
-            body_code = code[open_index + 1:close_index]
-            body_mask = mask[open_index + 1:close_index]
-            entry = declarations.setdefault(name, {"conformances": set(), "members": {}, "parameters": []})
-            entry["conformances"].update(conformance_list(match.group(2)))
-            for member, value in intent_members(body_code, body_mask, context).items():
-                if member in entry["members"]:
-                    raise VerificationFailure(f"{name}.{member} is declared twice")
-                entry["members"][member] = value
-            entry["parameters"].extend(intent_parameters(body_code, body_mask, context))
-    return declarations
+            close_index = closing_bracket(source.mask, open_index, f"{source.path.name}:{name}")
+            while scopes and scopes[-1][0] < match.start():
+                scopes.pop()
+            qualified = name if kind == "extension" or not scopes else f"{scopes[-1][1]}.{name}"
+            scopes.append((close_index, qualified))
+            generic, conformances = parse_header(match.group(3))
+            if kind == "protocol":
+                protocols.setdefault(qualified, []).extend(conformances)
+                continue
+            # A #if around the main declaration decides whether the type exists, so its members and
+            # header conformances are compared relative to it; an extension's #if stays part of them.
+            condition = source.condition(match.start())
+            relative = len(condition) if kind != "extension" else 0
+            entry = types.setdefault(qualified, {"generic": False, "conformances": set(), "bodies": []})
+            entry["generic"] = entry["generic"] or generic
+            entry["conformances"].update((conformance, condition[relative:]) for conformance in conformances)
+            entry["bodies"].append((source, open_index + 1, close_index, relative))
+
+
+def leaf_conformances(conformances: Iterable[tuple[str, tuple[str, ...]]], protocols: Dict[str, list]) -> set:
+    """Conformances with protocols declared in the same target replaced by what they inherit."""
+    leaves, seen = set(), set()
+    pending = list(conformances)
+    while pending:
+        name, condition = pending.pop()
+        if (name, condition) in seen:
+            continue
+        seen.add((name, condition))
+        inherited = protocols.get(base_name(name))
+        if inherited is None:
+            leaves.add((name, condition))
+        else:
+            pending.extend((parent, condition) for parent in inherited)
+    return leaves
+
+
+def new_declarations() -> Dict[str, dict]:
+    return {"types": {}, "protocols": {}}
+
+
+def app_declarations(app_root: Path, names: set) -> Dict[str, dict]:
+    """Scan the app files that mention a stub, then the files that declare protocols those intents use."""
+    files = sorted(app_root.rglob("*.swift"))
+    texts = {path: path.read_text(encoding="utf-8") for path in files}
+    declarations = new_declarations()
+    scanned: set = set()
+
+    def scan(paths: Iterable[Path]) -> None:
+        fresh = [path for path in paths if path not in scanned]
+        scanned.update(fresh)
+        scan_declarations((SwiftSource(path, texts[path]) for path in fresh), declarations)
+
+    simple_names = {name.split(".")[-1] for name in names}
+    scan(path for path in files if any(simple in texts[path] for simple in simple_names))
+    searched: set = set()
+    while True:
+        wanted = set()
+        for name in names:
+            entry = declarations["types"].get(name)
+            if entry:
+                wanted.update(base_name(conformance) for conformance, _ in entry["conformances"])
+        for parents in declarations["protocols"].values():
+            wanted.update(base_name(parent) for parent in parents)
+        wanted -= set(declarations["protocols"]) | searched
+        if not wanted:
+            return declarations
+        searched |= wanted
+        patterns = [re.compile(rf"\bprotocol\s+{re.escape(name.split('.')[-1])}\b") for name in wanted]
+        scan(path for path in files if any(pattern.search(texts[path]) for pattern in patterns))
+
+
+def intent_summary(declarations: Dict[str, dict], name: str) -> Dict[str, object]:
+    entry = declarations["types"][name]
+    if entry["generic"]:
+        raise VerificationFailure(f"{name}: generic or constrained intent declarations are not supported")
+    members: Dict[str, str] = {}
+    parameters: list = []
+    for source, start, end, relative in entry["bodies"]:
+        context = f"{source.path.name}:{name}"
+        intent_members(source, start, end, relative, context, members)
+        intent_parameters(source, start, end, relative, context, parameters)
+    leaves = leaf_conformances(entry["conformances"], declarations["protocols"])
+    return {
+        "conformances": sorted(conditional_key(conformance, condition) for conformance, condition in leaves),
+        "metadata": members,
+        "parameters": sorted(parameters),
+    }
 
 
 def verify_intent_stubs(source_root: Path) -> None:
-    """Each App Intent the widget declares must match the app intent of the same name: merged
-    conformances, routing and presentation metadata, and @Parameter declarations."""
+    """Each App Intent the widget declares must match the app intent of the same name: conformances
+    (through local protocols), presentation, routing and execution metadata, and @Parameter
+    declarations, compared #if branch by #if branch."""
     widget_root = source_root / WIDGET_SOURCE_ROOT
     app_root = source_root / APP_SOURCE_ROOT
     for root in (widget_root, app_root):
         if not root.is_dir():
             raise VerificationFailure(f"Missing source directory: {root}")
 
-    widget_declarations = intent_declarations(sorted(widget_root.rglob("*.swift")), None)
-    stubs = {
-        name: entry
-        for name, entry in widget_declarations.items()
-        if any(conformance.endswith("Intent") for conformance in entry["conformances"])
-        and not entry["conformances"] & WIDGET_LOCAL_INTENT_PROTOCOLS
-    }
+    widget = new_declarations()
+    scan_declarations(
+        (SwiftSource(path, path.read_text(encoding="utf-8")) for path in sorted(widget_root.rglob("*.swift"))),
+        widget,
+    )
+    stubs = set()
+    for name, entry in widget["types"].items():
+        leaves = {
+            base_name(conformance).split(".")[-1]
+            for conformance, _ in leaf_conformances(entry["conformances"], widget["protocols"])
+        }
+        if any(leaf.endswith("Intent") for leaf in leaves) and not leaves & WIDGET_LOCAL_INTENT_PROTOCOLS:
+            stubs.add(name)
     if not stubs:
         raise VerificationFailure(f"No App Intent stubs found under {widget_root}")
-    app_declarations = intent_declarations(sorted(app_root.rglob("*.swift")), set(stubs))
+    app = app_declarations(app_root, stubs)
 
     problems = []
-    for name, stub in sorted(stubs.items()):
-        app_intent = app_declarations.get(name)
-        if app_intent is None:
+    for name in sorted(stubs):
+        if name not in app["types"]:
             problems.append(f"{name}: no app declaration with this name under {APP_SOURCE_ROOT}")
             continue
-        comparisons = (
-            ("conformances", sorted(stub["conformances"]), sorted(app_intent["conformances"])),
-            ("metadata", stub["members"], app_intent["members"]),
-            ("parameters", sorted(stub["parameters"]), sorted(app_intent["parameters"])),
-        )
-        for label, widget_value, app_value in comparisons:
-            if widget_value != app_value:
-                problems.append(f"{name}: {label} differ (widget {widget_value!r}, app {app_value!r})")
+        widget_summary = intent_summary(widget, name)
+        app_summary = intent_summary(app, name)
+        for label in ("conformances", "metadata", "parameters"):
+            if widget_summary[label] != app_summary[label]:
+                problems.append(
+                    f"{name}: {label} differ (widget {widget_summary[label]!r}, app {app_summary[label]!r})"
+                )
     if problems:
         raise VerificationFailure("Widget intent stubs drifted from the app intents:\n" + "\n".join(problems))
 
