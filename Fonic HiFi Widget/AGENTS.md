@@ -15,4 +15,4 @@ These instructions extend the repository root guide for `Fonic HiFi Widget/`.
 
 ## Verification
 
-- Test affected placeholder, snapshot, timeline, empty, stale, missing-artwork, and corrupted-data behavior.
+- Test affected placeholder, snapshot, timeline, empty, stale, missing-artwork, and corrupted-data behavior. Verify intent configuration and routing when affected.
