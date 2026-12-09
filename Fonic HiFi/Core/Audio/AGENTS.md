@@ -5,7 +5,7 @@ These instructions extend the repository root guide for `Core/Audio/`.
 ## Ownership and State
 
 - Keep one playback source of truth. Route UI-facing behavior through `AudioEngineFacade` and the established controller, engine manager/factory, queue, playback-state, coordinator, and audio-session boundaries.
-- Unrelated services must not manipulate engine adapters, and views and services must not duplicate playback, queue, progress, or Now Playing state.
+- SwiftUI views and unrelated services must not manipulate engine adapters or duplicate playback, queue, progress, or Now Playing state.
 - Engine selection (`AudioEngineFactory.selectEngineType`): an explicit, available preference wins when it can decode the format and meets the EQ requirement. Otherwise the default engine that Settings shows (`AudioEnginePreference.defaultEngine`, native AVAudioEngine) is used whenever it is available, can decode the format, and meets the EQ requirement. AudioKit is an explicit choice or an availability/format fallback. Performance mode does not select the engine, and selection does not persist a preference. Do not replace this with a fixed format-to-engine split.
 - Preserve coherent transitions across load, play, pause, seek, completion, queue advance, engine switch, interruption, route change, background playback, remote commands, and Now Playing metadata.
 - Asynchronous playback results (completions, crossfade completions, initialization) are generation-scoped; validate against the active generation before mutating state, and do not remove or bypass these guards.
@@ -24,3 +24,4 @@ These instructions extend the repository root guide for `Core/Audio/`.
 - Treat internal “bit-perfect” status as eligibility, not proof. Conclusive claims require the source format, actual output format, route, volume, resampling path, and every DSP stage to be measured on the intended physical output.
 - Generated tones and temporary audio files are valid for logic tests. Decoder and transition claims require representative real tracks and formats.
 - Exercise the applicable interruption, route, background, remote-command, seek, completion, and consecutive-track scenario.
+- Performance work requires comparable before-and-after measurements; do not present suspicion or graph inspection as measured improvement.
