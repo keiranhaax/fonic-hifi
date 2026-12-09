@@ -2,8 +2,6 @@
 
 ## Logging Taxonomy
 
-All logging MUST route through `Log.logger(_:)` using the taxonomy in `Fonic HiFi/Utils/Logging/Log.swift`.
-
 - Add new `LogCategory` entries only when existing domains don't cover a scenario
 - Redact filesystem details with `LogPrivacy.filename(_:)`
 - Clamp long metadata via `LogPrivacy.truncated(_:limit:)` before logging

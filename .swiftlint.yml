@@ -86,3 +86,20 @@ custom_rules:
       - string
     message: "Task.detached, nonisolated(unsafe) and @unchecked Sendable bypass strict concurrency. A narrow exception needs a documented invariant, race-oriented tests and a scoped swiftlint:disable."
     severity: error
+
+  log_through_log_logger:
+    name: "Logging outside Log.logger"
+    included:
+      - "/Fonic HiFi/"
+      - "/Fonic HiFi Widget/"
+    excluded: "/Fonic HiFi/Utils/Logging/"
+    regex: "\\bLogger\\s*\\(|\\bos_log\\s*\\(|\\bNSLog\\s*\\("
+    excluded_match_kinds:
+      - comment
+      - comment.mark
+      - comment.url
+      - doccomment
+      - doccomment.field
+      - string
+    message: "Log through Log.logger(_:) so categories and LogPrivacy apply; do not create Logger, os_log or NSLog calls directly."
+    severity: error

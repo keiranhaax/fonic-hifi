@@ -43,7 +43,7 @@ Stop the affected operation and report the condition below; continue independent
 ## Privacy and Safety
 
 - Follow `.swiftlint.yml` and the SwiftFormat behavior configured by the Makefile. Do not disable lint, compiler, test, or concurrency checks to make a change pass.
-- `print()` is prohibited by lint. Route logs through `Log.logger(_:)`; never log raw paths, bookmarks, lyrics, prompts, transcripts, library metadata, user exports, secrets, credentials, or bearer-like identifiers. Use `LogPrivacy` and appropriate OSLog privacy.
+- `print()` is prohibited by lint. Never log raw paths, bookmarks, lyrics, prompts, transcripts, library metadata, user exports, secrets, credentials, or bearer-like identifiers. Use `LogPrivacy` and appropriate OSLog privacy.
 - Treat agent and editor settings (for example `.claude/`), MCP server configuration, auth files, environment files, and local tool configuration as sensitive. Do not inspect values unnecessarily or copy them into source or documentation.
 - Do not edit generated build products, result bundles, traces, caches, `xcuserdata`, tracked logs, or backup files as source.
 - Do not leave placeholders, fake production implementations, commented-out code, or TODO-based fixes. Controlled doubles, generated media, and in-memory stores are valid in tests when they exercise the real contract.
