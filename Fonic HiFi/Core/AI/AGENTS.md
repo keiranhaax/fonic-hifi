@@ -18,6 +18,4 @@ These instructions extend the repository root guide for `Core/AI/`.
 
 ## Verification
 
-- Verify unfamiliar or version-sensitive iOS and Foundation Models API claims against current Apple documentation or the selected SDK; use available domain references when helpful.
-- For behavior changes, test the affected fallback, generation-failure, output-validation, identifier, limit, re-fetching, and cancellation contracts. New or substantially changed generation pipelines need coverage of all these boundaries; use the root Validation Policy for non-behavioral edits.
-- Simulator success does not verify Apple Intelligence availability or performance. Validate supported behavior on eligible hardware before making device-support claims.
+- For behavior changes, test the affected fallback, generation-failure, output-validation, identifier, limit, re-fetching, and cancellation contracts. New or substantially changed generation pipelines need coverage of all these boundaries.

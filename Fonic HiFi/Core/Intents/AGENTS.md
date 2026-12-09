@@ -14,4 +14,4 @@ These instructions extend the repository root guide for `Core/Intents/`.
 - Fail safely when the app process, dependency provider, audio engine, library, shared state, or requested track is unavailable.
 - Do not imply that playback or mutation succeeded when the containing app could not complete the action.
 - For behavior changes, test affected parameter-resolution, routing, dependency, data, cancellation, and degraded-response contracts.
-- For code changes, build the containing app and any affected extension, and verify the changed intent path when the platform harness permits it. Use the root Validation Policy for non-behavioral edits.
+- For code changes, verify the changed intent path when the platform harness permits it.
