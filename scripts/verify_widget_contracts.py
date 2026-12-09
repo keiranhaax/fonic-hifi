@@ -22,6 +22,17 @@ CONTRACT_FILES = (
 )
 APP_CONTRACT_ROOT = Path("Fonic HiFi/Shared")
 WIDGET_CONTRACT_ROOT = Path("Fonic HiFi Widget/Shared")
+APP_INTENT_ROOT = Path("Fonic HiFi/Core/Intents")
+WIDGET_INTENT_STUBS = Path("Fonic HiFi Widget/Intents/WidgetIntents.swift")
+INTENT_STRUCT = re.compile(
+    r"^(?:(?:public|internal|fileprivate|private)\s+)?struct\s+(\w+)\s*:\s*([^{]+)\{(.*?)^\}",
+    re.MULTILINE | re.DOTALL,
+)
+INTENT_STATIC = re.compile(
+    r"^\s*static\s+(?:let|var)\s+(title|description|openAppWhenRun)\b[^=\n]*=\s*(.+?)\s*$",
+    re.MULTILINE,
+)
+INTENT_PARAMETER = re.compile(r"@Parameter\b(?:\([^)]*\))?\s*var\s+(\w+)\s*:\s*([^=\n{]+)")
 # Direct swiftc invocation under prerelease Xcode otherwise inherits the host OS
 # as its minimum target, which can make the toolchain's standard library unloadable.
 HOST_DEPLOYMENT_TARGET = "15.0"
@@ -125,6 +136,48 @@ def verify_semantic_mirrors(
         raise VerificationFailure(f"Semantic widget contract drift in {filename}:\n{difference}")
 
 
+def intent_signatures(text: str) -> Dict[str, Dict[str, object]]:
+    signatures: Dict[str, Dict[str, object]] = {}
+    for match in INTENT_STRUCT.finditer(text):
+        name, conformances, body = match.groups()
+        signatures[name] = {
+            "conformances": sorted(part.strip() for part in conformances.split(",") if part.strip()),
+            "statics": dict(INTENT_STATIC.findall(body)),
+            "parameters": sorted((label, kind.strip()) for label, kind in INTENT_PARAMETER.findall(body)),
+        }
+    return signatures
+
+
+def verify_intent_stubs(source_root: Path) -> None:
+    """Each widget intent stub must match its app intent's name, conformances, title,
+    description, openAppWhenRun and @Parameter declarations."""
+    stub_source = source_root / WIDGET_INTENT_STUBS
+    app_root = source_root / APP_INTENT_ROOT
+    if not stub_source.is_file():
+        raise VerificationFailure(f"Missing widget intent stubs: {stub_source}")
+    if not app_root.is_dir():
+        raise VerificationFailure(f"Missing app intent directory: {app_root}")
+
+    stubs = intent_signatures(stub_source.read_text(encoding="utf-8"))
+    if not stubs:
+        raise VerificationFailure(f"No intent stubs found in {stub_source}")
+    app_intents: Dict[str, Dict[str, object]] = {}
+    for source in sorted(app_root.glob("*.swift")):
+        app_intents.update(intent_signatures(source.read_text(encoding="utf-8")))
+
+    problems = []
+    for name, stub in sorted(stubs.items()):
+        app_intent = app_intents.get(name)
+        if app_intent is None:
+            problems.append(f"{name}: no app intent with this name in {APP_INTENT_ROOT}")
+            continue
+        for key in ("conformances", "statics", "parameters"):
+            if stub[key] != app_intent[key]:
+                problems.append(f"{name}: {key} differ (widget {stub[key]!r}, app {app_intent[key]!r})")
+    if problems:
+        raise VerificationFailure("Widget intent stubs drifted from the app intents:\n" + "\n".join(problems))
+
+
 def compile_probe(
     swiftc: Path,
     sdk: Path,
@@ -201,6 +254,9 @@ def verify_contracts(source_root: Path, fixture_root: Path, *, verbose: bool) ->
     verify_semantic_mirrors(source_root, swiftc, environment=environment)
     if verbose:
         print("[PASS] mirrored_contracts_have_equivalent_parse_trees", flush=True)
+    verify_intent_stubs(source_root)
+    if verbose:
+        print("[PASS] widget_intent_stubs_match_app_intents", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="fonic-widget-contracts-") as temporary_directory:
         temporary_root = Path(temporary_directory)

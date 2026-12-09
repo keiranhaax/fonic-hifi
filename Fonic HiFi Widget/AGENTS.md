@@ -6,7 +6,6 @@ These instructions extend the repository root guide for `Fonic HiFi Widget/`.
 
 - The app and widget compile separately. Keep widget-side copies under `Shared/` wire-compatible with their app-side counterparts until they are intentionally unified.
 - Preserve App Group identifiers, keys, Codable field names, defaults, and backward decoding behavior. Treat changes as migrations and test old stored payloads.
-- Keep widget intent stubs synchronized with app-side App Intent names, parameters, titles, conformances, and routing assumptions.
 - Do not make the widget a second authority for playback, queue, or library state.
 
 ## Timeline and Degraded States

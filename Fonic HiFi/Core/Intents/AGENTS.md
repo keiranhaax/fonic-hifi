@@ -4,7 +4,6 @@ These instructions extend the repository root guide for `Core/Intents/`.
 
 ## Contracts and Routing
 
-- Keep app-side App Intent names, parameters, titles, conformances, and routing assumptions synchronized with widget-side stubs.
 - Route intent actions through the established dependency provider and playback/library authorities. Intents must not create parallel audio, queue, or persistence state.
 - Preserve parameter and identifier compatibility for donated, suggested, or previously configured intents.
 - Treat App Group keys and shared Codable payloads as persistent contracts; coordinate any migration with the widget target.
