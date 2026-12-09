@@ -80,7 +80,7 @@ custom_rules:
     excluded:
       - "/Fonic HiFiTests/"
       - "/Fonic HiFiUITests/"
-    regex: "\\bTask\\s*(?:<[^\\n{}]*>)?\\s*\\.\\s*detached\\b|\\bTask\\b[^\\n;=]*=\\s*\\.detached\\s*[({]|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+(?:Swift\\s*\\.\\s*)?Sendable\\b"
+    regex: "\\bTask\\s*(?:<[^\\n{}]*>)?\\s*\\.\\s*detached\\b|(?:=|\\breturn)\\s*\\.detached\\s*(?:\\{|\\(\\s*(?:priority|name|operation)\\s*:)|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+(?:Swift\\s*\\.\\s*)?Sendable\\b"
     excluded_match_kinds:
       - comment
       - comment.mark
