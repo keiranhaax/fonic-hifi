@@ -4,7 +4,6 @@ These instructions extend the repository root guide for `Fonic HiFi Widget/`.
 
 ## Shared Contracts
 
-- The app and widget compile separately. Keep widget-side copies under `Shared/` wire-compatible with their app-side counterparts until they are intentionally unified.
 - Preserve App Group identifiers, keys, Codable field names, defaults, and backward decoding behavior. Treat changes as migrations and test old stored payloads.
 - Do not make the widget a second authority for playback, queue, or library state.
 
@@ -16,6 +15,4 @@ These instructions extend the repository root guide for `Fonic HiFi Widget/`.
 
 ## Verification
 
-- For code or UI changes, build the containing app and widget extension; use the root Validation Policy for comments and documentation.
-- Test old and current shared payloads when serialization changes; test affected placeholder, snapshot, timeline, empty, stale, missing-artwork, and corrupted-data behavior.
-- Verify intent configuration and routing when affected. Simulator rendering is useful visual evidence but does not prove background refresh timing on a physical device.
+- Test affected placeholder, snapshot, timeline, empty, stale, missing-artwork, and corrupted-data behavior.
