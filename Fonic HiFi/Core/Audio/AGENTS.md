@@ -5,7 +5,7 @@ These instructions extend the repository root guide for `Core/Audio/`.
 ## Ownership and State
 
 - Keep one playback source of truth. Route UI-facing behavior through `AudioEngineFacade` and the established controller, engine manager/factory, queue, playback-state, coordinator, and audio-session boundaries.
-- SwiftUI views and unrelated services must not manipulate engine adapters or duplicate playback, queue, progress, or Now Playing state.
+- Unrelated services must not manipulate engine adapters, and views and services must not duplicate playback, queue, progress, or Now Playing state.
 - Engine selection (`AudioEngineFactory.selectEngineType`): an explicit, available preference wins when it can decode the format and meets the EQ requirement. Otherwise the default engine that Settings shows (`AudioEnginePreference.defaultEngine`, native AVAudioEngine) is used whenever it is available, can decode the format, and meets the EQ requirement. AudioKit is an explicit choice or an availability/format fallback. Performance mode does not select the engine, and selection does not persist a preference. Do not replace this with a fixed format-to-engine split.
 - Preserve coherent transitions across load, play, pause, seek, completion, queue advance, engine switch, interruption, route change, background playback, remote commands, and Now Playing metadata.
 - Audio callbacks may arrive off actor. Hop to the established main-actor owner before changing playback state, and preserve task cancellation.
