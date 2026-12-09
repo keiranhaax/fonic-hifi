@@ -13,4 +13,4 @@ These instructions extend the repository root guide for `Fonic HiFiTests/`.
 
 - Do not run test processes concurrently against the same DerivedData, `build/`, or result-bundle path.
 - Investigate failures against the current worktree and execution order before changing assertions or production behavior.
-- Report quarantined, device-only, and order-dependent coverage explicitly.
+- Report skipped, quarantined, device-only, and order-dependent coverage explicitly.
