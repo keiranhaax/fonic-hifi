@@ -70,3 +70,19 @@ custom_rules:
       - identifier
     message: "Use Logger instead of print()"
     severity: error
+
+  no_concurrency_escape_hatches:
+    name: "Concurrency escape hatch"
+    included:
+      - "/Fonic HiFi/"
+      - "/Fonic HiFi Widget/"
+    regex: "\\bTask\\.detached\\b|\\bnonisolated\\s*\\(\\s*unsafe\\s*\\)|@unchecked\\s+Sendable\\b"
+    excluded_match_kinds:
+      - comment
+      - comment.mark
+      - comment.url
+      - doccomment
+      - doccomment.field
+      - string
+    message: "Task.detached, nonisolated(unsafe) and @unchecked Sendable bypass strict concurrency. A narrow exception needs a documented invariant, race-oriented tests and a scoped swiftlint:disable."
+    severity: error

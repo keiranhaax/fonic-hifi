@@ -31,7 +31,6 @@ Stop the affected operation and report the condition below; continue independent
 
 ## Cross-Cutting Architecture
 
-- Preserve strict concurrency. Do not bypass isolation with detached tasks, `nonisolated(unsafe)`, or `@unchecked Sendable`. A narrowly scoped exception requires a documented invariant and race-oriented tests.
 - Keep UI state and playback orchestration on their established main-actor boundary. Hop explicitly from callbacks, notifications, timers, and remote commands before touching isolated state.
 - Keep SwiftData operations behind the established model actor and repository boundaries; prefer identifiers or other `Sendable` values across actors.
 - Views must not become independent authorities for playback, persistence, networking, or model-generated actions.
