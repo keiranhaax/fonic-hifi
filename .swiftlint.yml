@@ -103,3 +103,17 @@ custom_rules:
       - string
     message: "Log through Log.logger(_:) so categories and LogPrivacy apply; do not create Logger, os_log or NSLog calls directly."
     severity: error
+
+  presentation_no_model_context:
+    name: "ModelContext in Presentation"
+    included: "/Fonic HiFi/Presentation/"
+    regex: "\\b[Mm]odelContext\\b"
+    excluded_match_kinds:
+      - comment
+      - comment.mark
+      - comment.url
+      - doccomment
+      - doccomment.field
+      - string
+    message: "Views write through TrackDataActor, DataManager or LibraryRepository, not a ModelContext."
+    severity: error
