@@ -4,7 +4,7 @@ Task-specific reference for the [project guide](../../AGENTS.md). Read the secti
 
 ## Commands and Tool Selection
 
-Use the checked-in Makefile (`make help`) for lint, build, test, coverage, and run actions. Use Xcode, MCP, or device tools only for work those recipes do not cover, such as interactive UI checks, debugger or log inspection, and result inspection.
+Use the checked-in Makefile (`make help`) for lint, build, test, coverage, and run actions. Use Xcode, MCP, or device tools only for work those recipes do not cover, such as interactive UI checks, debugger or log inspection, and result inspection. Confirm such a tool targets the actual project, scheme, and destination before relying on it.
 
 The simulator UI host on Xcode 27 may be Device Hub; an absent `Simulator.app` alone is not a broken installation. Check for other active users before stopping a process. This reference does not authorize installations, settings changes, or stopping another session's processes.
 
@@ -24,6 +24,6 @@ The simulator UI host on Xcode 27 may be Device Hub; an absent `Simulator.app` a
 
 Delegate only when the user authorizes it. The coordinator owns the combined result.
 
-- Concurrent writers need disjoint write paths. One owner at a time controls the canonical build/simulator lane; parallel checks need independent task-owned artifact paths.
+- Each assignment states its exclusive write paths and its allowed and excluded actions; concurrent writers need disjoint paths. One owner at a time controls the canonical build/simulator lane; parallel checks need independent task-owned artifact paths.
 - Worker PASS claims are evidence to inspect, not proof of integration. Review the actual diff and apply the project Validation Policy to the combined changes.
 - Do not install agents, change configuration, create branches/worktrees, or broaden the task merely to satisfy an orchestration pattern.
