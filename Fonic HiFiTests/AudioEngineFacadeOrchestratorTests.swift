@@ -349,8 +349,9 @@ struct AudioEngineFacadeOrchestratorTests {
         let suiteName = "SuspensionSave.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
         let queueManager = AudioQueueManager(queueStateSuiteName: suiteName)
+        let stateManager = PlaybackStateManager()
         let facade = AudioEngineFacade(
-            stateManager: PlaybackStateManager(),
+            stateManager: stateManager,
             queueManager: queueManager,
             monitor: FacadeMonitorStub()
         )
@@ -361,6 +362,7 @@ struct AudioEngineFacadeOrchestratorTests {
         let track = try makeToneTrack(in: directory)
         queueManager.replaceQueue(with: [track.toAudioTrack()], startIndex: 0)
         facade.setCurrentEngine(FacadeEngineStub(currentTimeValue: 42), type: .avAudioEngine, format: .wav)
+        stateManager.forceUpdateState(.playing(currentTime: 42, duration: 120))
 
         // The scene returns to the foreground before the save task runs.
         let suspension = Task { @MainActor in await facade.persistQueueStateForSuspension() }

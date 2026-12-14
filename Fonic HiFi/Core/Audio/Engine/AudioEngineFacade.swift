@@ -1035,7 +1035,9 @@ public final class AudioEngineFacade: ObservableObject {
         assertMainThread()
         let save = Task { @MainActor [weak self] in
             guard let self else { return }
-            if let engine = self.engineManager.currentEngine {
+            // After a stop or a failed start nothing is loaded; the engine's
+            // zero position would overwrite the resumable one.
+            if self.stateManager.currentState.isActive, let engine = self.engineManager.currentEngine {
                 let position = await engine.currentTime
                 await self.queueManager.saveState(playbackPosition: position)
             } else {
