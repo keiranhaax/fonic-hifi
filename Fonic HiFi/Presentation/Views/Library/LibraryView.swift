@@ -511,6 +511,7 @@ struct LibraryView: View {
         Button("Play", systemImage: "play.fill") {
             playLibraryTracks(startingAt: track.id)
         }
+        .disabled(!track.isAvailable)
         TrackActionsMenu(track: TrackActionTarget(track))
     }
 
@@ -689,6 +690,7 @@ struct LibraryView: View {
                 )
             }
             .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
+            .disabled(!track.isAvailable)
             .contextMenu {
                 trackActions(for: track)
             }
