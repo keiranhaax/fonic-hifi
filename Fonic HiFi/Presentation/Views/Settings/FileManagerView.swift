@@ -222,22 +222,35 @@ struct FileManagerView: View {
         }
     }
 
+    /// The service refuses to copy into or create folders in the library's
+    /// managed Music folder and everything below it, so those actions are
+    /// not offered there.
+    private var isCurrentFolderLibraryManaged: Bool {
+        viewModel.isLibraryManaged(viewModel.currentDirectory)
+    }
+
     /// An empty folder says so and offers the two ways to fill it, which
     /// otherwise sit in the actions menu.
     private var emptyFolderState: some View {
         ContentUnavailableView {
             Label("Folder is Empty", systemImage: "folder")
         } description: {
-            Text("Copy audio files here, or create a folder to organize them.")
-        } actions: {
-            // The same labels and glyphs as the actions menu.
-            Button("Copy Files Here", systemImage: "doc.on.doc") {
-                viewModel.showingFileImporter = true
+            if isCurrentFolderLibraryManaged {
+                Text("Music you import into your library is stored in this folder.")
+            } else {
+                Text("Copy audio files here, or create a folder to organize them.")
             }
-            .buttonStyle(.borderedProminent)
+        } actions: {
+            if !isCurrentFolderLibraryManaged {
+                // The same labels and glyphs as the actions menu.
+                Button("Copy Files Here", systemImage: "doc.on.doc") {
+                    viewModel.showingFileImporter = true
+                }
+                .buttonStyle(.borderedProminent)
 
-            Button("New Folder", systemImage: "folder.badge.plus") {
-                viewModel.showingNewFolderPrompt = true
+                Button("New Folder", systemImage: "folder.badge.plus") {
+                    viewModel.showingNewFolderPrompt = true
+                }
             }
         }
     }
@@ -287,17 +300,19 @@ struct FileManagerView: View {
 
     private func actionsMenu(sortOption: Binding<SortOption>) -> some View {
         Menu {
-            // Copies picked files into this folder; "Import" means adding to the library.
-            Button {
-                viewModel.showingFileImporter = true
-            } label: {
-                Label("Copy Files Here", systemImage: "doc.on.doc")
-            }
+            if !isCurrentFolderLibraryManaged {
+                // Copies picked files into this folder; "Import" means adding to the library.
+                Button {
+                    viewModel.showingFileImporter = true
+                } label: {
+                    Label("Copy Files Here", systemImage: "doc.on.doc")
+                }
 
-            Button {
-                viewModel.showingNewFolderPrompt = true
-            } label: {
-                Label("New Folder", systemImage: "folder.badge.plus")
+                Button {
+                    viewModel.showingNewFolderPrompt = true
+                } label: {
+                    Label("New Folder", systemImage: "folder.badge.plus")
+                }
             }
 
             Button {
