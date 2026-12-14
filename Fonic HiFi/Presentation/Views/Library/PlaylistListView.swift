@@ -29,14 +29,12 @@ struct PlaylistDetailView: View {
     @State private var isTitleCollapsed = false
 
     /// What the shown order of a static playlist depends on. The view
-    /// observes the facade, so without this the playlist was rebuilt and
-    /// re-sorted (and a random order reshuffled) on every playback event.
+    /// observes the facade, so without this the playlist was rebuilt on every
+    /// playback event.
     private struct OrderKey: Equatable {
         let trackIds: [UUID]
-        let sortOrder: PlaylistSortOrder
         let libraryRevision: UInt64
         let members: [UUID]
-        let values: [TrackSortValue]
     }
 
     init(playlist: Playlist, showsDismissButton: Bool = false) {
@@ -52,33 +50,17 @@ struct PlaylistDetailView: View {
         } else {
             guard !playlist.trackIds.isEmpty else { return [] }
             let members = playlist.tracks
+            // A static playlist keeps the order the editor saved in trackIds;
+            // only a smart playlist's rules sort its tracks.
             let key = OrderKey(
                 trackIds: playlist.trackIds,
-                sortOrder: playlist.sortOrder,
                 libraryRevision: observedLibraryRevision,
-                members: members.map(\.id),
-                values: members.compactMap { Self.sortValue(of: $0, by: playlist.sortOrder) }
+                members: members.map(\.id)
             )
             return orderCache.value(for: key) {
                 let lookup = Dictionary(members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                let ordered = playlist.trackIds.compactMap { lookup[$0] }
-                return sortTracks(ordered)
+                return playlist.trackIds.compactMap { lookup[$0] }
             }
-        }
-    }
-
-    private static func sortValue(of track: Track, by order: PlaylistSortOrder) -> TrackSortValue? {
-        switch order {
-        case .manual, .random: nil
-        case .dateAdded: .date(track.dateAdded)
-        case .dateModified: .date(track.dateModified)
-        case .title: .text(track.title)
-        case .artist: .text(track.artist)
-        case .album: .text(track.album)
-        case .duration: .number(track.duration)
-        case .playCount: .number(Double(track.playCount))
-        case .rating: .number(Double(track.rating ?? 0))
-        case .sampleRate: .number(track.sampleRate)
         }
     }
 
@@ -263,34 +245,6 @@ struct PlaylistDetailView: View {
         .multilineTextAlignment(.center)
         .padding(.horizontal)
     }
-
-    private func sortTracks(_ tracks: [Track]) -> [Track] {
-        switch playlist.sortOrder {
-        case .manual:
-            tracks
-        case .dateAdded:
-            tracks.sorted { $0.dateAdded > $1.dateAdded }
-        case .dateModified:
-            tracks.sorted { $0.dateModified > $1.dateModified }
-        case .title:
-            tracks.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
-        case .artist:
-            tracks.sorted { $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending }
-        case .album:
-            tracks.sorted { $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending }
-        case .duration:
-            tracks.sorted { $0.duration > $1.duration }
-        case .playCount:
-            tracks.sorted { $0.playCount > $1.playCount }
-        case .rating:
-            tracks.sorted { ($0.rating ?? 0) > ($1.rating ?? 0) }
-        case .sampleRate:
-            tracks.sorted { $0.sampleRate > $1.sampleRate }
-        case .random:
-            tracks.shuffled()
-        }
-    }
-
 }
 
 private struct SmartPlaylistLoadKey: Hashable {
