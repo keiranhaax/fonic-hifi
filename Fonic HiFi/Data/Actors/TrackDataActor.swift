@@ -693,6 +693,22 @@ public actor TrackDataActor {
         }
     }
 
+    /// Whether a track already owns this managed file name, even while its
+    /// file is missing, so a new import does not take over that path.
+    func managedFileNameInUse(fileName: String, fileExtension: String) throws -> Bool {
+        var fetchDescriptor = FetchDescriptor<Track>(
+            predicate: #Predicate<Track> { $0.fileName == fileName && $0.fileExtension == fileExtension }
+        )
+        fetchDescriptor.fetchLimit = 1
+
+        do {
+            return try !modelContext.fetch(fetchDescriptor).isEmpty
+        } catch {
+            logger.error("Failed to check managed file name use: \(error.localizedDescription, privacy: .private)")
+            throw TrackDataError.fetchFailed(error)
+        }
+    }
+
     /// Load all known source hashes for batch duplicate detection
     /// - Returns: SourceHashCache containing all known identifiers
     public func loadSourceHashCache() async throws -> SourceHashCache {

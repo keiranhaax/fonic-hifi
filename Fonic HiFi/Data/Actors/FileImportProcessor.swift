@@ -951,10 +951,18 @@ actor FileImportProcessor {
                 )
             }
             try Task.checkCancellation()
+            // A missing track's file leaves its path free on disk, but the track
+            // still owns it; taking it over would bring the old track back with
+            // this file's audio.
+            let namesOwnedPath = try await trackDataActor.managedFileNameInUse(
+                fileName: resolvedURL.deletingPathExtension().lastPathComponent,
+                fileExtension: resolvedURL.pathExtension.lowercased()
+            )
             let destinationURL = try moveStagedFile(
                 currentStagingURL,
                 sourceURL: resolvedURL,
                 baseDirectory: baseDirectory,
+                startsFromUniqueName: namesOwnedPath,
                 mover: fileMover,
             )
             managedFileURL = destinationURL
@@ -1051,9 +1059,12 @@ actor FileImportProcessor {
         _ stagingURL: URL,
         sourceURL: URL,
         baseDirectory: URL,
+        startsFromUniqueName: Bool,
         mover: FileMover,
     ) throws -> URL {
-        var destinationURL = baseDirectory.appendingPathComponent(sourceURL.lastPathComponent)
+        var destinationURL = startsFromUniqueName
+            ? uniqueDestinationURL(for: sourceURL, in: baseDirectory, attempt: 0)
+            : baseDirectory.appendingPathComponent(sourceURL.lastPathComponent)
 
         for attempt in 0 ..< maxCollisionRetries {
             if FileManager.default.fileExists(atPath: destinationURL.path) {
