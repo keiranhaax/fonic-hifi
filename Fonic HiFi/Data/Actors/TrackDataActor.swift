@@ -464,7 +464,10 @@ public actor TrackDataActor {
         if let sourceURL = metadata.sourceURL,
            let existingID = try trackExists(for: sourceURL, bookmark: metadata.sourceBookmark) {
             let existingTrack = try resolveTrack(with: existingID)
-            if ManagedMediaURLResolver.resolveAvailableURL(existingTrack.url) == nil {
+            // A source path or bookmark can now hold a different recording, which
+            // must not inherit this track's playlists and history.
+            if ManagedMediaURLResolver.resolveAvailableURL(existingTrack.url) == nil,
+               abs(existingTrack.duration - metadata.duration) <= 1 {
                 // The managed file is gone: point the same track at the new copy,
                 // keeping its playlists, favorites and history.
                 existingTrack.url = metadata.url
