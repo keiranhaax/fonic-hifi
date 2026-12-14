@@ -14,6 +14,7 @@ struct FileDetailsView: View {
     var onImport: (() -> Void)?
     @EnvironmentObject private var importService: LibraryImportService
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dataManager) private var dataManager
     @AppStorage(AppPreferenceKey.showFileExtensions) private var showsFileExtension = true
 
     @State private var audioMetadata: AudioMetadata?
@@ -164,20 +165,24 @@ struct FileDetailsView: View {
         do {
             let asset = AVURLAsset(url: file.url)
             let duration = try await asset.load(.duration)
+            // The file's own tags, read the way an import reads them. A file
+            // the reader rejects still shows its duration. The reader stands in
+            // "Unknown Artist" and "Unknown Album" for missing tags; those
+            // rows stay hidden.
+            let tags = try? await dataManager?.metadataExtractor.extractTrackMetadata(from: file.url)
 
             await MainActor.run {
-                // Only the duration is read here. The file name is already
-                // shown as Name, so it is not repeated as a title. A duration
-                // that is not a number leaves the section on "No metadata
-                // available" rather than empty.
+                // The file name is already shown as Name, so it is not
+                // repeated as a title. A duration that is not a number leaves
+                // the section on "No metadata available" rather than empty.
                 audioMetadata = duration.seconds.isFinite
                     ? AudioMetadata(
                         duration: duration.seconds,
                         title: nil,
-                        artist: nil,
-                        album: nil,
-                        genre: nil,
-                        year: nil,
+                        artist: tags?.artist == "Unknown Artist" ? nil : tags?.artist,
+                        album: tags?.album == "Unknown Album" ? nil : tags?.album,
+                        genre: tags?.genre,
+                        year: tags?.year.map(String.init),
                     )
                     : nil
             }
