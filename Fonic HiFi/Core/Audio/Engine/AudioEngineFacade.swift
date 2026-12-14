@@ -1048,9 +1048,18 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public func seek(to time: TimeInterval) async throws {
+        try await seek(to: time, expectedTrackID: nil)
+    }
+
+    /// Seeks only while `expectedTrackID` is still the displayed track. The
+    /// settle step can wait out a natural advance, and the seek would then
+    /// land on the track that advance started instead of the one the caller
+    /// scrubbed.
+    public func seek(to time: TimeInterval, expectedTrackID: UUID?) async throws {
         assertMainThread()
         try await ensureReadyForPlayback()
         await settlePlaybackRequestBeforeTransportCommand()
+        if let expectedTrackID, uiStateStore.currentTrack?.id != expectedTrackID { return }
         sessionService?.recordSeek()
         try await playbackController.seek(to: time)
     }
