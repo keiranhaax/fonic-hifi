@@ -305,12 +305,14 @@ final class TrackDataActorTests: XCTestCase {
         let sourceURL = try makeTemporaryFile(named: "source.flac", testCase: self)
         let directory = sourceURL.deletingLastPathComponent()
         // Neither managed file exists: the track's own is missing, and the new copy is only a path.
-        let lostURL = directory.appendingPathComponent("lost.flac")
+        // The copy has another extension, so the repair has to update it.
+        let lostURL = directory.appendingPathComponent("lost.mp3")
         let copyURL = directory.appendingPathComponent("Copy.FLAC")
         _ = try await environment.actor.createTrack(from: makeMetadata(url: lostURL, sourceURL: sourceURL))
         let context = ModelContext(environment.container)
         let original = try XCTUnwrap(context.fetch(FetchDescriptor<Track>()).first)
         let trackID = original.id
+        XCTAssertEqual(original.fileExtension, "mp3")
         original.unavailableCheckCount = 3
         original.unavailableSince = Date(timeIntervalSinceNow: -3_600)
         original.availabilityLastCheckedAt = .now

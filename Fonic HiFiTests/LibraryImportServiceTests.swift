@@ -325,7 +325,8 @@ final class LibraryImportServiceTests: XCTestCase {
     }
 
     func testSelectionDiscoveryCannotReadIsCountedAsAFailedImport() async throws {
-        let environment = try makeImportTestEnvironment()
+        let managedDirectory = try makeTemporaryTestDirectory(named: "discovery-failure-music", testCase: self)
+        let environment = try makeImportTestEnvironment(musicContainerURL: managedDirectory)
         let service = environment.service
         let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).flac")
         let audioFiles = try makeTemporaryAudioFiles(count: 1, testCase: self)
