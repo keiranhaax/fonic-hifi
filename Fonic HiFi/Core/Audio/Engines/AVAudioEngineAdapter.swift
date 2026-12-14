@@ -816,7 +816,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         activePlayer.scheduleSegment(
             file,
             startingFrame: framePosition,
-            frameCount: AVAudioFrameCount(framesToPlay),
+            // A file longer than the frame count type holds plays only to the clamp.
+            frameCount: AVAudioFrameCount(clamping: framesToPlay),
             at: nil,
             completionCallbackType: .dataPlayedBack,
             completionHandler: Self.makeCompletionCallback(owner: self, generation: generation)
@@ -1265,7 +1266,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             activePlayer.scheduleSegment(
                 file,
                 startingFrame: capturedFrame,
-                frameCount: AVAudioFrameCount(remainingFrames),
+                // A file longer than the frame count type holds plays only to the clamp.
+                frameCount: AVAudioFrameCount(clamping: remainingFrames),
                 at: nil,
                 completionCallbackType: .dataPlayedBack,
                 completionHandler: Self.makeCompletionCallback(
