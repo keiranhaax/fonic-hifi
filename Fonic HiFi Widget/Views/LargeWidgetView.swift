@@ -223,7 +223,8 @@ struct LargeWidgetView: View {
             } else {
                 // Show fewer tracks in StandBy mode for better readability
                 let trackCount = isStandByMode ? 3 : 4
-                ForEach(entry.upNextTracks.prefix(trackCount)) { track in
+                // Rows are identified by position: the same song can be queued twice.
+                ForEach(Array(entry.upNextTracks.prefix(trackCount).enumerated()), id: \.offset) { _, track in
                     upNextRow(for: track)
                 }
             }
