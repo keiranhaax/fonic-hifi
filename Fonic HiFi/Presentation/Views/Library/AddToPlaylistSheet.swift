@@ -147,6 +147,7 @@ struct AddToPlaylistSheet: View {
         .sheet(isPresented: $showingCreatePlaylist) {
             CreatePlaylistView { playlist in
                 playlistsDidChange?()
+                dataManager?.invalidateLibrary()
                 add(toPlaylist: playlist.id, named: playlist.name)
             }
         }
@@ -222,6 +223,7 @@ struct AddToPlaylistSheet: View {
         Task {
             guard await model.add(trackIDs, toPlaylist: playlistID, using: dataManager?.trackDataActor) else { return }
             playlistsDidChange?()
+            dataManager?.invalidateLibrary()
             AccessibilityNotification.Announcement(String(localized: "Added to \(name)")).post()
         }
     }

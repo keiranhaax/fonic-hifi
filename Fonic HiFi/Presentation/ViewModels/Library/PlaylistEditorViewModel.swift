@@ -20,6 +20,9 @@ final class PlaylistEditorViewModel: ObservableObject {
     /// Increments after each saved change, so observers such as the Library's
     /// playlist list can refresh without polling the store.
     @Published private(set) var savedChangeCount = 0
+    /// Set when a reload finds the playlist gone, for example deleted from
+    /// another screen; the editor closes instead of showing a dead list.
+    @Published private(set) var isPlaylistRemoved = false
     @Published var alert: PlaylistEditorAlert?
 
     private let playlistID: UUID
@@ -50,6 +53,8 @@ final class PlaylistEditorViewModel: ObservableObject {
 
         do {
             playlist = try await store.playlistSnapshot(playlistID: playlistID)
+        } catch PlaylistMutationError.playlistNotFound {
+            isPlaylistRemoved = true
         } catch {
             present(error)
         }

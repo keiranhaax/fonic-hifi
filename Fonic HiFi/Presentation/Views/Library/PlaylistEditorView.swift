@@ -3,6 +3,7 @@
 //  Fonic HiFi
 //
 
+import Combine
 import OSLog
 import SwiftUI
 
@@ -131,6 +132,15 @@ struct PlaylistEditorView: View {
         .onChange(of: viewModel.savedChangeCount) {
             playlistsDidChange?()
         }
+        // A change made elsewhere (Now Playing, Search, a removal) reloads the
+        // snapshot; a save in flight returns the newest snapshot itself.
+        .onReceive(libraryRevisionPublisher) { _ in
+            guard !viewModel.isSaving else { return }
+            Task { await viewModel.reload() }
+        }
+        .onChange(of: viewModel.isPlaylistRemoved) { _, isRemoved in
+            if isRemoved { dismiss() }
+        }
         // Edit hides once the last track is removed, so editing ends with it;
         // tracks added later do not come back with delete controls showing.
         .onChange(of: viewModel.playlist?.tracks.isEmpty == true) { _, isEmpty in
@@ -139,6 +149,14 @@ struct PlaylistEditorView: View {
         .task {
             await viewModel.load()
         }
+    }
+
+    private var libraryRevisionPublisher: AnyPublisher<UInt64, Never> {
+        guard let dataManager else {
+            return Empty().eraseToAnyPublisher()
+        }
+        // Later changes only: the first value would repeat the initial load.
+        return dataManager.$libraryRevision.dropFirst().eraseToAnyPublisher()
     }
 
     private func playlistContent(_ playlist: PlaylistMutationSnapshot) -> some View {
