@@ -324,6 +324,33 @@ final class LibraryImportServiceTests: XCTestCase {
         XCTAssertFalse(environment.service.isImportComplete)
     }
 
+    func testSelectionDiscoveryCannotReadIsCountedAsAFailedImport() async throws {
+        let environment = try makeImportTestEnvironment()
+        let service = environment.service
+        let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).flac")
+        let audioFiles = try makeTemporaryAudioFiles(count: 1, testCase: self)
+
+        await service.executeImportPipeline(urls: [missingURL])
+
+        guard case .completed(_, 0, 0, 1) = service.importOutcome else {
+            XCTFail("An unreadable selection is one failed import, not no audio files, got \(service.importOutcome)")
+            return
+        }
+        XCTAssertTrue(service.isImportComplete)
+        XCTAssertTrue(service.statusMessage.contains("Import completed"))
+        XCTAssertEqual(service.importErrors.count, 1)
+        XCTAssertEqual(service.importErrors.first?.url, missingURL)
+        XCTAssertEqual(service.importErrors.first?.message, ImportFailureText.notFound)
+
+        await service.executeImportPipeline(urls: [missingURL] + audioFiles)
+
+        guard case .completed(_, 1, 0, 1) = service.importOutcome else {
+            XCTFail("The readable file still imports beside the failure, got \(service.importOutcome)")
+            return
+        }
+        XCTAssertEqual(service.importErrors.count, 1)
+    }
+
     func testImportPipelineHandlesNestedDirectoriesAndLargeVolume() async throws {
         let environment = try makeImportTestEnvironment(metadataExtractor: SlowMetadataExtractor(delay: 0.002))
         let service = environment.service

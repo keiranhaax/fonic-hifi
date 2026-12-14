@@ -403,6 +403,81 @@ final class FileImportProcessorTests: XCTestCase {
     }
 
     @MainActor
+    func testNewImportKeepsOffTheManagedNameOfAMissingTrack() async throws {
+        let managedDirectory = try makeManagedImportDirectory(testCase: self)
+        let environment = try makeTestEnvironment(
+            metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+            musicContainerURL: managedDirectory,
+        )
+        let firstFile = try makeNamedSourceFile("Morning Light.wav", testCase: self)
+        let secondFile = try makeNamedSourceFile("Morning Light.wav", testCase: self)
+
+        let first = await environment.processor.processFiles([firstFile], maxConcurrentTasks: 1)
+        XCTAssertEqual(first.filter(\.succeeded).count, 1)
+        let lostURL = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first?.url)
+        try FileManager.default.removeItem(at: lostURL)
+
+        // A different recording with the same file name finds the path free on disk,
+        // but the missing track still owns that name.
+        let second = await environment.processor.processFiles([secondFile], maxConcurrentTasks: 1)
+
+        XCTAssertEqual(second.filter(\.succeeded).count, 1)
+        let tracks = try ModelContext(environment.container).fetch(FetchDescriptor<Track>())
+        XCTAssertEqual(tracks.count, 2)
+        let lost = try XCTUnwrap(tracks.first { $0.url == lostURL })
+        let added = try XCTUnwrap(tracks.first { $0.id != lost.id })
+        XCTAssertNotEqual(added.url, lostURL)
+        XCTAssertNotEqual(added.fileName, lost.fileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: added.url.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lostURL.path))
+    }
+
+    @MainActor
+    func testReimportingAMissingTracksSourceRepairsTheSameTrack() async throws {
+        // The source looks known to the cache until the launch check marks the
+        // track unavailable, and unknown to it afterwards.
+        for markedUnavailable in [false, true] {
+            let managedDirectory = try makeManagedImportDirectory(testCase: self)
+            let environment = try makeTestEnvironment(
+                metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+                musicContainerURL: managedDirectory,
+            )
+            let file = try makeNamedSourceFile("Morning Light.wav", testCase: self)
+
+            let first = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+            XCTAssertEqual(first.filter(\.succeeded).count, 1)
+            let context = ModelContext(environment.container)
+            let original = try XCTUnwrap(context.fetch(FetchDescriptor<Track>()).first)
+            let trackID = original.id
+            let lostURL = original.url
+            if markedUnavailable {
+                original.unavailableCheckCount = 2
+                original.unavailableSince = Date(timeIntervalSinceNow: -3_600)
+                original.availabilityLastCheckedAt = .now
+                try context.save()
+            }
+            try FileManager.default.removeItem(at: lostURL)
+
+            let second = await environment.processor.processFiles([file], maxConcurrentTasks: 1)
+
+            XCTAssertEqual(second.first?.isDuplicate, true, "markedUnavailable: \(markedUnavailable)")
+            XCTAssertEqual(second.first?.repairedTrack, true, "markedUnavailable: \(markedUnavailable)")
+            let tracks = try ModelContext(environment.container).fetch(FetchDescriptor<Track>())
+            XCTAssertEqual(tracks.count, 1)
+            let repaired = try XCTUnwrap(tracks.first)
+            XCTAssertEqual(repaired.id, trackID)
+            XCTAssertNotEqual(repaired.url, lostURL)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: repaired.url.path))
+            XCTAssertEqual(repaired.fileName, repaired.url.deletingPathExtension().lastPathComponent)
+            XCTAssertEqual(repaired.fileExtension, "wav")
+            XCTAssertEqual(repaired.unavailableCheckCount, 0)
+            XCTAssertNil(repaired.unavailableSince)
+            XCTAssertNil(repaired.availabilityLastCheckedAt)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: managedDirectory.path).count, 1)
+        }
+    }
+
+    @MainActor
     func testDamagedFileFailsWithOneReasonThatNeverNamesTheStagedCopy() async throws {
         let managedDirectory = try makeManagedImportDirectory(testCase: self)
         let sourceDirectory = try makeTemporaryTestDirectory(named: "DamagedImport", testCase: self)
@@ -825,6 +900,19 @@ private func makeManagedImportDirectory(testCase: XCTestCase) throws -> URL {
         try? FileManager.default.removeItem(at: root)
     }
     return managedDirectory
+}
+
+/// A valid WAV with this file name in a directory of its own, so two calls with
+/// the same name are two different sources.
+@MainActor
+private func makeNamedSourceFile(
+    _ name: String,
+    testCase: XCTestCase
+) throws -> FileImportProcessor.DiscoveredAudioFile {
+    let directory = try makeTemporaryTestDirectory(named: "NamedSource", testCase: testCase)
+    let url = directory.appendingPathComponent(name)
+    try makeValidPCMTestWAVData().write(to: url)
+    return FileImportProcessor.DiscoveredAudioFile(originalURL: url, securityScopedBookmark: nil)
 }
 
 private func waitForStartedCount(_ expectedCount: Int, extractor: BlockingMetadataExtractor) async -> Bool {

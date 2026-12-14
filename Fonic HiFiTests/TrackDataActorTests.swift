@@ -300,6 +300,55 @@ final class TrackDataActorTests: XCTestCase {
         }
     }
 
+    func testClaimRepairsAMissingTrackOnlyFromTheSameRecording() async throws {
+        let environment = try makeEnvironment(testCase: self)
+        let sourceURL = try makeTemporaryFile(named: "source.flac", testCase: self)
+        let directory = sourceURL.deletingLastPathComponent()
+        // Neither managed file exists: the track's own is missing, and the new copy is only a path.
+        let lostURL = directory.appendingPathComponent("lost.flac")
+        let copyURL = directory.appendingPathComponent("Copy.FLAC")
+        _ = try await environment.actor.createTrack(from: makeMetadata(url: lostURL, sourceURL: sourceURL))
+        let context = ModelContext(environment.container)
+        let original = try XCTUnwrap(context.fetch(FetchDescriptor<Track>()).first)
+        let trackID = original.id
+        original.unavailableCheckCount = 3
+        original.unavailableSince = Date(timeIntervalSinceNow: -3_600)
+        original.availabilityLastCheckedAt = .now
+        try context.save()
+
+        let differentRecordings = [
+            makeMetadata(url: copyURL, duration: 300, sourceURL: sourceURL),
+            makeMetadata(url: copyURL, title: "Another Song", sourceURL: sourceURL),
+        ]
+        for imported in differentRecordings {
+            guard case let .duplicate(existingURL) = try await environment.actor.claimImportedTrack(from: imported) else {
+                XCTFail("A different recording at a known source must stay a skipped duplicate")
+                return
+            }
+            XCTAssertEqual(existingURL, lostURL)
+        }
+        let untouched = try XCTUnwrap(ModelContext(environment.container).fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(untouched.url, lostURL)
+        XCTAssertEqual(untouched.unavailableCheckCount, 3)
+
+        // Within a second, and the same title once trimmed and case-folded.
+        let sameRecording = makeMetadata(url: copyURL, title: "  sample title ", duration: 240.5, sourceURL: sourceURL)
+        guard case .repaired = try await environment.actor.claimImportedTrack(from: sameRecording) else {
+            XCTFail("The same recording must repair the missing track")
+            return
+        }
+        let tracks = try ModelContext(environment.container).fetch(FetchDescriptor<Track>())
+        XCTAssertEqual(tracks.count, 1)
+        let repaired = try XCTUnwrap(tracks.first)
+        XCTAssertEqual(repaired.id, trackID)
+        XCTAssertEqual(repaired.url, copyURL)
+        XCTAssertEqual(repaired.fileName, "Copy")
+        XCTAssertEqual(repaired.fileExtension, "flac")
+        XCTAssertEqual(repaired.unavailableCheckCount, 0)
+        XCTAssertNil(repaired.unavailableSince)
+        XCTAssertNil(repaired.availabilityLastCheckedAt)
+    }
+
     func testFailedFavoriteAndPlayCountSavesAreRolledBack() async throws {
         let trackID = UUID()
         let container = try makeSaveRejectingContainer(testCase: self) { context in
@@ -1131,7 +1180,9 @@ private func makeMetadata(
     discNumber: Int? = nil,
     totalDiscs: Int? = nil,
     replayGainTrack: Float? = nil,
-    replayGainAlbum: Float? = nil
+    replayGainAlbum: Float? = nil,
+    duration: TimeInterval = 240,
+    sourceURL: URL? = nil
 ) -> TrackMetadata {
     TrackMetadata(
         url: url,
@@ -1144,7 +1195,7 @@ private func makeMetadata(
         discNumber: discNumber,
         totalDiscs: totalDiscs,
         audioFormat: "FLAC",
-        duration: 240,
+        duration: duration,
         sampleRate: 96_000,
         bitDepth: 24,
         bitrate: 320,
@@ -1152,7 +1203,7 @@ private func makeMetadata(
         isLossless: true,
         lyrics: "Lyrics",
         comment: "Comment",
-        sourceURL: url,
+        sourceURL: sourceURL ?? url,
         replayGainTrack: replayGainTrack,
         replayGainAlbum: replayGainAlbum
     )
