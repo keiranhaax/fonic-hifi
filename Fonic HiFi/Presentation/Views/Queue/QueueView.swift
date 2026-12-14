@@ -14,6 +14,7 @@ struct QueueView: View {
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingClearConfirmation = false
+    @State private var editMode: EditMode = .inactive
 
     // Haptic triggers, advanced by the edit each one confirms.
     @State private var deleteFeedbackTrigger = 0
@@ -23,6 +24,11 @@ struct QueueView: View {
     private var isQueueEmpty: Bool {
         audioService.queueState.currentTrack == nil
             && audioService.queueState.remainingTracks.isEmpty
+    }
+
+    /// Only Up Next can be reordered or deleted; the current track cannot.
+    private var hasUpNext: Bool {
+        !audioService.queueManager.queueState.remainingTracks.isEmpty
     }
 
     var body: some View {
@@ -46,8 +52,8 @@ struct QueueView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     EditButton()
-                        // An empty queue has nothing to reorder or delete.
-                        .disabled(isQueueEmpty)
+                        // Nothing to reorder or delete without Up Next.
+                        .disabled(!hasUpNext)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -64,6 +70,12 @@ struct QueueView: View {
             .hapticFeedback(.impact(weight: .light), trigger: deleteFeedbackTrigger)
             .hapticFeedback(.selection, trigger: moveFeedbackTrigger)
             .hapticFeedback(.warning, trigger: clearFeedbackTrigger)
+        }
+        .environment(\.editMode, $editMode)
+        // Editing ends with Up Next, so tracks queued later do not come back
+        // with delete controls showing.
+        .onChange(of: hasUpNext) { _, hasUpNext in
+            if !hasUpNext { editMode = .inactive }
         }
     }
 
