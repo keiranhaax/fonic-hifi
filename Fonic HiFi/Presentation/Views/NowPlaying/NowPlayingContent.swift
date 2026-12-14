@@ -928,10 +928,11 @@ struct NowPlayingContent: View {
             trackDuration: audioService.currentTrack?.duration ?? 0,
             resumePosition: audioService.pendingResumePosition,
             currentEntryID: audioService.queueState.currentTrack?.entryID,
+            currentTrackID: audioService.currentTrack?.id,
             reduceMotion: !motionEnabled,
             accent: accent,
-            onSeek: { time, entryID in
-                try await audioService.seek(to: time, expectedEntryID: entryID)
+            onSeek: { time, entryID, trackID in
+                try await audioService.seek(to: time, expectedEntryID: entryID, expectedTrackID: trackID)
             },
             onSeekFailure: { error in
                 audioService.reportPlaybackControlError(error)
@@ -1372,11 +1373,13 @@ private struct PlaybackProgressSection: View {
     /// seek the new track, including a repeat of the same song, which has
     /// another entry.
     let currentEntryID: UUID?
+    /// The displayed track, which changes before the queue commits its new entry.
+    let currentTrackID: UUID?
     let reduceMotion: Bool
     /// Artwork accent, already legible on the dark listening surface.
     let accent: Color
-    /// Seeks, but only while the given queue entry is still playing.
-    let onSeek: (TimeInterval, UUID?) async throws -> Void
+    /// Seeks, but only while the given queue entry and track are still playing.
+    let onSeek: (TimeInterval, UUID?, UUID?) async throws -> Void
     /// Reports a seek that failed, as the transport buttons report theirs.
     let onSeekFailure: (Error) -> Void
     let onLoopTap: () -> Void
@@ -1392,9 +1395,11 @@ private struct PlaybackProgressSection: View {
     /// run one at a time, because the engine refuses one that arrives during
     /// another, and only the newest position is worth seeking to.
     @State private var queuedSeekTarget: TimeInterval?
-    /// The entry a drag began on, and the one `queuedSeekTarget` belongs to.
+    /// The entry and track a drag began on, and the ones `queuedSeekTarget` belongs to.
     @State private var scrubEntryID: UUID?
+    @State private var scrubTrackID: UUID?
     @State private var queuedSeekEntryID: UUID?
+    @State private var queuedSeekTrackID: UUID?
 
     /// The bar shows the listener's position rather than playback's: during
     /// a drag, and after its release until the seek has returned.
@@ -1426,9 +1431,10 @@ private struct PlaybackProgressSection: View {
                     isUserDragging = editing
                     if editing {
                         scrubEntryID = currentEntryID
+                        scrubTrackID = currentTrackID
                         return
                     }
-                    guard scrubEntryID == currentEntryID else {
+                    guard scrubEntryID == currentEntryID, scrubTrackID == currentTrackID else {
                         // The track changed during the drag; the released
                         // position belongs to the previous one.
                         sliderProgress = playbackProgress
@@ -1439,7 +1445,7 @@ private struct PlaybackProgressSection: View {
                         sliderProgress = playbackProgress
                         return
                     }
-                    commitSeek(to: targetTime, entryID: currentEntryID)
+                    commitSeek(to: targetTime, entryID: currentEntryID, trackID: currentTrackID)
                 },
                 abLoopState: abLoopState,
                 duration: duration,
@@ -1465,6 +1471,9 @@ private struct PlaybackProgressSection: View {
                 }
             }
             .onChange(of: currentEntryID) {
+                queuedSeekTarget = nil
+            }
+            .onChange(of: currentTrackID) {
                 queuedSeekTarget = nil
             }
 
@@ -1495,20 +1504,22 @@ private struct PlaybackProgressSection: View {
     /// Seeks to a released scrub position and holds the bar there until the
     /// seek has returned. Then the bar follows playback again: at the new
     /// position, or at the real one when the seek failed.
-    private func commitSeek(to targetTime: TimeInterval, entryID: UUID?) {
+    private func commitSeek(to targetTime: TimeInterval, entryID: UUID?, trackID: UUID?) {
         queuedSeekTarget = targetTime
         queuedSeekEntryID = entryID
+        queuedSeekTrackID = trackID
         guard !isSeekInFlight else { return }
         isSeekInFlight = true
         Task { @MainActor in
             while let target = queuedSeekTarget {
                 let targetEntryID = queuedSeekEntryID
+                let targetTrackID = queuedSeekTrackID
                 queuedSeekTarget = nil
                 // A target that waited behind another seek is checked again:
                 // playback may have stopped being seekable in the meantime.
                 guard presentation.canCommitSeek else { continue }
                 do {
-                    try await onSeek(target, targetEntryID)
+                    try await onSeek(target, targetEntryID, targetTrackID)
                     logger.debug("Seek committed at \(target, privacy: .public)s")
                 } catch {
                     logger.error("Seek failed: \(error.localizedDescription, privacy: .private)")
