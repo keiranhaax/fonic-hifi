@@ -36,7 +36,7 @@ final class LibraryTrackPresentationTests: XCTestCase {
     func testTrackDetailsDescribeMonoMultichannelAndBitrate() {
         XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 1, bitrate: nil)).channelsText, "Mono")
         XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 6, bitrate: nil)).channelsText, "6 channels")
-        XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 2, bitrate: 320)).bitrateText, "320 kbps")
+        XCTAssertEqual(TrackDetailPresentation(track: makeEntity(channels: 2, bitrate: 320_000)).bitrateText, "320 kbps")
     }
 
     func testModelAndSnapshotShowTheSameDetails() {
