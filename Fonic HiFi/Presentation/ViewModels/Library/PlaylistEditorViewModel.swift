@@ -20,6 +20,10 @@ final class PlaylistEditorViewModel: ObservableObject {
     /// Increments after each saved change, so observers such as the Library's
     /// playlist list can refresh without polling the store.
     @Published private(set) var savedChangeCount = 0
+    /// Runs from each successful save, not from the view, so a delete or
+    /// reorder that finishes after the editor was left still invalidates the
+    /// library.
+    var onSavedChange: (@MainActor () -> Void)?
     /// Set when a reload finds the playlist gone, for example deleted from
     /// another screen; the editor closes instead of showing a dead list.
     @Published private(set) var isPlaylistRemoved = false
@@ -141,6 +145,7 @@ final class PlaylistEditorViewModel: ObservableObject {
             await mutationGate.release()
             isSaving = false
             savedChangeCount += 1
+            onSavedChange?()
             return true
         } catch {
             await mutationGate.release()

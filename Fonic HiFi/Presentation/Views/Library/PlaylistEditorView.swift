@@ -138,12 +138,6 @@ struct PlaylistEditorView: View {
         }
         .onChange(of: viewModel.savedChangeCount) {
             playlistsDidChange?()
-            // Search and Home read playlist contents through the library
-            // revision. The bump is this editor's own, so it skips the reload.
-            if let dataManager {
-                ownLibraryRevision = dataManager.libraryRevision &+ 1
-                dataManager.invalidateLibrary()
-            }
         }
         // A change made elsewhere (Now Playing, Search, a removal) reloads the
         // snapshot; a save returns the newest snapshot itself.
@@ -160,6 +154,13 @@ struct PlaylistEditorView: View {
             if isEmpty { editMode?.wrappedValue = .inactive }
         }
         .task {
+            // Search and Home read playlist contents through the library
+            // revision. The bump is this editor's own, so it skips the reload.
+            viewModel.onSavedChange = { [dataManager] in
+                guard let dataManager else { return }
+                ownLibraryRevision = dataManager.libraryRevision &+ 1
+                dataManager.invalidateLibrary()
+            }
             await viewModel.load()
         }
     }
