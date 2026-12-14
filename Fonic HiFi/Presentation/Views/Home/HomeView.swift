@@ -320,7 +320,7 @@ struct HomeView: View {
 
                 if !collections.isEmpty {
                     HomeCollectionsSection(collections: collections) { tracks in
-                        playAlbum(tracks, startIndex: 0)
+                        playAlbum(tracks, startIndex: tracks.firstIndex(where: \.isAvailable) ?? 0)
                     }
                     .transition(.opacity)
                 }
@@ -344,7 +344,7 @@ struct HomeView: View {
                         trackCount: greetingTracks.count,
                         locale: locale
                     )
-                    Button { playAlbum(greetingTracks, startIndex: 0) } label: {
+                    Button { playAlbum(greetingTracks, startIndex: greetingTracks.firstIndex(where: \.isAvailable) ?? 0) } label: {
                         HomeFeatureCard(
                             track: track,
                             eyebrow: "For You",
