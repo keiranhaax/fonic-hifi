@@ -468,6 +468,8 @@ public actor TrackDataActor {
                 // The managed file is gone: point the same track at the new copy,
                 // keeping its playlists, favorites and history.
                 existingTrack.url = metadata.url
+                existingTrack.fileName = metadata.url.deletingPathExtension().lastPathComponent
+                existingTrack.fileExtension = metadata.url.pathExtension.lowercased()
                 existingTrack.unavailableCheckCount = 0
                 existingTrack.unavailableSince = nil
                 existingTrack.availabilityLastCheckedAt = nil
