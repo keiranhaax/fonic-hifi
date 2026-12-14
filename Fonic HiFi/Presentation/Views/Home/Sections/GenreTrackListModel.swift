@@ -23,6 +23,9 @@ final class GenreTrackListModel: ObservableObject {
     @Published private(set) var phase: Phase = .loading
     @Published private(set) var isLoadingMore = false
     @Published private(set) var pageFailed = false
+    /// A refresh of the rows on screen failed. The rows are kept, but their
+    /// page offsets may be stale, so paging waits until `reload()` succeeds.
+    @Published private(set) var refreshFailed = false
     @Published private(set) var sort: LibrarySortOption = .titleAscending
     /// The order the rows on screen were loaded in. It trails `sort` while a
     /// newly chosen order is still loading.
@@ -85,6 +88,7 @@ final class GenreTrackListModel: ObservableObject {
             nextPage = pageCount
             hasMore = page.hasMore
             phase = .loaded
+            refreshFailed = false
         } catch is CancellationError {
             return
         } catch {
@@ -98,9 +102,9 @@ final class GenreTrackListModel: ObservableObject {
             } else if tracks.isEmpty {
                 phase = .failed
             } else {
-                // The rows on screen stay loaded so paging goes on. When more
-                // pages remain, the footer's "Load More Tracks" is the retry.
-                pageFailed = hasMore
+                // The rows on screen stay until a reload succeeds. The footer's
+                // retry reloads them, whether or not more pages remain.
+                refreshFailed = true
             }
         }
     }
@@ -134,7 +138,7 @@ final class GenreTrackListModel: ObservableObject {
         }
         // No paging while a re-sort is pending: its page would be in the new
         // order and would stay appended if the re-sort then failed.
-        guard phase == .loaded, sort == loadedSort, hasMore, index >= tracks.count - prefetchThreshold else { return }
+        guard phase == .loaded, sort == loadedSort, !refreshFailed, hasMore, index >= tracks.count - prefetchThreshold else { return }
         let request = generation
         isLoadingMore = true
         pageFailed = false

@@ -187,6 +187,11 @@ private struct GenreTrackList: View {
                 if model.isLoadingMore {
                     ProgressView("Loading more tracks…")
                         .frame(maxWidth: .infinity)
+                } else if model.refreshFailed {
+                    Button("Try Again") {
+                        Task { await model.reload() }
+                    }
+                    .frame(minHeight: 44)
                 } else if model.pageFailed {
                     Button("Load More Tracks") {
                         Task { await model.loadMoreIfNeeded(currentIndex: .max) }
