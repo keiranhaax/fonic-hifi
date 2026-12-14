@@ -104,6 +104,8 @@ actor FileImportProcessor {
         let file: DiscoveredAudioFile
         let outcome: ProcessedFileOutcome
         let duration: TimeInterval
+        /// Set on a duplicate outcome that repaired the existing track, which the library must reload.
+        var repairedTrack = false
 
         var identifier: PersistentIdentifier? {
             guard case let .imported(identifier) = outcome else { return nil }
@@ -572,6 +574,13 @@ actor FileImportProcessor {
                     outcome: .duplicate,
                     duration: duration,
                 )
+            case .repaired:
+                return ProcessedFileResult(
+                    file: file,
+                    outcome: .duplicate,
+                    duration: duration,
+                    repairedTrack: true,
+                )
             }
         } catch is CancellationError {
             return nil
@@ -1029,6 +1038,9 @@ actor FileImportProcessor {
                 }
             }
             if case .created = claimResult {
+                managedFileURL = nil
+            }
+            if case .repaired = claimResult {
                 managedFileURL = nil
             }
             return claimResult

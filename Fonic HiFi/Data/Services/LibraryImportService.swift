@@ -257,6 +257,7 @@ public final class LibraryImportService: ObservableObject {
         var successes = 0
         var duplicates = 0
         var failures = 0
+        var repairedAnyTrack = false
         var accumulatedDuration: TimeInterval = 0
 
         self.statusMessage = ImportStatus.scanning
@@ -393,6 +394,9 @@ public final class LibraryImportService: ObservableObject {
                     ])
                 } else if result.isDuplicate {
                     duplicates += 1
+                    if result.repairedTrack {
+                        repairedAnyTrack = true
+                    }
                     self.logger.notice(
                         "Duplicate import skipped: \(result.file.originalURL.lastPathComponent, privacy: .private(mask: .hash))"
                     )
@@ -444,7 +448,7 @@ public final class LibraryImportService: ObservableObject {
         guard ownsImportState(generation) else { return }
         publishProgress(force: true)
         let totalDiscovered = discoveredFileCount
-        if successes > 0 {
+        if successes > 0 || repairedAnyTrack {
             statisticsInvalidator()
         }
 

@@ -483,7 +483,7 @@ public actor TrackDataActor {
                     throw TrackDataError.saveFailed(error)
                 }
                 logger.notice("Repaired a missing track from a reimported source")
-                return .duplicate(existingTrack.url)
+                return .repaired
             }
             logger.notice("Duplicate imported source claim rejected")
             return .duplicate(existingTrack.url)
@@ -1294,6 +1294,8 @@ private struct RelationshipLinkResult {
 enum TrackImportClaimResult: Sendable {
     case created(PersistentIdentifier)
     case duplicate(URL)
+    /// An existing track whose file was missing now points at the new copy.
+    case repaired
 }
 
 /// Cache of known source identifiers for fast duplicate detection
