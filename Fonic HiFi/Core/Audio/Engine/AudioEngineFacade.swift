@@ -1254,12 +1254,17 @@ public final class AudioEngineFacade: ObservableObject {
         Log.logger(.playback).info("Set loop point A at \(time, privacy: .public)")
     }
 
-    /// Sets point B at the engine's position and enables a valid loop.
+    /// Sets point B at the engine's position and enables a valid loop. A B at
+    /// or before A cannot loop, so the pending A is dropped with it and the
+    /// control returns to its first step instead of waiting for another B.
     public func setLoopPointB() async {
         let time = await currentElapsedTime()
         abLoopState.pointB = time
         abLoopState.isEnabled = abLoopState.isValid
         let enabled = abLoopState.isEnabled
+        if !enabled {
+            abLoopState.clear()
+        }
         Log.logger(.playback).info("Set loop point B at \(time, privacy: .public), enabled: \(enabled, privacy: .public)")
     }
 
