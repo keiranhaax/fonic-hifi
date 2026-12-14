@@ -1051,18 +1051,19 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public func seek(to time: TimeInterval) async throws {
-        try await seek(to: time, expectedTrackID: nil)
+        try await seek(to: time, expectedEntryID: nil)
     }
 
-    /// Seeks only while `expectedTrackID` is still the displayed track. The
-    /// settle step can wait out a natural advance, and the seek would then
+    /// Seeks only while `expectedEntryID` is still the current queue entry.
+    /// The settle step can wait out a natural advance, and the seek would then
     /// land on the track that advance started instead of the one the caller
-    /// scrubbed.
-    public func seek(to time: TimeInterval, expectedTrackID: UUID?) async throws {
+    /// scrubbed. The entry, not the library track id, tells that advance apart
+    /// when the same song is queued twice in a row.
+    public func seek(to time: TimeInterval, expectedEntryID: UUID?) async throws {
         assertMainThread()
         try await ensureReadyForPlayback()
         await settlePlaybackRequestBeforeTransportCommand()
-        if let expectedTrackID, uiStateStore.currentTrack?.id != expectedTrackID { return }
+        if let expectedEntryID, queueManager.currentTrack?.entryID != expectedEntryID { return }
         sessionService?.recordSeek()
         try await playbackController.seek(to: time)
     }
