@@ -179,7 +179,8 @@ private struct GenreTrackList: View {
                         .contentShape(.rect)
                         .accessibilityLabel("Track information for \(track.title)")
                     }
-                    .task {
+                    // A recovered refresh re-runs the check, so the rows on screen resume paging.
+                    .task(id: model.refreshFailed) {
                         await model.loadMoreIfNeeded(currentIndex: index)
                     }
                 }
