@@ -1328,8 +1328,7 @@ final class PlaybackController {
         let configuration = engineManager.configuration
         // `play` arms the successor before the queue commits the new current
         // track, so the owner may not be `currentTrack` yet.
-        let current = queueManager.currentTrack.flatMap { $0.id == ownerID ? $0 : nil }
-            ?? queueManager.tracks.first { $0.id == ownerID }
+        let current = queueManager.ownerEntry(forTrackID: ownerID)
         let currentProfile: TrackLoudnessProfile? = if let active = activeLoudnessProfile, active.trackID == ownerID {
             active
         } else {

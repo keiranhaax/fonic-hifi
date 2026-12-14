@@ -396,6 +396,12 @@ public final class AudioQueueManager: AudioQueue {
         return tracks[nextIndex]
     }
 
+    /// The queue entry that owns transport for `trackID`, resolved the same
+    /// way as `peekNextAfterCompletion(after:)`.
+    func ownerEntry(forTrackID trackID: UUID) -> AudioTrack? {
+        ownerIndex(forTrackID: trackID).map { tracks[$0] }
+    }
+
     /// Returns the previous manually-requested track without changing queue state.
     public func peekPreviousManually() -> AudioTrack? {
         guard let index = calculatePreviousIndex(using: repeatMode.manualNavigationMode),
