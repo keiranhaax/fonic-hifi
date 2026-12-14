@@ -13,10 +13,18 @@ struct PlaybackErrorBanner: View {
         reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity)
     }
 
+    /// Whether a change of the shown error is a new error to feel: one that
+    /// appeared or replaced another, never one that was cleared.
+    static func isNewError(previous: UUID?, current: UUID?) -> Bool {
+        current != nil && current != previous
+    }
+
     var body: some View {
         HStack(spacing: DesignTokens.Spacing.small) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(.yellow)
+            // Multicolor draws a yellow triangle with a dark mark, which reads
+            // on light and dark glass; a plain yellow circle did not on light.
+            Image(systemName: "exclamationmark.triangle.fill")
+                .symbolRenderingMode(.multicolor)
                 .accessibilityHidden(true)
 
             Text(error.message)
@@ -73,7 +81,79 @@ private struct PlaybackErrorOverlayModifier: ViewModifier {
     }
 }
 
+/// The same banner in a top safe-area inset: it takes its own room, and
+/// content that follows the safe area sits below it instead of under it.
+private struct PlaybackErrorInsetModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let error: PlaybackErrorPresentation?
+    let accessibilityIdentifier: String
+    let dismiss: (UUID) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let error {
+                    PlaybackErrorBanner(
+                        error: error,
+                        accessibilityIdentifier: accessibilityIdentifier,
+                        dismiss: { dismiss(error.id) }
+                    )
+                    // The content below starts at the inset's edge.
+                    .padding(.bottom, DesignTokens.Spacing.small)
+                    .transition(PlaybackErrorBanner.presentationTransition(reduceMotion: reduceMotion))
+                }
+            }
+            .animation(
+                PlaybackErrorBanner.presentationAnimation(reduceMotion: reduceMotion),
+                value: error?.id
+            )
+    }
+}
+
+/// One error haptic for each new playback error, gated by the Haptic
+/// Feedback setting. The banners stay silent, because several can show the
+/// same error at once (the root view, Now Playing, the queue sheet).
+private struct PlaybackErrorHapticModifier: ViewModifier {
+    let errorID: UUID?
+    @State private var newErrors = 0
+
+    func body(content: Content) -> some View {
+        content
+            .hapticFeedback(.error, trigger: newErrors)
+            .onChange(of: errorID) { previous, current in
+                if PlaybackErrorBanner.isNewError(previous: previous, current: current) {
+                    newErrors &+= 1
+                }
+            }
+    }
+}
+
 extension View {
+    /// Plays one error haptic when a playback error appears or replaces
+    /// another, and none when it clears. Attach it once, on the root view,
+    /// which outlives every banner that shows the error.
+    func playbackErrorHaptic(for error: PlaybackErrorPresentation?) -> some View {
+        modifier(PlaybackErrorHapticModifier(errorID: error?.id))
+    }
+
+    /// Shows a playback error in a top safe-area inset, so content that
+    /// follows the safe area sits below the banner instead of under it.
+    /// `playbackErrorOverlay` floats over the content instead.
+    func playbackErrorInset(
+        _ error: PlaybackErrorPresentation?,
+        accessibilityIdentifier: String,
+        dismiss: @escaping (UUID) -> Void
+    ) -> some View {
+        modifier(
+            PlaybackErrorInsetModifier(
+                error: error,
+                accessibilityIdentifier: accessibilityIdentifier,
+                dismiss: dismiss
+            )
+        )
+    }
+
     func playbackErrorOverlay(
         _ error: PlaybackErrorPresentation?,
         accessibilityIdentifier: String,

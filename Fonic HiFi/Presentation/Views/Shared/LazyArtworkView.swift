@@ -30,6 +30,7 @@ struct LazyArtworkView: View {
     @Environment(\.artworkService) private var artworkService
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var presentation = ArtworkPresentation()
 
     // MARK: - Convenience Initializers
@@ -88,6 +89,13 @@ struct LazyArtworkView: View {
 
     var body: some View {
         artworkContent
+            // The cover fades in over the placeholder. Only opacity changes,
+            // so the frame is the same throughout; a sharper or replaced
+            // cover still swaps in place, and Reduce Motion swaps at once.
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
+                value: presentation.artwork != nil
+            )
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             // The pixel length is part of the identity, so a tile that grows
@@ -114,20 +122,23 @@ struct LazyArtworkView: View {
 
     // MARK: - Content Views
 
-    @ViewBuilder
     private var artworkContent: some View {
-        if let image = presentation.artwork?.image {
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: contentMode)
-        } else {
-            placeholder
+        ZStack {
+            if let image = presentation.artwork?.image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+                    .transition(.opacity)
+            } else {
+                placeholder
+                    .transition(.opacity)
+            }
         }
     }
 
     private var placeholder: some View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(Color.gray.opacity(0.3))
+            .fill(Color(uiColor: .secondarySystemFill))
             .overlay {
                 if size.isFinite, size > 0 {
                     Image(systemName: placeholderIcon)

@@ -8,17 +8,17 @@ struct ContinueListeningSection: View {
     let onPlay: (Track) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
             HomeSectionHeader(title: "Continue Listening")
 
-            VStack(spacing: 8) {
+            VStack(spacing: DesignTokens.Spacing.small) {
                 ForEach(tracks.prefix(3)) { track in
                     ContinueListeningRow(track: track) {
                         onPlay(track)
                     }
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, DesignTokens.Spacing.large)
         }
     }
 }
@@ -31,8 +31,8 @@ private struct ContinueListeningRow: View {
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 12) {
-                LazyArtworkView(track: track, size: 56, cornerRadius: 8)
+            HStack(spacing: DesignTokens.Spacing.medium) {
+                LazyArtworkView(track: track, size: 56, cornerRadius: DesignTokens.CornerRadius.small)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
@@ -52,10 +52,10 @@ private struct ContinueListeningRow: View {
                     .font(.title2)
                     .foregroundStyle(.primary)
             }
-            .padding(12)
+            .padding(DesignTokens.Spacing.medium)
             .homeCardSurface()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
         .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
         .accessibilityLabel("Play \(track.title) by \(track.artist)")
     }

@@ -7,7 +7,7 @@ import SwiftUI
 /// `LibraryView` while this view owns only layout, pagination hooks, and
 /// density interaction.
 @MainActor
-struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: View>: View {
+struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: View, Header: View, Footer: View>: View {
     private let items: [Item]
     private let playCount: (Item) -> Int
     private let tileLabel: (Item) -> String
@@ -15,6 +15,11 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
     private let columnsBinding: Binding<Int>
     private let isPaginating: Bool
     private let tileContent: (Item, CGSize) -> TileContent
+    /// Scrolls with the tiles, above the first band.
+    private let header: Header
+    /// Follows the last band once a page request has ended, for a failed
+    /// next page.
+    private let footer: Footer
 
     private let gutter: CGFloat = 2
 
@@ -29,6 +34,8 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
         tileLabel: @escaping (Item) -> String,
         onLoadNextPage: @escaping (Int) -> Void,
         isPaginating: Bool = false,
+        @ViewBuilder header: () -> Header = { EmptyView() },
+        @ViewBuilder footer: () -> Footer = { EmptyView() },
         @ViewBuilder tileContent: @escaping (Item, CGSize) -> TileContent
     ) {
         self.items = items
@@ -37,6 +44,8 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
         self.tileLabel = tileLabel
         self.onLoadNextPage = onLoadNextPage
         self.isPaginating = isPaginating
+        self.header = header()
+        self.footer = footer()
         self.tileContent = tileContent
     }
 
@@ -48,6 +57,8 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
 
             ScrollView {
                 LazyVStack(spacing: gutter) {
+                    header
+
                     ForEach(layout.bands) { band in
                         bandView(band, cellLength: cellLength)
                     }
@@ -56,6 +67,8 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
                         ProgressView()
                             .padding(.vertical, DesignTokens.Spacing.xLarge)
                             .accessibilityLabel("Loading more library items")
+                    } else {
+                        footer
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -64,8 +77,10 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
         }
         .simultaneousGesture(pinchGesture)
         .animation(reduceMotion ? nil : .snappy, value: effectiveColumns)
-        // Density changes are deliberate, so they get a tick; scrolling does not.
-        .hapticFeedback(.selection, trigger: columnsBinding.wrappedValue)
+        // Density changes are deliberate, so they get a tick as each column
+        // snaps during a pinch, not only when the fingers lift; scrolling
+        // does not tick.
+        .hapticFeedback(.selection, trigger: effectiveColumns)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Artwork mosaic")
         .accessibilityValue("\(committedColumns) columns")

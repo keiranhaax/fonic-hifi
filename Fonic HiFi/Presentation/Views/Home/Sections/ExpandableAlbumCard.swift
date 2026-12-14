@@ -15,36 +15,36 @@ struct ExpandableAlbumCard: View {
     let onTap: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The card grows with the text size so names stay readable.
-    @ScaledMetric(relativeTo: .callout) private var scaledWidth: CGFloat = 140
+    @ScaledMetric(relativeTo: .subheadline) private var scaledWidth: CGFloat = 140
 
-    /// Shelf side padding (16 each side) and the card's own padding (8 each side).
+    /// Capped to the shelf less its side padding (16 each side).
     private var cardWidth: CGFloat {
-        HomeCardMetrics.cappedWidth(scaled: scaledWidth, available: availableWidth, inset: 48)
+        HomeCardMetrics.cappedWidth(scaled: scaledWidth, available: availableWidth, inset: 32)
     }
 
     var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.small) {
-                LazyArtworkView(album: album, size: cardWidth, cornerRadius: DesignTokens.CornerRadius.small)
+                LazyArtworkView(album: album, size: cardWidth, cornerRadius: DesignTokens.CornerRadius.medium)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(album.title)
-                        .font(.callout.bold())
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
 
                     Text(album.albumArtist)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                 }
                 .frame(minHeight: 34, alignment: .topLeading)
             }
+            // The cover and its text are the card, like the track shelves;
+            // no filled container around them.
             .frame(width: cardWidth, alignment: .leading)
-            .padding(8)
             .contentShape(Rectangle())
-            .homeCardSurface()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlaybackPressStyle(pressedScale: 0.97))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Open album \(album.title) by \(album.albumArtist)")
     }

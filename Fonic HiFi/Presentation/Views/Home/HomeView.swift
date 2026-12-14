@@ -135,6 +135,7 @@ struct HomeView: View {
     @Environment(\.quickActions) private var quickActions
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // Fresh library state
     @State private var recentlyAdded: [Track] = []
@@ -180,7 +181,7 @@ struct HomeView: View {
         NavigationStack {
             Group {
                 if loadPhase.blocksHomeContent {
-                    ProgressView("Loading your music...")
+                    ProgressView("Loading your music…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let loadFailure = loadPresentation.failure,
                           loadFailure.context == .initial {
@@ -202,7 +203,9 @@ struct HomeView: View {
             .toolbar {
                 if let quickActions {
                     ToolbarItem(placement: .topBarTrailing) {
+                        // Toolbar glyphs stay neutral like the system back button.
                         QuickActionsMenu(context: quickActions)
+                            .tint(.primary)
                     }
                 }
             }
@@ -280,6 +283,20 @@ struct HomeView: View {
             favorites: favoriteTracks,
             rediscover: rediscoverTracks
         )
+        let presence = HomeSectionPresence(
+            sections: [
+                !recentAdditions.spotlight.isEmpty, !collections.isEmpty, !artists.isEmpty,
+                !recentAdditions.shelf.isEmpty, !continueListening.isEmpty, !genres.isEmpty,
+                !albums.isEmpty, !recentlyPlayed.isEmpty,
+            ],
+            recommendationTitle: timeBasedGreeting.flatMap { greeting in
+                greetingTracks.isEmpty ? nil : HomeRecommendationCopy(
+                    greeting: greeting,
+                    trackCount: greetingTracks.count,
+                    locale: locale
+                ).title
+            }
+        )
 
         ScrollView {
             VStack(spacing: DesignTokens.Spacing.xLarge) {
@@ -297,6 +314,7 @@ struct HomeView: View {
                         RecentlyAddedSection(tracks: recentAdditions.spotlight) { track in
                             playTrack(track)
                         }
+                        .transition(.opacity)
                     }
                 }
 
@@ -304,6 +322,7 @@ struct HomeView: View {
                     HomeCollectionsSection(collections: collections) { tracks in
                         playAlbum(tracks, startIndex: 0)
                     }
+                    .transition(.opacity)
                 }
 
                 // Your Artists
@@ -311,10 +330,12 @@ struct HomeView: View {
                     ArtistsSection(artists: artists) { artist in
                         selectedArtist = artist
                     }
+                    .transition(.opacity)
                 }
 
                 if !recentAdditions.shelf.isEmpty {
                     HomeTrackShelf(title: "Recently Added", tracks: recentAdditions.shelf, onTrackTap: playTrack)
+                        .transition(.opacity)
                 }
 
                 if let greeting = timeBasedGreeting, let track = greetingTracks.first {
@@ -336,10 +357,14 @@ struct HomeView: View {
                     .accessibilityLabel("Play your recommendations")
                     .accessibilityValue(Text(verbatim: copy.accessibilityValue))
                     .padding(.horizontal, DesignTokens.Spacing.large)
+                    // The generated mix replaces the local one with a fade.
+                    .contentTransition(.opacity)
+                    .transition(.opacity)
                 }
 
                 if !continueListening.isEmpty {
                     ContinueListeningSection(tracks: continueListening, onPlay: playTrack)
+                        .transition(.opacity)
                 }
 
                 // Browse by Genre
@@ -347,6 +372,7 @@ struct HomeView: View {
                     GenresSection(genres: genres) { genre in
                         selectedGenre = GenreSelection(name: genre)
                     }
+                    .transition(.opacity)
                 }
 
                 // Albums
@@ -358,6 +384,7 @@ struct HomeView: View {
                             selectedAlbum = album
                         }
                     )
+                    .transition(.opacity)
                 }
 
                 // Recently Played (if user has history)
@@ -365,11 +392,18 @@ struct HomeView: View {
                     HomeSection(title: "Recently Played") {
                         CarouselView(tracks: recentlyPlayed, onTrackTap: playTrack)
                     }
+                    .transition(.opacity)
                 }
             }
             .padding(.top, DesignTokens.Spacing.xSmall)
             .padding(.bottom, DesignTokens.Spacing.small)
+            // A section that arrives after the first paint fades in, and the
+            // sections below it move down instead of jumping.
+            .animation(reduceMotion ? nil : .smooth, value: presence)
         }
+        // The hero scrolls under the bar, so the bar fades it out softly
+        // rather than cutting it off with a hard-edged band.
+        .scrollEdgeEffectStyle(.soft, for: .top)
     }
 
     private var libraryRevisionPublisher: AnyPublisher<UInt64, Never> {
@@ -585,6 +619,13 @@ struct HomeView: View {
     }
 }
 
+/// Which Home sections are showing, and the For You card's title. Home
+/// animates only when one of these changes.
+private struct HomeSectionPresence: Equatable {
+    let sections: [Bool]
+    let recommendationTitle: String?
+}
+
 private struct GenreSelection: Identifiable {
     let name: String
 
@@ -693,13 +734,13 @@ private struct CarouselView: View {
                     Button { onTrackTap(track) } label: {
                         TrackCardView(track: track)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlaybackPressStyle(pressedScale: 0.97))
                     .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Play \(track.title) by \(track.artist)")
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, DesignTokens.Spacing.large)
         }
     }
 }

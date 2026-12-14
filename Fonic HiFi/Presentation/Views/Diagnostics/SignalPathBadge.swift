@@ -198,6 +198,11 @@ struct SignalPathBadge: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    /// Opacity of the quieter text. The badge only sits on the always-dark
+    /// Now Playing surface, where the system secondary style read too faint
+    /// over artwork colors.
+    private static let quietTextOpacity = 0.72
+
     init(
         eligibility: SignalPathEligibility,
         technicalReadout: String? = nil,
@@ -256,7 +261,7 @@ struct SignalPathBadge: View {
         Button(action: action) {
             badgeContent(presentation)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(Self.quietTextOpacity))
                 .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                 .contentShape(.rect)
         }
@@ -285,11 +290,11 @@ struct SignalPathBadge: View {
                 // A source label is quieter; its text, not color, says so.
                 Text(losslessTier.title)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(losslessTier.describesPlayback ? .primary : .secondary)
+                    .foregroundStyle(Color.white.opacity(losslessTier.describesPlayback ? 1 : Self.quietTextOpacity))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.quaternary, in: .capsule)
+                    .background(Color.white.opacity(0.18), in: .capsule)
                     .layoutPriority(1)
             }
 
@@ -301,6 +306,7 @@ struct SignalPathBadge: View {
                 Image(systemName: presentation.systemImage)
             }
             .labelStyle(.titleAndIcon)
+            .font(.footnote.monospacedDigit())
         }
     }
 }

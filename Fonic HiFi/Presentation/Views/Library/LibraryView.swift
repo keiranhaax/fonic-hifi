@@ -70,6 +70,7 @@ struct LibraryView: View {
     @Environment(\.artworkService) private var artworkService
     @Environment(\.quickActions) private var quickActions
     @Environment(\.queueFeedback) private var queueFeedback
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @Namespace private var albumZoomNamespace
 
@@ -101,6 +102,9 @@ struct LibraryView: View {
     @State private var renamingPlaylist: PlaylistManagementTarget?
     @State private var deletingPlaylist: PlaylistManagementTarget?
     @State private var searchTask: Task<Void, Never>?
+    /// Counts taps that start a track, so each one ticks at once while the
+    /// track list and the cover are still being fetched.
+    @State private var trackPlayTaps = 0
 
     private let logger = Log.logger(.library)
 
@@ -169,7 +173,10 @@ struct LibraryView: View {
                 .toolbarTitleDisplayMode(.inlineLarge)
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
+                        // The root accent tint would color the glyph; toolbar
+                        // glyphs stay neutral like the system back button.
                         moreMenu
+                            .tint(.primary)
                     }
                 }
                 .navigationDestination(item: $selectedAlbum) { album in
@@ -251,7 +258,12 @@ struct LibraryView: View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
-                contentStateView
+                // The stack gives the empty, failed and content states
+                // somewhere to cross-fade.
+                ZStack {
+                    contentStateView
+                }
+                .animation(stateChangeAnimation, value: contentState)
             }
             .overlay {
                 LoadingOverlay(
@@ -272,6 +284,7 @@ struct LibraryView: View {
             }
         }
         .pickerStyle(.tabs)
+        .hapticFeedback(.selection, trigger: selectedTab)
         .padding(.horizontal)
         .padding(.vertical, DesignTokens.Spacing.small)
     }
@@ -388,34 +401,51 @@ struct LibraryView: View {
                 .tag(LibraryTab.playlists)
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
+        .hapticFeedback(.impact(weight: .light), trigger: trackPlayTaps)
+    }
+
+    /// The fade for a section's sort, view mode and empty or failed state.
+    private var stateChangeAnimation: Animation? {
+        reduceMotion ? nil : .smooth(duration: DesignTokens.Animation.quickFadeDuration)
+    }
+
+    /// One page of the pager. The stack is where a sort or view-mode change
+    /// cross-fades: the section's list is replaced inside the page, and each
+    /// list keeps the identity it had. Reduce Motion swaps without the fade.
+    private func sectionPage(for tab: LibraryTab) -> some View {
+        ZStack {
+            sectionContent(for: tab)
+        }
+        .animation(stateChangeAnimation, value: viewMode(for: tab.section))
+        .animation(stateChangeAnimation, value: viewModel.contentIdentity(for: tab.section))
     }
 
     @ViewBuilder
-    private func sectionPage(for tab: LibraryTab) -> some View {
+    private func sectionContent(for tab: LibraryTab) -> some View {
         switch tab {
         case .tracks:
             if viewMode(for: .tracks) == .artwork {
-                tracksMosaicSection
+                tracksMosaicSection.transition(.opacity)
             } else {
-                tracksSection
+                tracksSection.transition(.opacity)
             }
         case .albums:
             if viewMode(for: .albums) == .artwork {
-                albumsMosaicSection
+                albumsMosaicSection.transition(.opacity)
             } else {
-                albumsSection
+                albumsSection.transition(.opacity)
             }
         case .artists:
             if viewMode(for: .artists) == .artwork {
-                artistsMosaicSection
+                artistsMosaicSection.transition(.opacity)
             } else {
-                artistsSection
+                artistsSection.transition(.opacity)
             }
         case .playlists:
             if viewMode(for: .playlists) == .artwork {
-                playlistsMosaicSection
+                playlistsMosaicSection.transition(.opacity)
             } else {
-                playlistsSection
+                playlistsSection.transition(.opacity)
             }
         }
     }
@@ -442,6 +472,18 @@ struct LibraryView: View {
                         Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
                     }
                     .tint(.accentColor)
+                    // Second, so a full swipe stays Play Next.
+                    if !isLibraryReadOnly {
+                        Button {
+                            toggleFavorite(track)
+                        } label: {
+                            Label(
+                                track.isFavorite ? "Unfavorite" : "Favorite",
+                                systemImage: track.isFavorite ? "heart.slash" : "heart"
+                            )
+                        }
+                        .tint(.pink)
+                    }
                 }
                 .swipeActions(edge: .trailing) {
                     Button {
@@ -458,6 +500,8 @@ struct LibraryView: View {
             paginationFooter(for: .tracks)
         }
         .listStyle(.plain)
+        // A track removed from the library slides out instead of vanishing.
+        .animation(reduceMotion ? nil : .snappy, value: viewModel.tracks.count)
         .id(viewModel.contentIdentity(for: .tracks))
     }
 
@@ -478,7 +522,10 @@ struct LibraryView: View {
                             minimum: DesignTokens.Grid.adaptiveMinimum,
                             maximum: DesignTokens.Grid.adaptiveMaximum
                         ),
-                        spacing: DesignTokens.Grid.spacing
+                        spacing: DesignTokens.Grid.spacing,
+                        // Covers line up across a row even when the titles
+                        // below them wrap to different heights.
+                        alignment: .top
                     ),
                 ],
                 spacing: 20
@@ -489,7 +536,7 @@ struct LibraryView: View {
                     } label: {
                         AlbumEntityTile(album: album)
                     }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
                         .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Open album \(album.title) by \(album.albumArtist)")
@@ -521,7 +568,8 @@ struct LibraryView: View {
                 } label: {
                     ArtistEntityRow(artist: artist)
                 }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
+                    .modifier(LibraryListRowInsets())
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Open artist \(artist.name)")
                     .onAppear {
@@ -537,14 +585,9 @@ struct LibraryView: View {
 
     private var playlistsSection: some View {
         List {
-            if viewModel.query(for: .playlists) == nil, !viewModel.playlists.isEmpty {
-                Button {
-                    showingFavorites = true
-                } label: {
-                    FavoritesEntryRow()
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open Favorites")
+            if showsFavoritesEntry {
+                favoritesEntryButton
+                    .modifier(LibraryListRowInsets())
             }
 
             ForEach(Array(viewModel.playlists.enumerated()), id: \.element.id) { index, playlist in
@@ -553,7 +596,8 @@ struct LibraryView: View {
                 } label: {
                     PlaylistEntityRow(playlist: playlist)
                 }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
+                    .modifier(LibraryListRowInsets())
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Open playlist \(playlist.name)")
                     .contextMenu {
@@ -584,6 +628,34 @@ struct LibraryView: View {
         .id(viewModel.contentIdentity(for: .playlists))
     }
 
+    /// Favorites leads the playlists in both view modes, and only while the
+    /// section shows the unfiltered list.
+    private var showsFavoritesEntry: Bool {
+        viewModel.query(for: .playlists) == nil && !viewModel.playlists.isEmpty
+    }
+
+    private var favoritesEntryButton: some View {
+        Button {
+            showingFavorites = true
+        } label: {
+            FavoritesEntryRow()
+        }
+        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
+        .accessibilityLabel("Open Favorites")
+    }
+
+    /// A failed next page under a mosaic, shown as the lists and the album
+    /// grid show it.
+    @ViewBuilder
+    private func mosaicFooter(for section: LibraryViewModel.Section) -> some View {
+        if let failure = paginationFailure(for: section) {
+            LoadMoreFailureRow(message: failure) {
+                retry(section)
+            }
+            .padding(.horizontal)
+        }
+    }
+
     @ViewBuilder
     private func paginationFooter(for section: LibraryViewModel.Section) -> some View {
         if viewModel.loadPhase(for: section) == .pagination {
@@ -602,7 +674,8 @@ struct LibraryView: View {
             playCount: { $0.playCount },
             tileLabel: { String(localized: "Play \($0.title) by \($0.artist)") },
             onLoadNextPage: { loadNextPage(for: .tracks, index: $0) },
-            isPaginating: viewModel.loadPhase(for: .tracks) == .pagination
+            isPaginating: viewModel.loadPhase(for: .tracks) == .pagination,
+            footer: { mosaicFooter(for: .tracks) }
         ) { track, size in
             Button {
                 playLibraryTracks(startingAt: track.id)
@@ -614,7 +687,7 @@ struct LibraryView: View {
                     placeholderIcon: "music.note"
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
             .contextMenu {
                 trackActions(for: track)
             }
@@ -629,7 +702,8 @@ struct LibraryView: View {
             playCount: { $0.playCount },
             tileLabel: { String(localized: "Open album \($0.title) by \($0.albumArtist)") },
             onLoadNextPage: { loadNextPage(for: .albums, index: $0) },
-            isPaginating: viewModel.loadPhase(for: .albums) == .pagination
+            isPaginating: viewModel.loadPhase(for: .albums) == .pagination,
+            footer: { mosaicFooter(for: .albums) }
         ) { album, size in
             Button {
                 selectedAlbum = album
@@ -641,7 +715,7 @@ struct LibraryView: View {
                     placeholderIcon: "square.stack"
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
             .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
         }
         .id(viewModel.contentIdentity(for: .albums))
@@ -654,14 +728,15 @@ struct LibraryView: View {
             playCount: { $0.playCount },
             tileLabel: { String(localized: "Open artist \($0.name)") },
             onLoadNextPage: { loadNextPage(for: .artists, index: $0) },
-            isPaginating: viewModel.loadPhase(for: .artists) == .pagination
+            isPaginating: viewModel.loadPhase(for: .artists) == .pagination,
+            footer: { mosaicFooter(for: .artists) }
         ) { artist, size in
             Button {
                 selectedArtist = artist
             } label: {
                 LazyArtworkView(artistId: artist.id, size: mosaicArtworkSize(size), cornerRadius: 0)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
         }
         .id(viewModel.contentIdentity(for: .artists))
     }
@@ -673,20 +748,22 @@ struct LibraryView: View {
             playCount: { _ in 0 },
             tileLabel: { String(localized: "Open playlist \($0.name)") },
             onLoadNextPage: { loadNextPage(for: .playlists, index: $0) },
-            isPaginating: viewModel.loadPhase(for: .playlists) == .pagination
+            isPaginating: viewModel.loadPhase(for: .playlists) == .pagination,
+            header: {
+                if showsFavoritesEntry {
+                    favoritesEntryButton
+                        .padding(.horizontal)
+                        .padding(.vertical, DesignTokens.Spacing.small)
+                }
+            },
+            footer: { mosaicFooter(for: .playlists) }
         ) { playlist, size in
             Button {
                 selectedPlaylist = playlist
             } label: {
-                Rectangle()
-                    .fill(.tint.opacity(0.2))
-                    .overlay {
-                        Image(systemName: "music.note.list")
-                            .font(.system(size: min(mosaicArtworkSize(size) * 0.3, 48)))
-                            .foregroundStyle(.tint)
-                    }
+                PlaylistMosaicTile(name: playlist.name, side: mosaicArtworkSize(size))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
             .contextMenu {
                 playlistActions(for: playlist)
             }
@@ -881,6 +958,7 @@ struct LibraryView: View {
     /// sort, not only the pages loaded so far, so playback does not end at
     /// the last loaded row.
     private func playLibraryTracks(startingAt trackID: UUID) {
+        trackPlayTaps += 1
         Task {
             let tracks: [TrackEntity]
             do {
@@ -910,6 +988,21 @@ struct LibraryView: View {
 
     private func addToQueue(_ track: TrackEntity) {
         QueueCommands.addToQueue([track.asTrackRepresentation()], audioEngine: audioEngine, feedback: queueFeedback)
+    }
+
+    /// The same change and confirmation as the track menu's favorite item.
+    /// The revision bump reloads the list, which moves the row's heart.
+    private func toggleFavorite(_ track: TrackEntity) {
+        Task { @MainActor in
+            await TrackFavorites.setAndConfirm(
+                !track.isFavorite,
+                trackID: track.id,
+                title: track.title,
+                dataManager: dataManager,
+                audioEngine: audioEngine,
+                feedback: queueFeedback
+            )
+        }
     }
 
     private func scheduleSearchRefresh(for text: String) {
@@ -1011,6 +1104,14 @@ struct TrackEntityRow: View {
     let playback: TrackRowPlaybackState
     let onPlay: () -> Void
     let onInfo: () -> Void
+    /// Marks a file that is unavailable the way `TrackRowView` does: dimmed,
+    /// a warning glyph and "File unavailable", and no playback on tap. Search
+    /// lists such files; the Library's rows leave this off.
+    var showsAvailability = false
+
+    private var availability: TrackRowAvailabilityPresentation {
+        TrackRowAvailabilityPresentation(isAvailable: !showsAvailability || track.isAvailable)
+    }
 
     private var quality: LibraryTrackQuality? {
         LibraryTrackQuality(isLossless: track.isLossless, sampleRate: track.sampleRate, bitDepth: track.bitDepth)
@@ -1018,63 +1119,33 @@ struct TrackEntityRow: View {
 
     var body: some View {
         let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
-        let detailsLayout = isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-            : AnyLayout(HStackLayout(spacing: 8))
 
-        HStack(spacing: 12) {
+        HStack(spacing: isAccessibilitySize ? 12 : 4) {
             Button(action: onPlay) {
-                HStack(alignment: isAccessibilitySize ? .top : .center, spacing: 12) {
-                    LazyArtworkView(trackId: track.id, size: isAccessibilitySize ? 44 : 56, cornerRadius: 8)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(track.title)
-                            .font(.headline)
-                            .lineLimit(isAccessibilitySize ? nil : 2)
-
-                        Text(verbatim: LocalizedFormatters.artistAlbum(
-                            artist: track.artist,
-                            album: track.album,
-                            locale: locale
-                        ))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(isAccessibilitySize ? 3 : 1)
-
-                        detailsLayout {
-                            // The current track's marker: it moves while
-                            // playing and rests when paused.
-                            if playback != .notCurrent {
-                                Image(systemName: "waveform")
-                                    .font(.caption)
-                                    .symbolEffect(.variableColor.iterative, isActive: playback == .playing && !reduceMotion)
-                                    .foregroundStyle(.tint)
-                            }
-                            if let quality {
-                                TrackQualityBadge(title: quality.title)
-                            }
-                            Text(verbatim: track.formattedDuration)
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
+                Group {
+                    if isAccessibilitySize {
+                        accessibilitySizeLabel
+                    } else {
+                        standardLabel
                     }
-
-                    Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
+                .animation(reduceMotion ? nil : .snappy, value: showsCurrentMarker)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
+            .disabled(!availability.isPlaybackEnabled)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Play \(track.title) by \(track.artist)")
+            .accessibilityLabel(availability.accessibilityLabel(title: track.title, artist: track.artist))
             .accessibilityValue(accessibilityDetails)
-            .accessibilityHint("Plays this track")
+            .accessibilityHint(availability.accessibilityHint)
+            // Only an unavailable file dims; its Track Info stays at full strength.
+            .opacity(availability.isPlaybackEnabled ? 1 : 0.6)
 
             Button {
                 onInfo()
             } label: {
                 Image(systemName: "info.circle")
-                    .font(.title3)
+                    .font(isAccessibilitySize ? .title3 : .body)
                     .foregroundStyle(.secondary)
                     .frame(width: 44, height: 44)
                     // A plain button hit-tests only the glyph without this.
@@ -1083,17 +1154,244 @@ struct TrackEntityRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Track information for \(track.title)")
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, isAccessibilitySize ? 6 : 0)
+        // Standard sizes own the row's vertical insets, so the 48-point
+        // artwork gives a 64-point row; accessibility sizes keep the list's.
+        .listRowInsets(.vertical, isAccessibilitySize ? nil : 8)
     }
 
-    /// The playing state, quality and a spoken duration, so VoiceOver hears
-    /// which row is current and "3 minutes, 5 seconds" rather than the clock text.
+    /// Two lines at standard sizes: the title alone, so it keeps the whole
+    /// first line, then a heart on a favorite, the quality badge and the
+    /// artist line. The duration trails, and only the text column gives way
+    /// to a long title. The current track is marked on its artwork, so its
+    /// text stays where it was.
+    private var standardLabel: some View {
+        HStack(spacing: 12) {
+            artwork(size: 48)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title)
+                    .font(.body)
+                    .lineLimit(1)
+                    .foregroundStyle(titleStyle)
+
+                // The caption2 badge is shorter than the subheadline text, so
+                // the line does not grow and the row stays 64 points.
+                HStack(spacing: 6) {
+                    if availability.statusText != nil {
+                        unavailableMarker
+                    }
+                    if track.isFavorite {
+                        favoriteMarker
+                    }
+                    if let quality {
+                        TrackQualityBadge(title: quality.title)
+                            .fixedSize()
+                    }
+                    if let statusText = availability.statusText {
+                        // The status leads the text so a long artist line cannot hide it.
+                        ArtistAlbumLine(
+                            lead: "\(statusText) · \(track.artist)",
+                            albumSuffix: albumSuffix,
+                            whole: "\(statusText) · \(artistAlbum)"
+                        )
+                    } else {
+                        ArtistAlbumLine(lead: track.artist, albumSuffix: albumSuffix, whole: artistAlbum)
+                    }
+                }
+                .animation(reduceMotion ? nil : .snappy, value: track.isFavorite)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
+
+            Text(verbatim: track.formattedDuration)
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize()
+        }
+    }
+
+    /// Accessibility sizes let the title wrap, give the artist and the album
+    /// a line each (no dash), and gather the heart, quality and duration on
+    /// one meta line.
+    private var accessibilitySizeLabel: some View {
+        HStack(alignment: .top, spacing: 12) {
+            artwork(size: 44)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(track.title)
+                    .font(.headline)
+                    .lineLimit(nil)
+                    .foregroundStyle(titleStyle)
+
+                Text(track.artist)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                if !track.album.isEmpty {
+                    Text(track.album)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if let statusText = availability.statusText {
+                    HStack(spacing: 6) {
+                        unavailableMarker
+                        Text(verbatim: statusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                // One line when it fits; the largest sizes on a narrow screen
+                // stack the items rather than squeeze the duration.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        accessibilityMetaItems
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        accessibilityMetaItems
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    @ViewBuilder
+    private var accessibilityMetaItems: some View {
+        if track.isFavorite {
+            favoriteMarker
+        }
+        if let quality {
+            TrackQualityBadge(title: quality.title)
+        }
+        Text(verbatim: track.formattedDuration)
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+    }
+
+    /// Takes the current-track marker's place on an unavailable file.
+    private var unavailableMarker: some View {
+        Image(systemName: availability.systemImage ?? "exclamationmark.triangle")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+    }
+
+    /// Marks a favorite; the row's VoiceOver value says it in words. The
+    /// heart draws itself in when the track becomes a favorite on screen,
+    /// and simply appears with Reduce Motion.
+    @ViewBuilder
+    private var favoriteMarker: some View {
+        let heart = Image(systemName: "heart.fill")
+            .font(.caption)
+            .foregroundStyle(.pink)
+            .accessibilityHidden(true)
+        if reduceMotion {
+            heart
+        } else {
+            heart.transition(.symbolEffect(.appear))
+        }
+    }
+
+    /// Whether the row is the current track. An unavailable file shows its
+    /// warning instead.
+    private var showsCurrentMarker: Bool {
+        playback != .notCurrent && availability.statusText == nil
+    }
+
+    /// The current row's title takes the accent. The marker on the artwork
+    /// and the VoiceOver value carry the state without color.
+    private var titleStyle: AnyShapeStyle {
+        showsCurrentMarker ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary)
+    }
+
+    /// The row's cover. The current track's marker fades in over it, so a
+    /// row that becomes current does not push its text aside. The waveform
+    /// moves while playing and rests when paused or with Reduce Motion.
+    private func artwork(size: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.small, style: .continuous)
+        return LazyArtworkView(trackId: track.id, size: size, cornerRadius: DesignTokens.CornerRadius.small)
+            .overlay {
+                if showsCurrentMarker {
+                    Image(systemName: "waveform")
+                        .font(.system(size: size * 0.4, weight: .semibold))
+                        .symbolEffect(.variableColor.iterative, isActive: playback == .playing && !reduceMotion)
+                        .foregroundStyle(.white)
+                        .frame(width: size, height: size)
+                        .background(Color.black.opacity(0.5), in: shape)
+                        .transition(.opacity)
+                }
+            }
+    }
+
+    private var artistAlbum: String {
+        LocalizedFormatters.artistAlbum(artist: track.artist, album: track.album, locale: locale)
+    }
+
+    /// What the localized artist and album form puts after the artist, such
+    /// as " — Album". `nil` without an album, or when a translation does not
+    /// lead with the artist; the row then shows the whole form.
+    private var albumSuffix: String? {
+        let formatted = artistAlbum
+        guard !track.album.isEmpty, formatted.hasPrefix(track.artist) else { return nil }
+        return String(formatted.dropFirst(track.artist.count))
+    }
+
+    /// The playing state, favorite, quality and a spoken duration, so
+    /// VoiceOver hears which row is current and "3 minutes, 5 seconds" rather
+    /// than the clock text.
     private var accessibilityDetails: String {
         TrackRowPlaybackState.accessibilityValue(
             playback,
-            details: quality.map { [String(localized: $0.title)] } ?? [],
+            details: (track.isFavorite ? [String(localized: "Favorited")] : [])
+                + (quality.map { [String(localized: $0.title)] } ?? []),
             duration: track.duration
         )
+    }
+}
+
+/// Line 2's text: the lead (the artist, or the status and the artist), then
+/// the album only when about four characters of it fit. A cut that would end
+/// in "Artist —…" shows the lead alone, which truncates cleanly when it is
+/// long. The row's VoiceOver label carries the full artist either way.
+private struct ArtistAlbumLine: View {
+    let lead: String
+    let albumSuffix: String?
+    /// Shown as one truncating line when there is no suffix to split off.
+    let whole: String
+    @ScaledMetric(relativeTo: .subheadline) private var minimumAlbumWidth: CGFloat = 64
+
+    var body: some View {
+        Group {
+            if let albumSuffix {
+                // ViewThatFits takes the first option only when its ideal
+                // width, the whole lead plus the album frame's ideal width,
+                // fits; the album then truncates in what is left.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        Text(verbatim: lead)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(verbatim: albumSuffix)
+                            .lineLimit(1)
+                            .frame(idealWidth: minimumAlbumWidth, maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    Text(verbatim: lead)
+                        .lineLimit(1)
+                }
+            } else {
+                Text(verbatim: whole)
+                    .lineLimit(1)
+            }
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
     }
 }
 
@@ -1122,7 +1420,7 @@ private struct AlbumEntityTile: View {
                 LazyArtworkView(
                     albumId: album.id,
                     size: geometry.size.width,
-                    cornerRadius: 12,
+                    cornerRadius: DesignTokens.CornerRadius.medium,
                     placeholderIcon: "square.stack"
                 )
                 .shadow(radius: 4)
@@ -1147,42 +1445,55 @@ private struct AlbumEntityTile: View {
                 }
             }
         }
+        // The space beside a short title opens the album too.
+        .contentShape(.rect)
     }
 }
 
 private struct ArtistEntityRow: View {
     @Environment(\.locale) private var locale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let artist: ArtistEntity
 
+    private var albumCount: String {
+        LocalizedFormatters.albumCount(artist.albumCount, locale: locale)
+    }
+
+    private var trackCount: String {
+        LocalizedFormatters.trackCount(artist.trackCount, locale: locale)
+    }
+
+    /// "2 albums · 8 tracks", the same one-line form the artist detail uses.
+    private var summary: String {
+        "\(albumCount) · \(trackCount)"
+    }
+
     var body: some View {
+        let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
+
         HStack(spacing: 12) {
             LazyArtworkView(artistId: artist.id, size: 48, cornerRadius: 24)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(artist.name)
                     .font(.body)
-                    .lineLimit(1)
+                    .lineLimit(isAccessibilitySize ? 2 : 1)
 
-                HStack(spacing: 12) {
-                    Label {
-                        Text(verbatim: LocalizedFormatters.albumCount(
-                            artist.albumCount,
-                            locale: locale
-                        ))
-                    } icon: {
-                        Image(systemName: "square.stack")
-                    }
-                    Label {
-                        Text(verbatim: LocalizedFormatters.trackCount(
-                            artist.trackCount,
-                            locale: locale
-                        ))
-                    } icon: {
-                        Image(systemName: "music.note")
-                    }
+                // Accessibility sizes stack the counts instead of breaking
+                // the one-line summary after its dot.
+                if isAccessibilitySize {
+                    Text(verbatim: albumCount)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: trackCount)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(verbatim: summary)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
             }
 
             Spacer()
@@ -1191,36 +1502,41 @@ private struct ArtistEntityRow: View {
                 .foregroundStyle(.tertiary)
                 .accessibilityHidden(true)
         }
-        .padding(.vertical, 6)
+        // At standard sizes the row insets set the height, as on track rows.
+        .padding(.vertical, isAccessibilitySize ? 6 : 0)
+        // The space between the name and the chevron opens the artist too.
+        .contentShape(.rect)
     }
 }
 
 private struct PlaylistEntityRow: View {
     @Environment(\.locale) private var locale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let playlist: PlaylistEntity
 
+    private var trackCount: String {
+        LocalizedFormatters.trackCount(playlist.trackCount, locale: locale)
+    }
+
+    private var playlistDescription: String? {
+        guard let description = playlist.description, !description.isEmpty else { return nil }
+        return description
+    }
+
     var body: some View {
+        let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
+
         HStack(spacing: 12) {
-            PlaylistArtworkTile(size: 48, cornerRadius: DesignTokens.CornerRadius.medium)
+            // Accessibility sizes top-align the tile with the first line of
+            // the name; the chevron stays centered on the row.
+            HStack(alignment: isAccessibilitySize ? .top : .center, spacing: 12) {
+                PlaylistArtworkTile(size: 48, cornerRadius: DesignTokens.CornerRadius.small)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(playlist.name)
-                    .font(.body)
-                    .lineLimit(1)
-
-                if let description = playlist.description, !description.isEmpty {
-                    Text(description)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                if isAccessibilitySize {
+                    accessibilitySizeText
+                } else {
+                    standardText
                 }
-
-                Text(verbatim: LocalizedFormatters.trackCount(
-                    playlist.trackCount,
-                    locale: locale
-                ))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
 
             Spacer()
@@ -1229,7 +1545,57 @@ private struct PlaylistEntityRow: View {
                 .foregroundStyle(.tertiary)
                 .accessibilityHidden(true)
         }
-        .padding(.vertical, 6)
+        // At standard sizes the row insets set the height, as on track rows.
+        .padding(.vertical, isAccessibilitySize ? 6 : 0)
+        // The space between the name and the chevron opens the playlist too.
+        .contentShape(.rect)
+    }
+
+    /// Two lines, like the track rows: the name, then the track count and any
+    /// description, the count first so a long description cannot hide it.
+    private var standardText: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(playlist.name)
+                .font(.body)
+                .lineLimit(1)
+
+            Text(verbatim: playlistDescription.map { "\(trackCount) · \($0)" } ?? trackCount)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    /// Accessibility sizes give the name up to three lines and the
+    /// description one, with the count on a line of its own.
+    private var accessibilitySizeText: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(playlist.name)
+                .font(.body)
+                .lineLimit(3)
+
+            if let playlistDescription {
+                Text(playlistDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Text(verbatim: trackCount)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The track rows' vertical insets, for the Library's artist and playlist
+/// rows: at standard sizes a 48-point image gives the same 64-point row.
+/// Accessibility sizes keep the list's own insets.
+private struct LibraryListRowInsets: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    func body(content: Content) -> some View {
+        content.listRowInsets(.vertical, dynamicTypeSize.isAccessibilitySize ? nil : 8)
     }
 }
 
@@ -1244,8 +1610,43 @@ private struct LoadingListRow: View {
     }
 }
 
-/// Shown after the last row when the next page failed to load.
-private struct LoadMoreFailureRow: View {
+/// A playlist in the artwork mosaic. Playlists have no cover, so the tile
+/// carries the name; the glyph gives way when the tile is too small for both.
+private struct PlaylistMosaicTile: View {
+    let name: String
+    let side: CGFloat
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            VStack(spacing: 0) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: min(side * 0.3, 48)))
+                    .foregroundStyle(.tint)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                caption
+            }
+            caption
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .background {
+            Rectangle()
+                .fill(.tint.opacity(0.2))
+        }
+    }
+
+    private var caption: some View {
+        Text(name)
+            .font(.caption.weight(.semibold))
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding([.horizontal, .bottom], DesignTokens.Spacing.small)
+    }
+}
+
+/// Shown after the last row when the next page failed to load. Favorites
+/// shows the same row under its list.
+struct LoadMoreFailureRow: View {
     let message: String
     let retry: () -> Void
 

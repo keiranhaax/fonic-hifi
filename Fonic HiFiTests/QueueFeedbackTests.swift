@@ -64,4 +64,59 @@ final class QueueFeedbackTests: XCTestCase {
         center.post(.playNext, subject: "Two")
         XCTAssertEqual(center.postCount, 2)
     }
+
+    func testFavoriteAndPlaylistMessagesHaveTheirOwnWordsAndIcons() {
+        let center = QueueFeedbackCenter()
+
+        center.post(.favorited, subject: "Heart")
+        XCTAssertEqual(center.message?.announcement, "Added to Favorites: Heart")
+        XCTAssertEqual(center.message?.kind.systemImage, "heart.fill")
+
+        center.post(.unfavorited, subject: "Heart")
+        XCTAssertEqual(center.message?.announcement, "Removed from Favorites: Heart")
+        XCTAssertEqual(center.message?.kind.systemImage, "heart.slash")
+        XCTAssertEqual(center.message?.kind.isFailure, false)
+
+        center.post(.favoriteFailed, subject: "Heart")
+        XCTAssertEqual(center.message?.headline, "Couldn't Update Favorite")
+        XCTAssertEqual(center.message?.kind.isFailure, true, "A failure gets the error haptic")
+
+        center.post(.playlistCreated, subject: "Road Trip")
+        XCTAssertEqual(center.message?.announcement, "Playlist Created: Road Trip")
+        XCTAssertEqual(center.postCount, 4)
+    }
+
+    func testOnlyTheTopmostPresenterShowsFeedback() {
+        let center = QueueFeedbackCenter()
+        let albumSheet = FeedbackSheetToken()
+        let relatedAlbumSheet = FeedbackSheetToken()
+        XCTAssertTrue(center.isTopmost(nil), "With no sheet open the root view presents")
+
+        center.sheetAppeared(albumSheet)
+        XCTAssertFalse(center.isTopmost(nil), "The sheet covers the root view's message")
+        XCTAssertTrue(center.isTopmost(albumSheet))
+
+        center.sheetAppeared(relatedAlbumSheet)
+        center.sheetAppeared(albumSheet)
+        XCTAssertFalse(center.isTopmost(albumSheet), "Appearing again keeps the sheet's place")
+        XCTAssertTrue(center.isTopmost(relatedAlbumSheet))
+
+        center.sheetDisappeared(relatedAlbumSheet)
+        XCTAssertTrue(center.isTopmost(albumSheet))
+        center.sheetDisappeared(albumSheet)
+        XCTAssertTrue(center.isTopmost(nil))
+    }
+
+    func testASheetThatGoesAwayUnreportedDoesNotSilenceTheRootView() {
+        let center = QueueFeedbackCenter()
+        do {
+            let dropped = FeedbackSheetToken()
+            center.sheetAppeared(dropped)
+            withExtendedLifetime(dropped) {
+                XCTAssertFalse(center.isTopmost(nil))
+            }
+        }
+
+        XCTAssertTrue(center.isTopmost(nil), "A sheet whose view is gone no longer covers the root view")
+    }
 }

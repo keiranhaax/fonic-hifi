@@ -61,9 +61,19 @@ struct ImportStatusOverlay: View {
                             .accessibilityFocused($titleFocused)
                             .accessibilityIdentifier("ImportStatusOverlayTitle")
 
+                        // Counts change in place: fixed-width digits keep the
+                        // line from shifting, and the processed count rolls
+                        // while Reduce Motion is off.
                         detail(for: phase)
+                            .monospacedDigit()
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .contentTransition(
+                                phase.isInProgress
+                                    ? .numericText(value: Double(presentation.filesProcessed))
+                                    : .interpolate
+                            )
+                            .animation(reduceMotion ? nil : .smooth, value: presentation.filesProcessed)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -82,7 +92,7 @@ struct ImportStatusOverlay: View {
         }
         .padding(DesignTokens.Spacing.large)
         .frame(maxWidth: DesignTokens.ImportOverlay.maxWidth)
-        .glassSurface(cornerRadius: 24)
+        .glassSurface(cornerRadius: DesignTokens.CornerRadius.xLarge)
         .padding(.horizontal, DesignTokens.Spacing.large)
         .padding(.bottom, DesignTokens.Spacing.small)
         // Not modal: the rest of the app stays reachable while the surface
@@ -97,6 +107,8 @@ struct ImportStatusOverlay: View {
         if presentation.showsDeterminateProgress {
             ProgressView(value: presentation.progress)
                 .accessibilityLabel(Text("Import progress"))
+                // The bar glides between files instead of jumping.
+                .animation(reduceMotion ? nil : .linear(duration: 0.25), value: presentation.progress)
         } else {
             ProgressView()
                 .progressViewStyle(.linear)
@@ -137,6 +149,10 @@ struct ImportStatusOverlay: View {
             .font(.title2)
             .foregroundStyle(color)
             .accessibilityHidden(true)
+            // The glyph draws itself in when an outcome replaces the progress.
+            // The surface's animation is nil with Reduce Motion, so then it
+            // is simply there.
+            .transition(reduceMotion ? AnyTransition.opacity : AnyTransition(.symbolEffect(.appear)))
     }
 
     private func cancelButton(isCancelling: Bool) -> some View {
@@ -254,8 +270,8 @@ struct ImportStatusOverlay: View {
 }
 
 /// Feedback that must happen once per import session, however many tabs host
-/// the status surface: VoiceOver announcements, the setting-gated success
-/// haptic, and hands-free dismissal of a clean completion.
+/// the status surface: VoiceOver announcements, the setting-gated outcome
+/// haptics, and hands-free dismissal of a clean completion.
 @MainActor
 private struct ImportStatusFeedbackModifier: ViewModifier {
     @EnvironmentObject private var importService: LibraryImportService
@@ -265,10 +281,16 @@ private struct ImportStatusFeedbackModifier: ViewModifier {
     /// (such as Now Playing) does not repeat the announcement or haptic.
     @State private var announcedOutcome: ImportSessionOutcome?
     @State private var successCount = 0
+    /// An import that ended with failures, was cancelled, or found nothing.
+    @State private var attentionCount = 0
+    /// An import that could not start.
+    @State private var rejectionCount = 0
 
     func body(content: Content) -> some View {
         content
             .hapticFeedback(.success, trigger: successCount)
+            .hapticFeedback(.warning, trigger: attentionCount)
+            .hapticFeedback(.error, trigger: rejectionCount)
             .task(id: importService.importOutcome) {
                 await respond(to: importService.importOutcome)
             }
@@ -300,8 +322,16 @@ private struct ImportStatusFeedbackModifier: ViewModifier {
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
             acknowledgement.acknowledge(sessionID: sessionID)
-        case .idle, .completed, .cancelled, .noFilesFound, .rejected:
+        case .completed, .cancelled, .noFilesFound:
             // Outcomes that need acknowledgement move focus to the surface.
+            if isNewOutcome {
+                attentionCount &+= 1
+            }
+        case .rejected:
+            if isNewOutcome {
+                rejectionCount &+= 1
+            }
+        case .idle:
             break
         }
     }

@@ -35,12 +35,21 @@ struct NowPlayingContent: View {
     @State private var playlistRequest: AddToPlaylistRequest?
     @State private var trackDetails: NowPlayingTrackDetails?
     @State private var showingFavoriteFailure = false
+    /// Height of the drag indicator and header row, so immersive lyrics start below them.
+    @State private var headerChromeHeight: CGFloat = 0
     @AccessibilityFocusState private var overflowMenuFocused: Bool
 
     // Haptic triggers, advanced by the tap that performs each action.
     @State private var favoriteFeedbackTrigger = 0
     @State private var playPauseFeedbackTrigger = 0
     @State private var skipFeedbackTrigger = 0
+    @State private var playbackModeFeedbackTrigger = 0
+    @State private var loopFeedbackTrigger = 0
+    /// Advanced when a favorite is saved, so the heart bounces as it fills.
+    @State private var favoriteBounceTrigger = 0
+    /// Whether the sleeve cover sits at its smaller, paused size. Latched;
+    /// see `sleeveRests(after:resting:)`.
+    @State private var sleeveRests = false
 
     #if targetEnvironment(simulator)
     /// Simulator-only volume state. The simulator has no system volume service,
@@ -129,6 +138,27 @@ struct NowPlayingContent: View {
         Self.transitionAnimation(reduceMotion: reduceMotion, animationEnabled: animationEnabled)
     }
 
+    /// How far the sleeve cover shrinks while playback is paused.
+    static let restingSleeveScale: CGFloat = 0.9
+
+    /// Whether the sleeve cover rests at its smaller size after `state`. A
+    /// pause rests it and playing audio restores it. Loading, buffering,
+    /// seeking and stopping keep what it had, so a skip or a scrub, which
+    /// pass through those states, does not pulse the cover.
+    static func sleeveRests(after state: PlaybackState, resting: Bool) -> Bool {
+        if state.isPaused { return true }
+        if state.isPlaying { return false }
+        return resting
+    }
+
+    private var sleeveAnimation: Animation? {
+        guard motionEnabled else { return nil }
+        return .spring(
+            response: DesignTokens.Animation.springResponse,
+            dampingFraction: DesignTokens.Animation.springDamping
+        )
+    }
+
     private var artworkSize: CGFloat {
         Self.adaptiveArtworkSize(
             for: containerSize,
@@ -141,21 +171,14 @@ struct NowPlayingContent: View {
             && !dynamicTypeSize.isAccessibilitySize
     }
 
-    /// Height of the artwork action region in the immersive layout, where the
-    /// cover itself is drawn behind the header.
-    private var immersiveArtworkHeight: CGFloat {
-        max(120, containerSize.height * 0.54 - 68)
-    }
+    /// How far below the header the immersive header scrim fades out.
+    static let headerScrimFadeLength: CGFloat = 90
+
+    /// Space between the immersive cover and the track title.
+    static let immersiveTitleGap: CGFloat = DesignTokens.Spacing.section
 
     var body: some View {
-        VStack(spacing: 0) {
-            dragIndicator
-
-            headerBar
-                .padding(.horizontal, DesignTokens.Spacing.xLarge)
-
-            adaptivePlaybackContent
-        }
+        playerLayout
         .frame(
             width: containerSize.width,
             height: containerSize.height,
@@ -163,27 +186,8 @@ struct NowPlayingContent: View {
         )
         .background {
             Color.black.ignoresSafeArea()
-            if usesImmersiveArtwork {
-                GeometryReader { canvas in
-                    MorphableArtwork(
-                        size: canvas.size.width,
-                        style: .immersive,
-                        animation: transitionAnimation,
-                        canvasHeight: canvas.size.height
-                    )
-                }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
-                // Lyrics read on the dimmed cover instead of on a glass panel.
-                Color.black
-                    .opacity(showingLyrics ? Self.lyricsScrimOpacity(reduceTransparency: reduceTransparency) : 0)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .animation(transitionAnimation, value: showingLyrics)
-            } else if !reduceTransparency {
+            // The immersive cover brings its own tinted backdrop.
+            if !usesImmersiveArtwork, !reduceTransparency {
                 LinearGradient(
                     colors: [theme.dominant.opacity(0.25), .clear],
                     startPoint: .top,
@@ -199,6 +203,28 @@ struct NowPlayingContent: View {
             accessibilityIdentifier: "NowPlayingPlaybackErrorBanner",
             dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
         )
+        // Haptics sit here, outside the ViewThatFits levels that build the
+        // controls more than once. Transport feedback matches the mini
+        // player: a medium impact for play/pause and a light one for
+        // skipping. Shuffle and repeat change a setting, so they tick like a
+        // selection. Each A-B loop tap (point A, point B, clear) and each
+        // favorite tap gets one light impact.
+        .hapticFeedback(.impact(weight: .medium), trigger: playPauseFeedbackTrigger)
+        .hapticFeedback(.impact(weight: .light), trigger: skipFeedbackTrigger)
+        .hapticFeedback(.selection, trigger: playbackModeFeedbackTrigger)
+        .hapticFeedback(.impact(weight: .light), trigger: loopFeedbackTrigger)
+        .hapticFeedback(.impact(weight: .light), trigger: favoriteFeedbackTrigger)
+        .onChange(
+            of: [audioService.currentState.isPaused, audioService.isPlaying],
+            initial: true
+        ) { previous, current in
+            let rests = Self.sleeveRests(after: audioService.currentState, resting: sleeveRests)
+            guard rests != sleeveRests else { return }
+            // The first reading sets the size the player opens with, unanimated.
+            withAnimation(previous == current ? nil : sleeveAnimation) {
+                sleeveRests = rests
+            }
+        }
         .onChange(of: showingLyrics) { wasShowing, isShowing in
             logger.info("Lyrics toggled: \(isShowing, privacy: .public)")
             if wasShowing, !isShowing {
@@ -225,9 +251,11 @@ struct NowPlayingContent: View {
                     TrackDetailView(track: item.track)
                 }
             }
+            .nowPlayingSheetAppearance()
         }
         .sheet(item: $playlistRequest) { request in
             AddToPlaylistSheet(trackIDs: request.trackIDs)
+                .nowPlayingSheetAppearance()
         }
         .sheet(isPresented: $showSleepTimerSheet) {
             SleepTimerSheet(
@@ -240,9 +268,14 @@ struct NowPlayingContent: View {
                 }
             )
             .presentationDetents([.medium, .large])
+            // Opaque, so the play button's glow does not show through the
+            // half-height sheet behind the preset rows.
+            .presentationBackground(.background)
+            .nowPlayingSheetAppearance()
         }
         .sheet(isPresented: $showingQueue) {
             QueueView()
+                .nowPlayingSheetAppearance()
         }
         .sheet(isPresented: $showingSignalPath) {
             NavigationStack {
@@ -255,6 +288,7 @@ struct NowPlayingContent: View {
                         }
                     }
             }
+            .nowPlayingSheetAppearance()
         }
         .accessibilityAction(.escape) {
             // Back out one level: close lyrics before leaving Now Playing.
@@ -328,14 +362,114 @@ struct NowPlayingContent: View {
         )
     }
 
+    /// The immersive layout draws the cover from the top of the screen, behind
+    /// the status bar and the header, which stays in the safe area above it.
+    /// The other layouts keep the header above the content.
+    @ViewBuilder
+    private var playerLayout: some View {
+        if usesImmersiveArtwork {
+            ZStack(alignment: .top) {
+                GeometryReader { canvas in
+                    // The canvas ignores only the top safe area, so the height
+                    // it gains over the player is the top inset. The proxy's
+                    // own safeAreaInsets reads 0 here.
+                    let topInset = max(0, canvas.size.height - containerSize.height)
+                    immersivePlaybackContent(in: canvas, topInset: topInset)
+                        // Fixed, so it also protects the header over content
+                        // that scrolls under it.
+                        .overlay(alignment: .top) {
+                            immersiveHeaderScrim(topInset: topInset)
+                        }
+                }
+                .ignoresSafeArea(.container, edges: .top)
+
+                headerChrome
+                    // Taps between the header controls stay with the header
+                    // instead of reaching the cover's track details behind it.
+                    .contentShape(.rect)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerChromeHeight = $0 }
+            }
+        } else {
+            VStack(spacing: 0) {
+                headerChrome
+
+                adaptivePlaybackContent
+            }
+        }
+    }
+
+    /// Keeps the status bar and the header legible over light covers: darkest
+    /// at the top, still dark at the header's bottom edge, clear a little
+    /// below it. A plain gradient over the cover, under the header.
+    private func immersiveHeaderScrim(topInset: CGFloat) -> some View {
+        let headerBottom = topInset + headerChromeHeight
+        let height = headerBottom + Self.headerScrimFadeLength
+        return LinearGradient(
+            stops: [
+                .init(color: .black.opacity(0.7), location: 0),
+                .init(color: .black.opacity(0.42), location: headerBottom / height),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// Last in accessibility order in every layout, so the header controls
+    /// are the topmost elements where they overlap the cover and the player's
+    /// layers; VoiceOver reaches them after the player content.
+    private var headerChrome: some View {
+        VStack(spacing: 0) {
+            dragIndicator
+
+            headerBar
+                .padding(.horizontal, DesignTokens.Spacing.xLarge)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilitySortPriority(-1)
+    }
+
+    /// The immersive player on a canvas that starts at the top of the screen.
+    /// When it does not fit, the cover scrolls with the controls.
+    private func immersivePlaybackContent(in canvas: GeometryProxy, topInset: CGFloat) -> some View {
+        let canvasHeight = canvas.size.height
+        return ViewThatFits(in: .vertical) {
+            immersiveColumn(canvasHeight: canvasHeight, topInset: topInset)
+
+            ScrollView {
+                immersiveColumn(canvasHeight: canvasHeight, topInset: topInset)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            // Keeps the scroll view from insetting its content below the
+            // status bar, so the cover starts at the top here too.
+            .ignoresSafeArea(.container, edges: .top)
+            .accessibilityIdentifier("NowPlayingScrollableContent")
+        }
+        .frame(width: canvas.size.width, height: canvasHeight, alignment: .top)
+    }
+
+    private func immersiveColumn(canvasHeight: CGFloat, topInset: CGFloat) -> some View {
+        VStack(spacing: Self.immersiveTitleGap) {
+            immersiveArtworkRegion(canvasHeight: canvasHeight, topInset: topInset)
+
+            controlsColumn
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.bottom, DesignTokens.Spacing.large)
+    }
+
     @ViewBuilder
     private var adaptivePlaybackContent: some View {
         if dynamicTypeSize.isAccessibilitySize {
             scrollingPlaybackContent
         } else {
             ViewThatFits(in: .vertical) {
+                // Offered the whole height, so the gaps between the controls
+                // can take up what the controls leave over.
                 playbackContent
-                    .fixedSize(horizontal: false, vertical: true)
 
                 scrollingPlaybackContent
             }
@@ -354,23 +488,60 @@ struct NowPlayingContent: View {
         VStack(spacing: DesignTokens.Spacing.large) {
             artworkRegion
 
-            VStack(spacing: DesignTokens.Spacing.small) {
-                VStack(alignment: .leading, spacing: 0) {
-                    trackInfoView
-                    signalPathBadge()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                progressView
-                playbackControlsView
-
-                volumeView
-                    .padding(.top, DesignTokens.Spacing.small)
-            }
-            .padding(.horizontal, DesignTokens.Spacing.xLarge)
-            .frame(maxWidth: 520)
+            controlsColumn
         }
         .frame(maxWidth: .infinity)
         .padding(.bottom, DesignTokens.Spacing.large)
+    }
+
+    /// Track details, scrubber, transport and volume. Every control keeps its
+    /// natural height. Spare height goes in equal shares to the three gaps
+    /// between them, so the controls spread instead of pooling under the
+    /// volume. The bottom margin keeps only its fixed padding: the player's
+    /// canvas already ends above the home-indicator area.
+    private var controlsColumn: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                trackInfoView
+                signalPathBadge()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+
+            spareHeightGap
+
+            progressView
+                .padding(.top, DesignTokens.Spacing.small)
+                .fixedSize(horizontal: false, vertical: true)
+
+            spareHeightGap
+
+            playbackControlsView
+                .padding(.vertical, Self.transportGapMinimum)
+                .fixedSize(horizontal: false, vertical: true)
+
+            spareHeightGap
+
+            volumeView
+                .padding(.top, DesignTokens.Spacing.large)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.xLarge)
+        .frame(maxWidth: 520)
+    }
+
+    /// Smallest gap on each side of the transport row.
+    static let transportGapMinimum: CGFloat = DesignTokens.Spacing.xSmall
+    /// The most spare height each gap in the controls column takes.
+    static let spareGapMaximum: CGFloat = 36
+
+    /// An equal share of the player's spare height, and nothing inside the
+    /// scroll view. Fixed spacing sits on the controls themselves, so every
+    /// gap grows by the same amount.
+    private var spareHeightGap: some View {
+        Color.clear
+            .frame(minHeight: 0, idealHeight: 0, maxHeight: Self.spareGapMaximum)
+            .accessibilityHidden(true)
     }
 
     // MARK: - Drag Indicator
@@ -502,6 +673,40 @@ struct NowPlayingContent: View {
         sleepTimerRemainingSeconds: Int
     ) -> some View {
         Menu {
+            // Actions on this track first, then the playback settings. The
+            // order is fixed, so it does not flip with the menu's position.
+            Button {
+                guard let track = audioService.currentTrack else { return }
+                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
+            } label: {
+                Label("Add to Playlist…", systemImage: "music.note.list")
+            }
+            .disabled(audioService.currentTrack == nil || dataManager?.mutationPolicy != .normal)
+
+            Toggle(isOn: $showingLyrics) {
+                Label("Lyrics", systemImage: "text.quote")
+            }
+            // Lyrics that are already showing can always be turned off.
+            .disabled(!hasLyrics && !showingLyrics)
+
+            Button {
+                showTrackInfo()
+            } label: {
+                Label("Track Info", systemImage: "info.circle")
+            }
+
+            Divider()
+
+            Picker(selection: playbackSpeedSelection) {
+                ForEach(Self.playbackSpeedOptions, id: \.self) { speed in
+                    Text(Self.formatSpeed(speed, locale: locale))
+                        .tag(speed)
+                }
+            } label: {
+                Label("Playback Speed", systemImage: "speedometer")
+            }
+            .pickerStyle(.menu)
+
             Button {
                 showSleepTimerSheet = true
             } label: {
@@ -515,52 +720,21 @@ struct NowPlayingContent: View {
                 }
             }
 
-            Picker(selection: playbackSpeedSelection) {
-                ForEach(Self.playbackSpeedOptions, id: \.self) { speed in
-                    Text(Self.formatSpeed(speed, locale: locale))
-                        .tag(speed)
-                }
-            } label: {
-                Label("Playback Speed", systemImage: "speedometer")
-            }
-            .pickerStyle(.menu)
-
-            Divider()
-
             Button {
                 showingSignalPath = true
             } label: {
                 Label("Signal Path", systemImage: "waveform.path.ecg")
-            }
-
-            Toggle(isOn: $showingLyrics) {
-                Label("Lyrics", systemImage: "text.quote")
-            }
-            // Lyrics that are already showing can always be turned off.
-            .disabled(!hasLyrics && !showingLyrics)
-
-            Button {
-                guard let track = audioService.currentTrack else { return }
-                playlistRequest = AddToPlaylistRequest(trackIDs: [track.id])
-            } label: {
-                Label("Add to Playlist…", systemImage: "music.note.list")
-            }
-            .disabled(audioService.currentTrack == nil || dataManager?.mutationPolicy != .normal)
-
-            Button {
-                showTrackInfo()
-            } label: {
-                Label("Track Info", systemImage: "info.circle")
             }
         } label: {
             let hasActiveFeatures = hasActiveOverflowFeatures(sleepTimerActive: sleepTimerActive)
             // The filled glyph marks active options without relying on color.
             Image(systemName: hasActiveFeatures ? "ellipsis.circle.fill" : "ellipsis.circle")
                 .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(hasActiveFeatures ? .orange : .white)
+                .foregroundStyle(hasActiveFeatures ? accent : .white)
                 .contentShape(.rect)
                 .frame(width: 44, height: 44)
         }
+        .menuOrder(.fixed)
         .accessibilityFocused($overflowMenuFocused)
         .accessibilityLabel(overflowMenuAccessibilityLabel(sleepTimerActive: sleepTimerActive))
     }
@@ -572,16 +746,11 @@ struct NowPlayingContent: View {
     private var artworkRegion: some View {
         ZStack {
             // The sleeve is hidden rather than removed, so the cover does not
-            // reload when lyrics close. In the immersive layout this is only an
-            // invisible detail-button region over the background cover, and
-            // hiding it left it exposed to VoiceOver behind the lyrics, so it
-            // is left out while lyrics show.
-            if !(showingLyrics && usesImmersiveArtwork) {
-                albumArtworkView
-                    .opacity(showingLyrics ? 0 : 1)
-                    .allowsHitTesting(!showingLyrics)
-                    .accessibilityHidden(showingLyrics)
-            }
+            // reload when lyrics close.
+            albumArtworkView
+                .opacity(showingLyrics ? 0 : 1)
+                .allowsHitTesting(!showingLyrics)
+                .accessibilityHidden(showingLyrics)
 
             if showingLyrics {
                 LyricsView(
@@ -590,7 +759,6 @@ struct NowPlayingContent: View {
                 )
                 // A fresh panel per track, so its scroll position starts at the top.
                 .id(audioService.currentTrack?.id)
-                .padding(.horizontal, usesImmersiveArtwork ? DesignTokens.Spacing.xLarge : 0)
                 .frame(width: lyricsRegionSize.width, height: lyricsRegionSize.height)
                 .transition(.opacity)
             }
@@ -599,9 +767,6 @@ struct NowPlayingContent: View {
     }
 
     private var lyricsRegionSize: CGSize {
-        if usesImmersiveArtwork {
-            return CGSize(width: containerSize.width, height: immersiveArtworkHeight)
-        }
         // Use the full content column for reading; accessibility text sizes
         // scroll the whole player, so they also get more height.
         let columnWidth = min(max(0, containerSize.width - DesignTokens.Spacing.xLarge * 2), 520)
@@ -611,14 +776,59 @@ struct NowPlayingContent: View {
         return CGSize(width: max(artworkSize, columnWidth), height: height)
     }
 
+    /// The immersive cover: the whole cover in a square as wide as the screen,
+    /// from its top edge, under the header. The track-details action covers
+    /// the square; lyrics take its place below the header and read on the
+    /// dimmed cover. The action is left out while lyrics show, so VoiceOver
+    /// does not find it behind them.
+    private func immersiveArtworkRegion(canvasHeight: CGFloat, topInset: CGFloat) -> some View {
+        let side = containerSize.width
+        // Below the header's measured bottom edge in the canvas, so the
+        // lyrics' close button never lies under the header controls.
+        let lyricsTop = min(side, topInset + headerChromeHeight + DesignTokens.Spacing.small)
+        return ZStack(alignment: .top) {
+            MorphableArtwork(
+                size: side,
+                style: .immersive,
+                animation: transitionAnimation,
+                canvasHeight: canvasHeight
+            )
+            .overlay(alignment: .top) {
+                // Lyrics read on the dimmed cover instead of on a glass panel.
+                Color.black
+                    .opacity(showingLyrics ? Self.lyricsScrimOpacity(reduceTransparency: reduceTransparency) : 0)
+                    .frame(height: canvasHeight)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            if showingLyrics {
+                LyricsView(
+                    lyrics: currentLyrics,
+                    isPresented: $showingLyrics
+                )
+                // A fresh panel per track, so its scroll position starts at the top.
+                .id(audioService.currentTrack?.id)
+                .padding(.horizontal, DesignTokens.Spacing.xLarge)
+                .frame(width: side, height: side - lyricsTop)
+                .padding(.top, lyricsTop)
+                .transition(.opacity)
+            } else {
+                albumArtworkView
+            }
+        }
+        .frame(width: side, height: side, alignment: .top)
+        .animation(transitionAnimation, value: showingLyrics)
+    }
+
     private var albumArtworkView: some View {
         Button {
             showTrackInfo()
         } label: {
             if usesImmersiveArtwork {
-                // The cover is behind the header; this keeps its detail action above the controls.
+                // The cover is drawn under this square, which carries its action.
                 Color.clear
-                    .frame(width: containerSize.width, height: immersiveArtworkHeight)
+                    .frame(width: containerSize.width, height: containerSize.width)
                     .contentShape(.rect)
             } else {
                 MorphableArtwork(
@@ -626,6 +836,9 @@ struct NowPlayingContent: View {
                     style: .sleeve,
                     animation: transitionAnimation
                 )
+                // The sleeve settles back a little while paused. Full size
+                // with Reduce Motion or the animations setting off.
+                .scaleEffect(sleeveRests && motionEnabled ? Self.restingSleeveScale : 1)
             }
         }
         .buttonStyle(.plain)
@@ -672,14 +885,15 @@ struct NowPlayingContent: View {
                 } label: {
                     Image(systemName: isFavorite ? "heart.fill" : "heart")
                         .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(isFavorite ? .red : .white)
+                        .foregroundStyle(isFavorite ? accent : .white)
                         .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
+                        // Marks a saved favorite. Removing one only swaps the glyph.
+                        .symbolEffect(.bounce, value: favoriteBounceTrigger)
                         .animation(transitionAnimation, value: isFavorite)
                         .frame(width: 44, height: 44)
                         .contentShape(.rect)
                 }
                 .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
-                .hapticFeedback(.impact(weight: .light), trigger: favoriteFeedbackTrigger)
                 .disabled(!canChangeFavorite)
                 .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
 
@@ -714,8 +928,12 @@ struct NowPlayingContent: View {
             trackDuration: audioService.currentTrack?.duration ?? 0,
             resumePosition: audioService.pendingResumePosition,
             reduceMotion: !motionEnabled,
+            accent: accent,
             onSeek: { time in
                 try await audioService.seek(to: time)
+            },
+            onSeekFailure: { error in
+                audioService.reportPlaybackControlError(error)
             },
             onLoopTap: handleLoopTap
         )
@@ -751,11 +969,6 @@ struct NowPlayingContent: View {
             }
         }
         .frame(maxWidth: .infinity, minHeight: 68)
-        // Attached once here because ViewThatFits builds each button twice.
-        // Transport feedback matches the mini player: a medium impact for
-        // play/pause and a light one for skipping.
-        .hapticFeedback(.impact(weight: .medium), trigger: playPauseFeedbackTrigger)
-        .hapticFeedback(.impact(weight: .light), trigger: skipFeedbackTrigger)
     }
 
     private var shuffleButton: some View {
@@ -837,6 +1050,7 @@ struct NowPlayingContent: View {
             Image(systemName: systemName)
                 .font(.system(size: 20, weight: .medium))
                 .foregroundStyle(.white.opacity(isActive ? 1.0 : 0.6))
+                .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
 
             if visualState.showsBadge {
                 Image(systemName: "checkmark.circle.fill")
@@ -845,6 +1059,7 @@ struct NowPlayingContent: View {
                     .foregroundStyle(.black, .white)
                     .offset(x: 7, y: -7)
                     .accessibilityHidden(true)
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
             }
         }
         .frame(width: 44, height: 44)
@@ -857,9 +1072,15 @@ struct NowPlayingContent: View {
                     )
                     .padding(4)
                     .accessibilityHidden(true)
+                    .transition(.opacity)
             }
         }
         .contentShape(Rectangle())
+        // Turning a mode on or off animates its badge, outline and tint.
+        // Repeat keeps all three between "all" and "one", where only the
+        // glyph changes.
+        .animation(transitionAnimation, value: isActive)
+        .animation(transitionAnimation, value: systemName)
     }
 
     // MARK: - Volume View
@@ -960,6 +1181,7 @@ struct NowPlayingContent: View {
     // MARK: - A-B Loop Helpers
 
     private func handleLoopTap() {
+        loopFeedbackTrigger += 1
         if audioService.abLoopState.isEnabled {
             audioService.clearLoop()
         } else if audioService.abLoopState.pointA != nil {
@@ -1023,6 +1245,7 @@ struct NowPlayingContent: View {
     }
 
     private func toggleShuffle() {
+        playbackModeFeedbackTrigger += 1
         Task { @MainActor in
             let newMode: QueueShuffleMode = shuffleMode.isActive ? .off : .random
             audioService.setShuffleMode(newMode)
@@ -1030,6 +1253,7 @@ struct NowPlayingContent: View {
     }
 
     private func cycleRepeatMode() {
+        playbackModeFeedbackTrigger += 1
         Task { @MainActor in
             let newMode: QueueRepeatMode = switch repeatMode {
             case .none: .all
@@ -1062,6 +1286,10 @@ struct NowPlayingContent: View {
                 if trackDetails?.trackID == trackID {
                     trackDetails?.isFavorite = persistedValue
                 }
+                // Only for a favorite that was saved, on the track still on screen.
+                if persistedValue, motionEnabled, audioService.currentTrack?.id == trackID {
+                    favoriteBounceTrigger += 1
+                }
                 logger.info("Favorite saved: \(persistedValue, privacy: .public)")
             } catch {
                 logger.error("Failed to change favorite: \(error.localizedDescription, privacy: .private)")
@@ -1076,7 +1304,8 @@ struct NowPlayingContent: View {
 /// What the progress bar shows and accepts. The launch-restored, stopped and
 /// failed surfaces have nothing loaded: they show their position but take no
 /// drag. A track that is loading or seeking keeps the bar enabled, so it does
-/// not dim on every track change.
+/// not dim on every track change. A seeking track reads the position it is
+/// seeking to, so the bar never shows the one it is leaving.
 struct PlaybackProgressPresentation: Equatable {
     /// Seeks stop this far short of the end, which the native engine rejects
     /// as a position; the last moment then plays and the track finishes.
@@ -1105,6 +1334,9 @@ struct PlaybackProgressPresentation: Equatable {
         canCommitSeek = isSeekable && total > 0
         if state.isIdle, let resumePosition {
             elapsed = resumePosition
+        } else if case let .seeking(targetTime, _) = state, targetTime.isFinite {
+            // The engine still reports the position it is leaving.
+            elapsed = targetTime
         } else {
             elapsed = state.currentTime ?? 0
         }
@@ -1136,11 +1368,30 @@ private struct PlaybackProgressSection: View {
     /// The saved position of a launch-restored track that has not started.
     let resumePosition: TimeInterval?
     let reduceMotion: Bool
+    /// Artwork accent, already legible on the dark listening surface.
+    let accent: Color
     let onSeek: (TimeInterval) async throws -> Void
+    /// Reports a seek that failed, as the transport buttons report theirs.
+    let onSeekFailure: (Error) -> Void
     let onLoopTap: () -> Void
 
     @State private var sliderProgress = 0.0
     @State private var isUserDragging = false
+    /// True from a scrub's release until its seek has returned. The bar keeps
+    /// the released position meanwhile: a seek awaits several calls before
+    /// the engine reports it, and a tick from the old position can land in
+    /// that gap.
+    @State private var isSeekInFlight = false
+    /// The newest released position while an earlier seek still runs. Seeks
+    /// run one at a time, because the engine refuses one that arrives during
+    /// another, and only the newest position is worth seeking to.
+    @State private var queuedSeekTarget: TimeInterval?
+
+    /// The bar shows the listener's position rather than playback's: during
+    /// a drag, and after its release until the seek has returned.
+    private var holdsScrubPosition: Bool {
+        isUserDragging || isSeekInFlight
+    }
 
     private var presentation: PlaybackProgressPresentation {
         PlaybackProgressPresentation(
@@ -1159,7 +1410,7 @@ private struct PlaybackProgressSection: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             CustomProgressSlider(
                 progress: $sliderProgress,
                 onEditingChanged: { editing in
@@ -1170,24 +1421,20 @@ private struct PlaybackProgressSection: View {
                         sliderProgress = playbackProgress
                         return
                     }
-
-                    Task { @MainActor in
-                        do {
-                            try await onSeek(targetTime)
-                            logger.debug("Seek committed at \(targetTime, privacy: .public)s")
-                        } catch {
-                            logger.error("Seek failed: \(error.localizedDescription, privacy: .private)")
-                        }
-                    }
+                    commitSeek(to: targetTime)
                 },
                 abLoopState: abLoopState,
                 duration: duration,
                 animationEnabled: !reduceMotion,
                 onEditingCancelled: {
-                    // Nothing was committed; follow playback again.
+                    // Nothing was committed; follow playback again, unless an
+                    // earlier release still waits for its seek.
                     isUserDragging = false
-                    sliderProgress = playbackProgress
-                }
+                    if !isSeekInFlight {
+                        sliderProgress = playbackProgress
+                    }
+                },
+                loopTint: accent
             )
             // A drag already in progress keeps the bar until it ends.
             .disabled(!presentation.canScrub && !isUserDragging)
@@ -1195,21 +1442,22 @@ private struct PlaybackProgressSection: View {
                 sliderProgress = playbackProgress
             }
             .onChange(of: playbackProgress) { _, newValue in
-                if !isUserDragging {
+                if !holdsScrubPosition {
                     sliderProgress = newValue
                 }
             }
 
-            HStack {
-                timeLabel(isUserDragging ? sliderProgress * duration : presentation.elapsed)
+            // Top-aligned and pulled into the bar's spare touch area, so the
+            // times sit close under the track. The loop control's 44-point
+            // target extends down, away from the scrubber.
+            HStack(alignment: .top) {
+                timeLabel(holdsScrubPosition ? sliderProgress * duration : presentation.elapsed)
 
                 Spacer()
 
                 Button(action: onLoopTap) {
-                    Image(systemName: loopButtonIcon)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(loopButtonTint)
-                        .frame(width: 44, height: 44)
+                    loopButtonLabel
+                        .frame(minWidth: 44, minHeight: 44, alignment: .top)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
@@ -1219,27 +1467,108 @@ private struct PlaybackProgressSection: View {
 
                 timeLabel(duration)
             }
+            .padding(.top, -DesignTokens.Spacing.small)
         }
     }
 
-    private var loopButtonIcon: String {
-        if abLoopState.isEnabled {
-            return "repeat.circle.fill"
+    /// Seeks to a released scrub position and holds the bar there until the
+    /// seek has returned. Then the bar follows playback again: at the new
+    /// position, or at the real one when the seek failed.
+    private func commitSeek(to targetTime: TimeInterval) {
+        queuedSeekTarget = targetTime
+        guard !isSeekInFlight else { return }
+        isSeekInFlight = true
+        Task { @MainActor in
+            while let target = queuedSeekTarget {
+                queuedSeekTarget = nil
+                // A target that waited behind another seek is checked again:
+                // playback may have stopped being seekable in the meantime.
+                guard presentation.canCommitSeek else { continue }
+                do {
+                    try await onSeek(target)
+                    logger.debug("Seek committed at \(target, privacy: .public)s")
+                } catch {
+                    logger.error("Seek failed: \(error.localizedDescription, privacy: .private)")
+                    onSeekFailure(error)
+                }
+            }
+            isSeekInFlight = false
+            // A drag that began meanwhile keeps the bar until it ends.
+            if !isUserDragging {
+                sliderProgress = playbackProgress
+            }
         }
-        if abLoopState.pointA != nil {
-            return "b.square"
-        }
-        return "a.square"
     }
 
-    private var loopButtonTint: Color {
-        if abLoopState.isEnabled {
-            return .orange
+    private enum LoopPhase {
+        case idle
+        case awaitingPointB
+        case looping
+    }
+
+    private var loopPhase: LoopPhase {
+        if abLoopState.isEnabled { return .looping }
+        return abLoopState.pointA == nil ? .idle : .awaitingPointB
+    }
+
+    /// One capsule for every state. Idle it names the feature, once point A is
+    /// set it asks for point B, and a running loop fills it, so the states
+    /// differ in wording and fill and not only in color.
+    private var loopButtonLabel: some View {
+        let phase = loopPhase
+        return ZStack {
+            // Both titles reserve their width, so the capsule keeps its size
+            // when the state changes.
+            loopIdleTitle
+                .hidden()
+            loopSetPointBTitle
+                .hidden()
+            if phase == .awaitingPointB {
+                loopSetPointBTitle
+            } else {
+                loopIdleTitle
+            }
         }
-        if abLoopState.pointA != nil {
-            return .orange.opacity(0.8)
+        .font(.caption2.weight(.semibold))
+        .lineLimit(1)
+        .fixedSize()
+        .foregroundStyle(loopTitleColor(phase))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background {
+            if phase == .looping {
+                Capsule()
+                    .fill(accent)
+            }
         }
-        return .white.opacity(0.6)
+        .overlay {
+            Capsule()
+                .strokeBorder(loopOutlineColor(phase), lineWidth: 1)
+        }
+        .animation(
+            reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration),
+            value: phase
+        )
+    }
+
+    private var loopIdleTitle: Text {
+        Text(verbatim: "A–B")
+    }
+
+    private var loopSetPointBTitle: Text {
+        Text("Set B", comment: "A-B loop control once point A is set; tapping it sets point B.")
+    }
+
+    private func loopTitleColor(_ phase: LoopPhase) -> Color {
+        switch phase {
+        case .idle: .white.opacity(0.72)
+        case .awaitingPointB: accent
+        case .looping: ThemePalette.readableForeground(on: accent)
+        }
+    }
+
+    private func loopOutlineColor(_ phase: LoopPhase) -> Color {
+        phase == .idle ? .white.opacity(0.4) : accent
     }
 
     private var loopAccessibilityLabel: String {
@@ -1299,6 +1628,16 @@ private struct TrackDetailItem: Identifiable {
         id = track.id
         self.track = track
         self.entity = entity?.id == track.id ? entity : nil
+    }
+}
+
+private extension View {
+    /// A sheet is its own presentation and does not inherit the player's dark
+    /// environment. Applied where Now Playing presents one, so the same view
+    /// stays adaptive when a light screen presents it.
+    func nowPlayingSheetAppearance() -> some View {
+        environment(\.colorScheme, .dark)
+            .preferredColorScheme(.dark)
     }
 }
 

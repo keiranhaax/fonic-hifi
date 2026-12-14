@@ -12,22 +12,33 @@ struct QueueView: View {
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingClearConfirmation = false
+
+    // Haptic triggers, advanced by the edit each one confirms.
+    @State private var deleteFeedbackTrigger = 0
+    @State private var moveFeedbackTrigger = 0
+    @State private var clearFeedbackTrigger = 0
+
+    private var isQueueEmpty: Bool {
+        audioService.queueState.currentTrack == nil
+            && audioService.queueState.remainingTracks.isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 nowPlayingSection
                 upNextSection
-                if audioService.queueState.currentTrack == nil,
-                   audioService.queueState.remainingTracks.isEmpty {
-                    Section {
-                        ContentUnavailableView(
-                            "Queue is Empty",
-                            systemImage: "music.note.list",
-                            description: Text("Play a track to start building your queue.")
-                        )
-                    }
+            }
+            // Centered in the sheet, not a row at the top of the list.
+            .overlay {
+                if isQueueEmpty {
+                    ContentUnavailableView(
+                        "Queue is Empty",
+                        systemImage: "music.note.list",
+                        description: Text("Play a track to start building your queue.")
+                    )
                 }
             }
             .navigationTitle("Queue")
@@ -35,6 +46,8 @@ struct QueueView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     EditButton()
+                        // An empty queue has nothing to reorder or delete.
+                        .disabled(isQueueEmpty)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -46,6 +59,11 @@ struct QueueView: View {
                 accessibilityIdentifier: "QueuePlaybackErrorBanner",
                 dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
             )
+            // One haptic for each edit: a light impact for a removed track,
+            // a selection tick for a moved one, a warning for a cleared list.
+            .hapticFeedback(.impact(weight: .light), trigger: deleteFeedbackTrigger)
+            .hapticFeedback(.selection, trigger: moveFeedbackTrigger)
+            .hapticFeedback(.warning, trigger: clearFeedbackTrigger)
         }
     }
 
@@ -83,6 +101,9 @@ struct QueueView: View {
                         remaining.count,
                         locale: locale
                     ))
+                    // The count rolls to its new value; only this text animates.
+                    .contentTransition(reduceMotion ? .identity : .numericText(value: Double(remaining.count)))
+                    .animation(reduceMotion ? nil : .smooth, value: remaining.count)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     clearUpNextButton(trackCount: remaining.count)
@@ -113,6 +134,7 @@ struct QueueView: View {
 
     private func moveTrack(from source: IndexSet, to destination: Int) {
         audioService.moveQueueItem(fromOffsets: source, toOffset: destination)
+        moveFeedbackTrigger += 1
         Log.logger(.audioQueue).info("Moved track in queue")
     }
 
@@ -126,6 +148,7 @@ struct QueueView: View {
 
     private func deleteTrack(at offsets: IndexSet) {
         audioService.removeQueueItems(at: offsets)
+        deleteFeedbackTrigger += 1
         Log.logger(.audioQueue).info("Removed track from queue")
     }
 
@@ -136,6 +159,7 @@ struct QueueView: View {
         let remaining = audioService.queueManager.queueState.remainingTracks
         guard !remaining.isEmpty else { return }
         audioService.removeQueueItems(at: IndexSet(remaining.indices))
+        clearFeedbackTrigger += 1
         Log.logger(.audioQueue).info("Cleared Up Next")
     }
 }

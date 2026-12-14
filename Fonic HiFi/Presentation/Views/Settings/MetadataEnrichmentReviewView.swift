@@ -3,6 +3,9 @@ import SwiftUI
 struct MetadataEnrichmentReviewView: View {
     @ObservedObject var service: MetadataEnrichmentService
     let enabled: Bool
+    /// False until this screen's first refresh has returned. Until then an
+    /// empty list means "not loaded yet", not "nothing to review".
+    @State private var hasLoaded = false
 
     var body: some View {
         List {
@@ -22,11 +25,16 @@ struct MetadataEnrichmentReviewView: View {
             }
             if !service.status.isEmpty { Text(service.status).font(.caption).foregroundStyle(.secondary) }
             if service.reviewItems.isEmpty {
-                ContentUnavailableView(
-                    "Nothing to Review",
-                    systemImage: "photo.on.rectangle",
-                    description: Text("Artists and albums appear here once your library has artist and album names to look up.")
-                )
+                if hasLoaded {
+                    ContentUnavailableView(
+                        "Nothing to Review",
+                        systemImage: "photo.on.rectangle",
+                        description: Text("Artists and albums appear here once your library has artist and album names to look up.")
+                    )
+                } else {
+                    ProgressView()
+                        .frame(maxWidth: .infinity)
+                }
             } else {
                 if !service.reviewItems.contains(where: { $0.group == .needsReview }) {
                     Section(groupTitle(.needsReview)) {
@@ -55,7 +63,10 @@ struct MetadataEnrichmentReviewView: View {
             }
         }
         .navigationTitle("Artwork & Details")
-        .task { await service.refreshReviewItems() }
+        .task {
+            await service.refreshReviewItems()
+            hasLoaded = true
+        }
     }
 
     @ViewBuilder

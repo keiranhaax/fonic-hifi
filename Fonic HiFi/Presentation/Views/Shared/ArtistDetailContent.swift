@@ -12,8 +12,12 @@ struct ArtistDetailContent<TracksContent: View>: View {
     let onShuffle: (() -> Void)?
     let tracks: () -> TracksContent
     @State private var showsTracks = false
+    @State private var barBottom: CGFloat = 0
+    @State private var isTitleCollapsed = false
     @ScaledMetric(relativeTo: .largeTitle) private var nameSize = 50
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     init(
         artistID: UUID,
@@ -43,12 +47,13 @@ struct ArtistDetailContent<TracksContent: View>: View {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 0) {
                         CollectionArtwork(source: .artist(artistID))
-                            .frame(height: geometry.size.width * 1.08)
+                            .frame(height: heroHeight(in: geometry.size))
                         VStack(alignment: .leading, spacing: 4) {
                             Text(name)
                                 .font(.system(size: nameSize, weight: .bold))
                                 .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityAddTraits(.isHeader)
+                                .reportsTitleCollapse(barBottom: barBottom) { isTitleCollapsed = $0 }
                             Text(summary).font(.subheadline).foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 20)
@@ -69,13 +74,16 @@ struct ArtistDetailContent<TracksContent: View>: View {
                             Text("All Tracks").tag(true)
                         }
                         .pickerStyle(.segmented)
+                        .hapticFeedback(.selection, trigger: showsTracks)
                         if showsTracks {
                             tracks()
+                                .transition(.opacity)
                         } else if let latest = albums.first {
                             VStack(alignment: .leading, spacing: 10) {
                                 CollectionSectionLabel(title: "Latest Release")
                                 CollectionAlbumRow(album: latest) { selectAlbum(latest.id) }
                             }
+                            .transition(.opacity)
                             if albums.count > 1 {
                                 VStack(alignment: .leading, spacing: 10) {
                                     CollectionSectionLabel(title: "Albums")
@@ -83,9 +91,11 @@ struct ArtistDetailContent<TracksContent: View>: View {
                                         CollectionAlbumRow(album: album) { selectAlbum(album.id) }
                                     }
                                 }
+                                .transition(.opacity)
                             }
                         } else {
                             ContentUnavailableView("No Albums", systemImage: "square.stack")
+                                .transition(.opacity)
                         }
                         if let biography, !biography.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
@@ -99,17 +109,31 @@ struct ArtistDetailContent<TracksContent: View>: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 32)
+                    // Albums and All Tracks fade into each other.
+                    .animation(reduceMotion ? nil : .snappy, value: showsTracks)
                 }
             }
             .accessibilityIdentifier("ArtistDetailScroll")
-            .background(colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground))
+            .collapsedBarScrollEdge(isCollapsed: isTitleCollapsed)
+            .background(CollectionCanvas.color(for: colorScheme))
             .ignoresSafeArea(.container, edges: .top)
+            .readsBarBottom { barBottom = $0 }
+            .collapsedBarBackdrop(isCollapsed: isTitleCollapsed, canvas: CollectionCanvas.color(for: colorScheme))
         }
-        // The title stays set for the back button and the bar's identity; the
-        // hero name already shows it, so the bar does not repeat it.
+        // The title stays set for the back button and the bar's identity. While
+        // the hero shows the name, the bar is clear and empty; once the name
+        // scrolls under the bar, the bar gets its background and the name.
         .navigationTitle("Artist")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar(removing: .title)
+        .toolbarBackground(isTitleCollapsed ? .automatic : .hidden, for: .navigationBar)
+        .collapsingBarTitle(name, isVisible: isTitleCollapsed)
+    }
+
+    /// Portrait keeps the tall hero. A phone in landscape (compact height)
+    /// caps it to part of the visible height, so the name and Play stay on screen.
+    private func heroHeight(in size: CGSize) -> CGFloat {
+        let portraitHeight = size.width * 1.08
+        guard verticalSizeClass == .compact else { return portraitHeight }
+        return min(portraitHeight, size.height * 0.75)
     }
 }

@@ -71,6 +71,7 @@ struct SearchView: View {
     @Environment(\.dataManager) private var dataManager
     @Environment(\.artworkService) private var artworkService
     @Environment(\.performanceMonitor) private var performanceMonitor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var viewModel: LibraryViewModel
     @State private var searchTask: Task<Void, Never>?
     @State private var pageTasks: [LibraryViewModel.Section: Task<Void, Never>] = [:]
@@ -120,6 +121,20 @@ struct SearchView: View {
         return queries
     }
 
+    /// Which of the screen's states is showing. A change from one to another fades.
+    private enum ContentState: Equatable {
+        case prompt, recents, failure, noResults, results, searching
+    }
+
+    /// Mirrors the branches of `body`.
+    private var contentState: ContentState {
+        if searchText.isEmpty { return recentSearches.isEmpty ? .prompt : .recents }
+        let hasResults = !displayedResults.results.isEmpty
+        if standardSearchPresentation.failure != nil, !hasResults { return .failure }
+        if !hasResults, !isSearching { return .noResults }
+        return hasResults ? .results : .searching
+    }
+
     var body: some View {
         Group {
             if searchText.isEmpty {
@@ -129,6 +144,7 @@ struct SearchView: View {
                         systemImage: "magnifyingglass",
                         description: Text("Find tracks, albums, artists, and playlists")
                     )
+                    .transition(.opacity)
                 } else {
                     RecentSearchesView(
                         recentSearches: recentSearches,
@@ -136,19 +152,19 @@ struct SearchView: View {
                             searchText = query
                         },
                         onClearSearches: {
-                            Task {
-                                try? await dataManager?.clearRecentSearches()
-                                recentSearches = []
-                            }
+                            Task { await clearRecentSearches() }
                         }
                     )
+                    .transition(.opacity)
                 }
             } else if let standardSearchFailure = standardSearchPresentation.failure, displayedResults.results.isEmpty {
                 StandardSearchFailureView(failure: standardSearchFailure) {
                     scheduleSearch(standardSearchFailure.query)
                 }
+                .transition(.opacity)
             } else if displayedResults.results.isEmpty, !isSearching {
                 ContentUnavailableView.search(text: searchText)
+                    .transition(.opacity)
             } else if !displayedResults.results.isEmpty {
                 // Show search results
                 let displayed = displayedResults
@@ -176,12 +192,18 @@ struct SearchView: View {
                     failure: standardSearchPresentation.failure,
                     onRetry: { scheduleSearch(searchText) }
                 )
+                .transition(.opacity)
             } else {
                 // Show loading state
-                ProgressView("Searching...")
+                ProgressView("Searching…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
             }
         }
+        .animation(
+            reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
+            value: contentState
+        )
         .navigationTitle("Search")
         .toolbarTitleDisplayMode(.inlineLarge)
         .onChange(of: searchText) { _, newValue in
@@ -202,6 +224,7 @@ struct SearchView: View {
             NavigationStack {
                 PlaylistDetailView(playlist: playlist, showsDismissButton: true)
             }
+            .sheetFeedback()
         }
         .alert("Collection Unavailable", isPresented: $collectionUnavailable) {
             Button("OK", role: .cancel) {}
@@ -346,6 +369,18 @@ struct SearchView: View {
         }
     }
 
+    /// Empties the list only once the stored history is gone. A failed delete
+    /// leaves the entries on screen, since the next load would bring them back.
+    private func clearRecentSearches() async {
+        guard let dataManager else { return }
+        do {
+            try await dataManager.clearRecentSearches()
+            recentSearches = []
+        } catch {
+            logger.error("Recent searches could not be cleared: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
     private func openCollection<Item>(fetch: () throws -> Item?, selection: Binding<Item?>) {
         do {
             guard let item = try fetch() else {
@@ -474,6 +509,12 @@ private struct SearchResultsListView: View {
     let onLoadMore: (LibraryViewModel.Section) -> Void
     let failure: StandardSearchFailure?
     let onRetry: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// True once a refresh has run long enough to mark the rows as stale.
+    @State private var showsStale = false
+    /// Advances on a track tap, for the same light tick the Library and
+    /// Favorites give on the shared row.
+    @State private var trackPlayTaps = 0
 
     var body: some View {
         List {
@@ -481,7 +522,10 @@ private struct SearchResultsListView: View {
             if !results.tracks.isEmpty {
                 Section("Tracks") {
                     ForEach(Array(results.tracks.enumerated()), id: \.element.id) { index, track in
-                        TrackRowView(track: track) { onTrackSelected(results.tracks, index) }
+                        SearchTrackRow(track: track) {
+                            trackPlayTaps += 1
+                            onTrackSelected(results.tracks, index)
+                        }
                     }
                     loadMore(.tracks, title: "Load more tracks")
                 }
@@ -494,7 +538,7 @@ private struct SearchResultsListView: View {
                         Button { onAlbumSelected(album) } label: {
                             AlbumRowView(album: album)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Open album \(album.title) by \(album.albumArtist)")
                     }
@@ -509,7 +553,7 @@ private struct SearchResultsListView: View {
                         Button { onArtistSelected(artist) } label: {
                             SearchArtistRow(artist: artist)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Open artist \(artist.name)")
                     }
@@ -524,7 +568,7 @@ private struct SearchResultsListView: View {
                         Button { onPlaylistSelected(playlist) } label: {
                             PlaylistSearchRowView(playlist: playlist)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Open playlist \(playlist.name)")
                     }
@@ -538,11 +582,46 @@ private struct SearchResultsListView: View {
                     Button("Try Again", action: onRetry)
                         .frame(minHeight: 44)
                 }
-            } else if isRefreshing || LibraryViewModel.Section.allCases.contains(where: { viewModel.loadPhase(for: $0) == .initial }) {
+            } else if !isRefreshing, LibraryViewModel.Section.allCases.contains(where: { viewModel.loadPhase(for: $0) == .initial }) {
                 ProgressView("Searching…")
             }
         }
         .listStyle(.plain)
+        .hapticFeedback(.impact(weight: .light), trigger: trackPlayTaps)
+        // The previous search's rows dim while a newer search runs, and the
+        // spinner sits at the top, where it shows without scrolling.
+        .opacity(showsStale ? 0.55 : 1)
+        .overlay(alignment: .top) {
+            if showsStale {
+                ProgressView()
+                    .padding(DesignTokens.Spacing.medium)
+                    .glassSurface(cornerRadius: DesignTokens.CornerRadius.medium)
+                    .padding(.top, DesignTokens.Spacing.small)
+                    .accessibilityLabel(Text("Searching…"))
+                    // The rows under the spinner stay tappable.
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .animation(
+            reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
+            value: showsStale
+        )
+        // A search that returns at once neither dims the list nor flashes the
+        // spinner; the wait ends with the refresh or with this view.
+        .task(id: isRefreshing) {
+            guard isRefreshing else {
+                showsStale = false
+                return
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            showsStale = true
+        }
     }
 
     @ViewBuilder
@@ -560,6 +639,32 @@ private struct SearchResultsListView: View {
 }
 
 // MARK: - Supporting Row Views
+
+/// A track result as the Library's two-line artwork row, so a mixed result
+/// list shows covers rather than album track numbers. An unavailable file
+/// uses the same row, dimmed and marked, and does not play when tapped.
+private struct SearchTrackRow: View {
+    @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.trackActionsPresenter) private var presenter
+    let track: TrackEntity
+    let onPlay: () -> Void
+
+    var body: some View {
+        TrackEntityRow(
+            track: track,
+            playback: TrackRowPlaybackState(
+                isCurrent: audioEngine.currentTrack?.id == track.id,
+                isPlaying: audioEngine.isPlaying
+            ),
+            onPlay: onPlay,
+            onInfo: { presenter?.showInfo(TrackDetailPresentation(track: track)) },
+            showsAvailability: true
+        )
+        .contextMenu {
+            TrackActionsMenu(track: TrackActionTarget(track))
+        }
+    }
+}
 
 private struct AlbumRowView: View {
     let album: AlbumEntity
@@ -606,7 +711,9 @@ private struct PlaylistSearchRowView: View {
             Image(systemName: playlist.systemIcon ?? "music.note.list")
                 .font(.title3)
                 .foregroundStyle(.tint)
-                .frame(width: 40, height: 40)
+                // The same 50 points as the album and artist covers, so the
+                // text of every section starts at one edge.
+                .frame(width: 50, height: 50)
                 .background(.tint.opacity(0.15))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 

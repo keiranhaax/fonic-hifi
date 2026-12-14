@@ -12,6 +12,7 @@ struct EqualizerView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var configuration = EqualizerConfiguration.default
     @State private var selectedPreset: String = "Flat"
     @State private var hasLoadedFromPersistence = false
@@ -19,7 +20,7 @@ struct EqualizerView: View {
     /// Band columns widen with the text size so their labels stay readable.
     @ScaledMetric(relativeTo: .caption2) private var bandColumnWidth = EqualizerBandSliderMetrics.minimumTargetWidth
 
-    private let presetNames = Array(EqualizerConfiguration.presets.keys).sorted()
+    private let presetNames = EqualizerPresetSelection.orderedPresetNames(EqualizerConfiguration.presets.keys)
 
     /// Height of each band's slider track, and of the dB scale beside it.
     private let bandTrackHeight: CGFloat = 140
@@ -30,8 +31,9 @@ struct EqualizerView: View {
             if configuration.isEnabled {
                 Section {
                     HStack {
+                        // The tint is the app accent, the same hue as the curve.
                         Image(systemName: "waveform.path.ecg")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(.tint)
                         Text("DSP Active")
                             .font(.subheadline.bold())
                         Spacer()
@@ -46,7 +48,7 @@ struct EqualizerView: View {
             if let unavailableMessage = localizedUnavailableMessage {
                 Section {
                     Label("Equalizer Unavailable", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.tint)
                     Text(verbatim: unavailableMessage)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -56,7 +58,7 @@ struct EqualizerView: View {
             if let failureMessage = localizedFailureMessage {
                 Section {
                     Label("Equalizer Not Applied", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.tint)
                     Text(verbatim: failureMessage)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -78,6 +80,8 @@ struct EqualizerView: View {
                         applyConfiguration()
                     }
                 ))
+                // The root accent tint would recolor switches; they stay system green.
+                .tint(.green)
             } footer: {
                 Text("Enabling the equalizer makes playback ineligible for bit-perfect output.")
             }
@@ -94,7 +98,6 @@ struct EqualizerView: View {
                             .tag(name)
                     }
                 }
-                .pickerStyle(.menu)
             }
 
             // Frequency Response Curve
@@ -131,11 +134,12 @@ struct EqualizerView: View {
             Section {
                 Button("Reset to Flat") {
                     accessibilityApplyTask?.cancel()
-                    configuration = EqualizerPresetSelection.flat(keeping: configuration)
+                    withAnimation(bandsAnimation) {
+                        configuration = EqualizerPresetSelection.flat(keeping: configuration)
+                    }
                     selectedPreset = "Flat"
                     applyConfiguration()
                 }
-                .foregroundStyle(.orange)
             } footer: {
                 Text("Sets every band to 0 dB. The equalizer stays on or off as it is.")
             }
@@ -157,6 +161,12 @@ struct EqualizerView: View {
 
     private var bandIndices: [Int] {
         Array(configuration.bands.indices)
+    }
+
+    /// A preset or a reset moves the thumbs, their fills and the curve to the
+    /// new gains together. A drag is never animated: it tracks the finger.
+    private var bandsAnimation: Animation? {
+        reduceMotion ? nil : .smooth(duration: 0.35)
     }
 
     private func bandRow(_ indices: [Int]) -> some View {
@@ -218,9 +228,9 @@ struct EqualizerView: View {
                 ))
                 .foregroundStyle(.secondary)
 
-                Text(verbatim: LocalizedFormatters.gainNumber(band.gain, locale: locale))
+                Text(verbatim: signedGain(band.gain))
                     .monospacedDigit()
-                    .foregroundStyle(configuration.isEnabled ? gainColor(for: band.gain) : .secondary)
+                    .foregroundStyle(gainStyle(for: band.gain))
             }
             .font(.caption2)
             .lineLimit(1)
@@ -238,7 +248,9 @@ struct EqualizerView: View {
             return
         }
         accessibilityApplyTask?.cancel()
-        configuration = updated
+        withAnimation(bandsAnimation) {
+            configuration = updated
+        }
         applyConfiguration()
     }
 
@@ -314,14 +326,24 @@ struct EqualizerView: View {
         }
     }
 
-    private func gainColor(for gain: Float) -> Color {
-        if gain > 0 {
-            .orange
-        } else if gain < 0 {
-            .blue
-        } else {
-            .secondary
+    /// A changed band reads in primary and a flat band, or a disabled
+    /// equalizer, in secondary. No hue: the sign carries the direction.
+    private func gainStyle(for gain: Float) -> HierarchicalShapeStyle {
+        configuration.isEnabled && gain != 0 ? .primary : .secondary
+    }
+
+    /// "+3.0", "-2.0" or "0", so boost and cut read apart without color. The
+    /// slider's spoken value is unchanged.
+    private func signedGain(_ gain: Float) -> String {
+        guard gain != 0 else {
+            return Int.zero.formatted(.number.locale(locale))
         }
+        return Double(gain).formatted(
+            .number
+                .precision(.fractionLength(1))
+                .sign(strategy: .always(includingZero: false))
+                .locale(locale)
+        )
     }
 }
 
@@ -343,6 +365,15 @@ enum EqualizerPresetSelection {
         var flat = EqualizerConfiguration.default
         flat.isEnabled = current.isEnabled
         return flat
+    }
+
+    /// The stock presets in menu order: Flat, the neutral starting point,
+    /// first, then the others alphabetically.
+    static func orderedPresetNames(_ names: some Sequence<String>) -> [String] {
+        let flat = "Flat"
+        let sorted = names.sorted()
+        guard sorted.contains(flat) else { return sorted }
+        return [flat] + sorted.filter { $0 != flat }
     }
 
     /// What to show when the engine could not apply the configuration, or
@@ -372,6 +403,9 @@ enum EqualizerBandSliderMetrics {
     /// VoiceOver and keyboard adjustments move one step at a time.
     static let gainStep: Float = 0.5
     static let thumbDiameter: CGFloat = 20
+    /// Width of the track and of its fill. Wide enough that the fill reads as
+    /// part of the track beside the thumb, which covers its last 10 points.
+    static let trackWidth: CGFloat = 6
     static let minimumTargetWidth: CGFloat = 44
     /// Side of the square grab area centered on the thumb. A drag has to start
     /// there, so a swipe elsewhere on the bands scrolls the list.
@@ -421,6 +455,12 @@ enum EqualizerBandSliderMetrics {
         return (clamped / gainStep).rounded() * gainStep
     }
 
+    /// The gains a drag marks with a firmer haptic than a plain step: flat,
+    /// and either end of the range.
+    static func isHapticLandmark(_ gain: Float) -> Bool {
+        gain == 0 || gain == gainRange.lowerBound || gain == gainRange.upperBound
+    }
+
     private static func travel(for trackHeight: CGFloat) -> CGFloat {
         max(0, trackHeight - thumbDiameter)
     }
@@ -431,6 +471,7 @@ enum EqualizerBandSliderMetrics {
 private struct VerticalSlider: View {
     @Environment(\.locale) private var locale
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var value: Float
     let accessibilityLabel: String
     /// Called once when a drag that changed the gain ends.
@@ -439,6 +480,15 @@ private struct VerticalSlider: View {
 
     /// The gain when the current drag began, or `nil` between drags.
     @State private var dragStartGain: Float?
+    /// Bumped as a drag steps the gain: one counter for a plain step, one for
+    /// reaching 0 dB or an end of the range. Counters, so a preset, a reset
+    /// and the start or end of a drag never play a haptic.
+    @State private var dragStepCount = 0
+    @State private var dragLandmarkCount = 0
+
+    private var isDragging: Bool {
+        dragStartGain != nil
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -452,7 +502,7 @@ private struct VerticalSlider: View {
                 // Track background
                 Capsule()
                     .fill(Color(.systemGray5))
-                    .frame(width: 4, height: max(0, height - thumbDiameter))
+                    .frame(width: EqualizerBandSliderMetrics.trackWidth, height: max(0, height - thumbDiameter))
                     .position(x: centerX, y: height / 2)
 
                 // 0 dB reference, fixed at the center of the thumb's travel
@@ -462,16 +512,24 @@ private struct VerticalSlider: View {
                     .position(x: centerX, y: zeroY)
 
                 // Active fill between 0 dB and the thumb
-                Capsule()
-                    .fill(fillColor)
-                    .frame(width: 4, height: abs(zeroY - thumbY))
-                    .position(x: centerX, y: (zeroY + thumbY) / 2)
+                BandFillShape(gain: value)
+                    .fill(fillStyle)
 
-                // Thumb
+                // Thumb. While it is dragged it grows; with Reduce Motion it
+                // keeps its size and gains an accent ring instead. The
+                // animation sits inside `position`, so the thumb itself
+                // still tracks the finger.
                 Circle()
                     .fill(isEnabled ? Color.white : Color(.systemGray4))
                     .frame(width: thumbDiameter, height: thumbDiameter)
                     .shadow(color: .black.opacity(isEnabled ? 0.2 : 0), radius: 2, y: 1)
+                    .overlay {
+                        if isDragging, reduceMotion {
+                            Circle().strokeBorder(.tint, lineWidth: 2)
+                        }
+                    }
+                    .scaleEffect(isDragging && !reduceMotion ? 1.25 : 1)
+                    .animation(reduceMotion ? nil : .snappy(duration: 0.15), value: isDragging)
                     .position(x: centerX, y: thumbY)
 
                 // Grab area around the thumb. Only a drag that starts here
@@ -491,6 +549,8 @@ private struct VerticalSlider: View {
             }
             .opacity(isEnabled ? 1 : 0.5)
         }
+        .hapticFeedback(.selection, trigger: dragStepCount)
+        .hapticFeedback(.impact(weight: .medium), trigger: dragLandmarkCount)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(LocalizedFormatters.gainAccessibilityValue(
@@ -511,9 +571,11 @@ private struct VerticalSlider: View {
         }
     }
 
-    private var fillColor: Color {
-        guard isEnabled else { return Color(.systemGray3) }
-        return value >= 0 ? .orange : .blue
+    /// Boost and cut fill with the accent, like the curve; which side of the
+    /// 0 dB line the fill takes shows the direction. A flat band has no fill:
+    /// its shape is empty.
+    private var fillStyle: AnyShapeStyle {
+        isEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(Color(.systemGray3))
     }
 
     /// A drag moves the gain relative to where it started. Only a drag that
@@ -526,11 +588,18 @@ private struct VerticalSlider: View {
             if dragStartGain == nil {
                 dragStartGain = start
             }
-            setValue(EqualizerBandSliderMetrics.gain(
+            let gain = EqualizerBandSliderMetrics.gain(
                 afterDragging: translation,
                 from: start,
                 trackHeight: trackHeight
-            ))
+            )
+            if setValue(gain) {
+                if EqualizerBandSliderMetrics.isHapticLandmark(gain) {
+                    dragLandmarkCount &+= 1
+                } else {
+                    dragStepCount &+= 1
+                }
+            }
         case .ended:
             guard let start = dragStartGain else { return }
             dragStartGain = nil
@@ -550,6 +619,38 @@ private struct VerticalSlider: View {
         guard nextValue != value else { return false }
         value = nextValue
         return true
+    }
+}
+
+// MARK: - Band Fill
+
+/// The fill between the 0 dB line and the thumb. A shape animated by the
+/// gain, so a preset or reset moves it through every gain on the way: it
+/// shrinks to nothing at 0 dB instead of sliding across the line.
+private struct BandFillShape: Shape {
+    var gain: Float
+
+    var animatableData: Float {
+        get { gain }
+        set { gain = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let thumbY = EqualizerBandSliderMetrics.thumbCenterY(for: gain, trackHeight: rect.height)
+        let zeroY = EqualizerBandSliderMetrics.zeroLineY(trackHeight: rect.height)
+        let height = abs(zeroY - thumbY)
+        guard height > 0 else { return Path() }
+
+        let width = EqualizerBandSliderMetrics.trackWidth
+        return Path(
+            roundedRect: CGRect(
+                x: rect.midX - width / 2,
+                y: rect.minY + min(zeroY, thumbY),
+                width: width,
+                height: height
+            ),
+            cornerRadius: min(width, height) / 2
+        )
     }
 }
 

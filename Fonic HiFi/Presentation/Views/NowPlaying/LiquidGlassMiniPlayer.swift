@@ -27,6 +27,8 @@ struct LiquidGlassMiniPlayer: View {
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var animationEnabled = true
 
     // Haptic triggers, advanced by the tap that performs each action.
     @State private var playPauseFeedbackTrigger = 0
@@ -42,6 +44,12 @@ struct LiquidGlassMiniPlayer: View {
 
     private var presentation: AccessoryPresentation {
         Self.accessoryPresentation(for: accessoryPlacement)
+    }
+
+    /// Track and transport changes animate as they do in Now Playing, and
+    /// stop with Reduce Motion or the Now Playing Animations setting.
+    private var transitionAnimation: Animation? {
+        NowPlayingContent.transitionAnimation(reduceMotion: reduceMotion, animationEnabled: animationEnabled)
     }
 
     var body: some View {
@@ -79,7 +87,7 @@ struct LiquidGlassMiniPlayer: View {
     private var playerInfo: some View {
         HStack(spacing: presentation.infoSpacing) {
             if presentation.showsArtwork {
-                MorphableArtwork(size: 30)
+                MorphableArtwork(size: 30, animation: transitionAnimation)
             }
 
             // Tight line spacing keeps both lines centered in the accessory.
@@ -87,17 +95,21 @@ struct LiquidGlassMiniPlayer: View {
                 Text(audioService.currentTrack?.title ?? String(localized: "Not Playing"))
                     .font(.callout)
                     .lineLimit(1)
+                    .contentTransition(transitionAnimation == nil ? .identity : .opacity)
 
                 if presentation.showsArtist && !dynamicTypeSize.isAccessibilitySize {
                     Text(audioService.currentTrack?.artist ?? String(localized: "No Artist"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .contentTransition(transitionAnimation == nil ? .identity : .opacity)
                 }
             }
             // Keep the native accessory legible within its system-owned height.
             // The Open Now Playing accessibility value exposes the full metadata.
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            // A new track cross-fades its title and artist.
+            .animation(transitionAnimation, value: audioService.currentTrack?.id)
         }
     }
 
@@ -114,8 +126,14 @@ struct LiquidGlassMiniPlayer: View {
         Button(action: togglePlayPause) {
             Image(systemName: audioService.isPlaying ? "pause.fill" : "play.fill")
                 .font(.system(size: 20, weight: .semibold))
-                .contentShape(.rect)
+                .contentTransition(transitionAnimation == nil ? .identity : .symbolEffect(.replace))
+                // Keyed on paused, not on playing. A play or a pause flips
+                // both and animates. A seek or a track load is neither, so
+                // the glyph's moment of "play" there swaps as before and
+                // gains no motion.
+                .animation(transitionAnimation, value: audioService.currentState.isPaused)
                 .frame(width: 44, height: 44)
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .disabled(audioService.currentTrack == nil)
@@ -128,8 +146,8 @@ struct LiquidGlassMiniPlayer: View {
         Button(action: playNext) {
             Image(systemName: "forward.fill")
                 .font(.system(size: 20, weight: .semibold))
-                .contentShape(.rect)
                 .frame(width: 44, height: 44)
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .disabled(audioService.currentTrack == nil)

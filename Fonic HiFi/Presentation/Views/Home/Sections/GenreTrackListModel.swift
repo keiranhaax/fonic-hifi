@@ -24,6 +24,12 @@ final class GenreTrackListModel: ObservableObject {
     @Published private(set) var isLoadingMore = false
     @Published private(set) var pageFailed = false
     @Published private(set) var sort: LibrarySortOption = .titleAscending
+    /// The order the rows on screen were loaded in. It trails `sort` while a
+    /// newly chosen order is still loading.
+    @Published private(set) var loadedSort: LibrarySortOption = .titleAscending
+    /// A newly chosen order could not be loaded. The rows, `sort` and Play
+    /// stay with the order still shown until the listener picks again.
+    @Published private(set) var sortChangeFailed = false
 
     private let repository: any LibraryRepository
     private let pageSize: Int
@@ -74,6 +80,7 @@ final class GenreTrackListModel: ObservableObject {
             )
             guard request == generation, !Task.isCancelled else { return }
             tracks = page.items
+            loadedSort = sort
             totalCount = page.totalCount ?? page.items.count
             nextPage = pageCount
             hasMore = page.hasMore
@@ -83,8 +90,20 @@ final class GenreTrackListModel: ObservableObject {
         } catch {
             guard request == generation else { return }
             logger.error("Genre tracks could not be loaded: \(error.localizedDescription, privacy: .private)")
-            phase = .failed
+            if !tracks.isEmpty, sort != loadedSort {
+                // The rows on screen are still in the previous order, so the
+                // sort label, paging and Play go back to it.
+                sort = loadedSort
+                sortChangeFailed = true
+            } else {
+                phase = .failed
+            }
         }
+    }
+
+    /// The listener has seen that the new order could not be loaded.
+    func acknowledgeSortFailure() {
+        sortChangeFailed = false
     }
 
     /// Refreshes after a library change. Bursts (an import, enrichment, a run
@@ -109,7 +128,9 @@ final class GenreTrackListModel: ObservableObject {
             await pageTask.value
             return
         }
-        guard phase == .loaded, hasMore, index >= tracks.count - prefetchThreshold else { return }
+        // No paging while a re-sort is pending: its page would be in the new
+        // order and would stay appended if the re-sort then failed.
+        guard phase == .loaded, sort == loadedSort, hasMore, index >= tracks.count - prefetchThreshold else { return }
         let request = generation
         isLoadingMore = true
         pageFailed = false

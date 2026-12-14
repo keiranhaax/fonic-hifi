@@ -133,18 +133,47 @@ enum TrackFavorites {
     /// flag on every queued and history entry and on the track on the
     /// playback surface, which carry the value from when they were queued.
     /// The library revision bump refreshes lists that show favorites.
+    /// - Returns: The saved favorite state.
+    @discardableResult
     static func set(
         _ isFavorite: Bool,
         trackID: UUID,
         dataManager: DataManager,
         audioEngine: AudioEngineFacade
-    ) async throws {
+    ) async throws -> Bool {
         let stored = try await dataManager.trackDataActor.setFavorite(trackUUID: trackID, isFavorite: isFavorite)
         audioEngine.updateQueuedFavorite(stored, forTrackID: trackID)
         if let current = audioEngine.currentTrack, current.id == trackID {
             current.isFavorite = stored
         }
         dataManager.invalidateLibrary()
+        return stored
+    }
+
+    /// Sets the favorite and tells the listener how it went, where queue
+    /// changes are confirmed: "Added to Favorites" or "Removed from
+    /// Favorites" once it is saved, "Couldn't Update Favorite" when it is
+    /// not, which includes a library that is unavailable. A favorite is a
+    /// library change, so its failure is not a playback error.
+    static func setAndConfirm(
+        _ isFavorite: Bool,
+        trackID: UUID,
+        title: String,
+        dataManager: DataManager?,
+        audioEngine: AudioEngineFacade,
+        feedback: QueueFeedbackCenter?
+    ) async {
+        guard let dataManager else {
+            feedback?.post(.favoriteFailed, subject: title)
+            return
+        }
+        do {
+            let stored = try await set(isFavorite, trackID: trackID, dataManager: dataManager, audioEngine: audioEngine)
+            feedback?.post(stored ? .favorited : .unfavorited, subject: title)
+        } catch {
+            Log.logger(.library).error("Favorite change failed: \(error.localizedDescription, privacy: .private)")
+            feedback?.post(.favoriteFailed, subject: title)
+        }
     }
 }
 
@@ -194,20 +223,16 @@ struct TrackActionsMenu: View {
     }
 
     private func toggleFavorite() {
-        guard let dataManager else { return }
         let target = track
         Task { @MainActor in
-            do {
-                try await TrackFavorites.set(
-                    !target.isFavorite,
-                    trackID: target.id,
-                    dataManager: dataManager,
-                    audioEngine: audioEngine
-                )
-            } catch {
-                Log.logger(.library).error("Favorite change failed: \(error.localizedDescription, privacy: .private)")
-                audioEngine.reportPlaybackControlError(error)
-            }
+            await TrackFavorites.setAndConfirm(
+                !target.isFavorite,
+                trackID: target.id,
+                title: target.title,
+                dataManager: dataManager,
+                audioEngine: audioEngine,
+                feedback: queueFeedback
+            )
         }
     }
 

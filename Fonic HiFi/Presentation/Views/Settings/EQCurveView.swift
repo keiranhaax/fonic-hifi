@@ -11,25 +11,58 @@ struct EQCurveView: View {
     let configuration: EqualizerConfiguration
     @Environment(\.locale) private var locale
 
-    private let minFreq: Float = 20
-    private let maxFreq: Float = 20000
-    private let minDB: Float = -12
-    private let maxDB: Float = 12
+    /// The accent while the equalizer shapes the sound; neutral while it is off.
+    /// The tint carries the accent: the root view sets it from the asset because
+    /// the asset's global accent is not applied at runtime.
+    private var curveStyle: AnyShapeStyle {
+        configuration.isEnabled ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.secondary)
+    }
+
+    /// Strongest at the ends of the gain range and faint at the 0 dB line, so
+    /// the fill reads as the distance between the curve and flat.
+    private var fillFade: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .black.opacity(0.45), location: 0),
+                .init(color: .black.opacity(0.08), location: 0.5),
+                .init(color: .black.opacity(0.45), location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
 
     var body: some View {
-        Canvas { context, size in
-            // Draw grid lines
-            drawGrid(context: context, size: size)
+        let frequencies = configuration.bands.map { Double($0.frequency) }
+        let gains = EQGainVector(configuration.bands.map { Double($0.gain) })
 
-            // Draw EQ curve
-            drawCurve(context: context, size: size)
+        // The grid is static. The curve, its fill and the band markers are
+        // shapes driven by the band gains, so a preset or reset animates
+        // them together with the band sliders.
+        ZStack {
+            Canvas { context, size in
+                drawGrid(context: context, size: size)
+            }
 
-            // Draw band markers
-            drawBandMarkers(context: context, size: size)
+            // Fill between the curve and the 0 dB line
+            if configuration.isEnabled {
+                EQCurveShape(gains: gains, frequencies: frequencies, closesAtZeroLine: true)
+                    .fill(.tint)
+                    .mask { fillFade }
+            }
+
+            EQCurveShape(gains: gains, frequencies: frequencies, closesAtZeroLine: false)
+                .stroke(curveStyle, lineWidth: 2)
+
+            // Small circle at each band's current position
+            EQBandMarkersShape(gains: gains, frequencies: frequencies)
+                .fill(.white)
+            EQBandMarkersShape(gains: gains, frequencies: frequencies)
+                .stroke(curveStyle, lineWidth: 1)
         }
         .frame(height: 120)
-        .background(Color.black.opacity(0.2))
-        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.small))
+        .background(Color.primary.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.medium))
         // The sliders carry each band; the curve reads as one summary.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Frequency response curve")
@@ -74,120 +107,200 @@ struct EQCurveView: View {
         let gridColor = Color.gray.opacity(0.3)
 
         // Horizontal center line (0 dB)
-        let centerY = size.height / 2
+        let centerY = EQCurveGeometry.y(forGain: 0, height: size.height)
         var centerPath = Path()
         centerPath.move(to: CGPoint(x: 0, y: centerY))
         centerPath.addLine(to: CGPoint(x: size.width, y: centerY))
         context.stroke(centerPath, with: .color(gridColor), lineWidth: 1)
 
         // +6 dB and -6 dB lines
-        let quarterHeight = size.height / 4
+        let topY = EQCurveGeometry.y(forGain: 6, height: size.height)
         var topPath = Path()
-        topPath.move(to: CGPoint(x: 0, y: quarterHeight))
-        topPath.addLine(to: CGPoint(x: size.width, y: quarterHeight))
+        topPath.move(to: CGPoint(x: 0, y: topY))
+        topPath.addLine(to: CGPoint(x: size.width, y: topY))
         context.stroke(topPath, with: .color(gridColor.opacity(0.5)), lineWidth: 0.5)
 
+        let bottomY = EQCurveGeometry.y(forGain: -6, height: size.height)
         var bottomPath = Path()
-        bottomPath.move(to: CGPoint(x: 0, y: size.height - quarterHeight))
-        bottomPath.addLine(to: CGPoint(x: size.width, y: size.height - quarterHeight))
+        bottomPath.move(to: CGPoint(x: 0, y: bottomY))
+        bottomPath.addLine(to: CGPoint(x: size.width, y: bottomY))
         context.stroke(bottomPath, with: .color(gridColor.opacity(0.5)), lineWidth: 0.5)
     }
+}
 
-    private func drawCurve(context: GraphicsContext, size: CGSize) {
-        var path = Path()
-        let points = 200
+// MARK: - Curve Geometry
 
-        for i in 0..<points {
-            let x = CGFloat(i) / CGFloat(points - 1) * size.width
-            let freq = freqFromX(x: Float(x), width: Float(size.width))
-            let gain = interpolatedGain(at: freq)
-            let y = yFromDB(db: gain, height: Float(size.height))
+/// Maps frequencies and gains onto the curve's canvas. The grid, the curve
+/// and the band markers share it, so they always agree.
+enum EQCurveGeometry {
+    static let frequencyRange: ClosedRange<Double> = 20 ... 20000
+    static let gainRange: ClosedRange<Double> = -12 ... 12
+    /// Room kept above +12 dB and below -12 dB, so the curve's stroke and the
+    /// band markers are drawn whole at the ends of the range instead of being
+    /// cut by the canvas edge.
+    static let verticalInset: CGFloat = 6
 
-            if i == 0 {
-                path.move(to: CGPoint(x: x, y: CGFloat(y)))
-            } else {
-                path.addLine(to: CGPoint(x: x, y: CGFloat(y)))
-            }
-        }
-
-        // Draw gradient fill under the curve
-        var fillPath = path
-        fillPath.addLine(to: CGPoint(x: size.width, y: size.height / 2))
-        fillPath.addLine(to: CGPoint(x: 0, y: size.height / 2))
-        fillPath.closeSubpath()
-
-        context.fill(fillPath, with: .color(Color.orange.opacity(0.2)))
-        context.stroke(path, with: .color(.orange), lineWidth: 2)
+    static func x(forFrequency frequency: Double, width: CGFloat) -> CGFloat {
+        let logMin = log10(frequencyRange.lowerBound)
+        let logMax = log10(frequencyRange.upperBound)
+        return CGFloat((log10(frequency) - logMin) / (logMax - logMin)) * width
     }
 
-    private func drawBandMarkers(context: GraphicsContext, size: CGSize) {
-        for band in configuration.bands {
-            let x = xFromFreq(freq: band.frequency, width: Float(size.width))
-            let y = yFromDB(db: band.gain, height: Float(size.height))
-
-            // Draw small circle at each band's current position
-            let markerPath = Path(ellipseIn: CGRect(
-                x: CGFloat(x) - 3,
-                y: CGFloat(y) - 3,
-                width: 6,
-                height: 6
-            ))
-            context.fill(markerPath, with: .color(.white))
-            context.stroke(markerPath, with: .color(.orange), lineWidth: 1)
-        }
+    static func frequency(atX x: CGFloat, width: CGFloat) -> Double {
+        let logMin = log10(frequencyRange.lowerBound)
+        let logMax = log10(frequencyRange.upperBound)
+        return pow(10, logMin + Double(x / width) * (logMax - logMin))
     }
 
-    private func freqFromX(x: Float, width: Float) -> Float {
-        let logMin = log10(minFreq)
-        let logMax = log10(maxFreq)
-        let logFreq = logMin + (x / width) * (logMax - logMin)
-        return pow(10, logFreq)
+    static func y(forGain gain: Double, height: CGFloat) -> CGFloat {
+        let normalized = (gain - gainRange.lowerBound) / (gainRange.upperBound - gainRange.lowerBound)
+        return verticalInset + (height - 2 * verticalInset) * CGFloat(1 - normalized)
     }
 
-    private func xFromFreq(freq: Float, width: Float) -> Float {
-        let logMin = log10(minFreq)
-        let logMax = log10(maxFreq)
-        let logFreq = log10(freq)
-        return ((logFreq - logMin) / (logMax - logMin)) * width
-    }
-
-    private func yFromDB(db: Float, height: Float) -> Float {
-        let normalized = (db - minDB) / (maxDB - minDB)
-        return height * (1 - normalized)
-    }
-
-    private func interpolatedGain(at freq: Float) -> Float {
-        let bands = configuration.bands
+    static func interpolatedGain(at frequency: Double, frequencies: [Double], gains: EQGainVector) -> Double {
+        guard let lowest = frequencies.first, let highest = frequencies.last else { return 0 }
 
         // Find surrounding bands
-        for i in 0..<(bands.count - 1) {
-            let band1 = bands[i]
-            let band2 = bands[i + 1]
+        for index in 0 ..< (frequencies.count - 1) {
+            let lower = frequencies[index]
+            let upper = frequencies[index + 1]
 
-            if freq >= band1.frequency && freq <= band2.frequency {
+            if frequency >= lower && frequency <= upper {
                 // Use logarithmic interpolation for frequency
-                let logFreq = log10(freq)
-                let logFreq1 = log10(band1.frequency)
-                let logFreq2 = log10(band2.frequency)
-                let t = (logFreq - logFreq1) / (logFreq2 - logFreq1)
+                let t = (log10(frequency) - log10(lower)) / (log10(upper) - log10(lower))
 
                 // Smooth interpolation using cosine for natural curve
                 let smoothT = (1 - cos(t * .pi)) / 2
-                return band1.gain + Float(smoothT) * (band2.gain - band1.gain)
+                return gains[index] + smoothT * (gains[index + 1] - gains[index])
             }
         }
 
-        // Edge cases - use shelf behavior
-        if freq < bands[0].frequency {
-            // Low shelf extends flat from first band
-            return bands[0].gain
+        // Edge cases - use shelf behavior: the first and last bands extend flat.
+        if frequency < lowest {
+            return gains[0]
         }
-        if freq > bands[bands.count - 1].frequency {
-            // High shelf extends flat from last band
-            return bands[bands.count - 1].gain
+        if frequency > highest {
+            return gains[frequencies.count - 1]
         }
 
         return 0
+    }
+}
+
+// MARK: - Animatable Gains
+
+/// The band gains as one animatable value, so the curve can move between two
+/// equalizer settings. A missing entry counts as 0 dB, which makes the empty
+/// vector the additive zero for any number of bands.
+struct EQGainVector: VectorArithmetic, Sendable {
+    private var values: [Double]
+
+    init(_ values: [Double] = []) {
+        self.values = values
+    }
+
+    static var zero: EQGainVector {
+        EQGainVector()
+    }
+
+    subscript(index: Int) -> Double {
+        values.indices.contains(index) ? values[index] : 0
+    }
+
+    var magnitudeSquared: Double {
+        values.reduce(0) { $0 + $1 * $1 }
+    }
+
+    mutating func scale(by rhs: Double) {
+        for index in values.indices {
+            values[index] *= rhs
+        }
+    }
+
+    static func == (lhs: EQGainVector, rhs: EQGainVector) -> Bool {
+        (0 ..< max(lhs.values.count, rhs.values.count)).allSatisfy { lhs[$0] == rhs[$0] }
+    }
+
+    static func + (lhs: EQGainVector, rhs: EQGainVector) -> EQGainVector {
+        combine(lhs, rhs, +)
+    }
+
+    static func - (lhs: EQGainVector, rhs: EQGainVector) -> EQGainVector {
+        combine(lhs, rhs, -)
+    }
+
+    private static func combine(
+        _ lhs: EQGainVector,
+        _ rhs: EQGainVector,
+        _ operation: (Double, Double) -> Double
+    ) -> EQGainVector {
+        EQGainVector((0 ..< max(lhs.values.count, rhs.values.count)).map { operation(lhs[$0], rhs[$0]) })
+    }
+}
+
+// MARK: - Curve Shapes
+
+/// The response curve through the band gains, or the area between it and the
+/// 0 dB line.
+private struct EQCurveShape: Shape {
+    var gains: EQGainVector
+    let frequencies: [Double]
+    let closesAtZeroLine: Bool
+
+    var animatableData: EQGainVector {
+        get { gains }
+        set { gains = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard rect.width > 0, !frequencies.isEmpty else { return path }
+        let points = 200
+
+        for index in 0 ..< points {
+            let x = CGFloat(index) / CGFloat(points - 1) * rect.width
+            let frequency = EQCurveGeometry.frequency(atX: x, width: rect.width)
+            let gain = EQCurveGeometry.interpolatedGain(at: frequency, frequencies: frequencies, gains: gains)
+            let point = CGPoint(
+                x: rect.minX + x,
+                y: rect.minY + EQCurveGeometry.y(forGain: gain, height: rect.height)
+            )
+
+            if index == 0 {
+                path.move(to: point)
+            } else {
+                path.addLine(to: point)
+            }
+        }
+
+        if closesAtZeroLine {
+            let zeroY = rect.minY + EQCurveGeometry.y(forGain: 0, height: rect.height)
+            path.addLine(to: CGPoint(x: rect.maxX, y: zeroY))
+            path.addLine(to: CGPoint(x: rect.minX, y: zeroY))
+            path.closeSubpath()
+        }
+        return path
+    }
+}
+
+/// A small circle at each band's frequency and gain.
+private struct EQBandMarkersShape: Shape {
+    var gains: EQGainVector
+    let frequencies: [Double]
+
+    var animatableData: EQGainVector {
+        get { gains }
+        set { gains = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for (index, frequency) in frequencies.enumerated() {
+            let x = rect.minX + EQCurveGeometry.x(forFrequency: frequency, width: rect.width)
+            let y = rect.minY + EQCurveGeometry.y(forGain: gains[index], height: rect.height)
+            path.addEllipse(in: CGRect(x: x - 3, y: y - 3, width: 6, height: 6))
+        }
+        return path
     }
 }
 

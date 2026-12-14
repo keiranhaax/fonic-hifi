@@ -9,7 +9,10 @@ struct FavoriteTracksView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.artworkService) private var artworkService
     @Environment(\.trackActionsPresenter) private var presenter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var libraryChanges = 0
+    /// Counts row taps, so each one ticks at once while the list is fetched.
+    @State private var trackPlayTaps = 0
 
     init(dataManager: DataManager) {
         _model = StateObject(wrappedValue: FavoriteTracksModel { page, pageSize in
@@ -19,15 +22,20 @@ struct FavoriteTracksView: View {
 
     var body: some View {
         List {
-            Section {
-                CollectionPlaybackButtons(
-                    isEmpty: model.tracks.isEmpty,
-                    play: { play(startingAt: nil, shuffled: false) },
-                    shuffle: { play(startingAt: nil, shuffled: true) },
-                    playIdentifier: "PlayFavorites",
-                    shuffleIdentifier: "ShuffleFavorites"
-                )
-                .listRowBackground(Color.clear)
+            // Play and Shuffle belong to a list with tracks; the loading and
+            // empty states stand alone.
+            if !model.tracks.isEmpty {
+                Section {
+                    CollectionPlaybackButtons(
+                        isEmpty: model.tracks.isEmpty,
+                        play: { play(startingAt: nil, shuffled: false) },
+                        shuffle: { play(startingAt: nil, shuffled: true) },
+                        playIdentifier: "PlayFavorites",
+                        shuffleIdentifier: "ShuffleFavorites"
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
             }
 
             ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
@@ -37,7 +45,10 @@ struct FavoriteTracksView: View {
                         isCurrent: audioEngine.currentTrack?.id == track.id,
                         isPlaying: audioEngine.isPlaying
                     ),
-                    onPlay: { play(startingAt: track.id, shuffled: false) },
+                    onPlay: {
+                        trackPlayTaps += 1
+                        play(startingAt: track.id, shuffled: false)
+                    },
                     onInfo: { presenter?.showInfo(TrackDetailPresentation(track: track)) }
                 )
                 .contextMenu {
@@ -47,8 +58,18 @@ struct FavoriteTracksView: View {
                     Task { await model.loadNextPageIfNeeded(currentIndex: index) }
                 }
             }
+
+            // A failed refresh or next page under rows that are still shown.
+            if !model.tracks.isEmpty, let failure = model.failure {
+                LoadMoreFailureRow(message: failure) {
+                    Task { await model.retry() }
+                }
+            }
         }
         .listStyle(.plain)
+        // A track that leaves Favorites slides out instead of vanishing.
+        .animation(reduceMotion ? nil : .snappy, value: model.tracks.map(\.id))
+        .hapticFeedback(.impact(weight: .light), trigger: trackPlayTaps)
         .overlay {
             if !model.hasLoaded {
                 ProgressView("Loading favorites…")
@@ -103,9 +124,11 @@ struct FavoriteTracksView: View {
 
 /// The Favorites entry at the top of the Library's playlists.
 struct FavoritesEntryRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.medium, style: .continuous)
+            RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.small, style: .continuous)
                 .fill(.pink.opacity(0.2))
                 .frame(width: 48, height: 48)
                 .overlay {
@@ -121,7 +144,8 @@ struct FavoritesEntryRow: View {
                 .foregroundStyle(.tertiary)
                 .accessibilityHidden(true)
         }
-        .padding(.vertical, 6)
+        // Matches the playlist rows below it; only accessibility sizes add room.
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 6 : 0)
         .contentShape(.rect)
     }
 }

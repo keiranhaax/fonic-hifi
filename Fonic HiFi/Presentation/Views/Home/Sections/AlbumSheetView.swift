@@ -96,7 +96,7 @@ struct AlbumSheetView: View {
                 }
                 .accessibilityIdentifier("AlbumDetailScroll")
                 .background {
-                    Color(uiColor: colorScheme == .dark ? .black : .systemBackground).opacity(progress)
+                    CollectionCanvas.color(for: colorScheme).opacity(progress)
                 }
                 .ignoresSafeArea(.container, edges: .top)
                 .navigationTitle(album.title)
@@ -110,6 +110,9 @@ struct AlbumSheetView: View {
                 }
                 .trackActionsHost()
             }
+            // Inside the reader, so a banner's inset leaves the measured
+            // sheet height, and the artwork's expansion, alone.
+            .sheetFeedback()
         }
         .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
@@ -192,11 +195,13 @@ struct AlbumSheetView: View {
                     TrackActionsMenu(track: TrackActionTarget(track))
                 }
                 if index < tracks.count - 1 {
-                    Divider().padding(.leading, 50)
+                    CollectionTrackDivider()
                 }
             }
         }
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 20))
+        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: DesignTokens.CornerRadius.large))
+        // Keeps the current row's tint inside the card's corners.
+        .clipShape(.rect(cornerRadius: DesignTokens.CornerRadius.large))
     }
 }
 

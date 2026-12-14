@@ -85,7 +85,9 @@ struct HomeFeatureCard: View {
             Image(systemName: "play.fill")
                 .font(.system(size: 20, weight: .semibold))
                 .frame(width: 48, height: 48)
-                .glassEffect(.regular, in: .circle)
+                // The card scrolls with the content, so the glyph sits on a
+                // plain fill; glass stays on the bars and floating controls.
+                .background(.white.opacity(0.2), in: .circle)
                 .padding(.top, DesignTokens.Spacing.small)
         }
         .padding(DesignTokens.Spacing.large)

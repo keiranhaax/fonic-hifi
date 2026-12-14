@@ -38,13 +38,25 @@ final class FavoriteTracksModel: ObservableObject {
             hasMore = page.hasMore
             failure = nil
         } catch is CancellationError {
-            guard request == generation else { return }
+            // A cancelled request has shown nothing about the list: one that
+            // has not loaded stays unloaded instead of reading as empty.
+            if request == generation { isLoading = false }
+            return
         } catch {
             guard request == generation else { return }
             failure = error.localizedDescription
         }
         hasLoaded = true
         isLoading = false
+    }
+
+    /// Try Again under the rows: reloads what is shown, then asks for the
+    /// next page, which is the request that failed while scrolling.
+    func retry() async {
+        failure = nil
+        await refresh()
+        guard failure == nil, !Task.isCancelled else { return }
+        await loadNextPageIfNeeded(currentIndex: tracks.count - 1)
     }
 
     func loadNextPageIfNeeded(currentIndex: Int) async {
@@ -59,6 +71,7 @@ final class FavoriteTracksModel: ObservableObject {
             tracks.append(contentsOf: page.items)
             nextPage += 1
             hasMore = page.hasMore
+            failure = nil
         } catch {
             guard request == generation, !(error is CancellationError) else { return }
             failure = error.localizedDescription

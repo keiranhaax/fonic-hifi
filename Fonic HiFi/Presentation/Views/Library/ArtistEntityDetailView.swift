@@ -69,7 +69,7 @@ struct ArtistEntityDetailView: View {
                 ) {
                     TrackActionsMenu(track: TrackActionTarget(track))
                 }
-                if index < tracks.count - 1 { Divider().padding(.leading, 50) }
+                if index < tracks.count - 1 { CollectionTrackDivider() }
             }
         }
     }

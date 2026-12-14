@@ -49,8 +49,9 @@ struct ArtistDetailView: View {
                 biography: artist.biography,
                 albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) },
                 selectAlbum: { id in selectedAlbum = albums.first { $0.id == id } },
-                onPlay: onPlay.map { play in { play(tracks, 0) } },
-                onShuffle: onShuffle.map { shuffle in { shuffle(tracks) } }
+                // No Play or Shuffle for an artist with no tracks, as on the Library's artist page.
+                onPlay: tracks.isEmpty ? nil : onPlay.map { play in { play(tracks, 0) } },
+                onShuffle: tracks.isEmpty ? nil : onShuffle.map { shuffle in { shuffle(tracks) } }
             ) {
                 LazyVStack(spacing: 0) {
                     if tracks.isEmpty { ContentUnavailableView("No Tracks", systemImage: "music.note") }
@@ -62,7 +63,7 @@ struct ArtistDetailView: View {
                         ) {
                             TrackActionsMenu(track: TrackActionTarget(track))
                         }
-                        if index < tracks.count - 1 { Divider().padding(.leading, 50) }
+                        if index < tracks.count - 1 { CollectionTrackDivider() }
                     }
                 }
             }
@@ -74,6 +75,7 @@ struct ArtistDetailView: View {
             }
             .trackActionsHost()
         }
+        .sheetFeedback()
         .presentationDragIndicator(.visible)
     }
 

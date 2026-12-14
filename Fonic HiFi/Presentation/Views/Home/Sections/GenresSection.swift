@@ -15,23 +15,31 @@ struct GenresSection: View {
     let onGenreTap: (String) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
             HomeSectionHeader(title: "Browse by Genre")
 
-            // Pills are content, so they use a bordered style rather than glass.
+            // Pills are content, so they sit on the Home card fill rather than
+            // glass, and navigate, so their text is primary rather than accented.
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(spacing: DesignTokens.Spacing.medium) {
                     ForEach(genres, id: \.self) { genre in
-                        Button(genre) {
+                        Button {
                             onGenreTap(genre)
+                        } label: {
+                            Text(genre)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, DesignTokens.Spacing.large)
+                                .padding(.vertical, DesignTokens.Spacing.small)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(.fill.tertiary, in: .capsule)
+                                .contentShape(.capsule)
                         }
+                        .buttonStyle(PlaybackPressStyle(pressedScale: 0.97))
                         .accessibilityHint("Shows tracks in this genre")
                     }
                 }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .controlSize(.large)
-                .padding(.horizontal)
+                .padding(.horizontal, DesignTokens.Spacing.large)
             }
         }
     }
@@ -70,6 +78,7 @@ struct GenreTracksView: View {
                 }
             }
         }
+        .sheetFeedback()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
@@ -82,6 +91,7 @@ private struct GenreTrackList: View {
     @Environment(\.dataManager) private var dataManager
     @Environment(\.artworkService) private var artworkService
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var detailTrack: TrackEntity?
 
     private let logger = Log.logger(.library)
@@ -92,6 +102,12 @@ private struct GenreTrackList: View {
 
     var body: some View {
         content
+            // A newly loaded order fades in as a fresh list at the top.
+            .animation(
+                reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
+                value: model.loadedSort
+            )
+            .hapticFeedback(.selection, trigger: model.loadedSort)
             // TrackRowView's shared menu presents Add to Playlist, Track Info
             // and removal through this host, inside the sheet.
             .trackActionsHost()
@@ -108,6 +124,17 @@ private struct GenreTrackList: View {
             }
             .sheet(item: $detailTrack) { track in
                 TrackDetailView(track: track)
+            }
+            .alert(
+                "Couldn't Sort Tracks",
+                isPresented: Binding(
+                    get: { model.sortChangeFailed },
+                    set: { if !$0 { model.acknowledgeSortFailure() } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("The list still shows the previous order. Try again.")
             }
     }
 
@@ -168,6 +195,10 @@ private struct GenreTrackList: View {
                 }
             }
             .listStyle(.plain)
+            // The rows of a new order replace the list, which starts at the
+            // top again instead of keeping the old order's scroll offset.
+            .id(model.loadedSort)
+            .transition(.opacity)
         }
     }
 
@@ -197,6 +228,8 @@ private struct GenreTrackList: View {
                     Text(verbatim: LocalizedFormatters.trackCount(totalCount, locale: locale))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
+                        .animation(reduceMotion ? nil : .snappy, value: totalCount)
                 }
             }
         }

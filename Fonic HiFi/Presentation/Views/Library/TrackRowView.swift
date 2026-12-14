@@ -93,9 +93,16 @@ struct TrackRowView: View {
                 // Track info. Accessibility text sizes wrap rather than
                 // truncate, and the duration moves under the title.
                 VStack(alignment: .leading, spacing: 2) {
+                    // The current row's title takes the artwork accent. (The
+                    // Library's rows tint theirs with the app accent.)
                     Text(track.title)
                         .font(.body)
                         .lineLimit(isAccessibilitySize ? nil : 1)
+                        .foregroundStyle(
+                            playback != .notCurrent && availabilityPresentation.isPlaybackEnabled
+                                ? AnyShapeStyle(theme.legibleAccent)
+                                : AnyShapeStyle(.primary)
+                        )
 
                     Text(track.artist)
                         .font(.caption)
@@ -123,7 +130,7 @@ struct TrackRowView: View {
             .contentShape(Rectangle())
             .background(isCurrent ? theme.subtle : Color.clear)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
         .disabled(!availabilityPresentation.isPlaybackEnabled)
         .contextMenu {
             TrackActionsMenu(track: actionTarget)

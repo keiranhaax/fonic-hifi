@@ -53,10 +53,18 @@ struct RecoveryModeBanner<Actions: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(content.headline)
-                    .font(.caption.bold())
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+                // The headline leads: larger than the copy under it, with the
+                // warning mark the playback error banner uses.
+                Label {
+                    Text(content.headline)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .symbolRenderingMode(.multicolor)
+                        .accessibilityHidden(true)
+                }
+                .font(.headline)
                 Text(content.message)
                     .font(.footnote)
                 Text(content.guidance)
@@ -67,8 +75,8 @@ struct RecoveryModeBanner<Actions: View>: View {
 
             actions()
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, DesignTokens.Spacing.medium)
+        .padding(.vertical, DesignTokens.Spacing.small)
         .glassSurface(cornerRadius: 24)
         .padding()
     }
@@ -80,6 +88,33 @@ extension RecoveryModeBanner where Actions == EmptyView {
     }
 }
 
+extension View {
+    /// Shows a recovery banner while `isPresented`. It arrives and leaves
+    /// the way the playback error banner does: sliding from the top, or at
+    /// once with Reduce Motion.
+    func recoveryBannerPresentation(isPresented: Bool) -> some View {
+        modifier(RecoveryBannerPresentation(isPresented: isPresented))
+    }
+}
+
+private struct RecoveryBannerPresentation: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let isPresented: Bool
+
+    func body(content: Content) -> some View {
+        // A container that stays in the tree is what lets the banner's
+        // insertion and removal animate; an empty VStack takes no space.
+        VStack(spacing: 0) {
+            if isPresented {
+                content
+                    .transition(PlaybackErrorBanner.presentationTransition(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(PlaybackErrorBanner.presentationAnimation(reduceMotion: reduceMotion), value: isPresented)
+    }
+}
+
 /// Shown after the audio system failed to start at launch, until playback
 /// initializes: through Try Again, or through a later play command, which
 /// retries initialization itself. `isReady` is not published, but every
@@ -87,7 +122,7 @@ extension RecoveryModeBanner where Actions == EmptyView {
 /// or a playback error), which re-evaluates this view.
 struct PlaybackStartupIssueBanner: View {
     /// Passed in rather than read from the environment: the app root places
-    /// this banner in an overlay outside the scope of its environment objects.
+    /// this banner in an inset outside the scope of its environment objects.
     @ObservedObject var audioService: AudioEngineFacade
     @Binding var isPresented: Bool
     let retry: () async -> Void
@@ -95,24 +130,21 @@ struct PlaybackStartupIssueBanner: View {
     @State private var isRetrying = false
 
     var body: some View {
-        Group {
-            if isPresented, !audioService.isReady {
-                RecoveryModeBanner(content: .playbackStartupFailed) {
-                    Button {
-                        Task {
-                            isRetrying = true
-                            await retry()
-                            isRetrying = false
-                        }
-                    } label: {
-                        Text(isRetrying ? "Trying…" : "Try Again")
-                            .frame(minHeight: 44)
-                    }
-                    .disabled(isRetrying)
-                    .accessibilityIdentifier("PlaybackStartupRetryButton")
+        RecoveryModeBanner(content: .playbackStartupFailed) {
+            Button {
+                Task {
+                    isRetrying = true
+                    await retry()
+                    isRetrying = false
                 }
+            } label: {
+                Text(isRetrying ? "Trying…" : "Try Again")
+                    .frame(minHeight: 44)
             }
+            .disabled(isRetrying)
+            .accessibilityIdentifier("PlaybackStartupRetryButton")
         }
+        .recoveryBannerPresentation(isPresented: isPresented && !audioService.isReady)
         .onChange(of: audioService.isReady) { _, isReady in
             if isReady { isPresented = false }
         }
@@ -124,35 +156,45 @@ struct RecoveryUnavailableView: View {
     let fallbackError: DataManagerError?
 
     var body: some View {
-        VStack(spacing: 16) {
-            Spacer()
+        // At large text sizes or in landscape the copy is taller than the
+        // screen, so it scrolls. When it fits, the minimum height keeps it
+        // centered and the bounce stays off.
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 16) {
+                    Spacer()
 
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 44))
-                .symbolRenderingMode(.multicolor)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 44))
+                        .symbolRenderingMode(.multicolor)
 
-            Text("Fonic HiFi Could Not Start")
-                .font(.title2.bold())
+                    Text("Fonic HiFi Could Not Start")
+                        .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
 
-            VStack(alignment: .leading, spacing: 8) {
-                if let message = launchError?.message {
-                    Text(message)
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let message = launchError?.message {
+                            Text(message)
+                        }
+
+                        if let fallbackError {
+                            Text(fallbackError.localizedDescription)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Text("Please restart the app after verifying that storage is available and data permissions are granted.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+
+                    Spacer()
                 }
-
-                if let fallbackError {
-                    Text(fallbackError.localizedDescription)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Text("Please restart the app after verifying that storage is available and data permissions are granted.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                .padding()
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .multilineTextAlignment(.center)
-
-            Spacer()
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .padding()
     }
 }

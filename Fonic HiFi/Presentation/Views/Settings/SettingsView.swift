@@ -88,7 +88,6 @@ struct SettingsView: View {
                             title: "Appearance"
                         )
                     }
-                    .pickerStyle(.menu)
                     .accessibilityIdentifier("AppearancePicker")
 
                     Toggle(isOn: $artworkThemingEnabled) {
@@ -98,6 +97,8 @@ struct SettingsView: View {
                             title: "Artwork Theming"
                         )
                     }
+                    // The root accent tint would recolor switches; they stay system green.
+                    .tint(.green)
 
                     Toggle(isOn: $artworkThemingLightMode) {
                         SettingsRow(
@@ -106,6 +107,7 @@ struct SettingsView: View {
                             title: "Theme in Light Mode"
                         )
                     }
+                    .tint(.green)
                     .disabled(!artworkThemingEnabled)
 
                     Toggle(isOn: $animationEnabled) {
@@ -115,6 +117,7 @@ struct SettingsView: View {
                             title: "Now Playing Animations"
                         )
                     }
+                    .tint(.green)
                     .accessibilityHint("Controls artwork and playback-control motion. System navigation is unchanged.")
                     .accessibilityIdentifier("NowPlayingAnimationsToggle")
                 }
@@ -127,6 +130,7 @@ struct SettingsView: View {
                             title: "Haptic Feedback"
                         )
                     }
+                    .tint(.green)
                 }
 
                 Section("Library & Storage") {
@@ -138,6 +142,7 @@ struct SettingsView: View {
                             subtitle: "Uses artist and album names to download missing artwork and information from TheAudioDB."
                         )
                     }
+                    .tint(.green)
                     .accessibilityIdentifier("AutomaticMetadataEnrichmentToggle")
                     .disabled(dataManager?.mutationPolicy != .normal)
 
@@ -145,6 +150,7 @@ struct SettingsView: View {
                         MetadataEnrichmentStatusView(service: service)
                         MusicKitEnrichmentControl(service: service, enabled: $musicKitMetadataEnrichment)
                         Toggle("MusicBrainz & Cover Art Archive", isOn: $musicBrainzMetadataEnrichment)
+                            .tint(.green)
                             .accessibilityIdentifier("MusicBrainzEnrichmentToggle")
                         Text("""
                         Also send artist and album names or barcodes to MusicBrainz to match releases, and download matching covers from Cover Art Archive.
@@ -154,8 +160,14 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     if let service = dataManager?.metadataEnrichmentService {
-                        NavigationLink("Review Artwork & Details") {
+                        NavigationLink {
                             MetadataEnrichmentReviewView(service: service, enabled: automaticMetadataEnrichment)
+                        } label: {
+                            SettingsRow(
+                                icon: "checklist",
+                                iconColor: DesignTokens.Settings.sage,
+                                title: "Review Artwork & Details"
+                            )
                         }
                     }
 
@@ -177,6 +189,7 @@ struct SettingsView: View {
                             title: "Show File Extensions"
                         )
                     }
+                    .tint(.green)
                 }
 
                 Section("About") {
@@ -293,10 +306,22 @@ private struct MusicKitEnrichmentControl: View {
     var body: some View {
         if enabled {
             Toggle("Apple Music fallback", isOn: $enabled)
+                .tint(.green)
                 .accessibilityIdentifier("MusicKitEnrichmentToggle")
         } else {
-            Button("Connect Apple Music") {
+            Button {
                 Task { if await service.connectMusicKit() { enabled = true } }
+            } label: {
+                HStack {
+                    Text("Connect Apple Music")
+                    if service.isConnectingMusicKit {
+                        Spacer()
+                        // The status line below says what is happening; the
+                        // spinner shows the greyed-out button is still working.
+                        ProgressView()
+                            .accessibilityHidden(true)
+                    }
+                }
             }
             .accessibilityIdentifier("ConnectMusicKitButton")
             .disabled(service.isConnectingMusicKit)

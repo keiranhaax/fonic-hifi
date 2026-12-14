@@ -592,6 +592,8 @@ struct SignalPathTimelineView: View {
         }
         .padding(.horizontal, DesignTokens.Spacing.large)
         .padding(.vertical, DesignTokens.Spacing.large)
+        // Only a tap on a card changes the set, so this ticks once per tap.
+        .hapticFeedback(.selection, trigger: expandedNodes)
     }
 
     private var assessmentBanner: some View {
@@ -644,7 +646,10 @@ struct SignalPathTimelineView: View {
                         .frame(maxHeight: .infinity)
                 }
             }
+            // The same gap the stacked layout has between cards. The icon
+            // column stretches with the row, so the connector crosses it.
             nodeCard(node)
+                .padding(.bottom, isLast ? 0 : DesignTokens.Spacing.medium)
         }
     }
 
@@ -668,8 +673,11 @@ struct SignalPathTimelineView: View {
                         .font(.headline)
                         .multilineTextAlignment(.leading)
                     Spacer(minLength: DesignTokens.Spacing.small)
-                    Image(systemName: expandedNodes.contains(node.kind) ? "chevron.up" : "chevron.down")
+                    // One glyph that turns, so it animates with the card
+                    // under the tap's transaction (none with Reduce Motion).
+                    Image(systemName: "chevron.down")
                         .font(.caption.weight(.semibold))
+                        .rotationEffect(.degrees(expandedNodes.contains(node.kind) ? 180 : 0))
                         .accessibilityHidden(true)
                 }
 
@@ -699,7 +707,7 @@ struct SignalPathTimelineView: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(node.title)

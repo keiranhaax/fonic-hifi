@@ -17,7 +17,9 @@ struct FileDetailsView: View {
     @AppStorage(AppPreferenceKey.showFileExtensions) private var showsFileExtension = true
 
     @State private var audioMetadata: AudioMetadata?
-    @State private var isLoadingMetadata = false
+    /// False until the metadata read has finished, so the sheet opens on the
+    /// loading row instead of showing "No metadata available" first.
+    @State private var hasLoadedMetadata = false
 
     private let logger = Log.logger(.presentation)
 
@@ -33,7 +35,7 @@ struct FileDetailsView: View {
                     VStack(spacing: 12) {
                         Image(systemName: file.fileTypeIcon)
                             .font(.system(size: 60))
-                            .foregroundStyle(iconColor)
+                            .foregroundStyle(iconStyle)
                             .accessibilityHidden(true)
 
                         Text(displayName)
@@ -47,15 +49,14 @@ struct FileDetailsView: View {
                                 .fontWeight(.medium)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
-                                .background(Color.blue.opacity(0.2))
-                                .foregroundColor(.blue)
+                                .background(.tint.opacity(0.2))
+                                .foregroundStyle(.tint)
                                 .cornerRadius(6)
                         }
                     }
                     .frame(maxWidth: .infinity)
                     .padding()
-                    .background(Color(UIColor.systemGray6))
-                    .cornerRadius(12)
+                    .background(cardBackground, in: cardShape)
 
                     // File Information
                     VStack(alignment: .leading, spacing: 16) {
@@ -71,15 +72,14 @@ struct FileDetailsView: View {
                         }
                     }
                     .padding()
-                    .background(Color(UIColor.systemBackground))
-                    .cornerRadius(12)
+                    .background(cardBackground, in: cardShape)
 
                     // Audio Metadata (if audio file)
                     if file.isAudioFile {
                         VStack(alignment: .leading, spacing: 16) {
                             SectionHeaderView(title: "Audio Information")
 
-                            if isLoadingMetadata {
+                            if !hasLoadedMetadata {
                                 HStack {
                                     ProgressView()
                                         .scaleEffect(0.8)
@@ -98,8 +98,7 @@ struct FileDetailsView: View {
                             }
                         }
                         .padding()
-                        .background(Color(UIColor.systemBackground))
-                        .cornerRadius(12)
+                        .background(cardBackground, in: cardShape)
                     }
 
                     // Actions
@@ -125,6 +124,9 @@ struct FileDetailsView: View {
                 }
                 .padding()
             }
+            // Cards one level above a grouped page, so each has an edge in
+            // both appearances.
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("File Details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -142,46 +144,46 @@ struct FileDetailsView: View {
         }
     }
 
-    private var iconColor: Color {
-        if file.isDirectory {
-            .blue
-        } else if file.isAudioFile {
-            .green
-        } else {
-            .gray
-        }
+    /// Folders and audio files take the app accent through the tint; the
+    /// glyph tells them apart. Other files stay neutral.
+    private var iconStyle: AnyShapeStyle {
+        file.isDirectory || file.isAudioFile ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.gray)
+    }
+
+    private var cardBackground: Color {
+        Color(.secondarySystemGroupedBackground)
+    }
+
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: DesignTokens.CornerRadius.medium, style: .continuous)
     }
 
     private func loadAudioMetadata() async {
-        isLoadingMetadata = true
-        defer { isLoadingMetadata = false }
+        defer { hasLoadedMetadata = true }
 
         do {
             let asset = AVURLAsset(url: file.url)
             let duration = try await asset.load(.duration)
 
             await MainActor.run {
-                audioMetadata = AudioMetadata(
-                    duration: duration.seconds,
-                    title: file.displayName(showingExtension: false),
-                    artist: nil,
-                    album: nil,
-                    genre: nil,
-                    year: nil,
-                )
+                // Only the duration is read here. The file name is already
+                // shown as Name, so it is not repeated as a title. A duration
+                // that is not a number leaves the section on "No metadata
+                // available" rather than empty.
+                audioMetadata = duration.seconds.isFinite
+                    ? AudioMetadata(
+                        duration: duration.seconds,
+                        title: nil,
+                        artist: nil,
+                        album: nil,
+                        genre: nil,
+                        year: nil,
+                    )
+                    : nil
             }
         } catch {
+            // Nothing was read, so the section says "No metadata available".
             logger.error("Failed to load audio metadata for \(file.name, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
-            await MainActor.run {
-                audioMetadata = AudioMetadata(
-                    duration: nil,
-                    title: file.displayName(showingExtension: false),
-                    artist: nil,
-                    album: nil,
-                    genre: nil,
-                    year: nil,
-                )
-            }
         }
     }
 
@@ -225,26 +227,59 @@ struct DetailRowView: View {
     let label: LocalizedStringResource
     let value: String
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// The label column grows with the text size, so the values stay aligned
+    /// and a label such as "Modified" stays on one line.
+    @ScaledMetric(relativeTo: .body) private var labelColumnWidth: CGFloat = 80
+
     var body: some View {
-        HStack {
-            Text(label)
-                .foregroundColor(.secondary)
-                .frame(width: 80, alignment: .leading)
+        if dynamicTypeSize.isAccessibilitySize {
+            stackedRow
+        } else {
+            // Side by side while the value fits on the label's line; a long
+            // value, such as a path, goes under its label at full width.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) {
+                    labelText
+                        .fixedSize()
+                        .frame(minWidth: labelColumnWidth, alignment: .leading)
 
-            Text(value)
-                .fontWeight(.medium)
+                    valueText
 
-            Spacer()
+                    Spacer(minLength: 0)
+                }
+
+                stackedRow
+            }
         }
+    }
+
+    private var stackedRow: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
+            labelText
+            valueText
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var labelText: some View {
+        Text(label)
+            .foregroundStyle(.secondary)
+    }
+
+    private var valueText: some View {
+        Text(value)
+            .fontWeight(.medium)
     }
 }
 
 struct AudioMetadataView: View {
     let metadata: AudioMetadata
+    @Environment(\.locale) private var locale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let duration = metadata.formattedDuration {
+            if let duration = metadata.formattedDuration(locale: locale) {
                 DetailRowView(label: "Duration", value: duration)
             }
 
@@ -281,13 +316,16 @@ struct AudioMetadata {
     let genre: String?
     let year: String?
 
-    var formattedDuration: String? {
-        guard let duration else { return nil }
+    /// Minutes and seconds, with hours once the file runs an hour or longer,
+    /// in the locale's time format. `nil` without a usable duration.
+    func formattedDuration(locale: Locale = .current) -> String? {
+        guard let duration, duration.isFinite, duration >= 0 else { return nil }
 
-        let minutes = Int(duration) / 60
-        let seconds = Int(duration) % 60
-
-        return String(format: "%d:%02d", minutes, seconds)
+        // Whole seconds, rounded down like the track durations elsewhere.
+        let pattern: Duration.TimeFormatStyle.Pattern = duration >= 3600
+            ? .hourMinuteSecond(padHourToLength: 1, roundFractionalSeconds: .down)
+            : .minuteSecond(padMinuteToLength: 1, roundFractionalSeconds: .down)
+        return Duration.seconds(duration).formatted(.time(pattern: pattern).locale(locale))
     }
 }
 

@@ -14,9 +14,13 @@ struct PlaylistEditorView: View {
     @Environment(\.dataManager) private var dataManager
     @Environment(\.libraryPlaylistsDidChange) private var playlistsDidChange
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.editMode) private var editMode
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingTrackPicker = false
     @State private var renaming: PlaylistManagementTarget?
     @State private var deleting: PlaylistManagementTarget?
+    @State private var barBottom: CGFloat = 0
+    @State private var isTitleCollapsed = false
     private let fallbackTitle: String
 
     private let logger = Log.logger(.library)
@@ -47,11 +51,20 @@ struct PlaylistEditorView: View {
         }
         .navigationTitle(viewModel.playlist?.name ?? fallbackTitle)
         .navigationBarTitleDisplayMode(.inline)
+        // The header shows the name; the bar takes it over once the header
+        // title scrolls under it, and whenever there is no header.
+        .collapsingBarTitle(
+            viewModel.playlist?.name ?? fallbackTitle,
+            isVisible: isTitleCollapsed || viewModel.playlist == nil
+        )
         .toolbar {
             if let playlist = viewModel.playlist, !playlist.isSmart {
+                // Plain bar actions match the neutral back button; Done, the
+                // confirming state of Edit, keeps the app tint.
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !playlist.tracks.isEmpty {
                         EditButton()
+                            .tint(editMode?.wrappedValue.isEditing == true ? nil : Color.primary)
                     }
 
                     Button {
@@ -59,6 +72,7 @@ struct PlaylistEditorView: View {
                     } label: {
                         Label("Add Tracks", systemImage: "plus")
                     }
+                    .tint(Color.primary)
                     .disabled(viewModel.isSaving)
 
                     Menu {
@@ -71,6 +85,7 @@ struct PlaylistEditorView: View {
                     } label: {
                         Label("Playlist Options", systemImage: "ellipsis")
                     }
+                    .tint(Color.primary)
                     .accessibilityIdentifier("PlaylistOptionsMenu")
                 }
             }
@@ -116,6 +131,11 @@ struct PlaylistEditorView: View {
         .onChange(of: viewModel.savedChangeCount) {
             playlistsDidChange?()
         }
+        // Edit hides once the last track is removed, so editing ends with it;
+        // tracks added later do not come back with delete controls showing.
+        .onChange(of: viewModel.playlist?.tracks.isEmpty == true) { _, isEmpty in
+            if isEmpty { editMode?.wrappedValue = .inactive }
+        }
         .task {
             await viewModel.load()
         }
@@ -125,7 +145,8 @@ struct PlaylistEditorView: View {
         List {
             Section {
                 VStack(spacing: DesignTokens.Spacing.large) {
-                    PlaylistEditorHeader(playlist: playlist)
+                    header(for: playlist)
+                        .padding(.vertical)
                         .frame(maxWidth: .infinity)
 
                     if !playlist.isSmart {
@@ -182,6 +203,13 @@ struct PlaylistEditorView: View {
             }
         }
         .listStyle(.insetGrouped)
+        // Added and removed rows move in and out; a reorder is left to the list.
+        .animation(reduceMotion ? nil : .snappy, value: playlist.tracks.count)
+        // One confirmation for each saved add, removal or reorder.
+        .hapticFeedback(.success, trigger: viewModel.savedChangeCount)
+        .collapsedBarScrollEdge(isCollapsed: isTitleCollapsed)
+        .readsBarBottom { barBottom = $0 }
+        .collapsedBarBackdrop(isCollapsed: isTitleCollapsed, canvas: Color(uiColor: .systemGroupedBackground))
         .overlay {
             if viewModel.isSaving {
                 ProgressView()
@@ -189,6 +217,21 @@ struct PlaylistEditorView: View {
                     .glassSurface(cornerRadius: DesignTokens.CornerRadius.medium)
             }
         }
+    }
+
+    private func header(for playlist: PlaylistMutationSnapshot) -> some View {
+        let duration: TimeInterval = playlist.tracks.reduce(0) { $0 + $1.duration }
+        let coverTrackIDs = PlaylistCoverArtwork.coverTrackIDs(playlist.tracks, id: { $0.id }, album: { $0.album })
+        return PlaylistHeader(
+            name: playlist.name,
+            description: playlist.playlistDescription,
+            isSmart: playlist.isSmart,
+            trackCount: playlist.tracks.count,
+            duration: duration,
+            coverTrackIDs: coverTrackIDs,
+            barBottom: barBottom,
+            onTitleCollapse: { isTitleCollapsed = $0 }
+        )
     }
 
     /// Plays the playlist in its saved order, from `trackID` when the listener
@@ -243,52 +286,6 @@ enum PlaylistPlayback {
     }
 }
 
-private struct PlaylistEditorHeader: View {
-    let playlist: PlaylistMutationSnapshot
-    @Environment(\.locale) private var locale
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Group {
-                if playlist.isSmart {
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(Color.purple.opacity(0.25))
-                        .frame(width: 112, height: 112)
-                        .overlay {
-                            Image(systemName: "gearshape.fill")
-                                .font(.system(size: 42, weight: .semibold))
-                                .foregroundStyle(Color.purple)
-                        }
-                } else {
-                    PlaylistArtworkTile(size: 112, cornerRadius: 16)
-                }
-            }
-            .accessibilityHidden(true)
-
-            Text(playlist.name)
-                .font(.title3)
-                .fontWeight(.semibold)
-                .multilineTextAlignment(.center)
-
-            if let description = playlist.playlistDescription, !description.isEmpty {
-                Text(description)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-
-            Label {
-                Text(verbatim: LocalizedFormatters.trackCount(playlist.tracks.count, locale: locale))
-            } icon: {
-                Image(systemName: "music.note")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .padding(.vertical)
-    }
-}
-
 /// A playlist track that plays the playlist from here. In Edit mode taps are
 /// ignored so rows can be deleted and reordered.
 private struct PlaylistEditorTrackRow: View {
@@ -299,6 +296,7 @@ private struct PlaylistEditorTrackRow: View {
 
     @Environment(\.editMode) private var editMode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.themePalette) private var theme
 
     private var isEditing: Bool {
         editMode?.wrappedValue.isEditing == true
@@ -310,33 +308,53 @@ private struct PlaylistEditorTrackRow: View {
                 LazyArtworkView(trackId: track.id, size: 44, cornerRadius: 6)
                     .accessibilityHidden(true)
 
+                // The current track here: primary title, secondary artist, and
+                // a small accent waveform leading the second line.
                 VStack(alignment: .leading, spacing: 3) {
                     Text(track.title)
                         .font(.body)
                         .foregroundStyle(.primary)
                         .lineLimit(2)
 
-                    Text(track.artist)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if isCurrent {
+                            Image(systemName: "waveform")
+                                .font(.caption)
+                                .symbolEffect(.variableColor.iterative, isActive: isPlaying && !reduceMotion)
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                                .transition(.opacity)
+                        }
+                        Text(track.artist)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .animation(
+                        reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
+                        value: isCurrent
+                    )
                 }
 
                 Spacer(minLength: 8)
-
-                if isCurrent {
-                    Image(systemName: "waveform")
-                        .symbolEffect(.variableColor.iterative, isActive: isPlaying && !reduceMotion)
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
-                }
             }
             .frame(minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
+        // A custom style keeps the List from tinting the label with the accent.
+        .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
         .allowsHitTesting(!isEditing)
+        .listRowBackground(isCurrent ? currentRowBackground : nil)
         .accessibilityLabel("Play \(track.title) by \(track.artist)")
         .accessibilityValue(isCurrent ? (isPlaying ? "Playing" : "Paused") : "")
+    }
+
+    /// The current-row tint `TrackRowView` uses, over the grouped list's own row color.
+    private var currentRowBackground: some View {
+        ZStack {
+            Color(uiColor: .secondarySystemGroupedBackground)
+            theme.subtle
+        }
     }
 }
 
@@ -355,6 +373,7 @@ private struct PlaylistTrackPickerView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchText = ""
     @State private var selection = Set<UUID>()
     @State private var filterCache = DerivedValueCache<FilterKey, [PlaylistTrackSnapshot]>()
@@ -420,6 +439,9 @@ private struct PlaylistTrackPickerView: View {
 
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add (\(selection.count))", action: addSelection)
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(selection.count)))
+                        .animation(reduceMotion ? nil : .snappy, value: selection.count)
                         .disabled(selection.isEmpty || isSaving)
                         .accessibilityLabel(
                             Text("Add \(LocalizedFormatters.trackCount(selection.count, locale: locale))")

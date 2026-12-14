@@ -157,6 +157,42 @@ final class GenreTrackListModelTests: XCTestCase {
         XCTAssertEqual(model.tracks.map(\.title), ["C", "B", "A"])
     }
 
+    func testFailedSortChangeKeepsTheShownOrderItsLabelAndPaging() async throws {
+        let repository = SortFailingRepository(
+            base: try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]),
+            failingSort: .artistAscending
+        )
+        let model = makeModel(repository)
+        await model.reload()
+        await model.loadMoreIfNeeded(currentIndex: 1)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"])
+
+        await model.reload(sort: .artistAscending)
+
+        XCTAssertEqual(model.sort, .titleAscending, "The sort label and Play follow the rows still shown")
+        XCTAssertEqual(model.loadedSort, .titleAscending)
+        XCTAssertTrue(model.sortChangeFailed)
+        XCTAssertEqual(model.phase, .loaded)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D"])
+
+        await model.loadMoreIfNeeded(currentIndex: 3)
+        XCTAssertEqual(model.tracks.map(\.title), ["A", "B", "C", "D", "E"], "Paging continues in the shown order")
+
+        model.acknowledgeSortFailure()
+        XCTAssertFalse(model.sortChangeFailed)
+    }
+
+    func testLoadedSortFollowsTheRowsOnScreen() async throws {
+        let model = makeModel(try makeRepository(jazzTitles: ["A", "B", "C"]), pageSize: 10)
+        await model.reload()
+        XCTAssertEqual(model.loadedSort, .titleAscending)
+
+        await model.reload(sort: .artistAscending)
+
+        XCTAssertEqual(model.loadedSort, .artistAscending)
+        XCTAssertFalse(model.sortChangeFailed)
+    }
+
     func testPlayAndShuffleReceiveTheWholeGenre() async throws {
         let titles = (0 ..< 7).map { String(format: "Track %02d", $0) }
         let model = makeModel(try makeRepository(jazzTitles: titles.reversed()))
@@ -198,6 +234,52 @@ private struct FailingLibraryRepository: LibraryRepository {
     func tracks(inGenre _: String, page _: Int, pageSize _: Int, sort _: LibrarySortOption) async throws -> Page<TrackEntity> {
         throw Failure()
     }
+}
+
+/// Forwards to a real repository, but fails every genre request in one sort
+/// order, so a sort change can fail while the first order keeps loading.
+private actor SortFailingRepository: LibraryRepository {
+    struct Failure: Error {}
+
+    private let base: SwiftDataLibraryRepository
+    private let failingSort: LibrarySortOption
+
+    init(base: SwiftDataLibraryRepository, failingSort: LibrarySortOption) {
+        self.base = base
+        self.failingSort = failingSort
+    }
+
+    func tracks(inGenre genre: String, page: Int, pageSize: Int, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        if sort == failingSort { throw Failure() }
+        return try await base.tracks(inGenre: genre, page: page, pageSize: pageSize, sort: sort)
+    }
+
+    func tracks(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        try await base.tracks(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func albums(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<AlbumEntity> {
+        try await base.albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func artists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<ArtistEntity> {
+        try await base.artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func playlists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<PlaylistEntity> {
+        try await base.playlists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func tracks(inAlbum albumId: UUID) async throws -> [TrackEntity] { try await base.tracks(inAlbum: albumId) }
+    func album(id: UUID) async throws -> AlbumEntity? { try await base.album(id: id) }
+    func artist(id: UUID) async throws -> ArtistEntity? { try await base.artist(id: id) }
+    func albums(by artist: String) async throws -> [AlbumEntity] { try await base.albums(by: artist) }
+    func tracks(by artist: String) async throws -> [TrackEntity] { try await base.tracks(by: artist) }
+    func recentAdditions(limit: Int) async throws -> [TrackEntity] { try await base.recentAdditions(limit: limit) }
+    func libraryStatistics() async throws -> LibraryStatisticsEntity { try await base.libraryStatistics() }
+    func uniqueGenres() async throws -> [String] { try await base.uniqueGenres() }
+    func track(id: UUID) async throws -> TrackEntity? { try await base.track(id: id) }
+    func lyrics(forTrack id: UUID) async throws -> String? { try await base.lyrics(forTrack: id) }
 }
 
 /// Forwards to a real repository, but holds the first genre request for a

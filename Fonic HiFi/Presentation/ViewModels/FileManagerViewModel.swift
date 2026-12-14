@@ -73,6 +73,11 @@ final class FileManagerViewModel {
         }
     }
     private(set) var isLoading = false
+    /// Whether a folder has been listed successfully. Until then an empty
+    /// list is "not loaded yet" or "failed to load", not an empty folder.
+    private(set) var hasLoadedContents = false
+    /// Bumped after each delete that succeeded, for the confirmation haptic.
+    private(set) var completedDeletions = 0
     var showingDeleteConfirmation = false
     var showingFileImporter = false
     var pickerFailure: ImportPickerFailure?
@@ -128,6 +133,13 @@ final class FileManagerViewModel {
         }
     }
 
+    /// The open folder was listed and holds nothing. False while a listing
+    /// runs, before the first one succeeds, and while a search filters the
+    /// list, which has its own "no results" state.
+    var showsEmptyFolderState: Bool {
+        hasLoadedContents && !isLoading && directoryContents.isEmpty && searchText.isEmpty
+    }
+
     var isRootDirectory: Bool {
         currentDirectory.standardizedFileURL == rootDirectory.standardizedFileURL
     }
@@ -168,8 +180,14 @@ final class FileManagerViewModel {
             let items = try await service.listDirectory(at: directory)
             try Task.checkCancellation()
             guard generation == loadGeneration else { return }
+            if directory != currentDirectory {
+                // The query filtered the folder being left. A reload of the
+                // same folder, or a navigation that failed, keeps it.
+                searchText = ""
+            }
             currentDirectory = directory
             directoryContents = items
+            hasLoadedContents = true
             selectedItems = selectedItems.intersection(Set(items))
         } catch is CancellationError {
             // A cancelled load, such as a pull to refresh SwiftUI ended early,
@@ -217,6 +235,7 @@ final class FileManagerViewModel {
 
         do {
             try await service.deleteItems(at: urls)
+            completedDeletions &+= 1
             selectedItems.removeAll()
             await reloadAfterMutation()
         } catch {

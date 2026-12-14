@@ -52,6 +52,16 @@ struct EqualizerSliderPresentationTests {
         #expect(EqualizerBandSliderMetrics.snapped(13) == 12)
     }
 
+    @Test("A drag marks flat and both ends of the range; the steps between are plain ticks")
+    func hapticLandmarks() {
+        #expect(EqualizerBandSliderMetrics.isHapticLandmark(0))
+        #expect(EqualizerBandSliderMetrics.isHapticLandmark(12))
+        #expect(EqualizerBandSliderMetrics.isHapticLandmark(-12))
+        #expect(!EqualizerBandSliderMetrics.isHapticLandmark(0.5))
+        #expect(!EqualizerBandSliderMetrics.isHapticLandmark(-11.5))
+        #expect(!EqualizerBandSliderMetrics.isHapticLandmark(6))
+    }
+
     @Test("A degenerate track leaves the gain unchanged")
     func degenerateTrack() {
         #expect(EqualizerBandSliderMetrics.gain(afterDragging: -50, from: 2, trackHeight: 10) == 2)

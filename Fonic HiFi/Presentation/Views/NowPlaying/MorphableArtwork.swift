@@ -23,6 +23,8 @@ struct MorphableArtwork: View {
     let size: CGFloat
     var style: Style = .compact
     var animation: Animation?
+    /// Immersive style only: how far the tinted backdrop reaches below the top
+    /// of the cover, which itself stays a `size` square.
     var canvasHeight: CGFloat?
 
     @EnvironmentObject private var audioService: AudioEngineFacade
@@ -30,6 +32,10 @@ struct MorphableArtwork: View {
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @StateObject private var presentation = ArtworkPresentation()
+    /// True until this view's first load starts. Only then may it borrow the
+    /// mini player's cover; later, its own load decides, so one cover never
+    /// fades in twice.
+    @State private var awaitsFirstLoad = true
 
     private var cornerRadius: CGFloat {
         switch style {
@@ -39,56 +45,71 @@ struct MorphableArtwork: View {
         }
     }
 
+    /// The request the cover belongs to: the current track at the current
+    /// artwork revision.
+    private var artworkKey: String {
+        "\(audioService.currentTrack?.id.uuidString ?? "none"):\(artworkRevision)"
+    }
+
+    /// The loaded cover, or before this view's first load, the mini player's
+    /// cover for the same request. Now Playing then starts with the cover the
+    /// mini player shows instead of the placeholder during the zoom.
+    private var displayedArtwork: ArtworkPresentation.Artwork? {
+        presentation.artwork ?? (awaitsFirstLoad ? MiniPlayerCover.artwork(for: artworkKey) : nil)
+    }
+
     var body: some View {
         ZStack {
-            if let artwork = presentation.artwork {
+            if let artwork = displayedArtwork {
                 artworkContent(artwork.image)
                     .id(artwork.id)
                     .transition(coverTransition)
             } else {
                 placeholderArtwork
-                    .frame(height: style == .immersive ? (canvasHeight ?? size) * 0.66 : nil)
                     .mask {
                         if style == .immersive {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black, location: 0.7),
-                                    .init(color: .clear, location: 1),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
+                            immersiveCoverFade
                         } else {
                             Color.black
                         }
                     }
-                    .frame(maxHeight: style == .immersive ? .infinity : nil, alignment: .top)
                     .transition(.opacity)
             }
         }
-        .frame(width: size, height: canvasHeight ?? size)
-        .animation(animation, value: presentation.artwork?.id)
+        .frame(width: size, height: size)
+        .animation(animation, value: displayedArtwork?.id)
         .background(alignment: .top) {
             if style == .sleeve, !reduceTransparency {
                 ZStack {
-                    if let artwork = presentation.artwork {
+                    if let artwork = displayedArtwork {
                         backdrop(artwork.image)
                             .id(artwork.id)
                             .transition(.opacity)
                     }
                 }
-                .animation(animation?.speed(0.8), value: presentation.artwork?.id)
+                .animation(animation?.speed(0.8), value: displayedArtwork?.id)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
+            } else if style == .immersive {
+                immersiveBackdrop
             }
         }
-        .task(id: "\(audioService.currentTrack?.id.uuidString ?? "none"):\(artworkRevision)") {
+        .task(id: artworkKey) {
+            let key = artworkKey
+            // Take over the cover the mini player already decoded, so the load
+            // below finds it current and keeps it instead of fading to a copy.
+            if let shared = MiniPlayerCover.artwork(for: key) {
+                presentation.adopt(shared)
+            }
+            awaitsFirstLoad = false
             let trackID = audioService.currentTrack?.id
             let fallback = audioService.currentTrack?.artwork
             await presentation.load {
                 guard let trackID else { return nil }
                 return await artworkService?.artwork(for: trackID) ?? fallback
             }
+            guard !Task.isCancelled, style == .compact else { return }
+            MiniPlayerCover.publish(presentation, for: key)
         }
     }
 
@@ -109,44 +130,50 @@ struct MorphableArtwork: View {
         }
     }
 
+    /// The whole cover, filling a square as wide as the player. Its bottom
+    /// dissolves into the backdrop through a mask rather than a color overlay,
+    /// so there is no seam.
     private func immersiveCover(_ image: UIImage) -> some View {
+        Image(uiImage: image)
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipped()
+            .mask { immersiveCoverFade }
+    }
+
+    /// Opaque down to 83% of the cover's height, then fading out.
+    private var immersiveCoverFade: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0.83),
+                .init(color: .black.opacity(0.45), location: 0.92),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    /// The tinted surface behind the immersive cover, from the cover's top
+    /// edge down the whole player: the blurred cover, darkened and fading to
+    /// black. It starts behind the cover, so the cover's dissolving edge meets
+    /// the same tint.
+    private var immersiveBackdrop: some View {
         let height = canvasHeight ?? size
         return ZStack(alignment: .top) {
             Color.black
-            if !reduceTransparency {
-                Image(uiImage: image)
+            if !reduceTransparency, let artwork = displayedArtwork {
+                Image(uiImage: artwork.image)
                     .resizable()
                     .scaledToFill()
                     .frame(width: size, height: height)
                     .clipped()
                     .blur(radius: 32)
                     .overlay(.black.opacity(0.65))
+                    .id(artwork.id)
+                    .transition(.opacity)
             }
-
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: size, height: height * 0.66)
-                .clipped()
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black, location: 0.6),
-                            .init(color: .clear, location: 0.9),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-
-            // Protect the header over bright covers without adding another glass surface.
-            LinearGradient(
-                colors: [.black.opacity(0.8), .clear],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: height * 0.28)
 
             LinearGradient(
                 stops: [
@@ -159,6 +186,9 @@ struct MorphableArtwork: View {
         }
         .frame(width: size, height: height)
         .clipped()
+        .animation(animation, value: displayedArtwork?.id)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func cover(_ image: UIImage) -> some View {
@@ -204,11 +234,33 @@ struct MorphableArtwork: View {
             )
             .overlay {
                 if size.isFinite, size > 0 {
+                    // Decorative; the artwork's owner names it.
                     Image(systemName: "music.note")
                         .font(.system(size: max(1, size * 0.4)))
                         .foregroundStyle(.white.opacity(0.6))
+                        .accessibilityHidden(true)
                 }
             }
+    }
+}
+
+/// The mini player's artwork presentation and the request its cover answers.
+/// Held weakly, so the cover is released with the mini player.
+@MainActor
+private enum MiniPlayerCover {
+    private static weak var presentation: ArtworkPresentation?
+    private static var key: String?
+
+    static func publish(_ presentation: ArtworkPresentation, for key: String) {
+        self.presentation = presentation
+        self.key = key
+    }
+
+    /// The mini player's cover when it answers `key`; `nil` when it shows
+    /// another track or revision, or the track has no artwork.
+    static func artwork(for key: String) -> ArtworkPresentation.Artwork? {
+        guard self.key == key else { return nil }
+        return presentation?.artwork
     }
 }
 

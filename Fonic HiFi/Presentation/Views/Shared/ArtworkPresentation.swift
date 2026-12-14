@@ -47,6 +47,18 @@ final class ArtworkPresentation: ObservableObject {
         artwork = Artwork(image: preparedImage, data: data, decodedPixelLength: target == nil ? nil : pixelLength)
     }
 
+    /// Shows a cover another presentation already loaded and decoded for the
+    /// same request, so a view that appears for it starts with that cover
+    /// instead of loading it again. A current cover with the same data, or a
+    /// candidate decoded smaller than `pixelLength`, leaves it unchanged.
+    func adopt(_ candidate: Artwork, pixelLength: CGFloat? = nil) {
+        guard Self.covers(candidate.decodedPixelLength, pixelLength) else { return }
+        if let artwork, artwork.data == candidate.data, Self.covers(artwork.decodedPixelLength, pixelLength) {
+            return
+        }
+        artwork = candidate
+    }
+
     /// The thumbnail size that fills `pixelLength` on the shorter side while
     /// keeping the aspect ratio, or `nil` when the image is not larger than
     /// that and decodes in full.

@@ -355,6 +355,123 @@ final class FileManagerViewModelTests: XCTestCase {
         XCTAssertTrue(viewModel.isRootDirectory)
     }
 
+    func testSearchTextClearsWhenTheFolderChanges() async throws {
+        let folder = rootDirectory.appendingPathComponent("Live Sets", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4).write(to: folder.appendingPathComponent("Encore.mp3"))
+
+        let viewModel = makeViewModel()
+        await viewModel.loadDirectoryContents()
+
+        viewModel.searchText = "live"
+        await viewModel.loadDirectoryContents()
+        XCTAssertEqual(viewModel.searchText, "live", "Reloading the same folder keeps the query")
+
+        let folderItem = try XCTUnwrap(viewModel.filteredContents.first { $0.isDirectory })
+        await viewModel.open(folderItem)
+        XCTAssertEqual(viewModel.searchText, "", "The new folder must not open filtered by the old query")
+        XCTAssertEqual(viewModel.filteredContents.map(\.name), ["Encore.mp3"])
+
+        viewModel.searchText = "encore"
+        await viewModel.navigateToParent()
+        XCTAssertEqual(viewModel.searchText, "")
+        XCTAssertEqual(viewModel.filteredContents.map(\.name), ["Live Sets"])
+    }
+
+    func testFailedNavigationKeepsTheSearchText() async {
+        let viewModel = FileManagerViewModel(
+            rootDirectory: rootDirectory,
+            service: FailingFileSystemService()
+        )
+        let childURL = rootDirectory.appendingPathComponent("Child", isDirectory: true)
+        let item = FileItem(
+            id: childURL.absoluteString,
+            name: childURL.lastPathComponent,
+            url: childURL,
+            isDirectory: true,
+            size: 0,
+            dateModified: .distantPast
+        )
+        viewModel.searchText = "child"
+
+        await viewModel.open(item)
+
+        XCTAssertEqual(viewModel.searchText, "child", "The folder did not change, so the query stays")
+    }
+
+    func testEmptyFolderStateNeedsASuccessfulListing() async throws {
+        let viewModel = makeViewModel()
+        XCTAssertFalse(viewModel.showsEmptyFolderState, "Nothing is known before the first listing")
+
+        await viewModel.loadDirectoryContents()
+        XCTAssertTrue(viewModel.showsEmptyFolderState)
+
+        viewModel.searchText = "anything"
+        XCTAssertFalse(viewModel.showsEmptyFolderState, "A search has its own no-results state")
+        viewModel.searchText = ""
+
+        try Data(repeating: 1, count: 4).write(to: rootDirectory.appendingPathComponent("Alpha.mp3"))
+        await viewModel.loadDirectoryContents()
+        XCTAssertFalse(viewModel.showsEmptyFolderState)
+    }
+
+    func testFailedFirstListingIsNotAnEmptyFolder() async {
+        let viewModel = FileManagerViewModel(
+            rootDirectory: rootDirectory,
+            service: FailingFileSystemService()
+        )
+
+        await viewModel.loadDirectoryContents()
+
+        XCTAssertEqual(viewModel.failure?.operation, .load)
+        XCTAssertFalse(viewModel.showsEmptyFolderState, "A folder that could not be listed is not known to be empty")
+    }
+
+    func testOnlyASuccessfulDeleteCountsForTheHaptic() async throws {
+        let file = rootDirectory.appendingPathComponent("Delete Me.mp3")
+        try Data("fixture".utf8).write(to: file)
+        let viewModel = makeViewModel()
+        await viewModel.loadDirectoryContents()
+        viewModel.selectedItems = Set(viewModel.directoryContents)
+
+        await viewModel.deleteSelectedFiles()
+        XCTAssertEqual(viewModel.completedDeletions, 1)
+
+        let failing = FileManagerViewModel(
+            rootDirectory: rootDirectory,
+            service: LibraryOwnedFailureFileSystemService()
+        )
+        failing.selectedItems = [
+            FileItem(
+                id: "library-owned-fixture",
+                name: "Fixture.flac",
+                url: rootDirectory.appendingPathComponent("Fixture.flac"),
+                isDirectory: false,
+                size: 0,
+                dateModified: .distantPast
+            ),
+        ]
+
+        await failing.deleteSelectedFiles()
+        XCTAssertEqual(failing.completedDeletions, 0)
+        XCTAssertEqual(failing.failure?.operation, .delete)
+    }
+
+    func testFileDurationShowsHoursFromOneHour() {
+        let english = Locale(identifier: "en_US")
+        func duration(_ seconds: Double?) -> String? {
+            AudioMetadata(duration: seconds, title: nil, artist: nil, album: nil, genre: nil, year: nil)
+                .formattedDuration(locale: english)
+        }
+
+        XCTAssertEqual(duration(125.9), "2:05")
+        XCTAssertEqual(duration(3599), "59:59")
+        XCTAssertEqual(duration(3600), "1:00:00")
+        XCTAssertEqual(duration(5400), "1:30:00", "A 90-minute file must not read 90:00")
+        XCTAssertNil(duration(nil))
+        XCTAssertNil(duration(.nan), "A duration that is not a number has nothing to show")
+    }
+
     func testCancelledLoadKeepsTheListWithoutAnAlert() async throws {
         try Data(repeating: 1, count: 4).write(to: rootDirectory.appendingPathComponent("Alpha.mp3"))
         let service = GatedListFileSystemService(rootDirectory: rootDirectory)

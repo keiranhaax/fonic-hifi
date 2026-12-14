@@ -122,6 +122,9 @@ struct ContentView: View {
                 tabLabel("Settings", systemImage: "gear")
             }
         }
+        // iOS 27.2 did not apply the asset catalog's global accent at runtime, so the root tint names it.
+        .tint(Color("AccentColor"))
+        .hapticFeedback(.selection, trigger: selectedTab)
         .preferredColorScheme(appearance.colorScheme)
         .environment(\.quickActions, quickActionsContext)
         .environment(\.queueFeedback, queueFeedback)
@@ -150,8 +153,10 @@ struct ContentView: View {
             Text(verbatim: failure.message)
         }
         .sheet(isPresented: $showingCreatePlaylist) {
-            CreatePlaylistView { _ in
+            CreatePlaylistView { playlist in
                 dataManager?.invalidateLibrary()
+                // Home shows no playlists, so the sheet closing proved nothing.
+                queueFeedback.post(.playlistCreated, subject: playlist.name)
             }
         }
         .tabBarMinimizeBehavior(.never)
@@ -179,11 +184,12 @@ struct ContentView: View {
                 }
             }
         }
-        .playbackErrorOverlay(
-            audioService.playbackError,
-            accessibilityIdentifier: "RootPlaybackErrorBanner",
-            dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
-        )
+        // A top safe-area inset instead of an overlay, so the banner takes
+        // its own room; quiet while a sheet shows the error itself.
+        .modifier(PlaybackErrorPresenter(center: queueFeedback, accessibilityIdentifier: "RootPlaybackErrorBanner"))
+        // Here once, not on the banners: Now Playing and the queue sheet show
+        // the same error over this view.
+        .playbackErrorHaptic(for: audioService.playbackError)
         .importStatusFeedback(acknowledgement: $importAcknowledgement)
         .fullScreenCover(isPresented: $showingNowPlaying) {
             GeometryReader { container in
@@ -486,21 +492,12 @@ private struct SearchTab: View {
 
 private struct LibraryUnavailableView: View {
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 40, weight: .regular))
-                .foregroundStyle(.secondary)
-
-            Text("Library Unavailable")
-                .font(.headline)
-
-            Text("Fonic HiFi could not access the library repository.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The stock unavailable state, as the Search tab shows.
+        ContentUnavailableView(
+            "Library Unavailable",
+            systemImage: "exclamationmark.triangle",
+            description: Text("Fonic HiFi could not access the library repository.")
+        )
     }
 }
 

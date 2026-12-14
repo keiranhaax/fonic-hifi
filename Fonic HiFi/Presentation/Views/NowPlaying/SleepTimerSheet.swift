@@ -6,6 +6,8 @@ struct SleepTimerSheet: View {
     let startTimer: @MainActor (_ seconds: Int, _ fadeOutDuration: Int) async -> Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
+    @Environment(\.themePalette) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // MARK: - Timer Presets
 
@@ -28,6 +30,14 @@ struct SleepTimerSheet: View {
     @State private var fadeOutDuration: Double = 30
     /// Set when a preset could not start the timer; the sheet stays open and says why.
     @State private var startFailed = false
+    /// Advanced when a preset starts the timer, so the closing sheet confirms it.
+    @State private var startFeedbackTrigger = 0
+
+    /// Sections and rows that come and go fade in place; nothing moves with
+    /// Reduce Motion.
+    private var changeAnimation: Animation? {
+        reduceMotion ? nil : .smooth
+    }
 
     // MARK: - Body
 
@@ -45,6 +55,9 @@ struct SleepTimerSheet: View {
                     presetSection
                 }
             }
+            .animation(changeAnimation, value: timerManager.isActive)
+            .animation(changeAnimation, value: enableFadeOut)
+            .hapticFeedback(.success, trigger: startFeedbackTrigger)
             .navigationTitle("Sleep Timer")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -61,7 +74,9 @@ struct SleepTimerSheet: View {
         Section {
             HStack {
                 Image(systemName: "moon.zzz.fill")
-                    .foregroundStyle(.orange)
+                    // The running timer is an active state, so it takes the
+                    // artwork accent like the other active controls.
+                    .foregroundStyle(theme.accentOnDarkSurface)
                     .font(.title2)
 
                 VStack(alignment: .leading) {
@@ -70,11 +85,13 @@ struct SleepTimerSheet: View {
                         .foregroundStyle(.secondary)
                     Text(formatTime(timerManager.remainingSeconds))
                         .font(.system(.title, design: .monospaced, weight: .medium))
+                        .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
+                        .animation(changeAnimation, value: timerManager.remainingSeconds)
                 }
 
                 Spacer()
             }
-            .padding(.vertical, 8)
+            .padding(.vertical, DesignTokens.Spacing.small)
 
             Button(role: .destructive) {
                 timerManager.stop()
@@ -110,11 +127,13 @@ struct SleepTimerSheet: View {
                     beginTimer(seconds: minutes * 60)
                 } label: {
                     HStack {
+                        // Explicit colors: inside a button, the hierarchical
+                        // styles resolve against the tint and read as links.
                         Text(Self.presetTitle(minutes: minutes, locale: locale))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(Color.primary)
                         Spacer()
                         Image(systemName: "moon.zzz")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.secondary)
                             .accessibilityHidden(true)
                     }
                 }
@@ -132,14 +151,19 @@ struct SleepTimerSheet: View {
             Toggle("Fade Out", isOn: $enableFadeOut)
 
             if enableFadeOut {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.small) {
                     HStack {
                         Text("Duration")
                         Spacer()
                         Text("\(Int(fadeOutDuration)) seconds")
                             .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .contentTransition(reduceMotion ? .identity : .numericText(value: fadeOutDuration))
+                            .animation(changeAnimation, value: fadeOutDuration)
                     }
                     Slider(value: $fadeOutDuration, in: 10...60, step: 5)
+                        // Now Playing presents this sheet dark, like itself.
+                        .tint(theme.accentOnDarkSurface)
                         .accessibilityLabel("Fade Out Duration")
                         .accessibilityValue("\(Int(fadeOutDuration)) seconds")
                         .accessibilityIdentifier("FadeOutDurationSlider")
@@ -159,6 +183,7 @@ struct SleepTimerSheet: View {
         startFailed = false
         Task { @MainActor in
             if await startTimer(seconds, fadeDuration) {
+                startFeedbackTrigger += 1
                 dismiss()
             } else {
                 startFailed = true

@@ -85,6 +85,7 @@ struct AddToPlaylistSheet: View {
     @Environment(\.dataManager) private var dataManager
     @Environment(\.locale) private var locale
     @Environment(\.libraryPlaylistsDidChange) private var playlistsDidChange
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Query(sort: \Playlist.name) private var playlists: [Playlist]
     @StateObject private var model = AddToPlaylistModel()
     @State private var showingCreatePlaylist = false
@@ -184,13 +185,20 @@ struct AddToPlaylistSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                if isPending {
-                    ProgressView()
-                } else if wasAdded || alreadyContains {
-                    Image(systemName: "checkmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.tint)
+                // The spinner gives way to the checkmark, which scales in.
+                ZStack {
+                    if isPending {
+                        ProgressView()
+                            .transition(.opacity)
+                    } else if wasAdded || alreadyContains {
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.tint)
+                            .transition(.scale.combined(with: .opacity))
+                    }
                 }
+                .animation(reduceMotion ? nil : .snappy, value: isPending)
+                .animation(reduceMotion ? nil : .snappy, value: wasAdded)
             }
             .contentShape(Rectangle())
         }

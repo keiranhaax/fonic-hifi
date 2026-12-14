@@ -1,21 +1,48 @@
 import SwiftUI
 
-/// A confirmation that tracks went into the queue.
+/// A brief confirmation that an action took effect, or a notice that it did
+/// not: tracks queued, a favorite changed, a playlist created.
 struct QueueFeedbackMessage: Identifiable, Equatable {
     enum Kind: Equatable {
         case playNext
         case addToQueue
+        case favorited
+        case unfavorited
+        /// The favorite change was not saved.
+        case favoriteFailed
+        case playlistCreated
+
+        /// A failure plays the error haptic instead of the success one.
+        var isFailure: Bool {
+            self == .favoriteFailed
+        }
+
+        var systemImage: String {
+            switch self {
+            case .playNext: "text.line.first.and.arrowtriangle.forward"
+            case .addToQueue: "text.badge.plus"
+            case .favorited: "heart.fill"
+            case .unfavorited: "heart.slash"
+            case .favoriteFailed: "exclamationmark.triangle.fill"
+            case .playlistCreated: "music.note.list"
+            }
+        }
     }
 
     let id = UUID()
     let kind: Kind
-    /// The track's title, or a track count for several tracks.
+    /// The track's title, a track count for several tracks, or the
+    /// playlist's name.
     let subject: String
 
     var headline: String {
         switch kind {
         case .playNext: String(localized: "Playing Next")
         case .addToQueue: String(localized: "Added to Queue")
+        case .favorited: String(localized: "Added to Favorites")
+        case .unfavorited: String(localized: "Removed from Favorites")
+        case .favoriteFailed: String(localized: "Couldn't Update Favorite")
+        case .playlistCreated: String(localized: "Playlist Created")
         }
     }
 
@@ -25,15 +52,30 @@ struct QueueFeedbackMessage: Identifiable, Equatable {
     }
 }
 
-/// Holds the latest queue confirmation. The root view owns it and shows it;
-/// `QueueCommands` posts to it, so every screen that queues through them
-/// gets the same feedback.
+/// Stands for one sheet that shows feedback, for as long as its view lives.
+final class FeedbackSheetToken {}
+
+/// Holds the latest confirmation. The root view owns it; `QueueCommands`,
+/// `TrackFavorites` and the root view's own actions post to it, so every
+/// screen gives the same feedback. The root view shows it, unless a sheet
+/// carrying `sheetFeedback()` is open: that sheet covers the root view, so
+/// the topmost such sheet shows it instead.
 @MainActor
 final class QueueFeedbackCenter: ObservableObject {
     @Published private(set) var message: QueueFeedbackMessage?
     /// Counts posts. The haptic and the announcement follow this, not the
     /// message, which also changes when it dismisses itself.
     @Published private(set) var postCount = 0
+    /// The open sheets that show feedback themselves, in the order they
+    /// opened. The last one is on top; with none open the root view presents.
+    /// They are held weakly: a sheet whose view is gone no longer counts,
+    /// so a disappearance SwiftUI never reported cannot leave the root view
+    /// silent for the rest of the session.
+    @Published private var sheetPresenters: [SheetPresenter] = []
+
+    private struct SheetPresenter {
+        weak var token: FeedbackSheetToken?
+    }
 
     func post(_ kind: QueueFeedbackMessage.Kind, subject: String) {
         message = QueueFeedbackMessage(kind: kind, subject: subject)
@@ -43,6 +85,29 @@ final class QueueFeedbackCenter: ObservableObject {
     func dismiss(_ id: UUID) {
         guard message?.id == id else { return }
         message = nil
+    }
+
+    /// A sheet that shows feedback came on screen. Appearing again, as a
+    /// sheet does when a cover above it closes, keeps its place.
+    func sheetAppeared(_ presenter: FeedbackSheetToken) {
+        guard !sheetPresenters.contains(where: { $0.token === presenter }) else { return }
+        // A confirmation still on screen belongs to the view underneath; the
+        // new sheet would otherwise show it again for a fresh interval. A
+        // failure stays, so the listener still gets to read it.
+        if message?.kind.isFailure != true { message = nil }
+        sheetPresenters.removeAll { $0.token == nil }
+        sheetPresenters.append(SheetPresenter(token: presenter))
+    }
+
+    func sheetDisappeared(_ presenter: FeedbackSheetToken) {
+        sheetPresenters.removeAll { $0.token == nil || $0.token === presenter }
+    }
+
+    /// Whether `presenter` is the one the listener sees: the last sheet to
+    /// open, or the root view (`nil`) while no such sheet is open. Only that
+    /// presenter shows a message, plays its haptic and announces it.
+    func isTopmost(_ presenter: FeedbackSheetToken?) -> Bool {
+        sheetPresenters.last { $0.token != nil }?.token === presenter
     }
 }
 
@@ -77,18 +142,29 @@ enum QueueCommands {
     }
 }
 
-/// The root view's queue confirmation: a haptic gated by the Haptic
-/// Feedback setting, a VoiceOver announcement, and a brief message at the
-/// top that never takes taps and leaves after three seconds, long enough to
-/// read a track title.
+/// One presenter's confirmation: a haptic gated by the Haptic Feedback
+/// setting, a VoiceOver announcement, and a brief message at the top that
+/// never takes taps and leaves after three seconds, long enough to read a
+/// track title. The root view and every `sheetFeedback()` sheet carry one,
+/// and only the topmost acts, so a message is never shown behind a sheet,
+/// felt twice or announced twice.
 struct QueueFeedbackPresenter: ViewModifier {
     @ObservedObject var center: QueueFeedbackCenter
+    /// The sheet this presenter belongs to, or `nil` for the root view.
+    var presenter: FeedbackSheetToken?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The haptics follow these, which only the topmost presenter advances.
+    @State private var confirmations = 0
+    @State private var failures = 0
+
+    private var shownMessage: QueueFeedbackMessage? {
+        center.isTopmost(presenter) ? center.message : nil
+    }
 
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .top) {
-                if let message = center.message {
+                if let message = shownMessage {
                     QueueFeedbackBanner(message: message)
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                         .task(id: message.id) {
@@ -97,10 +173,16 @@ struct QueueFeedbackPresenter: ViewModifier {
                         }
                 }
             }
-            .animation(reduceMotion ? nil : .snappy, value: center.message?.id)
-            .hapticFeedback(.success, trigger: center.postCount)
+            .animation(reduceMotion ? nil : .snappy, value: shownMessage?.id)
+            .hapticFeedback(.success, trigger: confirmations)
+            .hapticFeedback(.error, trigger: failures)
             .onChange(of: center.postCount) {
-                guard let message = center.message else { return }
+                guard center.isTopmost(presenter), let message = center.message else { return }
+                if message.kind.isFailure {
+                    failures &+= 1
+                } else {
+                    confirmations &+= 1
+                }
                 AccessibilityNotification.Announcement(message.announcement).post()
             }
     }
@@ -111,7 +193,7 @@ private struct QueueFeedbackBanner: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: message.kind == .playNext ? "text.line.first.and.arrowtriangle.forward" : "text.badge.plus")
+            Image(systemName: message.kind.systemImage)
                 .font(.body.weight(.semibold))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {

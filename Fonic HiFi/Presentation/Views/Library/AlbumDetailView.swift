@@ -15,6 +15,7 @@ struct AlbumDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var refreshedAlbum: AlbumEntity?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @State private var loadState: LoadState = .loading
     @State private var retryGeneration = 0
@@ -23,6 +24,8 @@ struct AlbumDetailView: View {
     @State private var relatedRetry = 0
     @State private var selectedAlbum: AlbumEntity?
     @State private var libraryChanges = 0
+    @State private var barBottom: CGFloat = 0
+    @State private var isTitleCollapsed = false
 
     private enum LoadState {
         case loading
@@ -43,7 +46,8 @@ struct AlbumDetailView: View {
             VStack(alignment: .leading, spacing: 20) {
                 AlbumHeroHeader(
                     albumID: album.id, title: album.title, artist: album.albumArtist,
-                    summary: summary, notes: (refreshedAlbum ?? album).notes
+                    summary: summary, notes: (refreshedAlbum ?? album).notes,
+                    barBottom: barBottom, onTitleCollapse: { isTitleCollapsed = $0 }
                 )
                 VStack(alignment: .leading, spacing: 28) {
                     CollectionPlaybackButtons(
@@ -68,14 +72,18 @@ struct AlbumDetailView: View {
             }
         }
         .accessibilityIdentifier("AlbumDetailScroll")
-        .background(colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground))
+        .collapsedBarScrollEdge(isCollapsed: isTitleCollapsed)
+        .background(CollectionCanvas.color(for: colorScheme))
         .ignoresSafeArea(.container, edges: .top)
-        // The title stays set for back buttons and the bar's identity; the
-        // hero header already shows it, so the bar does not repeat it.
+        .readsBarBottom { barBottom = $0 }
+        .collapsedBarBackdrop(isCollapsed: isTitleCollapsed, canvas: CollectionCanvas.color(for: colorScheme))
+        // The title stays set for back buttons and the bar's identity. While
+        // the hero shows it, the bar is clear and empty; once the hero title
+        // scrolls under the bar, the bar gets its background and the title.
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar(removing: .title)
+        .toolbarBackground(isTitleCollapsed ? .automatic : .hidden, for: .navigationBar)
+        .collapsingBarTitle(album.title, isVisible: isTitleCollapsed)
         .task(id: LoadTaskID(
             albumID: album.id, retryGeneration: retryGeneration,
             artworkRevision: artworkRevision, libraryChanges: libraryChanges
@@ -122,7 +130,12 @@ struct AlbumDetailView: View {
     @ViewBuilder private var trackContent: some View {
         switch loadState {
         case .loading:
-            ProgressView("Loading tracks…").frame(maxWidth: .infinity, minHeight: 120)
+            // The spinner sits where it always did and holds about the height
+            // the rows will take, so the shelf and credits below do not jump.
+            ProgressView("Loading tracks…")
+                .padding(.top, 40)
+                .frame(maxWidth: .infinity, minHeight: max(120, CGFloat(album.trackCount) * 48), alignment: .top)
+                .transition(.opacity)
         case let .loaded(tracks):
             LazyVStack(spacing: 0) {
                 ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
@@ -133,11 +146,13 @@ struct AlbumDetailView: View {
                     ) {
                         TrackActionsMenu(track: TrackActionTarget(track))
                     }
-                    if index < tracks.count - 1 { Divider().padding(.leading, 50) }
+                    if index < tracks.count - 1 { CollectionTrackDivider() }
                 }
             }
+            .transition(.opacity)
         case .empty:
             ContentUnavailableView("No Tracks", systemImage: "music.note", description: Text("This album does not contain any playable tracks."))
+                .transition(.opacity)
         case let .failed(message):
             ContentUnavailableView {
                 Label("Unable to Load Tracks", systemImage: "exclamationmark.triangle")
@@ -146,6 +161,7 @@ struct AlbumDetailView: View {
             } actions: {
                 Button("Try Again") { retryGeneration &+= 1 }.buttonStyle(.borderedProminent)
             }
+            .transition(.opacity)
         }
     }
 
@@ -174,7 +190,15 @@ struct AlbumDetailView: View {
             }
             let tracks = try await viewModel.albumTracks(albumId: album.id)
             guard !Task.isCancelled else { return }
-            loadState = tracks.isEmpty ? .empty : .loaded(tracks)
+            let loaded: LoadState = tracks.isEmpty ? .empty : .loaded(tracks)
+            if isReload {
+                loadState = loaded
+            } else {
+                // The first rows fade in over the spinner; a reload swaps in place.
+                withAnimation(reduceMotion ? nil : .smooth(duration: DesignTokens.Animation.quickFadeDuration)) {
+                    loadState = loaded
+                }
+            }
         } catch is CancellationError {
             return
         } catch {

@@ -18,7 +18,7 @@ struct AboutView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "music.note")
                         .font(.system(size: 60))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(.tint)
 
                     Text("Fonic HiFi")
                         .font(.largeTitle)

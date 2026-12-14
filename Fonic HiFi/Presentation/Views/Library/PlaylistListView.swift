@@ -16,14 +16,17 @@ struct PlaylistDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dataManager) private var dataManager
-    @Environment(\.locale) private var locale
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @State private var smartTracks: [Track] = []
     @State private var isLoadingSmartPlaylist: Bool
     @State private var smartPlaylistError: String?
+    /// The smart playlist whose tracks (or empty result) are on screen.
+    @State private var loadedSmartPlaylistID: UUID?
     @State private var observedLibraryRevision: UInt64 = 0
     @State private var reloadToken = UUID()
     @State private var orderCache = DerivedValueCache<OrderKey, [Track]>()
+    @State private var barBottom: CGFloat = 0
+    @State private var isTitleCollapsed = false
 
     /// What the shown order of a static playlist depends on. The view
     /// observes the facade, so without this the playlist was rebuilt and
@@ -90,13 +93,24 @@ struct PlaylistDetailView: View {
 
     var body: some View {
         let tracks = playlistTracks
-        let durationText = formattedDuration(for: tracks)
+        let totalDuration: TimeInterval = tracks.reduce(0) { $0 + $1.duration }
+        let coverTrackIDs = PlaylistCoverArtwork.coverTrackIDs(tracks, id: { $0.id }, album: { $0.album })
 
         return List {
             Section {
                 VStack(spacing: DesignTokens.Spacing.large) {
-                    headerContent(trackCount: tracks.count, duration: durationText)
-                        .frame(maxWidth: .infinity)
+                    PlaylistHeader(
+                        name: playlist.name,
+                        description: playlist.playlistDescription,
+                        isSmart: playlist.isSmart,
+                        trackCount: tracks.count,
+                        duration: totalDuration,
+                        coverTrackIDs: coverTrackIDs,
+                        barBottom: barBottom,
+                        onTitleCollapse: { isTitleCollapsed = $0 }
+                    )
+                    .padding(.horizontal)
+                    .frame(maxWidth: .infinity)
 
                     CollectionPlaybackButtons(
                         isEmpty: tracks.isEmpty,
@@ -150,8 +164,14 @@ struct PlaylistDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .collapsedBarScrollEdge(isCollapsed: isTitleCollapsed)
+        .readsBarBottom { barBottom = $0 }
+        .collapsedBarBackdrop(isCollapsed: isTitleCollapsed, canvas: Color(uiColor: .systemGroupedBackground))
+        // The header shows the name; the bar takes it over once the header
+        // title scrolls under it. The navigation title stays for the back stack.
         .navigationTitle(playlist.name)
         .navigationBarTitleDisplayMode(.inline)
+        .collapsingBarTitle(playlist.name, isVisible: isTitleCollapsed)
         .toolbar {
             if showsDismissButton {
                 ToolbarItem(placement: .confirmationAction) {
@@ -174,7 +194,8 @@ struct PlaylistDetailView: View {
         guard let dataManager else {
             return Just(0).eraseToAnyPublisher()
         }
-        return dataManager.$libraryRevision.eraseToAnyPublisher()
+        // Later changes only: the current value would restart the first load.
+        return dataManager.$libraryRevision.dropFirst().eraseToAnyPublisher()
     }
 
     /// Plays the playlist in its shown order, from the chosen track when there
@@ -196,83 +217,33 @@ struct PlaylistDetailView: View {
             return
         }
 
-        isLoadingSmartPlaylist = true
+        // Only a first load, or a reload after a failure, shows the spinner. A
+        // refresh after a library change keeps the rows (or the empty state)
+        // on screen until the new result replaces them.
+        if loadedSmartPlaylistID != playlist.id || smartPlaylistError != nil {
+            isLoadingSmartPlaylist = true
+        }
         smartPlaylistError = nil
         do {
             let ids = try await dataManager.trackDataActor.smartPlaylistTrackIDs(playlistID: playlist.id)
             try Task.checkCancellation()
             smartTracks = try dataManager.fetchTracks(by: ids)
+            loadedSmartPlaylistID = playlist.id
             isLoadingSmartPlaylist = false
         } catch is CancellationError {
             return
         } catch {
             smartTracks = []
+            loadedSmartPlaylistID = nil
             isLoadingSmartPlaylist = false
             smartPlaylistError = error.localizedDescription
         }
     }
 
-    private func headerContent(trackCount: Int, duration: String?) -> some View {
-        VStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(playlist.isSmart ? Color.purple.opacity(0.25) : Color.accentColor.opacity(0.25))
-                .frame(width: 96, height: 96)
-                .overlay(
-                    Image(systemName: playlist.isSmart ? "gearshape.fill" : "music.note.list")
-                        .font(.system(size: 36, weight: .semibold))
-                        .foregroundStyle(playlist.isSmart ? Color.purple : Color.accentColor),
-                )
-                .accessibilityHidden(true)
-
-            Text(playlist.name)
-                .font(.title3)
-                .fontWeight(.semibold)
-
-            if let description = playlist.playlistDescription, !description.isEmpty {
-                Text(description)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal)
-            }
-
-            HStack(spacing: 12) {
-                if playlist.isSmart {
-                    Label("Smart Playlist", systemImage: "sparkles")
-                        .font(.caption)
-                        .foregroundStyle(Color.purple)
-                }
-
-                Label {
-                    Text(verbatim: LocalizedFormatters.trackCount(trackCount, locale: locale))
-                } icon: {
-                    Image(systemName: "music.note")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                if let duration {
-                    Label(duration, systemImage: "clock")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private func formattedDuration(for tracks: [Track]) -> String? {
-        let totalDuration = tracks.reduce(0) { $0 + $1.duration }
-        guard totalDuration > 0 else { return nil }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = totalDuration >= 3600 ? [.hour, .minute] : [.minute, .second]
-        formatter.unitsStyle = .abbreviated
-        return formatter.string(from: totalDuration)
-    }
-
     private var emptyState: some View {
         VStack(spacing: 12) {
             Image(systemName: playlist.isSmart ? "sparkles" : "music.note")
-                .font(.system(size: 40))
+                .font(.largeTitle)
                 .foregroundStyle(.secondary)
 
             Text(playlist.isSmart ? "No matching tracks yet" : "Empty playlist")

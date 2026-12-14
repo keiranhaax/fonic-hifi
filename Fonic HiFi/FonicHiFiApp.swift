@@ -195,14 +195,18 @@ struct FonicHiFiApp: App {
                 guard !Task.isCancelled else { return }
                 await widgetCoordinator?.syncCurrentState(refreshingArtwork: true)
             }
-            .overlay(alignment: .top) {
+            // A top safe-area inset rather than an overlay: the banners can
+            // stay up for the whole session, so they take their own room at
+            // the top, and the root view's own banners sit below them.
+            .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    if dataManager.isFallback || dataManager.importRecoveryState != nil {
-                        RecoveryModeBanner(
-                            content: .libraryFallback(mode: dataManager.importRecoveryState?.mode ?? .readOnly)
-                        )
-                        .accessibilityIdentifier("LibraryRecoveryBanner")
-                    }
+                    RecoveryModeBanner(
+                        content: .libraryFallback(mode: dataManager.importRecoveryState?.mode ?? .readOnly)
+                    )
+                    .accessibilityIdentifier("LibraryRecoveryBanner")
+                    .recoveryBannerPresentation(
+                        isPresented: dataManager.isFallback || dataManager.importRecoveryState != nil
+                    )
                     PlaybackStartupIssueBanner(audioService: audioService, isPresented: $audioStartupFailed) {
                         await retryAudioStartup()
                     }

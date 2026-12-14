@@ -14,21 +14,21 @@ struct ArtistsSection: View {
     @State private var shelfWidth: CGFloat = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.medium) {
             HomeSectionHeader(title: "Your Artists")
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 16) {
+                HStack(spacing: DesignTokens.Spacing.large) {
                     ForEach(artists) { artist in
                         Button { onArtistTap(artist) } label: {
                             ArtistAvatarView(artist: artist, availableWidth: shelfWidth)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlaybackPressStyle(pressedScale: 0.97))
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Open artist \(artist.name)")
                     }
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, DesignTokens.Spacing.large)
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shelfWidth = $0 }
         }
@@ -58,11 +58,15 @@ private struct ArtistAvatarView: View {
                         .strokeBorder(.white.opacity(0.16), lineWidth: 1)
                 }
 
+            // Two reserved lines fit most names and keep every cell the same height.
             Text(artist.name)
                 .font(.caption)
                 .multilineTextAlignment(.center)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-                .frame(width: avatarSize)
+                .lineLimit(
+                    dynamicTypeSize.isAccessibilitySize ? 3 : 2,
+                    reservesSpace: !dynamicTypeSize.isAccessibilitySize
+                )
+                .frame(width: avatarSize, alignment: .top)
         }
     }
 }

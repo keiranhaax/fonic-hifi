@@ -13,8 +13,13 @@ struct FileManagerView: View {
     @Environment(\.editMode) private var editMode
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppPreferenceKey.showFileExtensions) private var showsFileExtensions = true
     @State private var viewModel: FileManagerViewModel
+    /// Bumped when the selection changes and something is still selected. A
+    /// counter, so clearing the selection after a delete, an import or Done
+    /// does not tick on top of that action's own feedback.
+    @State private var selectionTick = 0
 
     init(viewModel: FileManagerViewModel = .live()) {
         self.viewModel = viewModel
@@ -50,6 +55,8 @@ struct FileManagerView: View {
                     } label: {
                         Label("Parent Folder", systemImage: "arrow.turn.left.up")
                     }
+                    // Toolbar glyphs stay neutral like the system back button.
+                    .tint(.primary)
                 }
             }
 
@@ -59,13 +66,30 @@ struct FileManagerView: View {
 
             ToolbarItem(placement: .topBarTrailing) {
                 actionsMenu(sortOption: $viewModel.sortOption)
+                    .tint(.primary)
             }
         }
         .safeAreaBar(edge: .bottom, spacing: 0) {
-            if !viewModel.selectedItems.isEmpty {
-                selectionBar
+            // A persistent container, so the bar's insertion and removal
+            // animate, as the import status surface does.
+            VStack(spacing: 0) {
+                if !viewModel.selectedItems.isEmpty {
+                    selectionBar
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(
+                reduceMotion ? nil : .smooth(duration: DesignTokens.Animation.quickFadeDuration),
+                value: viewModel.selectedItems.isEmpty
+            )
+        }
+        .onChange(of: viewModel.selectedItems.count) { _, count in
+            if count > 0 {
+                selectionTick &+= 1
             }
         }
+        .hapticFeedback(.selection, trigger: selectionTick)
+        .hapticFeedback(.success, trigger: viewModel.completedDeletions)
         .task {
             await viewModel.loadDirectoryContents()
         }
@@ -187,10 +211,34 @@ struct FileManagerView: View {
         .overlay {
             if !viewModel.searchText.isEmpty, viewModel.filteredContents.isEmpty {
                 ContentUnavailableView.search(text: viewModel.searchText)
+            } else if viewModel.showsEmptyFolderState {
+                emptyFolderState
             }
         }
+        // Rows glide to their new places when the sort order changes.
+        .animation(reduceMotion ? nil : .smooth, value: viewModel.sortOption)
         .refreshable {
             await viewModel.loadDirectoryContents()
+        }
+    }
+
+    /// An empty folder says so and offers the two ways to fill it, which
+    /// otherwise sit in the actions menu.
+    private var emptyFolderState: some View {
+        ContentUnavailableView {
+            Label("Folder is Empty", systemImage: "folder")
+        } description: {
+            Text("Copy audio files here, or create a folder to organize them.")
+        } actions: {
+            // The same labels and glyphs as the actions menu.
+            Button("Copy Files Here", systemImage: "doc.on.doc") {
+                viewModel.showingFileImporter = true
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button("New Folder", systemImage: "folder.badge.plus") {
+                viewModel.showingNewFolderPrompt = true
+            }
         }
     }
 

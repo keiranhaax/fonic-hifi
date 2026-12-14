@@ -13,6 +13,7 @@ struct FileRowView: View {
     let isEditing: Bool
     let onTap: () -> Void
     let onLongPress: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         if isEditing {
@@ -21,7 +22,7 @@ struct FileRowView: View {
             Button(action: onTap) {
                 rowContent
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
             .onLongPressGesture(perform: onLongPress)
             .accessibilityAction(named: "Show details", onLongPress)
         }
@@ -32,14 +33,17 @@ struct FileRowView: View {
             // File icon
             Image(systemName: item.fileTypeIcon)
                 .font(.title2)
-                .foregroundStyle(iconColor)
+                .foregroundStyle(iconStyle)
                 .frame(width: 24, height: 24)
 
             // File info
             VStack(alignment: .leading, spacing: 4) {
+                // Middle truncation keeps the end of the name, where similar
+                // files differ and the extension sits.
                 Text(item.displayName(showingExtension: showsFileExtension))
                     .font(.headline)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                    .truncationMode(.middle)
 
                 HStack {
                     if !item.isDirectory {
@@ -67,15 +71,15 @@ struct FileRowView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "waveform")
                         .font(.caption)
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(.tint)
 
                     Text(item.fileExtension.uppercased())
                         .font(.caption2)
                         .fontWeight(.medium)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.2), in: .rect(cornerRadius: 4))
-                        .foregroundStyle(.blue)
+                        .background(.tint.opacity(0.2), in: .rect(cornerRadius: 4))
+                        .foregroundStyle(.tint)
                 }
             }
 
@@ -90,14 +94,10 @@ struct FileRowView: View {
         .contentShape(Rectangle())
     }
 
-    private var iconColor: Color {
-        if item.isDirectory {
-            .blue
-        } else if item.isAudioFile {
-            .green
-        } else {
-            .gray
-        }
+    /// Folders and audio files take the app accent through the tint; the
+    /// glyph tells them apart. Other files stay neutral.
+    private var iconStyle: AnyShapeStyle {
+        item.isDirectory || item.isAudioFile ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.gray)
     }
 }
 

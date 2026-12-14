@@ -108,6 +108,20 @@ final class NowPlayingAccessibilityTests: XCTestCase {
         XCTAssertNotEqual(QueueRowPlaybackState.playing.title, QueueRowPlaybackState.paused.title)
     }
 
+    func testSleeveRestsOnPauseAndHoldsThroughSeekAndLoad() {
+        let paused = PlaybackState.paused(currentTime: 10, duration: 60)
+        let playing = PlaybackState.playing(currentTime: 10, duration: 60)
+        let seeking = PlaybackState.seeking(targetTime: 30, currentTime: 10)
+
+        XCTAssertTrue(NowPlayingContent.sleeveRests(after: paused, resting: false))
+        XCTAssertFalse(NowPlayingContent.sleeveRests(after: playing, resting: true))
+        // A scrub while paused and a skip while playing pass through these.
+        XCTAssertTrue(NowPlayingContent.sleeveRests(after: seeking, resting: true))
+        XCTAssertFalse(NowPlayingContent.sleeveRests(after: seeking, resting: false))
+        XCTAssertFalse(NowPlayingContent.sleeveRests(after: .loading(), resting: false))
+        XCTAssertTrue(NowPlayingContent.sleeveRests(after: .stopped, resting: true))
+    }
+
     func testCoverStaysVisibleUntilReplacementIsReady() async throws {
         let presentation = ArtworkPresentation()
         await presentation.load { self.artworkData(.systemOrange) }

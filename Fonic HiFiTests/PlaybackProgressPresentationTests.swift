@@ -64,6 +64,38 @@ final class PlaybackProgressPresentationTests: XCTestCase {
         XCTAssertEqual(seeking.seekTarget(forProgress: 0.5), 90)
     }
 
+    func testSeekingTrackShowsWhereTheSeekLands() {
+        let forward = PlaybackProgressPresentation(
+            state: .seeking(targetTime: 120, currentTime: 30),
+            trackDuration: 240,
+            resumePosition: nil
+        )
+
+        XCTAssertEqual(forward.elapsed, 120, "A released scrub must not show the position it is leaving")
+        XCTAssertEqual(forward.total, 240)
+        XCTAssertEqual(forward.progress, 0.5, accuracy: 0.0001)
+
+        let backward = PlaybackProgressPresentation(
+            state: .seeking(targetTime: 12, currentTime: 200),
+            trackDuration: 240,
+            resumePosition: 50
+        )
+
+        XCTAssertEqual(backward.elapsed, 12)
+        XCTAssertEqual(backward.progress, 0.05, accuracy: 0.0001)
+    }
+
+    func testSeekWithoutAUsableTargetKeepsTheEnginePosition() {
+        let seeking = PlaybackProgressPresentation(
+            state: .seeking(targetTime: .nan, currentTime: 30),
+            trackDuration: 240,
+            resumePosition: nil
+        )
+
+        XCTAssertEqual(seeking.elapsed, 30)
+        XCTAssertEqual(seeking.progress, 0.125, accuracy: 0.0001)
+    }
+
     func testStoppedAndFailedSurfacesDoNotScrub() {
         let states: [PlaybackState] = [
             .idle,

@@ -58,6 +58,63 @@ struct EqualizerPresetSelectionTests {
         #expect(EqualizerPresetSelection.failureMessage(for: .waitingForEngine) == nil)
     }
 
+    @Test("Flat leads the preset menu and the others follow alphabetically")
+    func presetMenuOrder() {
+        #expect(
+            EqualizerPresetSelection.orderedPresetNames(["Rock", "Flat", "Bass Boost"])
+                == ["Flat", "Bass Boost", "Rock"]
+        )
+        #expect(EqualizerPresetSelection.orderedPresetNames(["Vocal", "Rock"]) == ["Rock", "Vocal"])
+
+        let stock = EqualizerPresetSelection.orderedPresetNames(EqualizerConfiguration.presets.keys)
+        #expect(stock.first == "Flat")
+        #expect(Set(stock) == Set(EqualizerConfiguration.presets.keys))
+        #expect(stock.count == EqualizerConfiguration.presets.count)
+    }
+
+    @Test("The curve keeps its stroke and markers inside the canvas at the ends of the range")
+    func curveStaysInsideTheCanvas() {
+        let height: CGFloat = 120
+        let inset = EQCurveGeometry.verticalInset
+
+        #expect(inset >= 4, "A 6 pt marker with a 1 pt stroke needs at least 3.5 pt")
+        #expect(EQCurveGeometry.y(forGain: 12, height: height) == inset)
+        #expect(EQCurveGeometry.y(forGain: -12, height: height) == height - inset)
+        #expect(EQCurveGeometry.y(forGain: 0, height: height) == height / 2)
+    }
+
+    @Test("The curve passes through each band's gain and extends flat beyond the outer bands")
+    func curveInterpolation() {
+        let frequencies: [Double] = [100, 1000, 10000]
+        let gains = EQGainVector([6, 0, -4])
+
+        func gain(at frequency: Double) -> Double {
+            EQCurveGeometry.interpolatedGain(at: frequency, frequencies: frequencies, gains: gains)
+        }
+
+        #expect(abs(gain(at: 100) - 6) < 1e-9)
+        #expect(abs(gain(at: 1000)) < 1e-9)
+        #expect(abs(gain(at: 10000) + 4) < 1e-9)
+        #expect(gain(at: 20) == 6, "Below the first band the curve stays at its gain")
+        #expect(gain(at: 20000) == -4, "Above the last band the curve stays at its gain")
+        #expect(gain(at: 300) > 0 && gain(at: 300) < 6)
+    }
+
+    @Test("Band gains interpolate as one vector, so the curve can animate between settings")
+    func gainVectorArithmetic() {
+        let from = EQGainVector([6, 0, -4])
+        let to = EQGainVector([0, 2, 4])
+
+        var halfway = to - from
+        halfway.scale(by: 0.5)
+        halfway = from + halfway
+
+        #expect(halfway == EQGainVector([3, 1, 0]))
+        #expect(from + .zero == from, "The empty vector is zero for any number of bands")
+        #expect(from - from == .zero)
+        #expect(EQGainVector([3, 4]).magnitudeSquared == 25)
+    }
+
     @Test("The curve has a spoken summary")
     func curveSummary() throws {
         #expect(EQCurveView.accessibilitySummary(for: .default, locale: english) == "Flat")

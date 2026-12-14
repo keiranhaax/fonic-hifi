@@ -1108,6 +1108,18 @@ struct AudioEngineFacadeOrchestratorTests {
         #expect(PlaybackErrorBanner.presentationAnimation(reduceMotion: false) != nil)
     }
 
+    @Test("A playback error haptic follows a new error and never a cleared one")
+    @MainActor
+    func playbackErrorHapticFollowsNewErrorsOnly() async throws {
+        let first = UUID()
+        let second = UUID()
+
+        #expect(PlaybackErrorBanner.isNewError(previous: nil, current: first))
+        #expect(PlaybackErrorBanner.isNewError(previous: first, current: second))
+        #expect(!PlaybackErrorBanner.isNewError(previous: first, current: nil))
+        #expect(!PlaybackErrorBanner.isNewError(previous: first, current: first))
+    }
+
     @Test("Removing a library track drops its queue entries and keeps the current one")
     @MainActor
     func removingAnUpcomingLibraryTrackKeepsTheCurrentTrack() async throws {

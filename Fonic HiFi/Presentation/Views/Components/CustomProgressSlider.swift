@@ -3,8 +3,9 @@
 //  Fonic HiFi
 //
 //  Custom progress slider matching Apple Music's design:
-//  - Thin track (4pt height), expands slightly while scrubbing (6pt)
-//  - Circular thumb, visible at rest (8pt), expands on drag (14pt)
+//  - Track 6pt high, 10pt while scrubbing, so it holds its own beside the
+//    system volume slider
+//  - Circular thumb, visible at rest (12pt), expands on drag (18pt)
 //  - Full 44pt touch target for HIG compliance
 //  - Relative scrubbing: touching the bar never seeks. A horizontal drag moves
 //    the progress by its translation, and a mostly vertical drag is left to
@@ -26,6 +27,8 @@ struct CustomProgressSlider: View {
     /// Called instead of `onEditingChanged(false)` when the system cancels a
     /// scrub. The progress is already restored to where the scrub started.
     var onEditingCancelled: (() -> Void)?
+    /// Color of the A-B loop region and its markers.
+    var loopTint: Color = .orange
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
@@ -35,6 +38,9 @@ struct CustomProgressSlider: View {
     @State private var isDragging = false
     @State private var dragStartProgress: Double?
     @State private var trackWidth: CGFloat = 1 // Avoid division by zero
+    /// Haptic trigger, advanced when a scrub picks the thumb up and when it
+    /// lets go. A scrub the system cancels stays silent.
+    @State private var scrubFeedbackTrigger = 0
 
     /// Seconds moved by one VoiceOver adjustment when the duration is known.
     static let accessibilityStepSeconds: TimeInterval = 10
@@ -42,11 +48,11 @@ struct CustomProgressSlider: View {
     static let accessibilityFallbackStep = 0.05
 
     private var thumbSize: CGFloat {
-        isDragging ? 14 : 8
+        isDragging ? 18 : 12
     }
 
     private var trackHeight: CGFloat {
-        isDragging ? 6 : 4
+        isDragging ? 10 : 6
     }
 
     private var dragAnimation: Animation? {
@@ -76,13 +82,14 @@ struct CustomProgressSlider: View {
 
                 // Highlighted region
                 Capsule()
-                    .fill(Color.orange.opacity(0.4))
+                    .fill(loopTint.opacity(0.4))
                     .frame(
                         width: max(0, trackWidth * (bProgress - aProgress)),
                         height: trackHeight
                     )
                     .offset(x: trackWidth * aProgress)
                     .animation(dragAnimation, value: isDragging)
+                    .transition(.opacity)
             }
 
             // Filled track
@@ -106,21 +113,28 @@ struct CustomProgressSlider: View {
                 if let pointA = loopState.pointA {
                     let aProgress = pointA / duration
                     Rectangle()
-                        .fill(Color.orange)
-                        .frame(width: 2, height: 10)
+                        .fill(loopTint)
+                        .frame(width: 2, height: trackHeight + 6)
                         .offset(x: trackWidth * aProgress - 1)
+                        .animation(dragAnimation, value: isDragging)
+                        .transition(.opacity)
                 }
 
                 // Point B marker
                 if let pointB = loopState.pointB {
                     let bProgress = pointB / duration
                     Rectangle()
-                        .fill(Color.orange)
-                        .frame(width: 2, height: 10)
+                        .fill(loopTint)
+                        .frame(width: 2, height: trackHeight + 6)
                         .offset(x: trackWidth * bProgress - 1)
+                        .animation(dragAnimation, value: isDragging)
+                        .transition(.opacity)
                 }
             }
         }
+        // The loop region and its markers fade in and out from here: an
+        // animation on a marker cannot animate that marker's own insertion.
+        .animation(dragAnimation, value: abLoopState)
         .opacity(isEnabled ? 1 : 0.6)
         .frame(height: 44, alignment: .center) // Full touch target
         .contentShape(Rectangle())
@@ -130,6 +144,7 @@ struct CustomProgressSlider: View {
             trackWidth = width
         }
         .gesture(HorizontalScrubGesture(onPhase: handleScrub))
+        .hapticFeedback(.impact(weight: .light), trigger: scrubFeedbackTrigger)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Playback progress")
         .accessibilityValue(Self.accessibilityValue(
@@ -171,6 +186,7 @@ struct CustomProgressSlider: View {
                 start = progress
                 dragStartProgress = start
                 isDragging = true
+                scrubFeedbackTrigger += 1
                 onEditingChanged(true)
             }
             progress = Self.scrubbedProgress(from: start, translation: translation, trackWidth: trackWidth)
@@ -178,6 +194,7 @@ struct CustomProgressSlider: View {
             guard dragStartProgress != nil else { return }
             dragStartProgress = nil
             isDragging = false
+            scrubFeedbackTrigger += 1
             onEditingChanged(false)
         case .cancelled:
             guard let start = dragStartProgress else { return }

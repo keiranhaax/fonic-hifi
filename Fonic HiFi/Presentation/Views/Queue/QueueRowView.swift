@@ -31,6 +31,13 @@ struct QueueRowView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.themePalette) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Now Playing presents the queue dark even in light appearance, where
+    /// the palette's own accent is tuned for a white background.
+    private var statusAccent: Color {
+        colorScheme == .dark ? theme.accentOnDarkSurface : theme.legibleAccent
+    }
 
     var body: some View {
         Button(action: { onTap?() }) {
@@ -53,14 +60,24 @@ struct QueueRowView: View {
                         .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
 
                     if state.isCurrent {
-                        Label(state.title, systemImage: state == .playing ? "play.fill" : "pause.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(theme.legibleAccent)
-                            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                            .animation(
-                                reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration),
-                                value: state
-                            )
+                        Label {
+                            Text(state.title)
+                        } icon: {
+                            // A live waveform marks the playing row. It holds
+                            // still when paused and with Reduce Motion.
+                            Image(systemName: state == .playing ? "waveform" : "pause.fill")
+                                .symbolEffect(
+                                    .variableColor.iterative.dimInactiveLayers,
+                                    isActive: state == .playing && !reduceMotion
+                                )
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(statusAccent)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .animation(
+                            reduceMotion ? nil : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration),
+                            value: state
+                        )
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
