@@ -465,9 +465,16 @@ public actor TrackDataActor {
            let existingID = try trackExists(for: sourceURL, bookmark: metadata.sourceBookmark) {
             let existingTrack = try resolveTrack(with: existingID)
             // A source path or bookmark can now hold a different recording, which
-            // must not inherit this track's playlists and history.
+            // must not inherit this track's playlists and history. Matching length
+            // and, when both sides have one, title are the evidence it is the same.
+            let existingTitle = existingTrack.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let importedTitle = metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let titlesAgree = existingTitle.isEmpty
+                || importedTitle.isEmpty
+                || existingTitle.caseInsensitiveCompare(importedTitle) == .orderedSame
             if ManagedMediaURLResolver.resolveAvailableURL(existingTrack.url) == nil,
-               abs(existingTrack.duration - metadata.duration) <= 1 {
+               abs(existingTrack.duration - metadata.duration) <= 1,
+               titlesAgree {
                 // The managed file is gone: point the same track at the new copy,
                 // keeping its playlists, favorites and history.
                 existingTrack.url = metadata.url
