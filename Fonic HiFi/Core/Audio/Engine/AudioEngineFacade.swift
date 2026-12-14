@@ -301,7 +301,10 @@ public final class AudioEngineFacade: ObservableObject {
                     guard didAdvance else {
                         // Queue exhaustion is a genuine end of playback. The
                         // coordinator already stopped the engine; release
-                        // audio focus only on this terminal path.
+                        // audio focus only on this terminal path. The ended
+                        // queue resumes from the start, so a position an
+                        // earlier pause saved must not survive suspension.
+                        await self.queueManager.saveState(playbackPosition: 0)
                         await self.releaseAudioSessionAfterPlaybackEnded()
                         return
                     }
@@ -1146,6 +1149,7 @@ public final class AudioEngineFacade: ObservableObject {
                 // recorded owns the audio session now; releasing it would
                 // deactivate what that command is starting.
                 try Task.checkCancellation()
+                await self.queueManager.saveState(playbackPosition: 0)
                 await self.releaseAudioSessionAfterPlaybackEnded()
             }
         }
