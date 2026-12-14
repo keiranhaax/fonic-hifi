@@ -507,7 +507,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             limiterEngaged: activeGainStage.limiterEngaged,
             headroomDB: activeGainStage.headroomDB,
             gainLimit: activeGainStage.limit,
-            crossfadeActive: crossfadeGeneration != nil,
+            crossfadeActive: crossfadeGeneration != nil || overlapRampOwnsChainGains,
             outputOvers: audioFile == nil ? nil : outputOvers.summary(isCounting: outputTapInstalled)
         )
     }
@@ -1503,7 +1503,8 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             currentPlaybackRate != 1.0 ||
             isEQEnabled ||
             !activeGainStage.isUnity ||
-            crossfadeGeneration != nil
+            crossfadeGeneration != nil ||
+            overlapRampOwnsChainGains
     }
 
     // Progress timer functionality moved to AudioEngineFacade's ProgressTimerManager
@@ -1978,7 +1979,9 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
     private func cancelOverlapRamp() {
         overlapRampTask?.cancel()
         overlapRampTask = nil
+        guard overlapRampGeneration != nil else { return }
         overlapRampGeneration = nil
+        updateOutputTap()
     }
 
     /// From its first step until its transition commits or is dropped, the
@@ -2004,10 +2007,14 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             else {
                 if overlapRampGeneration == generation {
                     overlapRampGeneration = nil
+                    updateOutputTap()
                 }
                 return
             }
-            overlapRampGeneration = generation
+            if overlapRampGeneration != generation {
+                overlapRampGeneration = generation
+                updateOutputTap()
+            }
             let weights = TransitionPlanner.transitionWeights(
                 progress: Double(step) / Double(steps),
                 amplitudeSafe: headroomEnabled
@@ -2019,6 +2026,7 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             } catch {
                 if overlapRampGeneration == generation {
                     overlapRampGeneration = nil
+                    updateOutputTap()
                 }
                 return
             }
