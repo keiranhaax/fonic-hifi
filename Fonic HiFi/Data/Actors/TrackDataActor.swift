@@ -464,6 +464,22 @@ public actor TrackDataActor {
         if let sourceURL = metadata.sourceURL,
            let existingID = try trackExists(for: sourceURL, bookmark: metadata.sourceBookmark) {
             let existingTrack = try resolveTrack(with: existingID)
+            if ManagedMediaURLResolver.resolveAvailableURL(existingTrack.url) == nil {
+                // The managed file is gone: point the same track at the new copy,
+                // keeping its playlists, favorites and history.
+                existingTrack.url = metadata.url
+                existingTrack.unavailableCheckCount = 0
+                existingTrack.unavailableSince = nil
+                existingTrack.availabilityLastCheckedAt = nil
+                do {
+                    try modelContext.saveOrRollback()
+                } catch {
+                    logger.error("Failed to save repaired track: \(error.localizedDescription, privacy: .private)")
+                    throw TrackDataError.saveFailed(error)
+                }
+                logger.notice("Repaired a missing track from a reimported source")
+                return .duplicate(existingTrack.url)
+            }
             logger.notice("Duplicate imported source claim rejected")
             return .duplicate(existingTrack.url)
         }
@@ -723,8 +739,13 @@ public actor TrackDataActor {
         let context = ModelContext(modelContainer)
         context.autosaveEnabled = false
         var descriptor = FetchDescriptor<Track>()
-        descriptor.propertiesToFetch = [\Track.sourceURLHash, \Track.sourceBookmarkHash, \Track.sourceURLString]
+        descriptor.propertiesToFetch = [
+            \Track.sourceURLHash, \Track.sourceBookmarkHash, \Track.sourceURLString, \Track.unavailableCheckCount
+        ]
         try context.enumerate(descriptor, batchSize: 500) { track in
+            // A track whose managed file is missing must stay importable, so a
+            // reimport can repair it instead of being skipped as a duplicate.
+            guard track.unavailableCheckCount == 0 else { return }
             if let hash = track.sourceURLHash {
                 urlHashes.insert(hash)
             }

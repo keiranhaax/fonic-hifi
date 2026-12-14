@@ -883,9 +883,13 @@ actor FileImportProcessor {
             for: file.originalURL,
             bookmark: file.securityScopedBookmark
         ) {
-            logger.notice("Duplicate import skipped for: \(file.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
             let existingMetadata = try await trackDataActor.getTrackMetadata(for: existingTrackID)
-            return .duplicate(existingMetadata.url)
+            // A track whose managed file is gone is not a duplicate: the claim
+            // below repairs it from this copy.
+            if ManagedMediaURLResolver.resolveAvailableURL(existingMetadata.url) != nil {
+                logger.notice("Duplicate import skipped for: \(file.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
+                return .duplicate(existingMetadata.url)
+            }
         }
 
         try Task.checkCancellation()
