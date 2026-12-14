@@ -69,6 +69,7 @@ private struct TrackActionsHost: ViewModifier {
     @State private var detailItem: TrackDetailItem?
     @State private var removal: TrackRemovalItem?
     @State private var failure: PlaylistEditorAlert?
+    @State private var fileNotDeleted = false
 
     func body(content: Content) -> some View {
         content
@@ -102,6 +103,11 @@ private struct TrackActionsHost: ViewModifier {
             } message: { failure in
                 Text(failure.message)
             }
+            .alert("File Not Deleted", isPresented: $fileNotDeleted) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("The track was removed from your library, but Fonic HiFi couldn't delete its copy of the file. The file still takes up storage on this device.")
+            }
     }
 
     /// The data layer deletes the records, playlist entries, emptied albums
@@ -116,6 +122,7 @@ private struct TrackActionsHost: ViewModifier {
             do {
                 let result = try await dataManager.removeTracksFromLibrary(trackIDs: [item.id])
                 await audioEngine.removeLibraryTracks(Set(result.removedTrackIDs + result.missingTrackIDs))
+                if !result.retainedFileTrackIDs.isEmpty { fileNotDeleted = true }
             } catch {
                 Log.logger(.library).error("Removing a track failed: \(error.localizedDescription, privacy: .private)")
                 failure = PlaylistEditorAlert(
