@@ -389,7 +389,8 @@ struct ContentView: View {
             throw QuickActionError.noPlayableTracks
         }
 
-        guard let startIndex = allTracks.indices.randomElement() else {
+        // A file known to be unavailable cannot start playback.
+        guard let startIndex = allTracks.indices.filter({ allTracks[$0].isAvailable }).randomElement() else {
             throw QuickActionError.noPlayableTracks
         }
         // The facade shuffles with the chosen track first and replaces the

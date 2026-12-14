@@ -49,7 +49,8 @@ struct FavoriteTracksView: View {
                         trackPlayTaps += 1
                         play(startingAt: track.id, shuffled: false)
                     },
-                    onInfo: { presenter?.showInfo(TrackDetailPresentation(track: track)) }
+                    onInfo: { presenter?.showInfo(TrackDetailPresentation(track: track)) },
+                    showsAvailability: true
                 )
                 .contextMenu {
                     TrackActionsMenu(track: TrackActionTarget(track))

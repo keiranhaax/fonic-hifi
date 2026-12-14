@@ -460,7 +460,8 @@ struct LibraryView: View {
                         isPlaying: audioEngine.isPlaying
                     ),
                     onPlay: { playLibraryTracks(startingAt: track.id) },
-                    onInfo: { selectedTrack = track }
+                    onInfo: { selectedTrack = track },
+                    showsAvailability: true
                 )
                 .contextMenu {
                     trackActions(for: track)
@@ -1058,7 +1059,10 @@ enum LibraryCollectionPlayback {
     ) {
         let startIndex: Int
         do {
-            startIndex = try request.startIndex(in: tracks.map(\.id))
+            startIndex = try request.startIndex(
+                in: tracks.map(\.id),
+                unavailableIDs: Set(tracks.filter { !$0.isAvailable }.map(\.id))
+            )
         } catch {
             audioEngine.reportPlaybackControlError(error)
             return
@@ -1106,7 +1110,7 @@ struct TrackEntityRow: View {
     let onInfo: () -> Void
     /// Marks a file that is unavailable the way `TrackRowView` does: dimmed,
     /// a warning glyph and "File unavailable", and no playback on tap. Search
-    /// lists such files; the Library's rows leave this off.
+    /// and the Library's lists turn this on.
     var showsAvailability = false
 
     private var availability: TrackRowAvailabilityPresentation {

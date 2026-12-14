@@ -195,8 +195,11 @@ struct PlaylistPlaybackRequest: Equatable {
     let startTrackID: UUID?
     let shuffled: Bool
 
+    /// An automatic start, from Play or Shuffle, skips `unavailableIDs`; a
+    /// track the listener chose is returned as chosen.
     func startIndex(
         in resolvedTrackIDs: [UUID],
+        unavailableIDs: Set<UUID> = [],
         randomIndex: (Range<Int>) -> Int? = { $0.randomElement() }
     ) throws -> Int {
         guard !resolvedTrackIDs.isEmpty else {
@@ -208,8 +211,12 @@ struct PlaylistPlaybackRequest: Equatable {
             }
             return index
         }
-        guard shuffled, let index = randomIndex(resolvedTrackIDs.indices) else { return 0 }
-        return index
+        let playable = resolvedTrackIDs.indices.filter { !unavailableIDs.contains(resolvedTrackIDs[$0]) }
+        guard let first = playable.first else {
+            throw PlaylistPlaybackFailure.nothingToPlay
+        }
+        guard shuffled, let position = randomIndex(playable.indices) else { return first }
+        return playable[position]
     }
 }
 
