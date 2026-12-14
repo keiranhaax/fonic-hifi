@@ -26,6 +26,11 @@ struct PlaylistEditorView: View {
 
     private let logger = Log.logger(.library)
 
+    /// Recovery mode opens the store read-only; every save would fail there.
+    private var canEdit: Bool {
+        dataManager?.mutationPolicy == .normal
+    }
+
     init(playlist: PlaylistEntity, store: any PlaylistMutationStore) {
         _viewModel = StateObject(
             wrappedValue: PlaylistEditorViewModel(
@@ -66,6 +71,7 @@ struct PlaylistEditorView: View {
                     if !playlist.tracks.isEmpty {
                         EditButton()
                             .tint(editMode?.wrappedValue.isEditing == true ? nil : Color.primary)
+                            .disabled(!canEdit)
                     }
 
                     Button {
@@ -74,7 +80,7 @@ struct PlaylistEditorView: View {
                         Label("Add Tracks", systemImage: "plus")
                     }
                     .tint(Color.primary)
-                    .disabled(viewModel.isSaving)
+                    .disabled(viewModel.isSaving || !canEdit)
 
                     Menu {
                         PlaylistManagementMenuItems(
@@ -204,19 +210,19 @@ struct PlaylistEditorView: View {
                             play(playlist, startingAt: track.id, shuffled: false)
                         }
                     }
-                    .onDelete { offsets in
+                    .onDelete(perform: canEdit ? { offsets in
                         Task {
                             await viewModel.removeTracks(at: offsets)
                         }
-                    }
-                    .onMove { offsets, destination in
+                    } : nil)
+                    .onMove(perform: canEdit ? { offsets, destination in
                         Task {
                             await viewModel.moveTracks(
                                 fromOffsets: offsets,
                                 toOffset: destination
                             )
                         }
-                    }
+                    } : nil)
                 }
             }
         }
