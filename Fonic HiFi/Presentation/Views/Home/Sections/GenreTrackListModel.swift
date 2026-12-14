@@ -95,8 +95,12 @@ final class GenreTrackListModel: ObservableObject {
                 // sort label, paging and Play go back to it.
                 sort = loadedSort
                 sortChangeFailed = true
-            } else {
+            } else if tracks.isEmpty {
                 phase = .failed
+            } else {
+                // The rows on screen stay loaded so paging goes on. When more
+                // pages remain, the footer's "Load More Tracks" is the retry.
+                pageFailed = hasMore
             }
         }
     }
