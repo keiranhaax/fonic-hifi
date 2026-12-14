@@ -82,6 +82,7 @@ struct SearchView: View {
     @State private var selectedArtist: Artist?
     @State private var selectedPlaylist: Playlist?
     @State private var collectionUnavailable = false
+    @State private var recentSearchesClearFailed = false
     @State private var observedLibraryRevision: UInt64?
     @State private var isVisible = false
     /// The last finished search, kept on screen while the next one runs so
@@ -148,6 +149,7 @@ struct SearchView: View {
                 } else {
                     RecentSearchesView(
                         recentSearches: recentSearches,
+                        canClear: dataManager?.mutationPolicy == .normal,
                         onSelectSearch: { query in
                             searchText = query
                         },
@@ -230,6 +232,11 @@ struct SearchView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text("This item could not be opened. Refresh your search and try again.")
+        }
+        .alert("Couldn't Clear Recent Searches", isPresented: $recentSearchesClearFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Your recent searches weren't cleared. Try again.")
         }
         .task {
             isVisible = true
@@ -378,6 +385,7 @@ struct SearchView: View {
             recentSearches = []
         } catch {
             logger.error("Recent searches could not be cleared: \(error.localizedDescription, privacy: .private)")
+            recentSearchesClearFailed = true
         }
     }
 
@@ -734,6 +742,7 @@ private struct PlaylistSearchRowView: View {
 
 private struct RecentSearchesView: View {
     let recentSearches: [RecentSearchData]
+    let canClear: Bool
     let onSelectSearch: (String) -> Void
     let onClearSearches: () -> Void
 
@@ -763,6 +772,7 @@ private struct RecentSearchesView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.red)
+                    .disabled(!canClear)
                     .accessibilityIdentifier("ClearRecentSearches")
                 }
             }
