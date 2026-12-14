@@ -233,7 +233,7 @@ struct PlaylistDetailView: View {
                 .foregroundStyle(.secondary)
 
             if playlist.isSmart {
-                Text("Adjust your rules or add more music to see results.")
+                Text("Add more music to see results.")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             } else {
