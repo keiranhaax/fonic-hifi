@@ -239,6 +239,10 @@ final class FileManagerViewModel {
             selectedItems.removeAll()
             await reloadAfterMutation()
         } catch {
+            // Items deleted before the failure are gone, so the list must
+            // follow. The failure is presented last so a failed reload
+            // does not replace it.
+            await reloadAfterMutation()
             present(error, operation: .delete)
         }
     }
@@ -250,6 +254,9 @@ final class FileManagerViewModel {
             try await service.copyItems(at: urls, to: currentDirectory)
             await reloadAfterMutation()
         } catch {
+            // Items copied before the failure are in the folder. The failure
+            // is presented last so a failed reload does not replace it.
+            await reloadAfterMutation()
             present(error, operation: .copy)
         }
     }
