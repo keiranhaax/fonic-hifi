@@ -293,6 +293,7 @@ public final class AudioEngineFacade: ObservableObject {
                         // on its stopped surface (one attempt, no retry loop)
                         // and let the outer handler surface the reason.
                         await self.playbackController.finishQueuePlayback()
+                        await self.queueManager.saveState(playbackPosition: 0)
                         await self.releaseAudioSessionAfterPlaybackEnded()
                         throw error
                     }
