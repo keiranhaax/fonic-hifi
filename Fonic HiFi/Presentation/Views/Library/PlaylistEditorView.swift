@@ -22,6 +22,7 @@ struct PlaylistEditorView: View {
     @State private var deleting: PlaylistManagementTarget?
     @State private var barBottom: CGFloat = 0
     @State private var isTitleCollapsed = false
+    @State private var ownLibraryRevision: UInt64?
     private let fallbackTitle: String
 
     private let logger = Log.logger(.library)
@@ -137,11 +138,17 @@ struct PlaylistEditorView: View {
         }
         .onChange(of: viewModel.savedChangeCount) {
             playlistsDidChange?()
+            // Search and Home read playlist contents through the library
+            // revision. The bump is this editor's own, so it skips the reload.
+            if let dataManager {
+                ownLibraryRevision = dataManager.libraryRevision &+ 1
+                dataManager.invalidateLibrary()
+            }
         }
         // A change made elsewhere (Now Playing, Search, a removal) reloads the
-        // snapshot; a save in flight returns the newest snapshot itself.
-        .onReceive(libraryRevisionPublisher) { _ in
-            guard !viewModel.isSaving else { return }
+        // snapshot; a save returns the newest snapshot itself.
+        .onReceive(libraryRevisionPublisher) { revision in
+            guard revision != ownLibraryRevision, !viewModel.isSaving else { return }
             Task { await viewModel.reload() }
         }
         .onChange(of: viewModel.isPlaylistRemoved) { _, isRemoved in
