@@ -784,17 +784,22 @@ struct PlaylistCoverArtwork: View {
     }
 
     /// The first track of each of the first four distinct albums, in the order
-    /// shown. A track without an album name counts as its own cover.
+    /// shown. An album is its title and its artist, so albums that share a
+    /// title stay apart. A track without an album name counts as its own cover.
     static func coverTrackIDs<Item>(
         _ tracks: [Item],
         id: (Item) -> UUID,
-        album: (Item) -> String
+        album: (Item) -> String,
+        albumArtist: (Item) -> String
     ) -> [UUID] {
-        var seenAlbums = Set<String>()
+        func normalized(_ text: String) -> String {
+            text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        var seenAlbums = Set<[String]>()
         var ids: [UUID] = []
         for track in tracks {
-            let albumName = album(track).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let key = albumName.isEmpty ? id(track).uuidString : albumName
+            let albumName = normalized(album(track))
+            let key = albumName.isEmpty ? [id(track).uuidString] : [albumName, normalized(albumArtist(track))]
             guard seenAlbums.insert(key).inserted else { continue }
             ids.append(id(track))
             if ids.count == 4 { break }

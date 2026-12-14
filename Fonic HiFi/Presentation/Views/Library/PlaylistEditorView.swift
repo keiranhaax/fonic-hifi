@@ -253,7 +253,12 @@ struct PlaylistEditorView: View {
 
     private func header(for playlist: PlaylistMutationSnapshot) -> some View {
         let duration: TimeInterval = playlist.tracks.reduce(0) { $0 + $1.duration }
-        let coverTrackIDs = PlaylistCoverArtwork.coverTrackIDs(playlist.tracks, id: { $0.id }, album: { $0.album })
+        let coverTrackIDs = PlaylistCoverArtwork.coverTrackIDs(
+            playlist.tracks,
+            id: { $0.id },
+            album: { $0.album },
+            albumArtist: { $0.artist }
+        )
         return PlaylistHeader(
             name: playlist.name,
             description: playlist.playlistDescription,

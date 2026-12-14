@@ -76,7 +76,12 @@ struct PlaylistDetailView: View {
     var body: some View {
         let tracks = playlistTracks
         let totalDuration: TimeInterval = tracks.reduce(0) { $0 + $1.duration }
-        let coverTrackIDs = PlaylistCoverArtwork.coverTrackIDs(tracks, id: { $0.id }, album: { $0.album })
+        let coverTrackIDs = PlaylistCoverArtwork.coverTrackIDs(
+            tracks,
+            id: { $0.id },
+            album: { $0.album },
+            albumArtist: { $0.albumArtist ?? $0.artist }
+        )
 
         return List {
             Section {
