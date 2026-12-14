@@ -92,6 +92,8 @@ final class FileManagerViewModel {
     @ObservationIgnored private let service: any FileSystemServicing
     @ObservationIgnored private let logger = Log.logger(.presentation)
     @ObservationIgnored private var loadGeneration: UInt = 0
+    /// The folder the newest load is listing, until that load ends.
+    @ObservationIgnored private var loadingDirectory: URL?
 
     init(
         rootDirectory: URL,
@@ -170,9 +172,11 @@ final class FileManagerViewModel {
         loadGeneration &+= 1
         let generation = loadGeneration
         isLoading = true
+        loadingDirectory = directory
         defer {
             if generation == loadGeneration {
                 isLoading = false
+                loadingDirectory = nil
             }
         }
 
@@ -232,41 +236,44 @@ final class FileManagerViewModel {
             .filter { !isLibraryManaged($0) }
             .map(\.url)
         guard !urls.isEmpty else { return }
+        let directory = currentDirectory
 
         do {
             try await service.deleteItems(at: urls)
             completedDeletions &+= 1
             selectedItems.removeAll()
-            await reloadAfterMutation()
+            await reloadAfterMutation(in: directory)
         } catch {
             // Items deleted before the failure are gone, so the list must
             // follow. The failure is presented last so a failed reload
             // does not replace it.
-            await reloadAfterMutation()
+            await reloadAfterMutation(in: directory)
             present(error, operation: .delete)
         }
     }
 
     func copyImportedFiles(_ urls: [URL]) async {
         guard !urls.isEmpty else { return }
+        let directory = currentDirectory
 
         do {
-            try await service.copyItems(at: urls, to: currentDirectory)
-            await reloadAfterMutation()
+            try await service.copyItems(at: urls, to: directory)
+            await reloadAfterMutation(in: directory)
         } catch {
             // Items copied before the failure are in the folder. The failure
             // is presented last so a failed reload does not replace it.
-            await reloadAfterMutation()
+            await reloadAfterMutation(in: directory)
             present(error, operation: .copy)
         }
     }
 
     func createFolder() async {
         let name = newFolderName
+        let directory = currentDirectory
         do {
-            try await service.createDirectory(named: name, in: currentDirectory)
+            try await service.createDirectory(named: name, in: directory)
             newFolderName = ""
-            await reloadAfterMutation()
+            await reloadAfterMutation(in: directory)
         } catch {
             present(error, operation: .createFolder)
         }
@@ -316,9 +323,13 @@ final class FileManagerViewModel {
         )
     }
 
-    private func reloadAfterMutation() async {
+    /// Reloads the folder an operation changed. When the listener has opened
+    /// another folder since, or is still opening one, that load owns the list
+    /// and a reload of this folder would drop it.
+    private func reloadAfterMutation(in directory: URL) async {
         let reloadTask = Task { @MainActor [weak self] in
-            await self?.loadDirectoryContents()
+            guard let self, (loadingDirectory ?? currentDirectory) == directory else { return }
+            await loadDirectoryContents()
         }
         await reloadTask.value
     }
