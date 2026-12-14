@@ -180,14 +180,17 @@ final class GenreTrackListModel: ObservableObject {
         }
     }
 
-    /// Every track of the genre in the current order, for Play and Shuffle,
-    /// which queue the whole genre rather than the pages loaded so far.
+    /// Every track of the genre in the order of the rows on screen, for Play
+    /// and Shuffle, which queue the whole genre rather than the pages loaded
+    /// so far. The order is read once, so a sort change while the pages load
+    /// cannot mix orders.
     func allTracks() async throws -> [TrackEntity] {
+        let order = loadedSort
         var collected: [TrackEntity] = []
         var page = 0
         while true {
             try Task.checkCancellation()
-            let result = try await repository.tracks(inGenre: genre, page: page, pageSize: 500, sort: sort)
+            let result = try await repository.tracks(inGenre: genre, page: page, pageSize: 500, sort: order)
             collected.append(contentsOf: result.items)
             guard result.hasMore, !result.items.isEmpty else { return collected }
             page = result.nextPage
