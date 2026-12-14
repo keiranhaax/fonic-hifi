@@ -198,8 +198,9 @@ struct TrackDetailPresentation: Equatable {
     }
 
     var bitrateText: String? {
-        // The library stores bits per second.
-        bitrate.map { String(localized: "\(($0 + 500) / 1000) kbps") }
+        // The library stores bits per second, and 0 where the bitrate is unknown.
+        guard let bitrate, bitrate > 0 else { return nil }
+        return String(localized: "\((bitrate + 500) / 1000) kbps")
     }
 }
 
