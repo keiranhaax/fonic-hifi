@@ -191,6 +191,27 @@ final class DataManagerRecentTests: XCTestCase {
         XCTAssertEqual(tracks.map(\.id), [repeated.id, firstOlderTrack.id, secondOlderTrack.id])
     }
 
+    func testContinueListeningSkipsATrackWhoseNewestSessionIsFinished() async throws {
+        let finished = try insertTrack(name: "Finished Later", dateAdded: Date())
+        let unfinished = try insertTrack(name: "Still Unfinished", dateAdded: Date())
+        let baseDate = Date()
+
+        // The newest session decides each track: the older half-played session
+        // of a track finished since must not bring it back.
+        try insertListeningSession(
+            trackId: finished.id,
+            startedAt: baseDate.addingTimeInterval(-60),
+            completionPercentage: 0.97
+        )
+        try insertListeningSession(trackId: unfinished.id, startedAt: baseDate.addingTimeInterval(-120))
+        try insertListeningSession(trackId: finished.id, startedAt: baseDate.addingTimeInterval(-180))
+        try manager.mainContext.save()
+
+        let tracks = try await manager.getContinueListeningTracks(limit: 3)
+
+        XCTAssertEqual(tracks.map(\.id), [unfinished.id])
+    }
+
     private func insertAlbum(title: String, dateAdded: Date = Date()) throws {
         let album = Album(title: title, albumArtist: "Artist")
         album.dateAdded = dateAdded

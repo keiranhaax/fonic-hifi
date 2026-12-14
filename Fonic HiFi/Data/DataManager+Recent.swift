@@ -176,13 +176,14 @@ public extension DataManager {
             )
             guard !sessions.isEmpty else { break }
 
-            // Sessions are newest-first, so the first qualifying session seen
-            // for each track defines its recency order in Continue Listening.
+            // Sessions are newest-first, so the first session seen for each track
+            // decides it: a newer finished session hides an older unfinished
+            // one, and the track's recency order is that session's.
             for session in sessions {
-                guard !session.wasCompleted,
+                guard seenTrackIDs.insert(session.trackId).inserted,
+                      !session.wasCompleted,
                       session.completionPercentage > 0.1,
-                      session.completionPercentage < 0.9,
-                      seenTrackIDs.insert(session.trackId).inserted else {
+                      session.completionPercentage < 0.9 else {
                     continue
                 }
                 incompleteSessionTrackIds.append(session.trackId)
