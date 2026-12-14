@@ -11,10 +11,12 @@ struct QueueFeedbackMessage: Identifiable, Equatable {
         /// The favorite change was not saved.
         case favoriteFailed
         case playlistCreated
+        /// The track left the library but the app's copy of its file stayed.
+        case fileNotDeleted
 
         /// A failure plays the error haptic instead of the success one.
         var isFailure: Bool {
-            self == .favoriteFailed
+            self == .favoriteFailed || self == .fileNotDeleted
         }
 
         var systemImage: String {
@@ -25,6 +27,7 @@ struct QueueFeedbackMessage: Identifiable, Equatable {
             case .unfavorited: "heart.slash"
             case .favoriteFailed: "exclamationmark.triangle.fill"
             case .playlistCreated: "music.note.list"
+            case .fileNotDeleted: "exclamationmark.triangle.fill"
             }
         }
     }
@@ -43,6 +46,7 @@ struct QueueFeedbackMessage: Identifiable, Equatable {
         case .unfavorited: String(localized: "Removed from Favorites")
         case .favoriteFailed: String(localized: "Couldn't Update Favorite")
         case .playlistCreated: String(localized: "Playlist Created")
+        case .fileNotDeleted: String(localized: "File Not Deleted")
         }
     }
 

@@ -65,11 +65,11 @@ private struct TrackRemovalItem: Identifiable, Equatable {
 private struct TrackActionsHost: ViewModifier {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
+    @Environment(\.queueFeedback) private var queueFeedback
     @State private var playlistRequest: AddToPlaylistRequest?
     @State private var detailItem: TrackDetailItem?
     @State private var removal: TrackRemovalItem?
     @State private var failure: PlaylistEditorAlert?
-    @State private var fileNotDeleted = false
 
     func body(content: Content) -> some View {
         content
@@ -103,16 +103,13 @@ private struct TrackActionsHost: ViewModifier {
             } message: { failure in
                 Text(failure.message)
             }
-            .alert("File Not Deleted", isPresented: $fileNotDeleted) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("The track was removed from your library, but Fonic HiFi couldn't delete its copy of the file. The file still takes up storage on this device.")
-            }
     }
 
     /// The data layer deletes the records, playlist entries, emptied albums
     /// and artists, and the app's own copy of the file; the facade then
-    /// takes the track out of the queue and off the playback surface.
+    /// takes the track out of the queue and off the playback surface. A file
+    /// that stays is reported through the root feedback center, because the
+    /// sheet this host sits in closes when its last track is removed.
     private func remove(_ item: TrackRemovalItem) {
         guard let dataManager else {
             failure = PlaylistEditorAlert(message: String(localized: "Your music library is unavailable."))
@@ -122,7 +119,7 @@ private struct TrackActionsHost: ViewModifier {
             do {
                 let result = try await dataManager.removeTracksFromLibrary(trackIDs: [item.id])
                 await audioEngine.removeLibraryTracks(Set(result.removedTrackIDs + result.missingTrackIDs))
-                if !result.retainedFileTrackIDs.isEmpty { fileNotDeleted = true }
+                if !result.retainedFileTrackIDs.isEmpty { queueFeedback?.post(.fileNotDeleted, subject: item.title) }
             } catch {
                 Log.logger(.library).error("Removing a track failed: \(error.localizedDescription, privacy: .private)")
                 failure = PlaylistEditorAlert(
