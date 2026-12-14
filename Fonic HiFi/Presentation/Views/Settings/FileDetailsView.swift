@@ -172,13 +172,14 @@ struct FileDetailsView: View {
             let tags = try? await dataManager?.metadataExtractor.extractTrackMetadata(from: file.url)
 
             await MainActor.run {
-                // The file name is already shown as Name, so it is not
-                // repeated as a title. A duration that is not a number leaves
-                // the section on "No metadata available" rather than empty.
+                // The file name is already shown as Name, so a title that only
+                // repeats it stays out of the Title row. A duration that is not
+                // a number leaves the section on "No metadata available" rather
+                // than empty.
                 audioMetadata = duration.seconds.isFinite
                     ? AudioMetadata(
                         duration: duration.seconds,
-                        title: nil,
+                        title: tags?.title == file.displayName(showingExtension: false) ? nil : tags?.title,
                         artist: tags?.artist == "Unknown Artist" ? nil : tags?.artist,
                         album: tags?.album == "Unknown Album" ? nil : tags?.album,
                         genre: tags?.genre,
