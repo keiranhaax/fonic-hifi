@@ -20,6 +20,7 @@ struct ArtistDetailView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Query private var albums: [Album]
     @Query private var tracks: [Track]
+    @Query private var storedArtists: [Artist]
     @State private var selectedAlbum: Album?
 
     init(
@@ -31,6 +32,8 @@ struct ArtistDetailView: View {
         self.onPlay = onPlay
         self.onShuffle = onShuffle
         let name = artist.name
+        let artistID = artist.id
+        _storedArtists = Query(filter: #Predicate<Artist> { $0.id == artistID })
         _albums = Query(
             filter: #Predicate<Album> { $0.albumArtist == name },
             sort: [SortDescriptor(\Album.year, order: .reverse), SortDescriptor(\Album.title)]
@@ -77,6 +80,11 @@ struct ArtistDetailView: View {
         }
         .sheetFeedback()
         .presentationDragIndicator(.visible)
+        // The library prunes an artist with nothing left; the sheet closes
+        // rather than showing an artist with no tracks.
+        .onChange(of: storedArtists.isEmpty) { _, isGone in
+            if isGone { dismiss() }
+        }
     }
 
     /// Playback stays in context: the artist's tracks play from the tapped one,

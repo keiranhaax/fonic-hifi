@@ -17,6 +17,7 @@ struct AlbumSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Query private var tracks: [Track]
+    @Query private var storedAlbums: [Album]
 
     init(
         album: Album,
@@ -27,6 +28,8 @@ struct AlbumSheetView: View {
         self.onPlay = onPlay
         self.onShuffle = onShuffle
 
+        let albumID = album.id
+        _storedAlbums = Query(filter: #Predicate<Album> { $0.id == albumID })
         _tracks = Query(
             filter: Self.trackPredicate(for: album),
             sort: [
@@ -117,6 +120,11 @@ struct AlbumSheetView: View {
         .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
         .presentationContentInteraction(.resizes)
+        // The library prunes an album whose last track was removed; its sheet
+        // closes rather than showing an album with no tracks.
+        .onChange(of: storedAlbums.isEmpty) { _, isGone in
+            if isGone { dismiss() }
+        }
     }
 
     private func expansion(in geometry: GeometryProxy) -> CGFloat {
