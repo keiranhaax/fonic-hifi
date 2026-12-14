@@ -247,14 +247,29 @@ actor FileImportProcessor {
     /// `isFinished` when discovery ends, including after cancellation.
     typealias DiscoveryProgress = @Sendable (_ discoveredCount: Int, _ isFinished: Bool) -> Void
 
+    /// A selected item, or a file inside a selected folder, that discovery
+    /// could not read and so left out.
+    struct DiscoveryFailure: Sendable {
+        let url: URL
+        let message: String
+    }
+
+    typealias DiscoveryFailureReport = @Sendable (DiscoveryFailure) -> Void
+
     /// The consumer owns both termination and the producer's completed cleanup.
     /// Discovery is not held back by the consumer, so `progress` counts files as
     /// they are found rather than as they are taken for import.
-    func startDiscovery(from urls: [URL], progress: DiscoveryProgress? = nil) -> (
+    func startDiscovery(
+        from urls: [URL],
+        progress: DiscoveryProgress? = nil,
+        failure: DiscoveryFailureReport? = nil
+    ) -> (
         stream: AsyncStream<DiscoveredAudioFile>, producer: Task<Void, Never>
     ) {
         let (stream, continuation) = AsyncStream<DiscoveredAudioFile>.makeStream()
-        let producer = Task { await self.emitDiscoveredFiles(from: urls, to: continuation, progress: progress) }
+        let producer = Task {
+            await self.emitDiscoveredFiles(from: urls, to: continuation, progress: progress, failure: failure)
+        }
         continuation.onTermination = { @Sendable _ in
             producer.cancel()
         }
@@ -687,6 +702,7 @@ actor FileImportProcessor {
         from urls: [URL],
         to continuation: AsyncStream<DiscoveredAudioFile>.Continuation,
         progress: DiscoveryProgress? = nil,
+        failure: DiscoveryFailureReport? = nil,
     ) async {
         var totalYielded = 0
         defer { progress?(totalYielded, true) }
@@ -710,11 +726,12 @@ actor FileImportProcessor {
                 if accessed {
                     securityAccessor.stopAccessing(url)
                 }
+                failure?(DiscoveryFailure(url: url, message: ImportFailureText.notFound))
                 continue
             }
 
             if isDirectory.boolValue {
-                let completed = await enumerateAudioFiles(in: url, requiresSecurityScope: accessed) { file in
+                let completed = await enumerateAudioFiles(in: url, requiresSecurityScope: accessed, failure: failure) { file in
                     let yieldResult = continuation.yield(file)
                     guard Self.consumerIsActive(after: yieldResult) else {
                         return false
@@ -754,6 +771,7 @@ actor FileImportProcessor {
     private func enumerateAudioFiles(
         in directoryURL: URL,
         requiresSecurityScope: Bool,
+        failure: DiscoveryFailureReport?,
         yield: (DiscoveredAudioFile) -> Bool,
     ) async -> Bool {
         let fileManager = FileManager.default
@@ -767,8 +785,13 @@ actor FileImportProcessor {
         guard let enumerator = fileManager.enumerator(
             at: directoryURL,
             includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            errorHandler: { url, _ in
+                failure?(DiscoveryFailure(url: url, message: ImportFailureText.generic))
+                return true
+            }
         ) else {
+            failure?(DiscoveryFailure(url: directoryURL, message: ImportFailureText.generic))
             return true
         }
         let rootComponents = directoryURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
@@ -778,10 +801,16 @@ actor FileImportProcessor {
                 return false
             }
 
-            guard let resourceValues = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
-                  let isRegularFile = resourceValues.isRegularFile,
-                  isRegularFile
-            else {
+            let resourceValues: URLResourceValues
+            do {
+                resourceValues = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            } catch {
+                if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
+                    failure?(DiscoveryFailure(url: fileURL, message: ImportFailureText.generic))
+                }
+                continue
+            }
+            guard resourceValues.isRegularFile == true else {
                 continue
             }
 

@@ -307,11 +307,36 @@ public final class LibraryImportService: ObservableObject {
             self.logger.info("import.discovery.summary discovered=\(self.discoveredFileCount, privacy: .public) elapsed=\(String(format: "%.2f", discoveryElapsed), privacy: .public)")
         }
 
-        let discoveryTask = Task(priority: .userInitiated) {
-            let discovery = await self.fileProcessor.startDiscovery(from: urls) { count, isFinished in
-                discoveryCountContinuation.yield(count)
-                if isFinished { discoveryCountContinuation.finish() }
+        // Items discovery could not read never reach the import queue, so they
+        // are recorded as failed imports here and counted once discovery ends.
+        let (discoveryFailures, discoveryFailureContinuation) = AsyncStream<FileImportProcessor.DiscoveryFailure>
+            .makeStream()
+        let discoveryFailureUpdates = Task(priority: .userInitiated) { () -> Int in
+            var count = 0
+            for await failure in discoveryFailures where self.ownsImportState(generation) {
+                count += 1
+                self.importErrors.append(ImportError(
+                    url: failure.url,
+                    error: ImportServiceError.processingFailed(failure.message),
+                    message: failure.message
+                ))
+                Metrics.increment(.importsFailed, metadata: [
+                    "file": LogPrivacy.filename(failure.url),
+                    "reason": LogPrivacy.truncated(failure.message, limit: 60)
+                ])
             }
+            return count
+        }
+
+        let discoveryTask = Task(priority: .userInitiated) {
+            let discovery = await self.fileProcessor.startDiscovery(
+                from: urls,
+                progress: { count, isFinished in
+                    discoveryCountContinuation.yield(count)
+                    if isFinished { discoveryCountContinuation.finish() }
+                },
+                failure: { discoveryFailureContinuation.yield($0) }
+            )
 
             await withTaskCancellationHandler {
                 for await file in discovery.stream {
@@ -329,6 +354,7 @@ public final class LibraryImportService: ObservableObject {
             }
 
             queueContinuation.finish()
+            discoveryFailureContinuation.finish()
             await discoveryCountUpdates.value
         }
 
@@ -408,6 +434,7 @@ public final class LibraryImportService: ObservableObject {
             // state releases ownership or permits a new import.
             await processing.producer.value
             await discoveryTask.value
+            failures += await discoveryFailureUpdates.value
         } onCancel: {
             processing.producer.cancel()
             discoveryTask.cancel()
@@ -433,7 +460,7 @@ public final class LibraryImportService: ObservableObject {
             return
         }
 
-        guard totalDiscovered > 0 else {
+        guard totalDiscovered > 0 || failures > 0 else {
             self.isImportComplete = false
             self.statusMessage = ImportStatus.noAudioFiles
             if let generation {
