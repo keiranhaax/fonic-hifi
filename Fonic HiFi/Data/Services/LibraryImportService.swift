@@ -448,7 +448,9 @@ public final class LibraryImportService: ObservableObject {
         guard ownsImportState(generation) else { return }
         publishProgress(force: true)
         let totalDiscovered = discoveredFileCount
-        if successes > 0 || repairedAnyTrack {
+        // A cancelled import can leave a committed repair or new track whose
+        // result was never consumed, so it reloads the library too.
+        if successes > 0 || repairedAnyTrack || Task.isCancelled {
             statisticsInvalidator()
         }
 
