@@ -35,11 +35,15 @@ struct ArtistDetailView: View {
         let artistID = artist.id
         _storedArtists = Query(filter: #Predicate<Artist> { $0.id == artistID })
         _albums = Query(
-            filter: #Predicate<Album> { $0.albumArtist == name },
+            filter: #Predicate<Album> { $0.albumArtist == name || $0.artistRelation?.name == name },
             sort: [SortDescriptor(\Album.year, order: .reverse), SortDescriptor(\Album.title)]
         )
         _tracks = Query(
-            filter: #Predicate<Track> { $0.artist == name || $0.albumArtist == name },
+            filter: #Predicate<Track> { track in
+                track.artist == name || track.albumArtist == name ||
+                    track.artistRelation?.name == name ||
+                    track.albumRelation?.artistRelation?.name == name
+            },
             sort: [SortDescriptor(\Track.title)]
         )
     }
