@@ -574,7 +574,8 @@ struct HomeView: View {
     /// "Shuffle" starts the shuffled traversal at the chosen track, so every
     /// other track follows it and none is skipped.
     private func shuffleAlbum(_ tracks: [Track]) {
-        guard let startIndex = tracks.indices.randomElement() else { return }
+        guard let startIndex = tracks.indices.filter({ tracks[$0].isAvailable }).randomElement()
+            ?? tracks.indices.randomElement() else { return }
         playCollection(tracks, startIndex: startIndex, shuffled: true)
     }
 

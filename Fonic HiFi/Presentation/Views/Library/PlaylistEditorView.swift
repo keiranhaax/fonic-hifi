@@ -297,7 +297,10 @@ enum PlaylistPlayback {
     ) {
         let startIndex: Int
         do {
-            startIndex = try request.startIndex(in: tracks.map(\.id))
+            startIndex = try request.startIndex(
+                in: tracks.map(\.id),
+                unavailableIDs: Set(tracks.filter { !$0.isAvailable }.map(\.id))
+            )
         } catch {
             audioEngine.reportPlaybackControlError(error)
             return

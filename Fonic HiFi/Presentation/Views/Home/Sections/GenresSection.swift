@@ -247,7 +247,11 @@ private struct GenreTrackList: View {
         Task {
             do {
                 let tracks = try await model.allTracks()
-                guard let startIndex = shuffled ? tracks.indices.randomElement() : tracks.indices.first else { return }
+                // An automatic start skips files known to be unavailable; with
+                // none available the pick falls back to the whole genre.
+                let playable = tracks.indices.filter { tracks[$0].isAvailable }
+                let candidates = playable.isEmpty ? Array(tracks.indices) : playable
+                guard let startIndex = shuffled ? candidates.randomElement() : candidates.first else { return }
                 let artwork = await artworkService?.artwork(for: tracks[startIndex].id)
                 var collection = tracks.map { $0.asTrackRepresentation() }
                 collection[startIndex] = tracks[startIndex].asTrackRepresentation(artwork: artwork)

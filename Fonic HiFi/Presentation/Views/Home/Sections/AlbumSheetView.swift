@@ -155,11 +155,15 @@ struct AlbumSheetView: View {
 
     private func play() {
         guard !tracks.isEmpty else { return }
-        if let onPlay { onPlay(tracks, 0) } else { startCollection(at: 0, shuffled: false) }
+        // An automatic start skips files known to be unavailable; with none
+        // available the first track starts and reports the failure.
+        let startIndex = tracks.firstIndex(where: \.isAvailable) ?? 0
+        if let onPlay { onPlay(tracks, startIndex) } else { startCollection(at: startIndex, shuffled: false) }
     }
 
     private func shuffle() {
-        guard let startIndex = tracks.indices.randomElement() else { return }
+        guard let startIndex = tracks.indices.filter({ tracks[$0].isAvailable }).randomElement()
+            ?? tracks.indices.randomElement() else { return }
         if let onShuffle { onShuffle(tracks) } else { startCollection(at: startIndex, shuffled: true) }
     }
 

@@ -57,7 +57,7 @@ struct ArtistDetailView: View {
                 albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) },
                 selectAlbum: { id in selectedAlbum = albums.first { $0.id == id } },
                 // No Play or Shuffle for an artist with no tracks, as on the Library's artist page.
-                onPlay: tracks.isEmpty ? nil : onPlay.map { play in { play(tracks, 0) } },
+                onPlay: tracks.isEmpty ? nil : onPlay.map { play in { play(tracks, tracks.firstIndex(where: \.isAvailable) ?? 0) } },
                 onShuffle: tracks.isEmpty ? nil : onShuffle.map { shuffle in { shuffle(tracks) } }
             ) {
                 LazyVStack(spacing: 0) {
