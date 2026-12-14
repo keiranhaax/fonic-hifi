@@ -432,25 +432,20 @@ actor FileImportProcessor {
                         break
                     }
 
-                    if hashCache.contains(
+                    // A cache miss means the source is new. A hit only says the
+                    // library knows it, and its managed file may have vanished
+                    // since the last launch check, so the library check decides.
+                    let isKnownSource = hashCache.contains(
                         urlHash: discoveredFile.originalURL.librarySourceHash(),
                         bookmarkHash: discoveredFile.securityScopedBookmark?.sha256Hex(),
                         urlString: discoveredFile.originalURL.absoluteString
-                    ) {
-                        logger.notice("Duplicate import skipped (cache hit): \(discoveredFile.originalURL.lastPathComponent, privacy: .private(mask: .hash))")
-                        let result = ProcessedFileResult(file: discoveredFile, outcome: .duplicate, duration: 0)
-                        stats.recordLaunch()
-                        stats.recordCompletion(for: result)
-                        if !Self.consumerIsActive(after: continuation.yield(result)) {
-                            isStopped = true
-                        }
-                        continue
-                    }
+                    )
 
-                    // A loaded cache already answers the source checks, so the
-                    // per-file library query is needed only without it, or for a
-                    // source inside the managed folder (the cache has no managed URLs).
-                    let checksLibraryFirst = !loadedCache.isComplete ||
+                    // A loaded cache already answers the source checks for a miss, so
+                    // the per-file library query is needed only without it, for a
+                    // known source, or for a source inside the managed folder (the
+                    // cache has no managed URLs).
+                    let checksLibraryFirst = isKnownSource || !loadedCache.isComplete ||
                         Self.isInside(discoveredFile.originalURL, directory: baseDirectory)
                     group.addTask {
                         await Self.processDiscoveredFile(
