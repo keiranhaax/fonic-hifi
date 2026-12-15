@@ -55,6 +55,10 @@ struct MorphableArtwork: View {
             .lowercased()
     }
 
+    private var backdropAnimation: Animation? {
+        animation == nil ? nil : .easeInOut(duration: DesignTokens.Animation.backdropDuration)
+    }
+
     private var cornerRadius: CGFloat {
         switch style {
         case .compact: size / 4
@@ -106,7 +110,7 @@ struct MorphableArtwork: View {
                             .transition(.opacity)
                     }
                 }
-                .animation(animation?.speed(0.8), value: displayedArtwork?.id)
+                .animation(backdropAnimation, value: displayedArtwork?.id)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             } else if style == .immersive {
@@ -147,7 +151,7 @@ struct MorphableArtwork: View {
     }
 
     private var coverTransition: AnyTransition {
-        if style == .immersive { return holdingCrossfade }
+        if style == .immersive { return holdingCrossfade(duration: DesignTokens.Animation.coverDuration) }
         guard style == .sleeve, animation != nil else { return .opacity }
         return .asymmetric(
             insertion: .opacity.combined(with: .offset(y: 8)),
@@ -206,7 +210,7 @@ struct MorphableArtwork: View {
                     .blur(radius: 32)
                     .overlay(.black.opacity(0.65))
                     .id(artwork.id)
-                    .transition(holdingCrossfade)
+                    .transition(holdingCrossfade(duration: DesignTokens.Animation.backdropDuration))
             }
 
             LinearGradient(
@@ -220,7 +224,7 @@ struct MorphableArtwork: View {
         }
         .frame(width: size, height: height)
         .clipped()
-        .animation(animation, value: displayedArtwork?.id)
+        .animation(backdropAnimation, value: displayedArtwork?.id)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -228,10 +232,10 @@ struct MorphableArtwork: View {
     /// A crossfade with no dip toward the black behind it: the new layer
     /// fades in while the old one stays opaque, and the old one leaves once
     /// the new one covers it.
-    private var holdingCrossfade: AnyTransition {
+    private func holdingCrossfade(duration: Double) -> AnyTransition {
         .asymmetric(
             insertion: .opacity,
-            removal: .opacity.animation(animation?.delay(DesignTokens.Animation.quickFadeDuration))
+            removal: .opacity.animation(animation == nil ? nil : .linear(duration: 0.01).delay(duration))
         )
     }
 

@@ -110,7 +110,7 @@ struct LiquidGlassMiniPlayer: View {
             // The Open Now Playing accessibility value exposes the full metadata.
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             // A new track cross-fades its title and artist.
-            .animation(transitionAnimation, value: audioService.currentTrack?.id)
+            .animation(transitionAnimation == nil ? nil : DesignTokens.Animation.metadata, value: audioService.currentTrack?.id)
         }
     }
 

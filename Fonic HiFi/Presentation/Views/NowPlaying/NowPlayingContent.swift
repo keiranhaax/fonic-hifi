@@ -139,7 +139,7 @@ struct NowPlayingContent: View {
     static func transitionAnimation(reduceMotion: Bool, animationEnabled: Bool) -> Animation? {
         reduceMotion || !animationEnabled
             ? nil
-            : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration)
+            : .easeInOut(duration: DesignTokens.Animation.coverDuration)
     }
 
     private var motionEnabled: Bool {
@@ -1074,7 +1074,7 @@ struct NowPlayingContent: View {
                     .contentTransition(motionEnabled ? .opacity : .identity)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .animation(transitionAnimation, value: audioService.currentTrack?.id)
+            .animation(motionEnabled ? DesignTokens.Animation.metadata : nil, value: audioService.currentTrack?.id)
 
             HStack(spacing: DesignTokens.Spacing.small) {
                 Button {

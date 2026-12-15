@@ -31,6 +31,10 @@ enum DesignTokens {
     }
 
     enum Animation {
+        static let metadata = SwiftUI.Animation.easeOut(duration: 0.2)
+        static let coverDuration = 0.3
+        static let backdropDuration = 0.55
+        static let palette = SwiftUI.Animation.easeInOut(duration: 0.8)
         static let press = SwiftUI.Animation.smooth(duration: 0.14)
         static let feedback = SwiftUI.Animation.snappy(duration: 0.2, extraBounce: 0)
         static let expansion = SwiftUI.Animation.smooth(duration: 0.35)

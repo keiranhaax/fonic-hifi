@@ -47,7 +47,10 @@ struct HomeArtworkBackground: View {
             }
             .frame(width: canvas.size.width, height: canvas.size.height)
             .clipped()
-            .animation(reduceMotion || !animationEnabled ? nil : .easeInOut(duration: 0.6), value: presentation.artwork?.id)
+            .animation(
+                reduceMotion || !animationEnabled ? nil : .easeInOut(duration: DesignTokens.Animation.backdropDuration),
+                value: presentation.artwork?.id
+            )
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)

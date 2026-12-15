@@ -45,15 +45,12 @@ final class DominantColorService: ObservableObject {
     /// The raw dominant color before palette derivation
     private var rawDominantColor: Color = .accentColor
 
-    /// Animation duration for palette transitions
-    private let transitionDuration: Double = 2.5
-
     /// Whether app-authored palette transitions should be suppressed
     private var reduceMotionEnabled = false
     private var artworkDataProvider: ArtworkDataProvider?
 
     var paletteTransitionAnimation: Animation? {
-        reduceMotionEnabled ? nil : .easeInOut(duration: transitionDuration)
+        reduceMotionEnabled ? nil : DesignTokens.Animation.palette
     }
 
     // MARK: - Initialization
