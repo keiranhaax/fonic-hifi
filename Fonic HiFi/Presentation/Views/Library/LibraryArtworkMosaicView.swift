@@ -7,7 +7,7 @@ import SwiftUI
 /// `LibraryView` while this view owns only layout, pagination hooks, and
 /// density interaction.
 @MainActor
-struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: View, Header: View, Footer: View>: View {
+struct LibraryArtworkMosaicView<Item: Identifiable & Equatable & Sendable, TileContent: View, Header: View, Footer: View>: View {
     private let items: [Item]
     private let playCount: (Item) -> Int
     private let tileLabel: (Item) -> String
