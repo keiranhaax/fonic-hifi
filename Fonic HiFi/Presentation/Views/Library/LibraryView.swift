@@ -546,10 +546,9 @@ struct LibraryView: View {
                     Button {
                         selectedAlbum = album
                     } label: {
-                        AlbumEntityTile(album: album)
+                        AlbumEntityTile(album: album, albumZoomNamespace: albumZoomNamespace)
                     }
                         .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
-                        .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
                         .accessibilityElement(children: .combine)
                         .accessibilityLabel("Open album \(album.title) by \(album.albumArtist)")
                         .onAppear {
@@ -1443,6 +1442,7 @@ private struct TrackQualityBadge: View {
 private struct AlbumEntityTile: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let album: AlbumEntity
+    let albumZoomNamespace: Namespace.ID
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1453,6 +1453,7 @@ private struct AlbumEntityTile: View {
                     cornerRadius: DesignTokens.CornerRadius.medium,
                     placeholderIcon: "square.stack"
                 )
+                .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
                 .shadow(radius: 4)
             }
             .aspectRatio(1, contentMode: .fit)

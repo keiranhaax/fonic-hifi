@@ -27,6 +27,7 @@ struct ExpandableAlbumCardTests {
 
         let card = ExpandableAlbumCard(
             album: album,
+            albumZoomNamespace: Namespace().wrappedValue,
             onTap: {}
         )
 

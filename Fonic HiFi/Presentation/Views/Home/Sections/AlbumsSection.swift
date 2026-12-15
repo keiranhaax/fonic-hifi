@@ -11,6 +11,7 @@ import SwiftUI
 struct AlbumsSection: View {
     let title: LocalizedStringKey
     let albums: [Album]
+    let albumZoomNamespace: Namespace.ID
     let onAlbumTap: (Album) -> Void
     @State private var shelfWidth: CGFloat = 0
 
@@ -24,6 +25,7 @@ struct AlbumsSection: View {
                         ExpandableAlbumCard(
                             album: album,
                             availableWidth: shelfWidth,
+                            albumZoomNamespace: albumZoomNamespace,
                             onTap: { onAlbumTap(album) }
                         )
                     }
@@ -36,9 +38,11 @@ struct AlbumsSection: View {
 }
 
 #Preview {
+    @Previewable @Namespace var namespace
     AlbumsSection(
         title: "Albums",
         albums: [],
+        albumZoomNamespace: namespace,
         onAlbumTap: { _ in }
     )
 }

@@ -170,6 +170,7 @@ struct HomeView: View {
     @State private var revisionTracker = HomeLibraryRevisionTracker()
     @State private var isVisible = false
     @State private var selectedArtist: Artist?
+    @Namespace private var albumZoomNamespace
     @State private var selectedAlbum: Album?
     @State private var selectedGenre: GenreSelection?
 
@@ -249,6 +250,7 @@ struct HomeView: View {
             }
             .sheet(item: $selectedAlbum) { album in
                 AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
+                    .navigationTransition(.zoom(sourceID: album.id, in: albumZoomNamespace))
             }
             .sheet(item: $selectedGenre) { selection in
                 GenreTracksView(genre: selection.name)
@@ -389,6 +391,7 @@ struct HomeView: View {
                     AlbumsSection(
                         title: "Albums",
                         albums: albums,
+                        albumZoomNamespace: albumZoomNamespace,
                         onAlbumTap: { album in
                             selectedAlbum = album
                         }

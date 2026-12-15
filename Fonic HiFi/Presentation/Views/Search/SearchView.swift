@@ -78,6 +78,7 @@ struct SearchView: View {
     @State private var isSearching = false
     @State private var standardSearchPresentation = StandardSearchPresentationState()
     @State private var recentSearches: [RecentSearchData] = []
+    @Namespace private var albumZoomNamespace
     @State private var selectedAlbum: Album?
     @State private var selectedArtist: Artist?
     @State private var selectedPlaylist: PlaylistEntity?
@@ -181,6 +182,7 @@ struct SearchView: View {
                         recordRecentSearch(query)
                         playTrackResults(from: track.id, query: query)
                     },
+                    albumZoomNamespace: albumZoomNamespace,
                     onAlbumSelected: { album in
                         recordRecentSearch(displayed.query(for: .albums))
                         openCollection(fetch: { try dataManager?.album(id: album.id) }, selection: $selectedAlbum)
@@ -221,6 +223,7 @@ struct SearchView: View {
         }
         .sheet(item: $selectedAlbum) { album in
             AlbumSheetView(album: album, onPlay: playAlbum, onShuffle: shuffleAlbum)
+                .navigationTransition(.zoom(sourceID: album.id, in: albumZoomNamespace))
         }
         .sheet(item: $selectedArtist) { artist in
             ArtistDetailView(artist: artist, onPlay: playAlbum, onShuffle: shuffleAlbum)
@@ -521,6 +524,7 @@ private struct SearchResultsListView: View {
     /// waits for the new results.
     let isRefreshing: Bool
     let onTrackSelected: (TrackEntity) -> Void
+    let albumZoomNamespace: Namespace.ID
     let onAlbumSelected: (AlbumEntity) -> Void
     let onArtistSelected: (ArtistEntity) -> Void
     let onPlaylistSelected: (PlaylistEntity) -> Void
@@ -554,7 +558,7 @@ private struct SearchResultsListView: View {
                 Section("Albums") {
                     ForEach(results.albums) { album in
                         Button { onAlbumSelected(album) } label: {
-                            AlbumRowView(album: album)
+                            AlbumRowView(album: album, albumZoomNamespace: albumZoomNamespace)
                         }
                         .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
                         .accessibilityElement(children: .combine)
@@ -685,10 +689,12 @@ private struct SearchTrackRow: View {
 
 private struct AlbumRowView: View {
     let album: AlbumEntity
+    let albumZoomNamespace: Namespace.ID
 
     var body: some View {
         HStack(spacing: 12) {
             LazyArtworkView(albumId: album.id, size: 50, cornerRadius: 8)
+                .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(album.title)

@@ -12,6 +12,7 @@ struct ExpandableAlbumCard: View {
     let album: Album
     /// The shelf's visible width; 0 until measured.
     var availableWidth: CGFloat = 0
+    let albumZoomNamespace: Namespace.ID
     let onTap: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The card grows with the text size so names stay readable.
@@ -26,6 +27,7 @@ struct ExpandableAlbumCard: View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.small) {
                 LazyArtworkView(album: album, size: cardWidth, cornerRadius: DesignTokens.CornerRadius.medium)
+                    .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(album.title)
@@ -51,8 +53,10 @@ struct ExpandableAlbumCard: View {
 }
 
 #Preview {
+    @Previewable @Namespace var namespace
     ExpandableAlbumCard(
         album: Album(title: "Sample Album", albumArtist: "Sample Artist"),
+        albumZoomNamespace: namespace,
         onTap: {}
     )
 }

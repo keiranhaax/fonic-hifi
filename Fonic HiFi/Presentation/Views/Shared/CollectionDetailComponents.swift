@@ -505,9 +505,16 @@ struct CollectionSectionLabel: View {
     }
 }
 
+/// Each shelf has its own source space, even when several pages list the same album.
+struct RelatedAlbumSelection<Value: Hashable>: Hashable {
+    let album: Value
+    let namespace: Namespace.ID
+}
+
 struct CollectionAlbumShelf: View {
     let albums: [CollectionAlbumInfo]
-    let select: (UUID) -> Void
+    let select: (UUID, Namespace.ID) -> Void
+    @Namespace private var zoomNamespace
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -520,9 +527,10 @@ struct CollectionAlbumShelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(albums) { album in
-                            Button { select(album.id) } label: {
+                            Button { select(album.id, zoomNamespace) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     LazyArtworkView(albumId: album.id, size: cardWidth, cornerRadius: 10)
+                                        .matchedTransitionSource(id: album.id, in: zoomNamespace)
                                     Text(album.title).font(.subheadline).lineLimit(isAccessibilitySize ? 3 : 2)
                                 }
                                 .frame(width: cardWidth, alignment: .leading)

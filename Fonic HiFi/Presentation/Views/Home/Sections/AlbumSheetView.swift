@@ -15,7 +15,7 @@ struct AlbumSheetView: View {
     let onPlay: (([Track], Int) -> Void)?
     let onShuffle: (([Track]) -> Void)?
     @Environment(\.dismiss) private var dismiss
-    @State private var path: [Album] = []
+    @State private var path: [RelatedAlbumSelection<Album>] = []
     @State private var selectedDetent: PresentationDetent = .fraction(0.67)
 
     init(album: Album, onPlay: (([Track], Int) -> Void)? = nil, onShuffle: (([Track]) -> Void)? = nil) {
@@ -29,8 +29,9 @@ struct AlbumSheetView: View {
             let progress = expansion(in: geometry)
             NavigationStack(path: $path) {
                 page(album, progress: progress)
-                    .navigationDestination(for: Album.self) { related in
-                        page(related, progress: progress)
+                    .navigationDestination(for: RelatedAlbumSelection<Album>.self) { selection in
+                        page(selection.album, progress: progress)
+                            .navigationTransition(.zoom(sourceID: selection.album.id, in: selection.namespace))
                     }
             }
             .sheetFeedback()
@@ -44,13 +45,13 @@ struct AlbumSheetView: View {
         AlbumSheetPage(album: item, onPlay: onPlay, onShuffle: onShuffle, progress: progress, openAlbum: openAlbum, close: { dismiss() })
     }
 
-    private func openAlbum(_ related: Album) {
+    private func openAlbum(_ related: Album, namespace: Namespace.ID) {
         if related.id == album.id {
             path.removeAll()
-        } else if let index = path.firstIndex(where: { $0.id == related.id }) {
+        } else if let index = path.firstIndex(where: { $0.album.id == related.id }) {
             path.removeSubrange((index + 1)...)
         } else {
-            path.append(related)
+            path.append(RelatedAlbumSelection(album: related, namespace: namespace))
         }
     }
 
@@ -77,7 +78,7 @@ private struct AlbumSheetPage: View {
     @State private var barBottom: CGFloat = 0
     @State private var isTitleCollapsed = false
     let progress: CGFloat
-    let openAlbum: (Album) -> Void
+    let openAlbum: (Album, Namespace.ID) -> Void
     let close: () -> Void
 
     init(
@@ -85,7 +86,7 @@ private struct AlbumSheetPage: View {
         onPlay: (([Track], Int) -> Void)? = nil,
         onShuffle: (([Track]) -> Void)? = nil,
         progress: CGFloat,
-        openAlbum: @escaping (Album) -> Void,
+        openAlbum: @escaping (Album, Namespace.ID) -> Void,
         close: @escaping () -> Void
     ) {
         self.progress = progress
@@ -270,9 +271,9 @@ private struct AlbumSheetPage: View {
 private struct RelatedAlbumsSection: View {
     @Query private var albums: [Album]
     @Environment(\.locale) private var locale
-    let openAlbum: (Album) -> Void
+    let openAlbum: (Album, Namespace.ID) -> Void
 
-    init(album: Album, openAlbum: @escaping (Album) -> Void) {
+    init(album: Album, openAlbum: @escaping (Album, Namespace.ID) -> Void) {
         let artist = album.albumArtist
         let albumID = album.id
         _albums = Query(
@@ -283,8 +284,8 @@ private struct RelatedAlbumsSection: View {
     }
 
     var body: some View {
-        CollectionAlbumShelf(albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) }) { id in
-            if let related = albums.first(where: { $0.id == id }) { openAlbum(related) }
+        CollectionAlbumShelf(albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) }) { id, namespace in
+            if let related = albums.first(where: { $0.id == id }) { openAlbum(related, namespace) }
         }
     }
 }

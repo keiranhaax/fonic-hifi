@@ -22,7 +22,7 @@ struct AlbumDetailView: View {
     @State private var relatedAlbums: [AlbumEntity] = []
     @State private var relatedFailed = false
     @State private var relatedRetry = 0
-    @State private var selectedAlbum: AlbumEntity?
+    @State private var selectedAlbum: RelatedAlbumSelection<AlbumEntity>?
     @State private var libraryChanges = 0
     @State private var barBottom: CGFloat = 0
     @State private var isTitleCollapsed = false
@@ -56,8 +56,10 @@ struct AlbumDetailView: View {
                         shuffle: { onPlayAlbum(loadedTracks, true) }
                     )
                     trackContent
-                    CollectionAlbumShelf(albums: relatedAlbums.map { CollectionAlbumInfo(album: $0, locale: locale) }) { id in
-                        selectedAlbum = relatedAlbums.first { $0.id == id }
+                    CollectionAlbumShelf(albums: relatedAlbums.map { CollectionAlbumInfo(album: $0, locale: locale) }) { id, namespace in
+                        if let related = relatedAlbums.first(where: { $0.id == id }) {
+                            selectedAlbum = RelatedAlbumSelection(album: related, namespace: namespace)
+                        }
                     }
                     if relatedFailed {
                         Button("Retry related albums") { relatedRetry &+= 1 }.frame(minHeight: 44)
@@ -107,8 +109,9 @@ struct AlbumDetailView: View {
             }
         }
         .countingLibraryChanges($libraryChanges)
-        .navigationDestination(item: $selectedAlbum) { album in
-            AlbumDetailView(album: album, viewModel: viewModel, onPlayTracks: onPlayTracks, onPlayAlbum: onPlayAlbum)
+        .navigationDestination(item: $selectedAlbum) { selection in
+            AlbumDetailView(album: selection.album, viewModel: viewModel, onPlayTracks: onPlayTracks, onPlayAlbum: onPlayAlbum)
+                .navigationTransition(.zoom(sourceID: selection.album.id, in: selection.namespace))
         }
     }
 
