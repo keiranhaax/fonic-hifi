@@ -36,6 +36,56 @@ final class SignalPathBadgePresentationTests: XCTestCase {
         )
     }
 
+    func testMeasuredSourceWinsOverStoredRateAndDepthOnlyForTheCurrentTrack() {
+        let track = PlayableTrackSnapshot(
+            id: UUID(),
+            resolvedURL: URL(fileURLWithPath: "/tmp/stored.wav"),
+            title: "Stored",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "WAV",
+            duration: 1,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            isLossless: true
+        )
+        let measured = TechnicalReadout(
+            currentTrack: track,
+            signalPath: makeSignalPath(codec: "WAV", sampleRate: 48_000, bitDepth: 32, trackID: track.id)
+        )
+        let stale = TechnicalReadout(
+            currentTrack: track,
+            signalPath: makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24, trackID: UUID())
+        )
+
+        XCTAssertEqual(measured.sampleRate, 48_000)
+        XCTAssertEqual(measured.bitDepth, 32)
+        XCTAssertEqual(stale.sampleRate, 44_100, "Another track's path never overrides the catalog")
+        XCTAssertEqual(stale.bitDepth, 16)
+    }
+
+    func testAnotherTracksPathFillsNothingTheCatalogLacks() {
+        let track = PlayableTrackSnapshot(
+            id: UUID(),
+            resolvedURL: URL(fileURLWithPath: "/tmp/unknown.flac"),
+            title: "Unknown",
+            artist: "Artist",
+            album: "Album",
+            audioFormat: "FLAC",
+            duration: 1,
+            sampleRate: 0,
+            bitDepth: 0,
+            isLossless: true
+        )
+        let stale = TechnicalReadout(
+            currentTrack: track,
+            signalPath: makeSignalPath(codec: "FLAC", sampleRate: 96_000, bitDepth: 24, trackID: UUID())
+        )
+
+        XCTAssertNil(stale.sampleRate)
+        XCTAssertNil(stale.bitDepth)
+    }
+
     func testTechnicalReadoutUsesTrackMetadataWhenEachFieldIsValid() {
         let readout = TechnicalReadout(
             format: "FLAC",

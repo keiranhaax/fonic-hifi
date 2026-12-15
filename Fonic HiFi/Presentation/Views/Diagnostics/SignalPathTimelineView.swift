@@ -86,7 +86,7 @@ struct SignalPathTimelineModel: Equatable {
                 evidence: decoded.map(Self.evidence(for:)) ?? [
                     SignalPathTimelineEvidence(
                         id: "decoded-unavailable",
-                        value: String(localized: "Not available"),
+                        value: String(localized: "Decoded format"),
                         level: .unavailable
                     ),
                 ],
@@ -239,17 +239,17 @@ struct SignalPathTimelineModel: Equatable {
     }
 
     private static func sampleRateValue(_ sampleRate: Double?) -> String {
-        guard isValidSampleRate(sampleRate), let sampleRate else { return String(localized: "Not available") }
+        guard isValidSampleRate(sampleRate), let sampleRate else { return String(localized: "Sample Rate") }
         return LocalizedFormatters.sampleRateKilohertz(sampleRate)
     }
 
     private static func bitDepthValue(_ bitDepth: Int?) -> String {
-        guard isValidBitDepth(bitDepth), let bitDepth else { return String(localized: "Not available") }
+        guard isValidBitDepth(bitDepth), let bitDepth else { return String(localized: "Bit Depth") }
         return String(localized: "\(bitDepth)-bit")
     }
 
     private static func channelValue(_ channels: Int?) -> String {
-        guard isValidChannels(channels), let channels else { return String(localized: "Not available") }
+        guard isValidChannels(channels), let channels else { return String(localized: "Channels") }
         return channelDescription(channels)
     }
 
@@ -433,7 +433,7 @@ struct SignalPathTimelineModel: Equatable {
             return [
                 SignalPathTimelineEvidence(
                     id: "device-unavailable",
-                    value: String(localized: "Not available"),
+                    value: String(localized: "Output device"),
                     level: .unavailable
                 ),
             ]
@@ -454,7 +454,7 @@ struct SignalPathTimelineModel: Equatable {
             SignalPathTimelineEvidence(
                 id: "bit-depths",
                 value: device.supportedBitDepths.isEmpty
-                    ? String(localized: "Not available")
+                    ? String(localized: "Bit Depth")
                     : SignalPathText.bitDepths(device.supportedBitDepths),
                 level: device.supportedBitDepths.isEmpty ? .unavailable : .estimated
             ),
@@ -464,7 +464,7 @@ struct SignalPathTimelineModel: Equatable {
                     ? String(
                         localized: "Up to \(Int(device.maxChannels)) (\(channelDescription(Int(device.maxChannels))))"
                     )
-                    : String(localized: "Not available"),
+                    : String(localized: "Channels"),
                 level: device.maxChannels > 0 ? .estimated : .unavailable
             ),
         ]
@@ -528,7 +528,7 @@ struct SignalPathTimelineModel: Equatable {
         let values = sampleRates
             .filter(isValidSampleRate)
             .map { LocalizedFormatters.sampleRateKilohertz($0) }
-        return values.isEmpty ? String(localized: "Not available") : values.joined(separator: ", ")
+        return values.isEmpty ? String(localized: "Sample Rate") : values.joined(separator: ", ")
     }
 
     private static func deviceSystemImage(_ device: AudioDevice?) -> String {
@@ -756,6 +756,7 @@ struct SignalPathTimelineView: View {
             ForEach(Array(node.issues.enumerated()), id: \.offset) { _, issue in
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
                     Label(SignalPathText.issue(issue), systemImage: "exclamationmark.triangle.fill")
+                        .fixedSize(horizontal: false, vertical: true)
                         .font(.caption)
                         .foregroundStyle(.orange)
                     // What would clear the issue, from the validator's causes.

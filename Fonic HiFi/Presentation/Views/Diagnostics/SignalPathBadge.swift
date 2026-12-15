@@ -3,7 +3,10 @@ import SwiftUI
 /// Technical metadata shown beneath the artist in Now Playing.
 ///
 /// Track snapshots contain compatibility defaults, so each field is validated
-/// independently before falling back to measured/reporting signal-path data.
+/// independently. The format name prefers the track's catalog codec. Rate and
+/// depth prefer the file's own format when the signal path was read for the
+/// track on screen, since the stored values can disagree with the file, and
+/// fall back to the catalog, then to whatever path data there is.
 struct TechnicalReadout: Equatable {
     let format: String?
     let sampleRate: Double?
@@ -20,7 +23,11 @@ struct TechnicalReadout: Equatable {
         currentTrack: PlayableTrackSnapshot?,
         signalPath: SignalPathSnapshot?
     ) {
-        let source = signalPath?.source
+        // A snapshot known to describe another track (the controller publishes
+        // a new track before its path is re-measured) supplies nothing; one
+        // without a track ID is still a fallback.
+        let describesOtherTrack = signalPath?.trackID != nil && signalPath?.trackID != currentTrack?.id
+        let source = describesOtherTrack ? nil : signalPath?.source
         let trackFormat = currentTrack?.audioFormat.trimmingCharacters(in: .whitespacesAndNewlines)
         let specificTrackFormat = Self.specificFormat(trackFormat)
         let sourceFormat = Self.specificFormat(source?.codec)
@@ -35,17 +42,20 @@ struct TechnicalReadout: Equatable {
             format = nil
         }
 
-        let trackRate = currentTrack?.sampleRate
-        if let validTrackRate = Self.validRate(trackRate) {
-            sampleRate = validTrackRate
-        } else {
-            sampleRate = Self.validRate(source?.sampleRate)
-        }
-
-        let trackDepth = currentTrack?.bitDepth ?? 0
-        bitDepth = trackDepth > 0 ? trackDepth : ((source?.bitDepth ?? 0) > 0 ? source?.bitDepth : nil)
+        let pathIsCurrent = currentTrack != nil && signalPath?.trackID == currentTrack?.id
+        let currentSource = pathIsCurrent ? source : nil
+        sampleRate = Self.validRate(currentSource?.sampleRate)
+            ?? Self.validRate(currentTrack?.sampleRate)
+            ?? Self.validRate(source?.sampleRate)
+        bitDepth = Self.validDepth(currentSource?.bitDepth)
+            ?? Self.validDepth(currentTrack?.bitDepth)
+            ?? Self.validDepth(source?.bitDepth)
         isLossless = currentTrack?.isLossless == true
+        // A file whose measured rate disagrees with its stored rate is not
+        // called lossless playback: the pill names the source instead.
+        let catalogRate = Self.validRate(currentTrack?.sampleRate)
         pathIsLosslessAtSourceRate = Self.pathIsLossless(signalPath, trackID: currentTrack?.id, atSourceRate: sampleRate)
+            && (catalogRate == nil || catalogRate == sampleRate)
     }
 
     init(
@@ -152,6 +162,11 @@ struct TechnicalReadout: Equatable {
 
     private static func validRate(_ value: Double?) -> Double? {
         guard let value, value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    private static func validDepth(_ value: Int?) -> Int? {
+        guard let value, value > 0 else { return nil }
         return value
     }
 }
