@@ -166,16 +166,19 @@ struct QueueFeedbackPresenter: ViewModifier {
         center.isTopmost(presenter) ? center.message : nil
     }
 
-    @ViewBuilder
     private var feedback: some View {
-        if let message = shownMessage {
-            QueueFeedbackBanner(message: message)
-                .transition(reduceMotion ? .opacity : .move(edge: presenter == nil ? .top : .bottom).combined(with: .opacity))
-                .task(id: message.id) {
-                    guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
-                    center.dismiss(message.id)
-                }
+        ZStack {
+            if let message = shownMessage {
+                QueueFeedbackBanner(message: message)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: presenter == nil ? -8 : 8)))
+                    .task(id: message.id) {
+                        guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+                        center.dismiss(message.id)
+                    }
+            }
         }
+        // A confirmation must not animate the list or playback controls behind it.
+        .animation(reduceMotion ? nil : DesignTokens.Animation.feedback, value: shownMessage?.id)
     }
 
     func body(content: Content) -> some View {
@@ -190,7 +193,6 @@ struct QueueFeedbackPresenter: ViewModifier {
                 }
             }
         }
-            .animation(reduceMotion ? nil : .snappy, value: shownMessage?.id)
             .hapticFeedback(.success, trigger: confirmations)
             .hapticFeedback(.error, trigger: failures)
             .onChange(of: center.postCount) {
