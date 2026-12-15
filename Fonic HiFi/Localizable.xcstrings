@@ -510,6 +510,9 @@
     "Appearance, animations, haptics, file extensions, and artwork theming return to their defaults, and automatic artwork and details lookups turn off. Audio and equalizer settings stay as they are. Your music library and imported files are not deleted." : {
 
     },
+    "Another audio session has priority. Tap Play when it finishes." : {
+      "comment" : "Playback was denied by iOS because of competing audio."
+    },
     "Apple Music — catalog details and artwork" : {
 
     },

@@ -9,6 +9,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import OSLog
+import UIKit
 
 /// Protocol for audio session management with proper actor isolation
 @MainActor
@@ -50,6 +51,8 @@ public final class AudioSessionManager: NSObject, AudioSessionService, AudioSess
 
     /// Internal state tracking
     private var _isSessionActive = false
+    private var interruptionGeneration: UInt = 0
+    private var deactivationTask: Task<Void, Error>?
     private var hasRegisteredForNotifications = false
     private var interruptionObservationTokens = Set<NotificationCenter.ObservationToken>()
     private var isHandlingMediaServicesReset = false
@@ -99,39 +102,99 @@ public final class AudioSessionManager: NSObject, AudioSessionService, AudioSess
     }
 
     public func activateAudioSession() async throws {
-        guard !_isSessionActive else { return }
+        try await activateAudioSession { try await session.activate(options: []) }
+    }
 
-        do {
-            let didActivate = try await session.activate(options: [])
-
-            guard didActivate else {
-                throw AudioError.sessionConfigurationFailed(
-                    reason: "The system declined audio-session activation"
-                )
-            }
-
-            _isSessionActive = true
-            activationTransitionCount += 1
-            logger.notice(
-                """
-                Audio session activated:
-                category=\(self.session.category.rawValue, privacy: .public)
-                sampleRate=\(self.session.sampleRate, privacy: .public)
-                otherAudioPlaying=\(self.session.isOtherAudioPlaying, privacy: .public)
-                """
-            )
-        } catch {
-            throw AudioError.sessionConfigurationFailed(
-                reason: "Failed to activate session: \(error.localizedDescription)",
-            )
+    func activateAudioSession(using activate: @MainActor () async throws -> Bool) async throws {
+        let generation = interruptionGeneration
+        // A Play arriving during Stop must not reuse a session being released.
+        if let deactivationTask {
+            _ = await deactivationTask.result
+            try Task.checkCancellation()
+            guard generation == interruptionGeneration else { throw CancellationError() }
         }
+        guard !_isSessionActive else { return }
+        let didActivate: Bool
+        do {
+            didActivate = try await activate()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Interruption cancels the pending start but cannot explain a
+            // missing entitlement or another genuine activation failure.
+            if generation == interruptionGeneration { try Task.checkCancellation() }
+            let failure = error as NSError
+            let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError
+            logger.error(
+                """
+                Audio activation failed: code=\(failure.code, privacy: .public) \
+                domain=\(failure.domain, privacy: .private) underlying=\(underlying?.code ?? 0, privacy: .public) \
+                appState=\(UIApplication.shared.applicationState.rawValue, privacy: .public)
+                """
+            )
+            throw Self.activationFailure(failure)
+        }
+
+        // An interruption delivered during activate() owns the newer inactive state.
+        guard generation == interruptionGeneration else { throw CancellationError() }
+        guard didActivate else {
+            try Task.checkCancellation()
+            throw AudioError.sessionConfigurationFailed(reason: "The system declined audio-session activation")
+        }
+
+        _isSessionActive = true
+        activationTransitionCount += 1
+        logger.notice(
+            """
+            Audio session activated:
+            category=\(self.session.category.rawValue, privacy: .public)
+            sampleRate=\(self.session.sampleRate, privacy: .public)
+            otherAudioPlaying=\(self.session.isOtherAudioPlaying, privacy: .public)
+            """
+        )
+    }
+
+    nonisolated static func activationFailure(_ failure: NSError) -> AudioError {
+        // The asynchronous activation API may wrap the original OSStatus.
+        let status: NSError
+        if failure.domain != NSOSStatusErrorDomain,
+           let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSOSStatusErrorDomain {
+            status = underlying
+        } else {
+            status = failure
+        }
+        if status.domain == NSOSStatusErrorDomain {
+            switch AVAudioSession.ErrorCode(rawValue: status.code) {
+            case .cannotInterruptOthers, .insufficientPriority, .siriIsRecording:
+                return .sessionPriorityDenied(code: status.code)
+            default:
+                break
+            }
+        }
+        return .sessionConfigurationFailed(reason: "Activation failed (\(status.code)). \(failure.localizedDescription)")
     }
 
     public func deactivateAudioSession() async throws {
-        guard _isSessionActive else { return }
+        try await deactivateAudioSession { [session] in
+            try await session.deactivate(options: [.notifyOthersOnDeactivation])
+        }
+    }
 
+    func deactivateAudioSession(using deactivate: @escaping @MainActor () async throws -> Bool) async throws {
+        if let deactivationTask { return try await deactivationTask.value }
+        guard _isSessionActive else { return }
+        let task = Task { @MainActor in
+            defer { self.deactivationTask = nil }
+            try await self.finishDeactivation(using: deactivate)
+        }
+        deactivationTask = task
+        try await task.value
+    }
+
+    private func finishDeactivation(using deactivate: @MainActor () async throws -> Bool) async throws {
         do {
-            let didDeactivate = try await session.deactivate(options: [.notifyOthersOnDeactivation])
+            let didDeactivate = try await deactivate()
 
             guard didDeactivate else {
                 throw AudioError.sessionConfigurationFailed(
@@ -259,6 +322,7 @@ public final class AudioSessionManager: NSObject, AudioSessionService, AudioSess
 
     public func handleInterruption(_ interruption: AudioInterruptionType) async {
         if case .began = interruption {
+            interruptionGeneration &+= 1
             _isSessionActive = false
         }
         await delegate?.audioSessionDidInterrupt(interruption)
@@ -498,6 +562,7 @@ public final class AudioSessionManager: NSObject, AudioSessionService, AudioSess
             defer { self.isHandlingMediaServicesReset = false }
 
             let shouldReactivate = self._isSessionActive
+            self.interruptionGeneration &+= 1
             self._isSessionActive = false
 
             // Prevent commands from reaching invalid engine objects while the

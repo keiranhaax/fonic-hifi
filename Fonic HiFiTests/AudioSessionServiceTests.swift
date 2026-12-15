@@ -4,6 +4,93 @@ import MediaPlayer
 import XCTest
 
 final class AudioSessionServiceTests: XCTestCase {
+    func testActivationFailureRecognizesOnlyAudioPriorityErrors() {
+        for code in [AVAudioSession.ErrorCode.cannotInterruptOthers, .insufficientPriority, .siriIsRecording] {
+            let status = NSError(domain: NSOSStatusErrorDomain, code: code.rawValue)
+            let wrapped = NSError(domain: "Test", code: 1, userInfo: [NSUnderlyingErrorKey: status])
+            for failure in [status, wrapped] {
+                XCTAssertEqual(AudioSessionManager.activationFailure(failure), .sessionPriorityDenied(code: code.rawValue))
+            }
+        }
+
+        let unrelated = NSError(domain: "Test", code: AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue)
+        let unavailable = NSError(domain: NSOSStatusErrorDomain, code: AVAudioSession.ErrorCode.cannotStartPlaying.rawValue)
+        for failure in [unrelated, unavailable] {
+            guard case let .sessionConfigurationFailed(reason) = AudioSessionManager.activationFailure(failure) else {
+                return XCTFail("An unrelated or configuration failure must remain visible")
+            }
+            XCTAssertTrue(reason.contains(String(failure.code)))
+        }
+    }
+
+    func testConfigurationFailureTakesPrecedenceOverUnderlyingPriorityError() {
+        let priority = NSError(domain: NSOSStatusErrorDomain, code: AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue)
+        for code in [AVAudioSession.ErrorCode.cannotStartPlaying, .missingEntitlement] {
+            let failure = NSError(domain: NSOSStatusErrorDomain, code: code.rawValue, userInfo: [NSUnderlyingErrorKey: priority])
+            guard case let .sessionConfigurationFailed(reason) = AudioSessionManager.activationFailure(failure) else {
+                return XCTFail("An outer OSStatus must not be lost")
+            }
+            XCTAssertTrue(reason.contains(String(code.rawValue)))
+        }
+    }
+
+    @MainActor
+    func testInterruptionDuringActivationLeavesSessionInactive() async throws {
+        let manager = AudioSessionManager(notificationCenter: NotificationCenter())
+        do {
+            try await manager.activateAudioSession {
+                await manager.handleInterruption(.began)
+                return true
+            }
+            XCTFail("The stale activation should be cancelled")
+        } catch is CancellationError {}
+        let active = await manager.isSessionActive
+        XCTAssertFalse(active)
+        XCTAssertEqual(manager.activationTransitionCount, 0)
+        try await manager.activateAudioSession { true }
+        XCTAssertEqual(manager.activationTransitionCount, 1)
+    }
+
+    @MainActor
+    func testNewActivationWaitsForDeactivationInFlight() async throws {
+        let manager = AudioSessionManager(notificationCenter: NotificationCenter())
+        try await manager.activateAudioSession { true }
+        var play: Task<Void, Error>?
+        try await manager.deactivateAudioSession {
+            play = Task.immediate { @MainActor in
+                try await manager.activateAudioSession { true }
+            }
+            return true
+        }
+        try await play?.value
+        let active = await manager.isSessionActive
+        XCTAssertTrue(active)
+        XCTAssertEqual(manager.deactivationTransitionCount, 1)
+        XCTAssertEqual(manager.activationTransitionCount, 2)
+    }
+
+    @MainActor
+    func testConfigurationFailureDuringInterruptionRemainsVisible() async {
+        let manager = AudioSessionManager(notificationCenter: NotificationCenter())
+        for code in [AVAudioSession.ErrorCode.cannotStartPlaying, .missingEntitlement] {
+            do {
+                try await Task { @MainActor in
+                    try await manager.activateAudioSession {
+                        await manager.handleInterruption(.began)
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        throw NSError(domain: NSOSStatusErrorDomain, code: code.rawValue)
+                    }
+                }.value
+                XCTFail("Expected a configuration failure")
+            } catch let AudioError.sessionConfigurationFailed(reason) {
+                XCTAssertTrue(reason.contains(String(code.rawValue)))
+            } catch {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(manager.activationTransitionCount, 0)
+    }
+
     func testRouteChangeReasonMappingMatchesAVFoundationCases() {
         let expectations: [(AVAudioSession.RouteChangeReason, AudioRouteChangeReason)] = [
             (.newDeviceAvailable, .newDeviceAvailable),

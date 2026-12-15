@@ -27,6 +27,9 @@ public enum AudioError: LocalizedError, Sendable, Equatable {
     /// Failed to configure audio session
     case sessionConfigurationFailed(reason: String)
 
+    /// iOS refused activation because another session has priority.
+    case sessionPriorityDenied(code: Int)
+
     /// The operation was cancelled
     case cancelled
 
@@ -69,6 +72,9 @@ public enum AudioError: LocalizedError, Sendable, Equatable {
 
         case let .sessionConfigurationFailed(reason):
             "Failed to configure audio session: \(reason)"
+
+        case .sessionPriorityDenied:
+            String(localized: "Another audio session has priority. Tap Play when it finishes.")
 
         case .cancelled:
             "Operation was cancelled"
