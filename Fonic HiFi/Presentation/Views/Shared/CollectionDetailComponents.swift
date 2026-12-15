@@ -163,6 +163,13 @@ struct AlbumHeroHeader: View {
     var body: some View {
         AlbumHeaderLayout(expansion: effectiveExpansion, isCompactHeight: verticalSizeClass == .compact) {
             CollectionArtwork(source: .album(albumID), expansion: effectiveExpansion)
+                .scrollTransition(
+                    topLeading: reduceMotion || dynamicTypeSize.isAccessibilitySize ? .identity : .interactive,
+                    bottomTrailing: .identity,
+                    axis: .vertical
+                ) { cover, phase in
+                    cover.scaleEffect(phase.isIdentity ? 1 : 0.96, anchor: .bottom)
+                }
                 .accessibilityHidden(false)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Album artwork")

@@ -14,6 +14,7 @@ struct ExpandableAlbumCard: View {
     var availableWidth: CGFloat = 0
     let albumZoomNamespace: Namespace.ID
     let onTap: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The card grows with the text size so names stay readable.
     @ScaledMetric(relativeTo: .subheadline) private var scaledWidth: CGFloat = 140
@@ -27,6 +28,9 @@ struct ExpandableAlbumCard: View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.small) {
                 LazyArtworkView(album: album, size: cardWidth, cornerRadius: DesignTokens.CornerRadius.medium)
+                    .scrollTransition(reduceMotion ? .identity : .interactive, axis: .horizontal) { cover, phase in
+                        cover.scaleEffect(phase.isIdentity ? 1 : 0.96)
+                    }
                     .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
 
                 VStack(alignment: .leading, spacing: 2) {

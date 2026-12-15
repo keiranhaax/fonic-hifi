@@ -74,6 +74,7 @@ struct LibraryView: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Namespace private var albumZoomNamespace
+    @Namespace private var albumLayoutNamespace
 
     @AppStorage(LibraryLayoutPreferenceKey.viewModeTracks)
     private var tracksViewModeRaw = LibraryViewMode.standard.rawValue
@@ -426,7 +427,10 @@ struct LibraryView: View {
         ZStack {
             sectionContent(for: tab)
         }
-        .animation(stateChangeAnimation, value: viewMode(for: tab.section))
+        .animation(
+            tab == .albums && !reduceMotion ? DesignTokens.Animation.expansion : stateChangeAnimation,
+            value: viewMode(for: tab.section)
+        )
         .animation(stateChangeAnimation, value: viewModel.contentIdentity(for: tab.section))
     }
 
@@ -546,7 +550,11 @@ struct LibraryView: View {
                     Button {
                         selectedAlbum = album
                     } label: {
-                        AlbumEntityTile(album: album, albumZoomNamespace: albumZoomNamespace)
+                        AlbumEntityTile(
+                            album: album,
+                            albumZoomNamespace: albumZoomNamespace,
+                            albumLayoutNamespace: albumLayoutNamespace
+                        )
                     }
                         .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
                         .accessibilityElement(children: .combine)
@@ -739,9 +747,10 @@ struct LibraryView: View {
                     cornerRadius: 0,
                     placeholderIcon: "square.stack"
                 )
+                .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
+                .matchedGeometryEffect(id: album.id, in: albumLayoutNamespace, properties: .position)
             }
             .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
-            .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
         }
         .id(viewModel.contentIdentity(for: .albums))
     }
@@ -1443,6 +1452,7 @@ private struct AlbumEntityTile: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let album: AlbumEntity
     let albumZoomNamespace: Namespace.ID
+    let albumLayoutNamespace: Namespace.ID
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1454,6 +1464,7 @@ private struct AlbumEntityTile: View {
                     placeholderIcon: "square.stack"
                 )
                 .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
+                .matchedGeometryEffect(id: album.id, in: albumLayoutNamespace, properties: .position)
                 .shadow(radius: 4)
             }
             .aspectRatio(1, contentMode: .fit)

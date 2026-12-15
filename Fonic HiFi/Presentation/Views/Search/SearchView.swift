@@ -613,7 +613,9 @@ private struct SearchResultsListView: View {
         .hapticFeedback(.impact(weight: .light), trigger: trackPlayTaps)
         // The previous search's rows dim while a newer search runs, and the
         // spinner sits at the top, where it shows without scrolling.
-        .opacity(isRefreshing ? 0.65 : 1)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.metadata) { list in
+            list.opacity(isRefreshing ? 0.65 : 1)
+        }
         .overlay(alignment: .top) {
             if showsStale {
                 ProgressView()

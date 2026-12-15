@@ -1426,6 +1426,32 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         )
     }
 
+    func testAlbumLayoutSwitchKeepsTheSelectedCoverReachable() {
+        let app = launchPreviewApp(arguments: [
+            "-UITestQueueData", "-UITestCollectionData", "-UITestArtwork", "-UITestResetQueuePersistence"
+        ])
+        let library = tabButton("Library", in: app)
+        XCTAssertTrue(library.waitForExistence(timeout: 10))
+        library.tap()
+        app.buttons["Albums"].tap()
+        let album = app.buttons["Open album Semantic Album by Semantic Artist"]
+        XCTAssertTrue(album.waitForExistence(timeout: 5))
+
+        for mode in ["Artwork", "Default"] {
+            app.buttons["LibraryMoreMenu"].tap()
+            let option = app.buttons[mode]
+            XCTAssertTrue(option.waitForExistence(timeout: 3))
+            option.tap()
+            XCTAssertTrue(album.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            attachScreenshot(of: app, named: "Albums - \(mode)")
+            album.tap()
+            let detail = app.navigationBars["Semantic Album"]
+            XCTAssertTrue(detail.waitForExistence(timeout: 5))
+            detail.buttons["Library"].tap()
+            XCTAssertTrue(detail.waitForNonExistence(timeout: 5))
+        }
+    }
+
     func testLibraryCollectionsExposeSemanticDetailActions() throws {
         let app = launchPreviewApp(arguments: ["-UITestLibraryData"])
         let libraryTab = tabButton("Library", in: app)
