@@ -193,5 +193,27 @@ final class UICharacterEnhancementTests: XCTestCase {
         XCTAssertEqual(transport.label, "Play")
         XCTAssertEqual(transport.frame, transportFrame)
         capture("Now Playing - Paused Scrubbing", in: app)
+
+        // Drag back by the same width, lifting away from the bar partway.
+        // The fine portion should leave us well above the original position.
+        let start = progress.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.5))
+        start.press(
+            forDuration: 0.1,
+            thenDragTo: start.withOffset(CGVector(dx: -progress.frame.width * 0.45, dy: -112)),
+            withVelocity: .slow,
+            thenHoldForDuration: 0.3
+        )
+        let finePosition = XCTNSPredicateExpectation(
+            predicate: NSPredicate { object, _ in
+                guard let value = (object as? XCUIElement)?.value as? String,
+                      let number = value.split(separator: " ").first,
+                      let seconds = Int(number) else { return false }
+                return (6...19).contains(seconds)
+            },
+            object: progress
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [finePosition], timeout: 5), .completed)
+        XCTAssertEqual(transport.label, "Play")
+        XCTAssertEqual(transport.frame, transportFrame)
     }
 }

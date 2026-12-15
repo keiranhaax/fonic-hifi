@@ -35,8 +35,8 @@ struct CustomProgressSlider: View {
     /// Off when nothing loaded can seek; the bar then shows its position only.
     @Environment(\.isEnabled) private var isEnabled
 
-    @State private var isDragging = false
-    @State private var dragStartProgress: Double?
+    @State private var scrub: Scrub?
+    private var isDragging: Bool { scrub != nil }
     @State private var trackWidth: CGFloat = 1 // Avoid division by zero
     /// Haptic trigger, advanced when a scrub picks the thumb up and when it
     /// lets go. A scrub the system cancels stays silent.
@@ -47,9 +47,7 @@ struct CustomProgressSlider: View {
     /// Fraction moved by one VoiceOver adjustment when the duration is unknown.
     static let accessibilityFallbackStep = 0.05
 
-    private var thumbSize: CGFloat {
-        isDragging ? 18 : 12
-    }
+    private static let thumbDiameter: CGFloat = 18
 
     private var trackHeight: CGFloat {
         isDragging ? 10 : 6
@@ -90,15 +88,17 @@ struct CustomProgressSlider: View {
             // Filled track
             Capsule()
                 .fill(Color.white)
-                .frame(width: max(0, trackWidth * progress), height: trackHeight)
+                .frame(height: trackHeight)
                 .animation(dragAnimation, value: isDragging)
+                .frame(width: max(0, trackWidth * progress))
 
             // Thumb - always visible, expands on drag
             Circle()
                 .fill(Color.white)
-                .frame(width: thumbSize, height: thumbSize)
-                .offset(x: thumbOffset)
+                .frame(width: Self.thumbDiameter, height: Self.thumbDiameter)
+                .scaleEffect(isDragging ? 1 : 2.0 / 3)
                 .animation(dragAnimation, value: isDragging)
+                .offset(x: max(0, trackWidth - Self.thumbDiameter) * progress)
 
             // A-B Loop markers
             if let loopState = abLoopState,
@@ -139,6 +139,22 @@ struct CustomProgressSlider: View {
             trackWidth = width
         }
         .gesture(HorizontalScrubGesture(onPhase: handleScrub))
+        .overlay(alignment: .bottom) {
+            if let scrub {
+                let hint: LocalizedStringKey = scrub.isFine ? "Fine scrubbing" : "Slide up for fine scrubbing"
+                Text(hint)
+                    .font(.caption.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black, in: Capsule())
+                    .offset(y: -46)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
         .hapticFeedback(.impact(weight: .light), trigger: scrubFeedbackTrigger)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Playback progress")
@@ -156,45 +172,64 @@ struct CustomProgressSlider: View {
             case .decrement: steps = -1
             @unknown default: return
             }
-            progress = Self.adjustedProgress(progress, steps: steps, duration: duration)
-            onEditingChanged(true)
-            onEditingChanged(false)
+            adjust(steps: steps, seconds: Self.accessibilityStepSeconds)
+        }
+        .accessibilityAction(named: "Seek back 1 second") {
+            adjust(steps: -1, seconds: 1)
+        }
+        .accessibilityAction(named: "Seek forward 1 second") {
+            adjust(steps: 1, seconds: 1)
         }
     }
 
-    private var thumbOffset: CGFloat {
-        // Calculate offset so thumb center follows progress
-        // At progress 0: thumb left edge at 0 (center at thumbSize/2)
-        // At progress 1: thumb right edge at trackWidth (center at trackWidth - thumbSize/2)
-        let availableTrackLength = trackWidth - thumbSize
-        return availableTrackLength * progress
+    private func adjust(steps: Int, seconds: TimeInterval) {
+        guard isEnabled, !isDragging else { return }
+        onEditingChanged(true)
+        progress = Self.adjustedProgress(progress, steps: steps, duration: duration, seconds: seconds)
+        onEditingChanged(false)
+    }
+
+    struct Scrub {
+        let start: Double
+        private(set) var isFine = false
+        private var previousX: CGFloat = 0
+
+        init(start: Double) {
+            self.start = start
+        }
+
+        /// Change the gain only for new movement. A small gap between entering
+        /// and leaving precision mode prevents chatter near the boundary.
+        mutating func update(progress: Double, translation: CGPoint, trackWidth: CGFloat) -> Double {
+            guard translation.x.isFinite, translation.y.isFinite else { return progress }
+            isFine = translation.y <= (isFine ? -32 : -48)
+            let delta = translation.x - previousX
+            previousX = translation.x
+            return CustomProgressSlider.scrubbedProgress(
+                from: progress, translation: isFine ? delta / 4 : delta, trackWidth: trackWidth
+            )
+        }
     }
 
     private func handleScrub(_ phase: HorizontalScrubGesture.Phase) {
         switch phase {
         case let .changed(translation):
-            guard isEnabled || dragStartProgress != nil else { return }
-            let start: Double
-            if let dragStartProgress {
-                start = dragStartProgress
-            } else {
-                start = progress
-                dragStartProgress = start
-                isDragging = true
+            guard isEnabled || isDragging else { return }
+            if !isDragging {
                 scrubFeedbackTrigger += 1
                 onEditingChanged(true)
             }
-            progress = Self.scrubbedProgress(from: start, translation: translation, trackWidth: trackWidth)
+            var current = scrub ?? Scrub(start: progress)
+            progress = current.update(progress: progress, translation: translation, trackWidth: trackWidth)
+            scrub = current
         case .ended:
-            guard dragStartProgress != nil else { return }
-            dragStartProgress = nil
-            isDragging = false
+            guard isDragging else { return }
+            scrub = nil
             scrubFeedbackTrigger += 1
             onEditingChanged(false)
         case .cancelled:
-            guard let start = dragStartProgress else { return }
-            dragStartProgress = nil
-            isDragging = false
+            guard let start = scrub?.start else { return }
+            scrub = nil
             progress = start
             if let onEditingCancelled {
                 onEditingCancelled()
@@ -218,16 +253,18 @@ struct CustomProgressSlider: View {
 
     /// Progress after dragging `translation` points from `start` along a
     /// track `trackWidth` points wide, clamped to the track.
-    static func scrubbedProgress(from start: Double, translation: CGFloat, trackWidth: CGFloat) -> Double {
+    nonisolated static func scrubbedProgress(from start: Double, translation: CGFloat, trackWidth: CGFloat) -> Double {
         guard trackWidth > 0, translation.isFinite else { return clamped(start) }
         return clamped(start + Double(translation / trackWidth))
     }
 
     /// Progress after `steps` VoiceOver adjustments: a fixed number of
     /// seconds each when the duration is known, otherwise a fixed fraction.
-    static func adjustedProgress(_ progress: Double, steps: Int, duration: TimeInterval?) -> Double {
+    static func adjustedProgress(
+        _ progress: Double, steps: Int, duration: TimeInterval?, seconds: TimeInterval = accessibilityStepSeconds
+    ) -> Double {
         let step = if let duration, duration.isFinite, duration > 0 {
-            accessibilityStepSeconds / duration
+            seconds / duration
         } else {
             accessibilityFallbackStep
         }
@@ -301,7 +338,7 @@ struct CustomProgressSlider: View {
         )
     }
 
-    private static func clamped(_ value: Double) -> Double {
+    nonisolated private static func clamped(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
         return min(1, max(0, value))
     }
@@ -314,8 +351,7 @@ struct CustomProgressSlider: View {
 /// transition's swipe-down dismissal and surrounding scroll views keep it.
 private struct HorizontalScrubGesture: UIGestureRecognizerRepresentable {
     enum Phase {
-        /// Horizontal translation in points since the touch went down.
-        case changed(translation: CGFloat)
+        case changed(translation: CGPoint)
         case ended
         case cancelled
     }
@@ -338,7 +374,7 @@ private struct HorizontalScrubGesture: UIGestureRecognizerRepresentable {
         case .began, .changed, .ended:
             // UIKit can deliver the last movement with the release.
             if let translation = context.converter.localTranslation {
-                onPhase(.changed(translation: translation.x))
+                onPhase(.changed(translation: translation))
             }
             if recognizer.state == .ended { onPhase(.ended) }
         case .cancelled, .failed:

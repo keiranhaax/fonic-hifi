@@ -209,6 +209,44 @@ final class NowPlayingFormattingTests: XCTestCase {
         XCTAssertEqual(CustomProgressSlider.scrubbedProgress(from: 0.3, translation: 0, trackWidth: 100), 0.3)
     }
 
+    func testPrecisionScrubChangesOnlyNewHorizontalMovementAndKeepsCancelPosition() {
+        var drag = CustomProgressSlider.Scrub(start: 0.25)
+        var position = drag.start
+        func move(_ x: CGFloat, _ y: CGFloat) {
+            position = drag.update(progress: position, translation: CGPoint(x: x, y: y), trackWidth: 200)
+        }
+        move(50, 0)
+        XCTAssertEqual(position, 0.5)
+        move(50, -52)
+        XCTAssertTrue(drag.isFine)
+        XCTAssertEqual(position, 0.5)
+        move(90, -42)
+        XCTAssertEqual(position, 0.55, accuracy: 0.0001)
+        move(90, -12)
+        XCTAssertFalse(drag.isFine)
+        XCTAssertEqual(position, 0.55, accuracy: 0.0001)
+        move(80, 0)
+        XCTAssertEqual(position, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(drag.start, 0.25)
+    }
+
+    func testScrubReversesImmediatelyAtTheEndAndIgnoresDuplicateRelease() {
+        var drag = CustomProgressSlider.Scrub(start: 0.98)
+        let end = drag.update(progress: drag.start, translation: CGPoint(x: 20, y: 0), trackWidth: 100)
+        XCTAssertEqual(end, 1)
+        let reversal = CGPoint(x: 16, y: 0)
+        let position = drag.update(progress: end, translation: reversal, trackWidth: 100)
+        XCTAssertEqual(position, 0.96, accuracy: 0.0001)
+        XCTAssertEqual(drag.update(progress: position, translation: reversal, trackWidth: 100), position)
+    }
+
+    func testFineVoiceOverActionsSeekByOneSecondAndClampAtTheEdges() {
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.25, steps: 1, duration: 100, seconds: 1), 0.26)
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.25, steps: -1, duration: 100, seconds: 1), 0.24)
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.99, steps: 1, duration: 8, seconds: 1), 1)
+        XCTAssertEqual(CustomProgressSlider.adjustedProgress(0.01, steps: -1, duration: 8, seconds: 1), 0)
+    }
+
     func testOnlyMostlyHorizontalDragsBeginScrubbing() {
         XCTAssertTrue(CustomProgressSlider.beginsScrub(translation: CGPoint(x: 12, y: 3), velocity: .zero))
         XCTAssertTrue(CustomProgressSlider.beginsScrub(translation: CGPoint(x: -12, y: 3), velocity: .zero))
