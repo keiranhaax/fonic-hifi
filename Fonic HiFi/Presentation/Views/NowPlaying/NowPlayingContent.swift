@@ -63,6 +63,7 @@ struct NowPlayingContent: View {
     /// Whether the sleeve cover sits at its smaller, paused size. Latched;
     /// see `sleeveRests(after:resting:)`.
     @State private var sleeveRests = false
+    @State private var coverSwipe: CoverSwipe?
 
     #if targetEnvironment(simulator)
     /// Simulator-only volume state. The simulator has no system volume service,
@@ -251,6 +252,7 @@ struct NowPlayingContent: View {
             }
         }
         .onChange(of: showingLyrics) { wasShowing, isShowing in
+            coverSwipe = nil
             logger.info("Lyrics toggled: \(isShowing, privacy: .public)")
             if wasShowing, !isShowing {
                 overflowMenuFocused = true
@@ -258,6 +260,7 @@ struct NowPlayingContent: View {
         }
         // Lyrics belong to one track: a new track starts with them closed.
         .onChange(of: audioService.currentTrack?.id) { _, _ in
+            coverSwipe = nil
             showingLyrics = false
         }
         .task(id: audioService.currentTrack?.id) {
@@ -991,7 +994,8 @@ struct NowPlayingContent: View {
                 size: side,
                 style: .immersive,
                 animation: transitionAnimation,
-                canvasHeight: canvasHeight
+                canvasHeight: canvasHeight,
+                swipeProgress: coverTravel
             )
             .overlay(alignment: .top) {
                 // Lyrics read on the dimmed cover instead of on a glass panel.
@@ -1034,7 +1038,8 @@ struct NowPlayingContent: View {
                 MorphableArtwork(
                     size: artworkSize,
                     style: .sleeve,
-                    animation: transitionAnimation
+                    animation: transitionAnimation,
+                    swipeProgress: coverTravel
                 )
                 // The sleeve settles back a little while paused. Full size
                 // with Reduce Motion or the animations setting off.
@@ -1050,6 +1055,59 @@ struct NowPlayingContent: View {
         )
         .accessibilityHint("Shows details for the current track")
         .accessibilityIdentifier("NowPlayingArtwork")
+        .overlay(alignment: .trailing) {
+            if let coverSwipe, coverSwipe.progress > 0 {
+                Image(systemName: "forward.fill")
+                    .font(.headline)
+                    .foregroundStyle(.black)
+                    .frame(width: 40, height: 40)
+                    .background(.white, in: Circle())
+                    .padding(.trailing, 10)
+                    .opacity(0.35 + 0.65 * coverSwipe.progress)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .gesture(PlaybackPanGesture(leftOnly: true, onPhase: handleCoverSwipe))
+        .accessibilityActions {
+            if audioService.queueState.hasManualNext {
+                Button("Next track", action: playNext)
+            }
+        }
+        .onChange(of: audioService.queueState.hasManualNext) { _, available in
+            if !available { coverSwipe = nil }
+        }
+        .onDisappear { coverSwipe = nil }
+    }
+
+    private var coverTravel: CGFloat {
+        motionEnabled ? coverSwipe?.progress ?? 0 : 0
+    }
+
+    private func handleCoverSwipe(_ phase: PlaybackPanGesture.Phase) {
+        let queue = audioService.queueState
+        switch phase {
+        case let .changed(translation, began):
+            if began, !showingLyrics, queue.hasManualNext,
+               let entry = queue.currentTrack, let track = audioService.currentTrack {
+                coverSwipe = CoverSwipe(
+                    entryID: entry.entryID, trackID: track.id,
+                    width: usesImmersiveArtwork ? containerSize.width : artworkSize,
+                    translation: translation
+                )
+            } else {
+                coverSwipe?.translation = translation
+            }
+        case let .ended(velocity):
+            let advance = coverSwipe?.shouldAdvance(
+                velocity: velocity, entryID: queue.currentTrack?.entryID,
+                trackID: audioService.currentTrack?.id, hasNext: queue.hasManualNext
+            ) == true
+            withAnimation(advance ? feedbackAnimation : sleeveAnimation) { coverSwipe = nil }
+            if advance { playNext() }
+        case .cancelled:
+            withAnimation(sleeveAnimation) { coverSwipe = nil }
+        }
     }
 
     // MARK: - Track Info

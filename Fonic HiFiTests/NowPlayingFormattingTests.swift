@@ -28,6 +28,32 @@ final class NowPlayingFormattingTests: XCTestCase {
         XCTAssertNil(NowPlayingContent.overflowBadge(sleepTimerRemainingSeconds: nil, speed: 1.0, locale: english))
     }
 
+    func testCoverSwipeRequiresLeftwardIntentAndAReleaseOnTheSameEntry() {
+        let entry = UUID()
+        let track = UUID()
+        var swipe = CoverSwipe(entryID: entry, trackID: track, width: 400, translation: CGPoint(x: -112, y: 4))
+        func accepts(_ velocity: CGPoint = .zero) -> Bool {
+            swipe.shouldAdvance(velocity: velocity, entryID: entry, trackID: track, hasNext: true)
+        }
+        XCTAssertTrue(accepts())
+        XCTAssertEqual(swipe.progress, 1)
+        XCTAssertFalse(accepts(CGPoint(x: 420, y: 0)), "Reversing cancels a long drag")
+        XCTAssertFalse(swipe.shouldAdvance(velocity: .zero, entryID: UUID(), trackID: track, hasNext: true))
+        XCTAssertFalse(swipe.shouldAdvance(velocity: .zero, entryID: entry, trackID: UUID(), hasNext: true))
+        XCTAssertFalse(swipe.shouldAdvance(velocity: .zero, entryID: entry, trackID: track, hasNext: false))
+        swipe.translation = CGPoint(x: -40, y: 0)
+        XCTAssertFalse(accepts())
+        XCTAssertTrue(accepts(CGPoint(x: -900, y: 0)))
+        swipe.translation = CGPoint(x: -15, y: 0)
+        XCTAssertFalse(accepts(CGPoint(x: -900, y: 0)))
+        swipe.translation = CGPoint(x: -112, y: 120)
+        XCTAssertFalse(accepts())
+        swipe.translation = CGPoint(x: 120, y: 0)
+        XCTAssertFalse(accepts())
+        XCTAssertFalse(CoverSwipe.begins(translation: .zero, velocity: CGPoint(x: 0, y: 800)))
+        XCTAssertTrue(CoverSwipe.begins(translation: .zero, velocity: CGPoint(x: -800, y: 5)))
+    }
+
     func testHeaderDragClosesOnlyOnAMostlyVerticalDownwardPull() {
         XCTAssertTrue(NowPlayingContent.headerDragDismisses(
             translation: CGSize(width: 4, height: 90), predictedEnd: CGSize(width: 4, height: 90)

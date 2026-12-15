@@ -155,6 +155,44 @@ final class UICharacterEnhancementTests: XCTestCase {
         }
     }
 
+    func testCoverWithAnimationsOffStillSwipesAndDismissesVertically() {
+        let app = launchApp(arguments: ["-showNowPlayingAnimation", "NO"])
+        openPlayer(in: app)
+        let cover = app.buttons["NowPlayingArtwork"]
+        XCTAssertTrue(cover.waitForExistence(timeout: 5))
+        cover.swipeLeft()
+        assertPlayerTitle("Second Movement", in: app)
+        cover.swipeDown()
+        XCTAssertTrue(app.buttons["DismissNowPlayingButton"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Open Now Playing"].isHittable)
+    }
+
+    func testCoverSwipeAdvancesOnceAndStopsAtTheEndOfTheQueue() {
+        let app = launchApp()
+        openPlayer(in: app)
+        let cover = app.buttons["NowPlayingArtwork"]
+        XCTAssertTrue(cover.waitForExistence(timeout: 5))
+        assertPlayerTitle("Semantic Track", in: app)
+
+        let start = cover.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.6))
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: -34, dy: 0)),
+                    withVelocity: .slow, thenHoldForDuration: 0.3)
+        assertPlayerTitle("Semantic Track", in: app)
+        for title in ["Second Movement", "Night Signal", "Uncovered Track"] {
+            cover.swipeLeft(velocity: .slow)
+            assertPlayerTitle(title, in: app)
+            XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].isHittable)
+        }
+
+        let next = app.buttons["Next track"]
+        XCTAssertTrue(next.wait(for: \.isEnabled, toEqual: false, timeout: 5))
+        cover.swipeLeft()
+        assertPlayerTitle("Uncovered Track", in: app)
+        XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].wait(for: \.label, toEqual: "Pause", timeout: 5))
+        cover.tap()
+        XCTAssertTrue(app.navigationBars["Track Details"].waitForExistence(timeout: 5))
+    }
+
     func testScrubbingKeepsPausedTransportAnchored() {
         let app = launchApp()
         let featured = app.buttons["HomeFeaturedTrack"]

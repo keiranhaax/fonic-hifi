@@ -26,6 +26,7 @@ struct MorphableArtwork: View {
     /// Immersive style only: how far the tinted backdrop reaches below the top
     /// of the cover, which itself stays a `size` square.
     var canvasHeight: CGFloat?
+    var swipeProgress: CGFloat = 0
 
     @EnvironmentObject private var audioService: AudioEngineFacade
     @Environment(\.artworkService) private var artworkService
@@ -101,6 +102,9 @@ struct MorphableArtwork: View {
         }
         .frame(width: size, height: size)
         .animation(animation, value: displayedArtwork?.id)
+        // Only the cover follows the hand. Its backdrop and hit area stay put.
+        .offset(x: -min(size * 0.20, 64) * swipeProgress)
+        .clipped()
         .background(alignment: .top) {
             if style == .sleeve, !reduceTransparency {
                 ZStack {

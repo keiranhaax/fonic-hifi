@@ -13,7 +13,6 @@
 //
 
 import SwiftUI
-import UIKit
 
 @MainActor
 struct CustomProgressSlider: View {
@@ -138,7 +137,7 @@ struct CustomProgressSlider: View {
         } action: { width in
             trackWidth = width
         }
-        .gesture(HorizontalScrubGesture(onPhase: handleScrub))
+        .gesture(PlaybackPanGesture(leftOnly: false, onPhase: handleScrub))
         .overlay(alignment: .bottom) {
             if let scrub {
                 let hint: LocalizedStringKey = scrub.isFine ? "Fine scrubbing" : "Slide up for fine scrubbing"
@@ -211,9 +210,9 @@ struct CustomProgressSlider: View {
         }
     }
 
-    private func handleScrub(_ phase: HorizontalScrubGesture.Phase) {
+    private func handleScrub(_ phase: PlaybackPanGesture.Phase) {
         switch phase {
-        case let .changed(translation):
+        case let .changed(translation, _):
             guard isEnabled || isDragging else { return }
             if !isDragging {
                 scrubFeedbackTrigger += 1
@@ -341,68 +340,6 @@ struct CustomProgressSlider: View {
     nonisolated private static func clamped(_ value: Double) -> Double {
         guard value.isFinite else { return 0 }
         return min(1, max(0, value))
-    }
-}
-
-// MARK: - Horizontal Scrub Gesture
-
-/// A one-finger pan that begins only for mostly horizontal movement. A
-/// vertical swipe that starts on the bar fails this gesture, so the zoom
-/// transition's swipe-down dismissal and surrounding scroll views keep it.
-private struct HorizontalScrubGesture: UIGestureRecognizerRepresentable {
-    enum Phase {
-        case changed(translation: CGPoint)
-        case ended
-        case cancelled
-    }
-
-    let onPhase: (Phase) -> Void
-
-    func makeCoordinator(converter _: CoordinateSpaceConverter) -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
-        let recognizer = UIPanGestureRecognizer()
-        recognizer.maximumNumberOfTouches = 1
-        recognizer.delegate = context.coordinator
-        return recognizer
-    }
-
-    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
-        switch recognizer.state {
-        case .began, .changed, .ended:
-            // UIKit can deliver the last movement with the release.
-            if let translation = context.converter.localTranslation {
-                onPhase(.changed(translation: translation))
-            }
-            if recognizer.state == .ended { onPhase(.ended) }
-        case .cancelled, .failed:
-            onPhase(.cancelled)
-        default:
-            break
-        }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
-            return CustomProgressSlider.beginsScrub(
-                translation: pan.translation(in: pan.view),
-                velocity: pan.velocity(in: pan.view)
-            )
-        }
-
-        /// Scrolling and swipe-to-dismiss pans wait for this gesture to fail,
-        /// which it does as soon as the movement reads as vertical, so a
-        /// horizontal scrub is never taken over by them.
-        func gestureRecognizer(
-            _: UIGestureRecognizer,
-            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            otherGestureRecognizer is UIPanGestureRecognizer
-        }
     }
 }
 
