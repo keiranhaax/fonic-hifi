@@ -1797,7 +1797,7 @@ private struct PlaybackProgressSection: View {
                     // Nothing was committed; follow playback again, unless an
                     // earlier release still waits for its seek.
                     isUserDragging = false
-                    if !isSeekInFlight {
+                    if !holdsScrubPosition {
                         sliderProgress = playbackProgress
                     }
                 },
@@ -1994,16 +1994,14 @@ private struct PlaybackProgressSection: View {
     }
 
     private func timeLabel(_ time: TimeInterval) -> some View {
-        Text(formatTime(time))
+        let label = formatTime(time)
+        let animate = !reduceMotion && !holdsScrubPosition
+        return Text(label)
             .font(.footnote)
             .monospacedDigit()
             .foregroundStyle(.white.opacity(0.8))
-            .contentTransition(reduceMotion ? .identity : .numericText())
-            .transaction { transaction in
-                transaction.animation = reduceMotion
-                    ? nil
-                    : .easeInOut(duration: DesignTokens.Animation.quickFadeDuration)
-            }
+            .contentTransition(animate ? .numericText() : .identity)
+            .animation(animate ? DesignTokens.Animation.metadata : nil, value: label)
     }
 
     private func formatTime(_ time: TimeInterval) -> String {

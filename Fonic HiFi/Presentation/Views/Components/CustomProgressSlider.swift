@@ -335,10 +335,12 @@ private struct HorizontalScrubGesture: UIGestureRecognizerRepresentable {
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
         switch recognizer.state {
-        case .began, .changed:
-            onPhase(.changed(translation: context.converter.localTranslation?.x ?? 0))
-        case .ended:
-            onPhase(.ended)
+        case .began, .changed, .ended:
+            // UIKit can deliver the last movement with the release.
+            if let translation = context.converter.localTranslation {
+                onPhase(.changed(translation: translation.x))
+            }
+            if recognizer.state == .ended { onPhase(.ended) }
         case .cancelled, .failed:
             onPhase(.cancelled)
         default:
