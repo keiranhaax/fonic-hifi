@@ -192,23 +192,17 @@ struct ContentView: View {
         .importStatusFeedback(acknowledgement: $importAcknowledgement)
         .fullScreenCover(isPresented: $showingNowPlaying) {
             GeometryReader { container in
-                ScrollView {}
-                    .safeAreaInset(edge: .top, spacing: 0) {
-                        NowPlayingContent(
-                            containerSize: CGSize(
-                                width: container.size.width,
-                                height: max(0, container.size.height - container.safeAreaInsets.bottom)
-                            ),
-                            dismiss: { showingNowPlaying = false }
-                        )
-                        .audioEngine(audioService)
-                        .navigationTransition(.zoom(sourceID: "miniplayer", in: miniPlayerNamespace))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // Now Playing is always dark; a dark backing keeps any
-                    // uncovered edge from showing a light band.
-                    .background(Color.black, ignoresSafeAreaEdges: .all)
+                NowPlayingContent(
+                    containerSize: CGSize(
+                        width: container.size.width,
+                        height: max(0, container.size.height - container.safeAreaInsets.bottom)
+                    ),
+                    dismiss: { showingNowPlaying = false }
+                )
+                .audioEngine(audioService)
             }
+            .background(Color.black, ignoresSafeAreaEdges: .all)
+            .navigationTransition(.zoom(sourceID: "miniplayer", in: miniPlayerNamespace))
             // The cover is its own presentation: dark here gives it the light
             // status-bar icons its dark artwork scrim needs in Light appearance.
             .preferredColorScheme(.dark)

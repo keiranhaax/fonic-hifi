@@ -138,6 +138,26 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         XCTAssertFalse(nowPlayingHeader.waitForExistence(timeout: 1))
     }
 
+    func testHeaderPullCancelsThenReturnsToMiniPlayer() {
+        let app = launchPreviewApp(arguments: ["-UITestArtwork"])
+        let open = app.buttons["Open Now Playing"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
+        let title = app.staticTexts["Now Playing"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+
+        let start = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 36)),
+                    withVelocity: .slow, thenHoldForDuration: 0.4)
+        XCTAssertTrue(app.buttons["NowPlayingPlayPauseButton"].isHittable)
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 240)),
+                    withVelocity: .slow, thenHoldForDuration: 0.4)
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        XCTAssertTrue(app.buttons["DismissNowPlayingButton"].waitForExistence(timeout: 5))
+    }
+
     func testNowPlayingSleeveInitialViewport() throws {
         let app = launchPreviewApp(arguments: ["-UITestArtwork"])
         let miniPlayer = app.otherElements["MiniPlayer"]

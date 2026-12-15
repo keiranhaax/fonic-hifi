@@ -3,7 +3,7 @@
 //  Fonic HiFi
 //
 //  Artwork-led Now Playing with a sharp sleeve and a soft continuation below it.
-//  Used directly inside fullScreenCover's safeAreaInset for proper zoom transition.
+//  The full-screen cover owns the interactive zoom back to the mini player.
 //
 
 import OSLog
@@ -514,17 +514,17 @@ struct NowPlayingContent: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilitySortPriority(-1)
-        // The handle invites a pull, so the header takes one: a downward drag
-        // that starts on it closes the player. Its buttons keep their taps,
-        // because the drag begins only after the finger moves.
         .contentShape(.rect)
+        // Leave interactive dismissal to the zoom. When Reduce Motion
+        // replaces it, the handle still accepts a downward swipe.
         .gesture(
             DragGesture(minimumDistance: 12)
                 .onEnded { value in
                     if Self.headerDragDismisses(translation: value.translation, predictedEnd: value.predictedEndTranslation) {
                         dismiss()
                     }
-                }
+                },
+            isEnabled: reduceMotion
         )
     }
 
