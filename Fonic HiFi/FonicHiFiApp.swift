@@ -663,6 +663,16 @@ private extension FonicHiFiApp {
                     queueFixtureTracks.append(queued)
                 }
             }
+            if ProcessInfo.processInfo.arguments.contains("-UITestAlbumScrolling") {
+                let covers = [makePreviewArtwork(), makePreviewArtwork(dark: true)]
+                for index in 1...48 {
+                    let extra = Album(title: String(format: "Record %02d", index), albumArtist: artist.name)
+                    extra.dateAdded = album.dateAdded.addingTimeInterval(Double(index))
+                    extra.artistRelation = artist
+                    extra.artwork = covers[index % covers.count]
+                    dataManager.container.mainContext.insert(extra)
+                }
+            }
             if ProcessInfo.processInfo.arguments.contains("-UITestSearchPaginationData") {
                 for index in 1 ... 30 {
                     let item = Track(

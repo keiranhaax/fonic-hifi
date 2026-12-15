@@ -543,10 +543,11 @@ struct CollectionAlbumShelf: View {
                 CollectionSectionLabel(title: "More by \(first.artist)")
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(albums) { album in
+                        ForEach(Array(albums.enumerated()), id: \.element.id) { index, album in
                             Button { select(album.id, zoomNamespace) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     LazyArtworkView(albumId: album.id, size: cardWidth, cornerRadius: 10)
+                                        .modifier(AlbumCoverMotion(axis: .horizontal))
                                         .matchedTransitionSource(id: album.id, in: zoomNamespace)
                                     Text(album.title).font(.subheadline).lineLimit(isAccessibilitySize ? 3 : 2)
                                 }
@@ -554,9 +555,13 @@ struct CollectionAlbumShelf: View {
                             }
                             .buttonStyle(PlaybackPressStyle(pressedScale: 0.97))
                             .accessibilityLabel("Open album \(album.title) by \(album.artist)")
+                            .id(index)
                         }
                     }
+                    .scrollTargetLayout()
                 }
+                .scrollTargetBehavior(.viewAligned)
+                .modifier(AlbumScrollFeedback())
             }
         }
     }

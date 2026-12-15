@@ -1426,6 +1426,51 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         )
     }
 
+    func testAlbumShelfAndMosaicScrollIndependently() {
+        let app = launchPreviewApp(arguments: ["-UITestLibraryData", "-UITestAlbumScrolling", "-UITestArtwork"])
+        let library = tabButton("Library", in: app)
+        XCTAssertTrue(library.waitForExistence(timeout: 10))
+        let shelf = app.buttons["Open album Record 47 by Semantic Artist"]
+        for _ in 0..<5 where !shelf.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(shelf.isHittable)
+        let start = shelf.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.4))
+        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: -220, dy: 0)),
+                    withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertTrue(app.buttons["Open album Record 45 by Semantic Artist"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        attachScreenshot(of: app, named: "Home - Album shelf after scrolling")
+
+        library.tap()
+        app.buttons["Albums"].tap()
+        let menu = app.buttons["LibraryMoreMenu"]
+        menu.tap()
+        app.buttons["Artwork"].tap()
+        let later = app.buttons["Open album Record 41 by Semantic Artist"]
+        for _ in 0..<5 where !later.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(later.isHittable)
+        attachScreenshot(of: app, named: "Albums - Scrolled mosaic")
+        menu.tap()
+        app.buttons["Default"].tap()
+    }
+
+    func testScrollingAlbumsKeepsTheNewCoverTappable() {
+        let app = launchPreviewApp(arguments: ["-UITestLibraryData", "-UITestAlbumScrolling", "-UITestArtwork"])
+        let library = tabButton("Library", in: app)
+        XCTAssertTrue(library.waitForExistence(timeout: 10))
+        library.tap()
+        app.buttons["Albums"].tap()
+        let first = app.buttons["Open album Record 01 by Semantic Artist"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        let later = app.buttons["Open album Record 11 by Semantic Artist"]
+        for _ in 0..<5 where !later.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(later.isHittable)
+        attachScreenshot(of: app, named: "Albums - After scrolling")
+        later.tap()
+        let detail = app.navigationBars["Record 11"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 5))
+        detail.buttons["Library"].tap()
+        XCTAssertTrue(later.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
     func testAlbumLayoutSwitchKeepsTheSelectedCoverReachable() {
         let app = launchPreviewApp(arguments: [
             "-UITestQueueData", "-UITestCollectionData", "-UITestArtwork", "-UITestResetQueuePersistence"

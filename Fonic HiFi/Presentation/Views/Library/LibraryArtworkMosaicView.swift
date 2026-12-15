@@ -14,6 +14,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
     private let onLoadNextPage: (Int) -> Void
     private let columnsBinding: Binding<Int>
     private let isPaginating: Bool
+    private let tracksAlbumRows: Bool
     private let tileContent: (Item, CGSize) -> TileContent
     /// Scrolls with the tiles, above the first band.
     private let header: Header
@@ -34,6 +35,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
         tileLabel: @escaping (Item) -> String,
         onLoadNextPage: @escaping (Int) -> Void,
         isPaginating: Bool = false,
+        tracksAlbumRows: Bool = false,
         @ViewBuilder header: () -> Header = { EmptyView() },
         @ViewBuilder footer: () -> Footer = { EmptyView() },
         @ViewBuilder tileContent: @escaping (Item, CGSize) -> TileContent
@@ -44,6 +46,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
         self.tileLabel = tileLabel
         self.onLoadNextPage = onLoadNextPage
         self.isPaginating = isPaginating
+        self.tracksAlbumRows = tracksAlbumRows
         self.header = header()
         self.footer = footer()
         self.tileContent = tileContent
@@ -71,6 +74,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
                         footer
                     }
                 }
+                .scrollTargetLayout(isEnabled: tracksAlbumRows)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.hidden)
@@ -78,8 +82,7 @@ struct LibraryArtworkMosaicView<Item: Identifiable & Equatable, TileContent: Vie
         .simultaneousGesture(pinchGesture)
         .animation(reduceMotion ? nil : .snappy, value: effectiveColumns)
         // Density changes are deliberate, so they get a tick as each column
-        // snaps during a pinch, not only when the fingers lift; scrolling
-        // does not tick.
+        // snaps during a pinch, independently of the album row feedback.
         .hapticFeedback(.selection, trigger: effectiveColumns)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Artwork mosaic")

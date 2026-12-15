@@ -562,8 +562,10 @@ struct LibraryView: View {
                         .onAppear {
                             loadNextPage(for: .albums, index: index)
                         }
+                        .id(index)
                 }
             }
+            .scrollTargetLayout()
             .padding()
 
             if viewModel.loadPhase(for: .albums) == .pagination {
@@ -576,6 +578,7 @@ struct LibraryView: View {
                 .padding(.horizontal)
             }
         }
+        .modifier(AlbumScrollFeedback())
         .id(viewModel.contentIdentity(for: .albums))
     }
 
@@ -736,6 +739,7 @@ struct LibraryView: View {
             tileLabel: { String(localized: "Open album \($0.title) by \($0.albumArtist)") },
             onLoadNextPage: { loadNextPage(for: .albums, index: $0) },
             isPaginating: viewModel.loadPhase(for: .albums) == .pagination,
+            tracksAlbumRows: true,
             footer: { mosaicFooter(for: .albums) }
         ) { album, size in
             Button {
@@ -752,6 +756,7 @@ struct LibraryView: View {
             }
             .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
         }
+        .modifier(AlbumScrollFeedback())
         .id(viewModel.contentIdentity(for: .albums))
     }
 
@@ -1463,6 +1468,7 @@ private struct AlbumEntityTile: View {
                     cornerRadius: DesignTokens.CornerRadius.medium,
                     placeholderIcon: "square.stack"
                 )
+                .modifier(AlbumCoverMotion(axis: .vertical))
                 .matchedTransitionSource(id: album.id, in: albumZoomNamespace)
                 .matchedGeometryEffect(id: album.id, in: albumLayoutNamespace, properties: .position)
                 .shadow(radius: 4)
