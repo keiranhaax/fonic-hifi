@@ -38,6 +38,21 @@ public final class ListeningSessionService {
     private let minimumSessionDuration: TimeInterval
 
     private let now: () -> Date
+    private let resumeDefaults: UserDefaults?
+    nonisolated private static let positionsKey = "audio.continueListeningPositions"
+
+    /// A position belongs only to the session that produced it. Listening
+    /// duration excludes seeks and cannot be used as a playback cursor.
+    struct ResumePoint: Codable {
+        let trackID: UUID
+        let startedAt: Date
+        let position: TimeInterval
+
+        static func load(from defaults: UserDefaults) -> [Self] {
+            guard let data = defaults.data(forKey: ListeningSessionService.positionsKey) else { return [] }
+            return (try? JSONDecoder().decode([Self].self, from: data)) ?? []
+        }
+    }
     private var sessionGeneration: UInt = 0
 
     /// Reads the playback rate when a listening segment starts. Listened
@@ -56,6 +71,7 @@ public final class ListeningSessionService {
         fileprivate var resumedAt: Date?
         /// Playback rate of the running listening segment.
         fileprivate var segmentRate: Double
+        fileprivate var position: TimeInterval?
     }
 
     // MARK: - Initialization
@@ -65,18 +81,21 @@ public final class ListeningSessionService {
         playCountThreshold = 0.5
         minimumSessionDuration = 10
         now = Date.init
+        resumeDefaults = .standard
     }
 
     init(
         dataActor: ListeningSessionRecording,
         playCountThreshold: Double = 0.5,
         minimumSessionDuration: TimeInterval = 10,
-        now: @escaping () -> Date
+        now: @escaping () -> Date,
+        resumeDefaults: UserDefaults? = nil
     ) {
         self.dataActor = dataActor
         self.playCountThreshold = playCountThreshold
         self.minimumSessionDuration = minimumSessionDuration
         self.now = now
+        self.resumeDefaults = resumeDefaults
     }
 
     /// Accrues listened time at the playback rate. `rate` is read whenever
@@ -122,6 +141,11 @@ public final class ListeningSessionService {
         )
 
         logger.debug("Started listening session")
+    }
+
+    func recordPosition(_ position: TimeInterval, for trackID: UUID) {
+        guard activeSession?.trackId == trackID, position.isFinite, position >= 0 else { return }
+        activeSession?.position = position
     }
 
     /// Accrue listening time and suspend tracking while playback is paused.
@@ -226,6 +250,8 @@ public final class ListeningSessionService {
                 wasCompleted: wasCompleted
             )
 
+            saveResumePoint(for: session, completed: wasCompleted)
+
             // Increment play count if user listened to enough of the track
             if completionPercentage >= playCountThreshold || wasCompleted {
                 try await dataActor.incrementPlayCount(for: session.trackId)
@@ -236,6 +262,20 @@ public final class ListeningSessionService {
             logger.info("Recorded session: \(completionPercent, privacy: .private)% of track, skipped=\(wasSkipped, privacy: .private), completed=\(wasCompleted, privacy: .private)")
         } catch {
             logger.error("Failed to record listening session: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    private func saveResumePoint(for session: ActiveSession, completed: Bool) {
+        guard let resumeDefaults else { return }
+        var points = ResumePoint.load(from: resumeDefaults)
+        guard !points.contains(where: { $0.trackID == session.trackId && $0.startedAt > session.startedAt }) else { return }
+        points.removeAll { $0.trackID == session.trackId }
+        if !completed, let position = session.position, position > 0, position < session.trackDuration {
+            points.append(ResumePoint(trackID: session.trackId, startedAt: session.startedAt, position: position))
+        }
+        points.sort { $0.startedAt > $1.startedAt }
+        if let data = try? JSONEncoder().encode(Array(points.prefix(50))) {
+            resumeDefaults.set(data, forKey: Self.positionsKey)
         }
     }
 

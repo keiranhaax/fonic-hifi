@@ -7,6 +7,30 @@ import Testing
 
 @Suite("ListeningSessionService Tests")
 struct ListeningSessionServiceTests {
+    @Test("Resume uses media position after a seek and ignores other tracks")
+    @MainActor
+    func resumeAfterSeek() async throws {
+        let suite = "ResumeTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let actor = MockTrackDataActor()
+        var now = Date(timeIntervalSince1970: 2_000)
+        let service = ListeningSessionService(dataActor: actor, now: { now }, resumeDefaults: defaults)
+        let id = UUID()
+        await service.startSession(trackId: id, duration: 120)
+        now.addTimeInterval(20)
+        service.recordSeek()
+        service.recordPosition(72, for: id)
+        service.recordPosition(5, for: UUID())
+        await service.endSession(wasSkipped: true, wasCompleted: false)
+        #expect(actor.recordedSessions.first?.durationListened == 20)
+        #expect(ListeningSessionService.ResumePoint.load(from: defaults).first?.position == 72)
+        await service.startSession(trackId: id, duration: 120)
+        now.addTimeInterval(48)
+        await service.endSession(wasSkipped: false, wasCompleted: true)
+        #expect(ListeningSessionService.ResumePoint.load(from: defaults).isEmpty)
+    }
+
     @Test("Starts session on track play")
     @MainActor
     func testStartSession() async throws {

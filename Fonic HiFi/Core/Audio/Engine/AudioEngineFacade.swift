@@ -809,10 +809,14 @@ public final class AudioEngineFacade: ObservableObject {
     // MARK: - Playback Control
 
     public func play(track: Track) async throws {
+        try await play(track: track, startingAt: nil)
+    }
+
+    func play(track: Track, startingAt position: TimeInterval?) async throws {
         assertMainThread()
         restoredTrackAtLaunch = false
         try await performLatestPlaybackRequest {
-            try await self.startSelectedTrack(track, commitQueue: nil)
+            try await self.startSelectedTrack(track, position: position, commitQueue: nil)
         }
     }
 
@@ -839,13 +843,14 @@ public final class AudioEngineFacade: ObservableObject {
     /// after playback owns the track, before the selection is committed.
     private func startSelectedTrack(
         _ track: Track,
+        position: TimeInterval? = nil,
         commitQueue: (@MainActor () -> Void)?
     ) async throws {
         try await ensureReadyForPlayback()
         try Task.checkCancellation()
         logger.info("Starting selected-track playback")
         let snapshot = PlayableTrackSnapshot(track: track)
-        let restoredPosition = pendingRestoredPosition(for: snapshot.id)
+        let restoredPosition = pendingRestoredPosition(for: snapshot.id) ?? position
 
         let appliedRestoredPosition: TimeInterval?
         do {
@@ -1622,6 +1627,12 @@ public final class AudioEngineFacade: ObservableObject {
         stateManager.statePublisher
             .sink { [weak self] change in
                 self?.progressStore.update(change.nextState)
+                if let id = self?.uiStateStore.currentTrack?.id,
+                   change.nextState.isPlaying || change.nextState.isPaused,
+                   change.from.duration != nil || change.from.currentTime != nil,
+                   let position = change.nextState.currentTime {
+                    self?.sessionService?.recordPosition(position, for: id)
+                }
                 guard !change.isContinuousProgressUpdate else { return }
                 self?.objectWillChange.send()
             }

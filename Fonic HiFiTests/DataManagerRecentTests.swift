@@ -132,6 +132,24 @@ final class DataManagerRecentTests: XCTestCase {
         XCTAssertEqual(albums.map { $0.title }, ["New Album", "Mid Album", "Old Album"])
     }
 
+    func testContinueListeningUsesOnlyThePositionOfTheLatestSession() async throws {
+        let track = try insertTrack(name: "Resume", dateAdded: Date())
+        let start = Date().addingTimeInterval(-100)
+        try insertListeningSession(trackId: track.id, startedAt: start)
+        try manager.mainContext.save()
+        let point = ListeningSessionService.ResumePoint(trackID: track.id, startedAt: start, position: 62)
+        let recent = try await manager.continueListeningItems(limit: 3, positions: [point])
+        XCTAssertEqual(recent.first?.position, 62)
+        try insertListeningSession(trackId: track.id, startedAt: start.addingTimeInterval(70))
+        try manager.mainContext.save()
+        let superseded = try await manager.continueListeningItems(limit: 3, positions: [point])
+        XCTAssertEqual(superseded.map(\.track.id), [track.id])
+        XCTAssertNil(superseded.first?.position, "An older session must never supply the seek position")
+        let legacy = try await manager.continueListeningItems(limit: 3, positions: [])
+        XCTAssertEqual(legacy.map(\.track.id), [track.id])
+        XCTAssertNil(legacy.first?.position)
+    }
+
     func testContinueListeningDeduplicatesRepeatedSessionsForOneTrack() async throws {
         let track = try insertTrack(name: "Repeated", dateAdded: Date())
         let baseDate = Date()

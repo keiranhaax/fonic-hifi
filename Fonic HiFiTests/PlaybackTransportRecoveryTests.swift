@@ -9,6 +9,18 @@ import Testing
 /// Waits are deadline-bounded polls on observable state, not timing claims.
 @Suite("Playback Transport Recovery Tests", .serialized)
 struct PlaybackTransportRecoveryTests {
+    @Test("Continue Listening seeks the selected track before exposing playback")
+    @MainActor
+    func continueListeningStartsAtStoredPosition() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0], startingAt: 0.1)
+        #expect(harness.engine.seekPositions.last == 0.1)
+        #expect(harness.facade.currentTrack?.id == harness.tracks[0].id)
+        try await harness.facade.play(track: harness.tracks[1])
+        #expect(harness.engine.seekPositions == [0.1])
+        await harness.tearDown()
+    }
+
     // MARK: - Resume after an error
 
     @Test("Resuming from an error reloads the current track and reaches playing")

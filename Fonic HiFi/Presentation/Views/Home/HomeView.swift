@@ -151,6 +151,8 @@ struct HomeView: View {
 
     // History-based sections
     @State private var continueListening: [Track] = []
+    @State private var resumeTimes: [UUID: TimeInterval] = [:]
+    @State private var playTaps = 0
     @State private var rediscoverTracks: [Track] = []
 
     // AI recommendations
@@ -197,6 +199,7 @@ struct HomeView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // Home's track rows present the shared menu's sheets from here.
             .trackActionsHost()
+            .hapticFeedback(.impact(weight: .light), trigger: playTaps)
             .background { HomeArtworkBackground() }
             .navigationTitle("Home")
             .toolbarTitleDisplayMode(.inlineLarge)
@@ -320,6 +323,7 @@ struct HomeView: View {
 
                 if !collections.isEmpty {
                     HomeCollectionsSection(collections: collections) { tracks in
+                        playTaps += 1
                         playAlbum(tracks, startIndex: tracks.firstIndex(where: \.isAvailable) ?? 0)
                     }
                     .transition(.opacity)
@@ -344,7 +348,10 @@ struct HomeView: View {
                         trackCount: greetingTracks.count,
                         locale: locale
                     )
-                    Button { playAlbum(greetingTracks, startIndex: greetingTracks.firstIndex(where: \.isAvailable) ?? 0) } label: {
+                    Button {
+                        playTaps += 1
+                        playAlbum(greetingTracks, startIndex: greetingTracks.firstIndex(where: \.isAvailable) ?? 0)
+                    } label: {
                         HomeFeatureCard(
                             track: track,
                             eyebrow: "For You",
@@ -363,7 +370,9 @@ struct HomeView: View {
                 }
 
                 if !continueListening.isEmpty {
-                    ContinueListeningSection(tracks: continueListening, onPlay: playTrack)
+                    ContinueListeningSection(tracks: continueListening, positions: resumeTimes) { track in
+                        startTrack(track, position: resumeTimes[track.id])
+                    }
                         .transition(.opacity)
                 }
 
@@ -475,11 +484,16 @@ struct HomeView: View {
 
             // Complete secondary sections after the bounded shelves are visible.
             let loadedGenres = try await dataManager.getUniqueGenres()
-            let loadedContinueListening = try await dataManager.getContinueListeningTracks(limit: 3)
+            let loadedContinueListening = try await dataManager.continueListeningItems(
+                limit: 3, positions: ListeningSessionService.ResumePoint.load(from: .standard)
+            )
             let loadedRediscoverTracks = try await dataManager.getRediscoverTracks(limit: 10)
             guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
             genres = loadedGenres
-            continueListening = loadedContinueListening
+            continueListening = loadedContinueListening.map(\.track)
+            resumeTimes = Dictionary(uniqueKeysWithValues: loadedContinueListening.compactMap { item in
+                item.position.map { (item.track.id, $0) }
+            })
             rediscoverTracks = loadedRediscoverTracks
         } catch is CancellationError {
             return
@@ -595,9 +609,14 @@ struct HomeView: View {
     }
 
     private func playTrack(_ track: Track) {
+        startTrack(track, position: nil)
+    }
+
+    private func startTrack(_ track: Track, position: TimeInterval?) {
+        playTaps += 1
         Task {
             do {
-                try await audioEngine.play(track: track)
+                try await audioEngine.play(track: track, startingAt: position)
             } catch is CancellationError {
                 // A newer playback request superseded this one.
                 return

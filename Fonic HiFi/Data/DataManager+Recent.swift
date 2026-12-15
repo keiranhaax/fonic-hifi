@@ -162,8 +162,15 @@ public extension DataManager {
     /// - Parameter limit: Maximum number of tracks to return
     /// - Returns: Array of tracks that were recently started but not completed
     func getContinueListeningTracks(limit: Int = 3) async throws -> [Track] {
-        guard limit > 0 else { return [] }
+        try await continueListeningItems(limit: limit, positions: nil).map(\.track)
+    }
 
+    internal func continueListeningItems(
+        limit: Int,
+        positions: [ListeningSessionService.ResumePoint]?
+    ) async throws -> [(track: Track, position: TimeInterval?)] {
+        guard limit > 0 else { return [] }
+        var resumeTimes: [UUID: TimeInterval] = [:]
         let pageSize = 50
         var offset = 0
         var seenTrackIDs = Set<UUID>()
@@ -186,6 +193,13 @@ public extension DataManager {
                       session.completionPercentage < 0.9 else {
                     continue
                 }
+                // Keep pre-upgrade history visible, but never seek to a
+                // different session's position or infer one from listening time.
+                if let point = positions?.first(where: {
+                    $0.trackID == session.trackId && abs($0.startedAt.timeIntervalSince(session.startedAt)) < 0.001
+                }), point.position > 0, point.position < session.trackDuration {
+                    resumeTimes[session.trackId] = point.position
+                }
                 incompleteSessionTrackIds.append(session.trackId)
                 if incompleteSessionTrackIds.count == limit { break }
             }
@@ -195,7 +209,7 @@ public extension DataManager {
         }
 
         // Fetch the actual tracks using mainContext (already on MainActor)
-        return try fetchTracks(by: incompleteSessionTrackIds)
+        return try fetchTracks(by: incompleteSessionTrackIds).map { ($0, resumeTimes[$0.id]) }
     }
 
     /// Get neglected tracks for "Rediscover" section

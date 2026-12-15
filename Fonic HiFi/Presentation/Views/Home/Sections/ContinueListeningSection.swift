@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 struct ContinueListeningSection: View {
     let tracks: [Track]
+    var positions: [UUID: TimeInterval] = [:]
     let onPlay: (Track) -> Void
 
     var body: some View {
@@ -13,7 +14,7 @@ struct ContinueListeningSection: View {
 
             VStack(spacing: DesignTokens.Spacing.small) {
                 ForEach(tracks.prefix(3)) { track in
-                    ContinueListeningRow(track: track) {
+                    ContinueListeningRow(track: track, position: positions[track.id]) {
                         onPlay(track)
                     }
                 }
@@ -26,6 +27,7 @@ struct ContinueListeningSection: View {
 /// Individual row for a continue listening track
 private struct ContinueListeningRow: View {
     let track: Track
+    let position: TimeInterval?
     let onTap: () -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -47,6 +49,16 @@ private struct ContinueListeningRow: View {
                 }
 
                 Spacer()
+                if let position {
+                    Text(Duration.seconds(position), format: .time(pattern: .minuteSecond))
+                        .monospacedDigit()
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("From start")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 Image(systemName: "play.circle.fill")
                     .font(.title2)
@@ -58,6 +70,7 @@ private struct ContinueListeningRow: View {
         .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
         .contextMenu { TrackActionsMenu(track: TrackActionTarget(track)) }
         .accessibilityLabel("Play \(track.title) by \(track.artist)")
+        .accessibilityValue(position.map { Duration.seconds($0).formatted(.units(width: .wide)) } ?? String(localized: "From start"))
     }
 }
 
