@@ -67,6 +67,22 @@ final class PlaybackProgressPresentationTests: XCTestCase {
         XCTAssertNil(presentation.seekTarget(forProgress: 0.9), "A drag with nothing loaded commits nothing")
     }
 
+    func testInvalidTimesAreSafeToDisplayAndDoNotEnableSeeking() {
+        for invalid in [Double.nan, .infinity, -.infinity, -1, .greatestFiniteMagnitude, Double(Int.max)] {
+            let invalidTrack = PlaybackProgressPresentation(
+                state: .playing(currentTime: invalid, duration: invalid),
+                trackDuration: invalid, resumePosition: nil
+            )
+            XCTAssertEqual(invalidTrack.total, 0)
+            XCTAssertEqual(invalidTrack.elapsed, 0)
+            XCTAssertFalse(invalidTrack.canScrub)
+            XCTAssertNil(invalidTrack.seekTarget(forProgress: 0.5))
+            XCTAssertEqual(LocalizedFormatters.playbackClock(invalid), "0:00")
+        }
+        XCTAssertEqual(LocalizedFormatters.playbackClock(125.99), "2:05")
+        XCTAssertEqual(LocalizedFormatters.playbackClock(3600), "60:00")
+    }
+
     func testLoadingTrackKeepsTheBarButDoesNotSeekUntilLoaded() {
         let loading = PlaybackProgressPresentation(state: .loading(progress: 0.3), trackDuration: 180, resumePosition: nil)
 

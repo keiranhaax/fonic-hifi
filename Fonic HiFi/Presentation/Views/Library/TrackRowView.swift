@@ -152,16 +152,10 @@ struct TrackRowView: View {
     }
 
     private func durationText(_ duration: TimeInterval) -> some View {
-        Text(formatDuration(duration))
+        Text(LocalizedFormatters.playbackClock(duration))
             .font(.caption)
             .foregroundStyle(.secondary)
             .monospacedDigit()
-    }
-
-    private func formatDuration(_ duration: TimeInterval) -> String {
-        let minutes = Int(duration) / 60
-        let seconds = Int(duration) % 60
-        return String(format: "%d:%02d", minutes, seconds)
     }
 
     private func play() {
@@ -241,7 +235,7 @@ enum TrackRowPlaybackState: Equatable {
     /// extra details such as the quality badge, then the duration in words
     /// ("3 minutes, 5 seconds") rather than the clock text.
     static func accessibilityValue(_ state: Self, details: [String] = [], duration: TimeInterval) -> String {
-        let seconds = duration.isFinite ? max(0, duration) : 0
+        let seconds = LocalizedFormatters.playbackSeconds(duration)
         let spokenDuration = Duration.seconds(seconds)
             .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
         let playback: String? = switch state {

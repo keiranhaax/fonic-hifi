@@ -1628,7 +1628,7 @@ struct PlaybackProgressPresentation: Equatable {
     let total: TimeInterval
 
     init(state: PlaybackState, trackDuration: TimeInterval, resumePosition: TimeInterval?) {
-        total = state.duration ?? max(0, trackDuration)
+        total = LocalizedFormatters.playbackSeconds(state.duration ?? trackDuration)
         let hasTrack: Bool = switch state {
         case .idle, .stopped, .error: false
         default: true
@@ -1639,14 +1639,16 @@ struct PlaybackProgressPresentation: Equatable {
         }
         canScrub = hasTrack && total > 0
         canCommitSeek = isSeekable && total > 0
+        let position: TimeInterval
         if state.isIdle, let resumePosition {
-            elapsed = resumePosition
+            position = resumePosition
         } else if case let .seeking(targetTime, _) = state, targetTime.isFinite {
             // The engine still reports the position it is leaving.
-            elapsed = targetTime
+            position = targetTime
         } else {
-            elapsed = state.currentTime ?? 0
+            position = state.currentTime ?? 0
         }
+        elapsed = LocalizedFormatters.playbackSeconds(position)
     }
 
     var progress: Double {
@@ -1994,7 +1996,7 @@ private struct PlaybackProgressSection: View {
     }
 
     private func timeLabel(_ time: TimeInterval) -> some View {
-        let label = formatTime(time)
+        let label = LocalizedFormatters.playbackClock(time)
         let animate = !reduceMotion && !holdsScrubPosition
         return Text(label)
             .font(.footnote)
@@ -2002,12 +2004,6 @@ private struct PlaybackProgressSection: View {
             .foregroundStyle(.white.opacity(0.8))
             .contentTransition(animate ? .numericText() : .identity)
             .animation(animate ? DesignTokens.Animation.metadata : nil, value: label)
-    }
-
-    private func formatTime(_ time: TimeInterval) -> String {
-        let minutes = Int(time) / 60
-        let seconds = Int(time) % 60
-        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 

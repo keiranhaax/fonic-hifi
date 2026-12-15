@@ -281,7 +281,7 @@ struct CustomProgressSlider: View {
         bundle: Bundle = .main
     ) -> String {
         let position = clamped(progress)
-        guard let duration, duration.isFinite, duration > 0 else {
+        guard let duration, LocalizedFormatters.playbackSeconds(duration) > 0 else {
             let percent = Int(position * 100)
             return String(
                 localized: "\(percent) percent",
@@ -320,7 +320,7 @@ struct CustomProgressSlider: View {
         bundle: Bundle
     ) -> String? {
         guard let loop, let pointA = loop.pointA, pointA.isFinite else { return nil }
-        let start = Duration.seconds(Int(max(0, pointA))).formatted(style)
+        let start = Duration.seconds(Int(LocalizedFormatters.playbackSeconds(pointA))).formatted(style)
         guard let pointB = loop.pointB, pointB.isFinite else {
             return String(
                 localized: "loop starts at \(start)",
@@ -329,7 +329,7 @@ struct CustomProgressSlider: View {
                 comment: "VoiceOver addition to playback progress while only loop point A is set"
             )
         }
-        let end = Duration.seconds(Int(max(0, pointB))).formatted(style)
+        let end = Duration.seconds(Int(LocalizedFormatters.playbackSeconds(pointB))).formatted(style)
         return String(
             localized: "loop from \(start) to \(end)",
             bundle: bundle,

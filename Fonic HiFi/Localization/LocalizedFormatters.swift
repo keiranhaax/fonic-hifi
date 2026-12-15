@@ -9,6 +9,16 @@
 import Foundation
 
 enum LocalizedFormatters {
+    /// An invalid duration must never reach an integer clock or a seek target.
+    static func playbackSeconds(_ time: TimeInterval) -> TimeInterval {
+        time >= 0 && time < Double(Int.max) ? time : 0
+    }
+
+    static func playbackClock(_ time: TimeInterval) -> String {
+        let seconds = Int64(playbackSeconds(time))
+        return String(format: "%lld:%02lld", seconds / 60, seconds % 60)
+    }
+
     static func audioEngineName(
         _ engineType: AudioEngineType?,
         locale: Locale = .current,
