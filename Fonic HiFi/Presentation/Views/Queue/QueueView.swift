@@ -126,6 +126,7 @@ struct QueueView: View {
                 }
                 .onMove(perform: moveTrack)
                 .onDelete(perform: deleteTrack)
+                .animation(reduceMotion || editMode.isEditing ? nil : DesignTokens.Animation.feedback, value: remaining.count)
             } header: {
                 HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.small) {
                     Text(verbatim: LocalizedFormatters.upNextTrackCount(

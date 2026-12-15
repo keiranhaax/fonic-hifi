@@ -153,6 +153,7 @@ struct LiquidGlassMiniPlayer: View {
     private var nextButton: some View {
         Button(action: playNext) {
             Image(systemName: "forward.fill")
+                .skipFeedback(forward: true, trigger: nextFeedbackTrigger, enabled: transitionAnimation != nil)
                 .font(.system(size: 20, weight: .semibold))
                 .frame(width: 44, height: 44)
                 .contentShape(.rect)

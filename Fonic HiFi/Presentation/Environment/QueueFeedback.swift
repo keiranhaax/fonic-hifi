@@ -206,12 +206,14 @@ struct QueueFeedbackPresenter: ViewModifier {
 }
 
 private struct QueueFeedbackBanner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let message: QueueFeedbackMessage
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: message.kind.systemImage)
                 .font(.body.weight(.semibold))
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: message.headline)
@@ -221,6 +223,7 @@ private struct QueueFeedbackBanner: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            .contentTransition(reduceMotion ? .identity : .opacity)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

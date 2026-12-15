@@ -17,3 +17,20 @@ struct PlaybackPressStyle: ButtonStyle {
             )
     }
 }
+
+extension Image {
+    /// Move only the glyph, keeping the control and its hit area stationary.
+    @ViewBuilder
+    func skipFeedback(forward: Bool, trigger: Int, enabled: Bool) -> some View {
+        if enabled {
+            keyframeAnimator(initialValue: CGFloat.zero, trigger: trigger) { content, offset in
+                content.offset(x: offset)
+            } keyframes: { _ in
+                CubicKeyframe(forward ? 4 : -4, duration: 0.08)
+                CubicKeyframe(0, duration: 0.14)
+            }
+        } else {
+            self
+        }
+    }
+}

@@ -48,7 +48,8 @@ struct NowPlayingContent: View {
     // Haptic triggers, advanced by the tap that performs each action.
     @State private var favoriteFeedbackTrigger = 0
     @State private var playPauseFeedbackTrigger = 0
-    @State private var skipFeedbackTrigger = 0
+    @State private var nextFeedbackTrigger = 0
+    @State private var previousFeedbackTrigger = 0
     @State private var playbackModeFeedbackTrigger = 0
     @State private var loopFeedbackTrigger = 0
     /// Advanced when point B is refused because it does not come after A.
@@ -225,7 +226,7 @@ struct NowPlayingContent: View {
         // selection. Each A-B loop tap (point A, point B, clear) and each
         // favorite tap gets one light impact.
         .hapticFeedback(.impact(weight: .medium), trigger: playPauseFeedbackTrigger)
-        .hapticFeedback(.impact(weight: .light), trigger: skipFeedbackTrigger)
+        .hapticFeedback(.impact(weight: .light), trigger: nextFeedbackTrigger &+ previousFeedbackTrigger)
         .hapticFeedback(.selection, trigger: playbackModeFeedbackTrigger)
         .hapticFeedback(.impact(weight: .light), trigger: loopFeedbackTrigger)
         .hapticFeedback(.impact(weight: .light), trigger: favoriteFeedbackTrigger)
@@ -933,6 +934,10 @@ struct NowPlayingContent: View {
 
     // MARK: - Album Artwork and Lyrics
 
+    private var lyricsTransition: AnyTransition {
+        motionEnabled ? .opacity.combined(with: .offset(y: 6)) : .identity
+    }
+
     /// Lyrics replace the artwork in place, so the track details, transport,
     /// and volume below keep their positions and stay available.
     private var artworkRegion: some View {
@@ -952,7 +957,7 @@ struct NowPlayingContent: View {
                 // A fresh panel per track, so its scroll position starts at the top.
                 .id(audioService.currentTrack?.id)
                 .frame(width: lyricsRegionSize.width, height: lyricsRegionSize.height)
-                .transition(.opacity)
+                .transition(lyricsTransition)
             }
         }
         .animation(transitionAnimation, value: showingLyrics)
@@ -1007,7 +1012,7 @@ struct NowPlayingContent: View {
                 .padding(.horizontal, DesignTokens.Spacing.xLarge)
                 .frame(width: side, height: side - lyricsTop)
                 .padding(.top, lyricsTop)
-                .transition(.opacity)
+                .transition(lyricsTransition)
             } else {
                 albumArtworkView
             }
@@ -1188,6 +1193,7 @@ struct NowPlayingContent: View {
     private var previousButton: some View {
         Button(action: playPrevious) {
             Image(systemName: "backward.fill")
+                .skipFeedback(forward: false, trigger: previousFeedbackTrigger, enabled: motionEnabled)
                 .font(.system(size: 28, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
@@ -1219,6 +1225,7 @@ struct NowPlayingContent: View {
     private var nextButton: some View {
         Button(action: playNext) {
             Image(systemName: "forward.fill")
+                .skipFeedback(forward: true, trigger: nextFeedbackTrigger, enabled: motionEnabled)
                 .font(.system(size: 28, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
@@ -1520,7 +1527,7 @@ struct NowPlayingContent: View {
     }
 
     private func playNext() {
-        skipFeedbackTrigger += 1
+        nextFeedbackTrigger &+= 1
         Task { @MainActor in
             do {
                 try await audioService.playNext()
@@ -1532,7 +1539,7 @@ struct NowPlayingContent: View {
     }
 
     private func playPrevious() {
-        skipFeedbackTrigger += 1
+        previousFeedbackTrigger &+= 1
         Task { @MainActor in
             do {
                 try await audioService.playPrevious()
