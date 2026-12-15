@@ -67,8 +67,9 @@ struct LiquidGlassMiniPlayer: View {
 
             Spacer(minLength: 0)
 
+            // The stack's spacing already separates the two 44-point
+            // buttons; the title keeps the width an extra gap would take.
             playPauseButton
-                .padding(.trailing, presentation.isInline ? 0 : 10)
 
             if presentation.showsNextButton {
                 nextButton
@@ -113,6 +114,10 @@ struct LiquidGlassMiniPlayer: View {
         }
     }
 
+    private var canSkipForward: Bool {
+        audioService.currentTrack != nil && audioService.queueState.hasManualNext
+    }
+
     private var nowPlayingAccessibilityValue: String {
         guard let track = audioService.currentTrack else { return String(localized: "Not playing") }
         return "\(track.title), \(track.artist)"
@@ -150,8 +155,9 @@ struct LiquidGlassMiniPlayer: View {
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .disabled(audioService.currentTrack == nil)
-        .opacity(audioService.currentTrack == nil ? 0.4 : 1.0)
+        // Off when nothing follows, as in Now Playing, the widget and Siri.
+        .disabled(!canSkipForward)
+        .opacity(canSkipForward ? 1.0 : 0.4)
         .hapticFeedback(.impact(weight: .light), trigger: nextFeedbackTrigger)
         .accessibilityLabel("Next Track")
     }

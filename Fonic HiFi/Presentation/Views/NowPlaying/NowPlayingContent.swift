@@ -34,6 +34,12 @@ struct NowPlayingContent: View {
     @State private var showingSignalPath = false
     @State private var playlistRequest: AddToPlaylistRequest?
     @State private var trackDetails: NowPlayingTrackDetails?
+    /// The stored album and artist of the track on screen, for Go to Album
+    /// and Go to Artist; `nil` for a track the library does not store.
+    @State private var collectionLinks: CollectionLinks?
+    @State private var albumSheet: Album?
+    @State private var artistSheet: Artist?
+    @State private var collectionUnavailable = false
     @State private var showingFavoriteFailure = false
     /// Height of the drag indicator and header row, so immersive lyrics start below them.
     @State private var headerChromeHeight: CGFloat = 0
@@ -45,6 +51,12 @@ struct NowPlayingContent: View {
     @State private var skipFeedbackTrigger = 0
     @State private var playbackModeFeedbackTrigger = 0
     @State private var loopFeedbackTrigger = 0
+    /// Advanced when point B is refused because it does not come after A.
+    @State private var loopRejectedFeedbackTrigger = 0
+    /// Advanced when a favorite change fails to save.
+    @State private var favoriteFailureFeedbackTrigger = 0
+    /// Set while the refused-point-B hint shows; a new value restarts its timeout.
+    @State private var loopHintToken: UUID?
     /// Advanced when a favorite is saved, so the heart bounces as it fills.
     @State private var favoriteBounceTrigger = 0
     /// Whether the sleeve cover sits at its smaller, paused size. Latched;
@@ -198,10 +210,9 @@ struct NowPlayingContent: View {
         }
         // The listening surface stays dark even when the surrounding library is light.
         .environment(\.colorScheme, .dark)
-        .playbackErrorOverlay(
-            audioService.playbackError,
-            accessibilityIdentifier: "NowPlayingPlaybackErrorBanner",
-            dismiss: { id in audioService.dismissPlaybackControlError(id: id) }
+        .animation(
+            PlaybackErrorBanner.presentationAnimation(reduceMotion: reduceMotion),
+            value: audioService.playbackError?.id
         )
         // Haptics sit here, outside the ViewThatFits levels that build the
         // controls more than once. Transport feedback matches the mini
@@ -214,6 +225,15 @@ struct NowPlayingContent: View {
         .hapticFeedback(.selection, trigger: playbackModeFeedbackTrigger)
         .hapticFeedback(.impact(weight: .light), trigger: loopFeedbackTrigger)
         .hapticFeedback(.impact(weight: .light), trigger: favoriteFeedbackTrigger)
+        .hapticFeedback(.warning, trigger: loopRejectedFeedbackTrigger)
+        .hapticFeedback(.error, trigger: favoriteFailureFeedbackTrigger)
+        // Owned by the view, so the hint's timeout ends with the player.
+        .task(id: loopHintToken) {
+            guard loopHintToken != nil else { return }
+            try? await Task.sleep(for: Self.loopHintDuration)
+            guard !Task.isCancelled else { return }
+            loopHintToken = nil
+        }
         .onChange(
             of: [audioService.currentState.isPaused, audioService.isPlaying],
             initial: true
@@ -238,6 +258,11 @@ struct NowPlayingContent: View {
         .task(id: audioService.currentTrack?.id) {
             await loadTrackDetails()
         }
+        .alert("Collection Unavailable", isPresented: $collectionUnavailable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("This album or artist is no longer in your library.")
+        }
         .alert("Couldn't Update Favorite", isPresented: $showingFavoriteFailure) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -253,6 +278,16 @@ struct NowPlayingContent: View {
             }
             .nowPlayingSheetAppearance()
         }
+        // The same album and artist sheets Home and Search open, over the
+        // player, so closing one returns here.
+        .sheet(item: $albumSheet) { album in
+            AlbumSheetView(album: album, onPlay: playCollection, onShuffle: shuffleCollection)
+                .nowPlayingSheetAppearance()
+        }
+        .sheet(item: $artistSheet) { artist in
+            ArtistDetailView(artist: artist, onPlay: playCollection, onShuffle: shuffleCollection)
+                .nowPlayingSheetAppearance()
+        }
         .sheet(item: $playlistRequest) { request in
             AddToPlaylistSheet(trackIDs: request.trackIDs)
                 .nowPlayingSheetAppearance()
@@ -267,9 +302,10 @@ struct NowPlayingContent: View {
                     )
                 }
             )
-            .presentationDetents([.medium, .large])
+            // Tall enough to show every preset without scrolling.
+            .presentationDetents([.fraction(0.8), .large])
             // Opaque, so the play button's glow does not show through the
-            // half-height sheet behind the preset rows.
+            // sheet behind the preset rows.
             .presentationBackground(.background)
             .nowPlayingSheetAppearance()
         }
@@ -362,6 +398,26 @@ struct NowPlayingContent: View {
         )
     }
 
+    /// A menu row title that carries its current value, such as "Playback Speed · 1.25×".
+    static func menuTitle(_ title: String, value: String, locale: Locale = .current, bundle: Bundle = .main) -> String {
+        String(
+            localized: "\(title) · \(value)",
+            bundle: bundle,
+            locale: locale,
+            comment: "A menu row title followed by its current value, such as a speed or the sleep timer's remaining time."
+        )
+    }
+
+    /// The short value badged on the overflow button: the sleep timer's
+    /// remaining time while it runs, otherwise a playback speed other than 1×.
+    static func overflowBadge(sleepTimerRemainingSeconds: Int?, speed: Double, locale: Locale = .current) -> String? {
+        if let sleepTimerRemainingSeconds {
+            return formatTimerBadge(sleepTimerRemainingSeconds, locale: locale)
+        }
+        guard speed != 1.0 else { return nil }
+        return formatSpeed(speed, locale: locale)
+    }
+
     /// The immersive layout draws the cover from the top of the screen, behind
     /// the status bar and the header, which stays in the safe area above it.
     /// The other layouts keep the header above the content.
@@ -383,18 +439,39 @@ struct NowPlayingContent: View {
                 }
                 .ignoresSafeArea(.container, edges: .top)
 
-                headerChrome
-                    // Taps between the header controls stay with the header
-                    // instead of reaching the cover's track details behind it.
-                    .contentShape(.rect)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerChromeHeight = $0 }
+                VStack(spacing: 0) {
+                    headerChrome
+                        // Taps between the header controls stay with the header
+                        // instead of reaching the cover's track details behind it.
+                        .contentShape(.rect)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headerChromeHeight = $0 }
+
+                    playbackErrorBanner
+                }
             }
         } else {
             VStack(spacing: 0) {
                 headerChrome
 
                 adaptivePlaybackContent
+                    .overlay(alignment: .top) {
+                        playbackErrorBanner
+                    }
             }
+        }
+    }
+
+    /// Below the header, so an error never covers the way out of the player,
+    /// the queue or the route picker.
+    @ViewBuilder
+    private var playbackErrorBanner: some View {
+        if let error = audioService.playbackError {
+            PlaybackErrorBanner(
+                error: error,
+                accessibilityIdentifier: "NowPlayingPlaybackErrorBanner",
+                dismiss: { audioService.dismissPlaybackControlError(id: error.id) }
+            )
+            .transition(PlaybackErrorBanner.presentationTransition(reduceMotion: reduceMotion))
         }
     }
 
@@ -406,7 +483,10 @@ struct NowPlayingContent: View {
         let height = headerBottom + Self.headerScrimFadeLength
         return LinearGradient(
             stops: [
-                .init(color: .black.opacity(0.7), location: 0),
+                // Held darker across the status bar, where lettering printed
+                // on a cover would otherwise sit right behind the clock.
+                .init(color: .black.opacity(0.78), location: 0),
+                .init(color: .black.opacity(0.62), location: topInset / height),
                 .init(color: .black.opacity(0.42), location: headerBottom / height),
                 .init(color: .clear, location: 1),
             ],
@@ -430,6 +510,27 @@ struct NowPlayingContent: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilitySortPriority(-1)
+        // The handle invites a pull, so the header takes one: a downward drag
+        // that starts on it closes the player. Its buttons keep their taps,
+        // because the drag begins only after the finger moves.
+        .contentShape(.rect)
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    if Self.headerDragDismisses(translation: value.translation, predictedEnd: value.predictedEndTranslation) {
+                        dismiss()
+                    }
+                }
+        )
+    }
+
+    /// How far down a drag on the header has to go, or be flung, to close the player.
+    nonisolated static let headerDismissDistance: CGFloat = 80
+
+    /// A mostly vertical, downward drag that went or was flung far enough.
+    nonisolated static func headerDragDismisses(translation: CGSize, predictedEnd: CGSize) -> Bool {
+        guard translation.height > abs(translation.width) else { return false }
+        return max(translation.height, predictedEnd.height) >= headerDismissDistance
     }
 
     /// The immersive player on a canvas that starts at the top of the screen.
@@ -465,6 +566,19 @@ struct NowPlayingContent: View {
     private var adaptivePlaybackContent: some View {
         if dynamicTypeSize.isAccessibilitySize {
             scrollingPlaybackContent
+        } else if isLandscape {
+            // The cover beside the controls, so the transport stays on screen
+            // instead of below the cover. When even that is too tall, it
+            // scrolls as one, the transport next to the cover.
+            ViewThatFits(in: .vertical) {
+                landscapePlaybackContent
+
+                ScrollView {
+                    landscapePlaybackContent
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .accessibilityIdentifier("NowPlayingScrollableContent")
+            }
         } else {
             ViewThatFits(in: .vertical) {
                 // Offered the whole height, so the gaps between the controls
@@ -474,6 +588,21 @@ struct NowPlayingContent: View {
                 scrollingPlaybackContent
             }
         }
+    }
+
+    private var isLandscape: Bool {
+        containerSize.width > containerSize.height
+    }
+
+    private var landscapePlaybackContent: some View {
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.xLarge) {
+            artworkRegion
+
+            controlsColumn
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, DesignTokens.Spacing.large)
+        .padding(.bottom, DesignTokens.Spacing.large)
     }
 
     private var scrollingPlaybackContent: some View {
@@ -695,6 +824,20 @@ struct NowPlayingContent: View {
                 Label("Track Info", systemImage: "info.circle")
             }
 
+            Button {
+                openAlbum()
+            } label: {
+                Label("Go to Album", systemImage: "square.stack")
+            }
+            .disabled(currentCollectionLinks?.albumID == nil)
+
+            Button {
+                openArtist()
+            } label: {
+                Label("Go to Artist", systemImage: "music.microphone")
+            }
+            .disabled(currentCollectionLinks?.artistID == nil)
+
             Divider()
 
             Picker(selection: playbackSpeedSelection) {
@@ -703,7 +846,23 @@ struct NowPlayingContent: View {
                         .tag(speed)
                 }
             } label: {
-                Label("Playback Speed", systemImage: "speedometer")
+                // The value is in the title: a menu does not show a picker's
+                // selection until its submenu opens.
+                Label {
+                    // The value only when it differs from 1×, in a title short
+                    // enough for one line of the menu.
+                    if playbackSpeed == 1.0 {
+                        Text("Playback Speed")
+                    } else {
+                        Text(verbatim: Self.menuTitle(
+                            String(localized: "Speed"),
+                            value: Self.formatSpeed(playbackSpeed, locale: locale),
+                            locale: locale
+                        ))
+                    }
+                } icon: {
+                    Image(systemName: "speedometer")
+                }
             }
             .pickerStyle(.menu)
 
@@ -711,9 +870,15 @@ struct NowPlayingContent: View {
                 showSleepTimerSheet = true
             } label: {
                 Label {
-                    Text("Sleep Timer")
+                    // One line: a menu row does not show a second text as a subtitle.
                     if sleepTimerActive {
-                        Text(Self.formatTimerBadge(sleepTimerRemainingSeconds, locale: locale))
+                        Text(verbatim: Self.menuTitle(
+                            String(localized: "Sleep Timer"),
+                            value: Self.formatTimerBadge(sleepTimerRemainingSeconds, locale: locale),
+                            locale: locale
+                        ))
+                    } else {
+                        Text("Sleep Timer")
                     }
                 } icon: {
                     Image(systemName: sleepTimerActive ? "moon.zzz.fill" : "moon.zzz")
@@ -733,6 +898,29 @@ struct NowPlayingContent: View {
                 .foregroundStyle(hasActiveFeatures ? accent : .white)
                 .contentShape(.rect)
                 .frame(width: 44, height: 44)
+                // Names the active setting, so a running timer and a changed
+                // speed read differently without opening the menu. The menu's
+                // accessibility label already lists them.
+                .overlay(alignment: .topTrailing) {
+                    if let badge = Self.overflowBadge(
+                        sleepTimerRemainingSeconds: sleepTimerActive ? sleepTimerRemainingSeconds : nil,
+                        speed: playbackSpeed,
+                        locale: locale
+                    ) {
+                        Text(verbatim: badge)
+                            .font(.caption2.weight(.semibold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                            .foregroundStyle(ThemePalette.readableForeground(on: accent))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(accent))
+                            .offset(x: 4, y: -2)
+                            .accessibilityHidden(true)
+                    }
+                }
         }
         .menuOrder(.fixed)
         .accessibilityFocused($overflowMenuFocused)
@@ -769,7 +957,10 @@ struct NowPlayingContent: View {
     private var lyricsRegionSize: CGSize {
         // Use the full content column for reading; accessibility text sizes
         // scroll the whole player, so they also get more height.
-        let columnWidth = min(max(0, containerSize.width - DesignTokens.Spacing.xLarge * 2), 520)
+        // In landscape the lyrics take the cover's place beside the controls.
+        let columnWidth = isLandscape && !dynamicTypeSize.isAccessibilitySize
+            ? artworkSize
+            : min(max(0, containerSize.width - DesignTokens.Spacing.xLarge * 2), 520)
         let height = dynamicTypeSize.isAccessibilitySize
             ? max(artworkSize, containerSize.height * 0.45)
             : artworkSize
@@ -863,7 +1054,9 @@ struct NowPlayingContent: View {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xSmall) {
                 Text(audioService.currentTrack?.title ?? String(localized: "Not Playing"))
                     .font(.title2.weight(.semibold))
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    // Two lines before truncating; the column falls back to
+                    // scrolling when the extra line does not fit.
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.white)
                     .contentTransition(motionEnabled ? .opacity : .identity)
@@ -872,7 +1065,7 @@ struct NowPlayingContent: View {
                 Text(audioService.currentTrack?.artist ?? String(localized: "No Artist"))
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.75))
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
                     .contentTransition(motionEnabled ? .opacity : .identity)
             }
@@ -931,13 +1124,15 @@ struct NowPlayingContent: View {
             currentTrackID: audioService.currentTrack?.id,
             reduceMotion: !motionEnabled,
             accent: accent,
+            textAccent: theme.accentTextOnDarkSurface,
             onSeek: { time, entryID, trackID in
                 try await audioService.seek(to: time, expectedEntryID: entryID, expectedTrackID: trackID)
             },
             onSeekFailure: { error in
                 audioService.reportPlaybackControlError(error)
             },
-            onLoopTap: handleLoopTap
+            onLoopTap: handleLoopTap,
+            showsLoopHint: loopHintToken != nil
         )
     }
 
@@ -1026,6 +1221,9 @@ struct NowPlayingContent: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
+        // Off when nothing follows, as the widget and Siri already treat it.
+        .disabled(!audioService.queueState.hasManualNext)
+        .opacity(audioService.queueState.hasManualNext ? 1 : 0.4)
         .accessibilityLabel("Next track")
     }
 
@@ -1167,11 +1365,89 @@ struct NowPlayingContent: View {
             let details = try await NowPlayingTrackDetails.load(trackID: trackID, from: repository)
             guard !Task.isCancelled, audioService.currentTrack?.id == trackID else { return }
             trackDetails = details
+            loadCollectionLinks(trackID: trackID)
         } catch is CancellationError {
             return
         } catch {
             // The display copy stays on screen; nothing the listener did failed.
             logger.error("Track details could not be loaded: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    private var currentCollectionLinks: CollectionLinks? {
+        guard let collectionLinks, collectionLinks.trackID == audioService.currentTrack?.id else { return nil }
+        return collectionLinks
+    }
+
+    /// Reads the stored track's album and artist IDs, the way the detail
+    /// views resolve a selected search result.
+    private func loadCollectionLinks(trackID: UUID) {
+        do {
+            let stored = try dataManager?.track(id: trackID)
+            collectionLinks = CollectionLinks(
+                trackID: trackID,
+                albumID: stored?.albumRelation?.id,
+                artistID: (stored?.artistRelation ?? stored?.albumRelation?.artistRelation)?.id
+            )
+        } catch {
+            collectionLinks = nil
+            logger.error("Track album and artist could not be read: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    /// An album or artist removed since the menu was built says so instead
+    /// of doing nothing.
+    private func openAlbum() {
+        guard let albumID = currentCollectionLinks?.albumID else { return }
+        do {
+            guard let album = try dataManager?.album(id: albumID) else {
+                collectionUnavailable = true
+                return
+            }
+            albumSheet = album
+        } catch {
+            logger.error("Album could not be opened: \(error.localizedDescription, privacy: .private)")
+            collectionUnavailable = true
+        }
+    }
+
+    private func openArtist() {
+        guard let artistID = currentCollectionLinks?.artistID else { return }
+        do {
+            guard let artist = try dataManager?.artist(id: artistID) else {
+                collectionUnavailable = true
+                return
+            }
+            artistSheet = artist
+        } catch {
+            logger.error("Artist could not be opened: \(error.localizedDescription, privacy: .private)")
+            collectionUnavailable = true
+        }
+    }
+
+    /// Play from an opened album or artist, in collection order.
+    private func playCollection(_ tracks: [Track], startIndex: Int) {
+        guard tracks.indices.contains(startIndex) else { return }
+        startCollection(tracks, startIndex: startIndex, shuffled: false)
+    }
+
+    /// Shuffle starts the shuffled traversal at an available track, as on Home.
+    private func shuffleCollection(_ tracks: [Track]) {
+        guard let startIndex = tracks.indices.filter({ tracks[$0].isAvailable }).randomElement()
+            ?? tracks.indices.randomElement() else { return }
+        startCollection(tracks, startIndex: startIndex, shuffled: true)
+    }
+
+    private func startCollection(_ tracks: [Track], startIndex: Int, shuffled: Bool) {
+        Task { @MainActor in
+            do {
+                try await audioService.playCollection(tracks, startIndex: startIndex, shuffled: shuffled)
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Collection playback failed: \(error.localizedDescription, privacy: .private)")
+                audioService.reportPlaybackControlError(error)
+            }
         }
     }
 
@@ -1183,15 +1459,32 @@ struct NowPlayingContent: View {
     // MARK: - A-B Loop Helpers
 
     private func handleLoopTap() {
-        loopFeedbackTrigger += 1
         if audioService.abLoopState.isEnabled {
+            loopFeedbackTrigger += 1
             audioService.clearLoop()
         } else if audioService.abLoopState.pointA != nil {
-            Task { await audioService.setLoopPointB() }
+            Task {
+                await audioService.setLoopPointB()
+                if audioService.abLoopState.isEnabled {
+                    loopFeedbackTrigger += 1
+                } else {
+                    // A point B at or before A clears A; say why rather than
+                    // only resetting the control.
+                    loopRejectedFeedbackTrigger += 1
+                    loopHintToken = UUID()
+                    AccessibilityNotification.Announcement(
+                        String(localized: "Point B must come after point A. Set point A again.")
+                    ).post()
+                }
+            }
         } else {
+            loopFeedbackTrigger += 1
             Task { await audioService.setLoopPointA() }
         }
     }
+
+    /// How long the refused-point-B hint stays in the loop control.
+    static let loopHintDuration: Duration = .seconds(2.5)
 
     // MARK: - Actions
 
@@ -1295,6 +1588,7 @@ struct NowPlayingContent: View {
                 logger.info("Favorite saved: \(persistedValue, privacy: .public)")
             } catch {
                 logger.error("Failed to change favorite: \(error.localizedDescription, privacy: .private)")
+                favoriteFailureFeedbackTrigger += 1
                 showingFavoriteFailure = true
             }
         }
@@ -1316,8 +1610,8 @@ struct PlaybackProgressPresentation: Equatable {
     /// Something is loaded or loading, so the bar takes a drag.
     let canScrub: Bool
     /// A released drag can seek now: the track is playing, paused or already
-    /// seeking. While a track loads, a release returns to the real position
-    /// instead of interrupting the load.
+    /// seeking. While a track loads, a release does not interrupt the load;
+    /// see `deferredSeekTarget(forProgress:)`.
     let canCommitSeek: Bool
     let elapsed: TimeInterval
     let total: TimeInterval
@@ -1352,7 +1646,20 @@ struct PlaybackProgressPresentation: Equatable {
     /// Where a scrub released at `progress` seeks, or `nil` when nothing
     /// loaded can seek.
     func seekTarget(forProgress progress: Double) -> TimeInterval? {
-        guard canCommitSeek, progress.isFinite else { return nil }
+        guard canCommitSeek else { return nil }
+        return clampedTarget(forProgress: progress)
+    }
+
+    /// Where a scrub released while the track still loads should seek once
+    /// it has loaded, or `nil` when the release can seek now or nothing is
+    /// loading. The load is not interrupted; the position waits for it.
+    func deferredSeekTarget(forProgress progress: Double) -> TimeInterval? {
+        guard canScrub, !canCommitSeek else { return nil }
+        return clampedTarget(forProgress: progress)
+    }
+
+    private func clampedTarget(forProgress progress: Double) -> TimeInterval? {
+        guard progress.isFinite, total > 0 else { return nil }
         let target = min(1, max(0, progress)) * total
         return min(target, max(0, total - Self.endMargin))
     }
@@ -1378,11 +1685,15 @@ private struct PlaybackProgressSection: View {
     let reduceMotion: Bool
     /// Artwork accent, already legible on the dark listening surface.
     let accent: Color
+    /// The accent for the loop control's small title, at text contrast.
+    let textAccent: Color
     /// Seeks, but only while the given queue entry and track are still playing.
     let onSeek: (TimeInterval, UUID?, UUID?) async throws -> Void
     /// Reports a seek that failed, as the transport buttons report theirs.
     let onSeekFailure: (Error) -> Void
     let onLoopTap: () -> Void
+    /// Shows why point B was refused, in place of the control's idle title.
+    let showsLoopHint: Bool
 
     @State private var sliderProgress = 0.0
     @State private var isUserDragging = false
@@ -1400,11 +1711,21 @@ private struct PlaybackProgressSection: View {
     @State private var scrubTrackID: UUID?
     @State private var queuedSeekEntryID: UUID?
     @State private var queuedSeekTrackID: UUID?
+    /// A position released while the track was loading, kept until the
+    /// load finishes, then sought if the same entry and track still play.
+    @State private var deferredSeek: DeferredSeek?
+
+    private struct DeferredSeek: Equatable {
+        let target: TimeInterval
+        let entryID: UUID?
+        let trackID: UUID?
+    }
 
     /// The bar shows the listener's position rather than playback's: during
-    /// a drag, and after its release until the seek has returned.
+    /// a drag, after its release until the seek has returned, and while a
+    /// release waits for the track to load.
     private var holdsScrubPosition: Bool {
-        isUserDragging || isSeekInFlight
+        isUserDragging || isSeekInFlight || deferredSeek != nil
     }
 
     private var presentation: PlaybackProgressPresentation {
@@ -1441,10 +1762,21 @@ private struct PlaybackProgressSection: View {
                         return
                     }
                     guard let targetTime = presentation.seekTarget(forProgress: sliderProgress) else {
-                        // Nothing loaded to seek: return to the real position.
-                        sliderProgress = playbackProgress
+                        if let waitingTarget = presentation.deferredSeekTarget(forProgress: sliderProgress) {
+                            // Still loading: keep the released position and
+                            // seek there once the track can.
+                            deferredSeek = DeferredSeek(
+                                target: waitingTarget,
+                                entryID: currentEntryID,
+                                trackID: currentTrackID
+                            )
+                        } else {
+                            // Nothing loaded to seek: return to the real position.
+                            sliderProgress = playbackProgress
+                        }
                         return
                     }
+                    deferredSeek = nil
                     commitSeek(to: targetTime, entryID: currentEntryID, trackID: currentTrackID)
                 },
                 abLoopState: abLoopState,
@@ -1472,9 +1804,28 @@ private struct PlaybackProgressSection: View {
             }
             .onChange(of: currentEntryID) {
                 queuedSeekTarget = nil
+                dropDeferredSeek()
             }
             .onChange(of: currentTrackID) {
                 queuedSeekTarget = nil
+                dropDeferredSeek()
+            }
+            .onChange(of: presentation.canCommitSeek) { _, canSeek in
+                guard canSeek, let waiting = deferredSeek else { return }
+                deferredSeek = nil
+                guard waiting.entryID == currentEntryID, waiting.trackID == currentTrackID else {
+                    sliderProgress = playbackProgress
+                    return
+                }
+                // The load may have changed the duration; keep short of the end.
+                let target = min(waiting.target, max(0, presentation.total - PlaybackProgressPresentation.endMargin))
+                commitSeek(to: target, entryID: waiting.entryID, trackID: waiting.trackID)
+            }
+            .onChange(of: presentation.canScrub) { _, canScrub in
+                // The load failed or stopped: nothing will become seekable.
+                if !canScrub {
+                    dropDeferredSeek()
+                }
             }
 
             // Top-aligned and pulled into the bar's spare touch area, so the
@@ -1498,6 +1849,16 @@ private struct PlaybackProgressSection: View {
                 timeLabel(duration)
             }
             .padding(.top, -DesignTokens.Spacing.small)
+        }
+    }
+
+    /// Forgets a position waiting for a load, and follows playback again
+    /// unless the listener is dragging or a seek still runs.
+    private func dropDeferredSeek() {
+        guard deferredSeek != nil else { return }
+        deferredSeek = nil
+        if !isUserDragging && !isSeekInFlight {
+            sliderProgress = playbackProgress
         }
     }
 
@@ -1559,6 +1920,8 @@ private struct PlaybackProgressSection: View {
                 .hidden()
             if phase == .awaitingPointB {
                 loopSetPointBTitle
+            } else if showsLoopHint {
+                loopRefusedTitle
             } else {
                 loopIdleTitle
             }
@@ -1589,6 +1952,10 @@ private struct PlaybackProgressSection: View {
         Text(verbatim: "A–B")
     }
 
+    private var loopRefusedTitle: Text {
+        Text("B must follow A", comment: "Shown briefly in the A-B loop control after point B was set at or before point A.")
+    }
+
     private var loopSetPointBTitle: Text {
         Text("Set B", comment: "A-B loop control once point A is set; tapping it sets point B.")
     }
@@ -1596,7 +1963,7 @@ private struct PlaybackProgressSection: View {
     private func loopTitleColor(_ phase: LoopPhase) -> Color {
         switch phase {
         case .idle: .white.opacity(0.72)
-        case .awaitingPointB: accent
+        case .awaitingPointB: textAccent
         case .looping: ThemePalette.readableForeground(on: accent)
         }
     }
@@ -1651,6 +2018,12 @@ private struct SleepTimerObservingView<Content: View>: View {
     }
 }
 
+private struct CollectionLinks: Equatable {
+    let trackID: UUID
+    let albumID: UUID?
+    let artistID: UUID?
+}
+
 private struct TrackDetailItem: Identifiable {
     let id: UUID
     let track: Track
@@ -1672,6 +2045,7 @@ private extension View {
     func nowPlayingSheetAppearance() -> some View {
         environment(\.colorScheme, .dark)
             .preferredColorScheme(.dark)
+            .uiTestAccessibilityTextPreview()
     }
 }
 

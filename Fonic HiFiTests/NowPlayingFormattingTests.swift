@@ -9,6 +9,43 @@ final class NowPlayingFormattingTests: XCTestCase {
 
     // MARK: - Playback Speed
 
+    func testMenuTitlesCarryTheirCurrentValue() {
+        XCTAssertEqual(
+            NowPlayingContent.menuTitle("Playback Speed", value: "1.25×", locale: english),
+            "Playback Speed · 1.25×"
+        )
+    }
+
+    func testOverflowBadgePrefersTheRunningTimerThenAChangedSpeed() {
+        XCTAssertEqual(
+            NowPlayingContent.overflowBadge(sleepTimerRemainingSeconds: 12 * 60, speed: 1.5, locale: english),
+            "12m"
+        )
+        XCTAssertEqual(
+            NowPlayingContent.overflowBadge(sleepTimerRemainingSeconds: nil, speed: 1.25, locale: english),
+            "1.25×"
+        )
+        XCTAssertNil(NowPlayingContent.overflowBadge(sleepTimerRemainingSeconds: nil, speed: 1.0, locale: english))
+    }
+
+    func testHeaderDragClosesOnlyOnAMostlyVerticalDownwardPull() {
+        XCTAssertTrue(NowPlayingContent.headerDragDismisses(
+            translation: CGSize(width: 4, height: 90), predictedEnd: CGSize(width: 4, height: 90)
+        ))
+        XCTAssertTrue(NowPlayingContent.headerDragDismisses(
+            translation: CGSize(width: 0, height: 30), predictedEnd: CGSize(width: 0, height: 200)
+        ), "A short fling counts")
+        XCTAssertFalse(NowPlayingContent.headerDragDismisses(
+            translation: CGSize(width: 0, height: 30), predictedEnd: CGSize(width: 0, height: 40)
+        ))
+        XCTAssertFalse(NowPlayingContent.headerDragDismisses(
+            translation: CGSize(width: 120, height: 90), predictedEnd: CGSize(width: 200, height: 150)
+        ), "A sideways drag is not a pull down")
+        XCTAssertFalse(NowPlayingContent.headerDragDismisses(
+            translation: CGSize(width: 0, height: -90), predictedEnd: CGSize(width: 0, height: -200)
+        ))
+    }
+
     func testSpeedShowsUpToTwoFractionDigits() {
         let labels = NowPlayingContent.playbackSpeedOptions.map {
             NowPlayingContent.formatSpeed($0, locale: english)

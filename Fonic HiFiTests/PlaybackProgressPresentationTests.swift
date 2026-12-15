@@ -3,6 +3,27 @@ import Foundation
 import XCTest
 
 final class PlaybackProgressPresentationTests: XCTestCase {
+    func testReleaseWhileLoadingWaitsForTheLoadInsteadOfDropping() throws {
+        let loading = PlaybackProgressPresentation(state: .loading(progress: 0.3), trackDuration: 180, resumePosition: nil)
+
+        XCTAssertNil(loading.seekTarget(forProgress: 0.5), "The load is not interrupted")
+        XCTAssertEqual(try XCTUnwrap(loading.deferredSeekTarget(forProgress: 0.5)), 90, accuracy: 0.0001)
+        let end = try XCTUnwrap(loading.deferredSeekTarget(forProgress: 1))
+        XCTAssertEqual(end, 180 - PlaybackProgressPresentation.endMargin, accuracy: 0.0001)
+    }
+
+    func testDeferredSeekOnlyAppliesWhileATrackLoads() {
+        let playing = PlaybackProgressPresentation(
+            state: .playing(currentTime: 10, duration: 100),
+            trackDuration: 100,
+            resumePosition: nil
+        )
+        let idle = PlaybackProgressPresentation(state: .idle, trackDuration: 100, resumePosition: 20)
+
+        XCTAssertNil(playing.deferredSeekTarget(forProgress: 0.5), "A loaded track seeks at once")
+        XCTAssertNil(idle.deferredSeekTarget(forProgress: 0.5), "Nothing is loading, so nothing waits")
+    }
+
     func testLoadedTrackScrubsAndStopsShortOfTheEnd() throws {
         let presentation = PlaybackProgressPresentation(
             state: .playing(currentTime: 30, duration: 240),

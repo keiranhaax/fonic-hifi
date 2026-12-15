@@ -36,6 +36,24 @@ struct MorphableArtwork: View {
     /// mini player's cover; later, its own load decides, so one cover never
     /// fades in twice.
     @State private var awaitsFirstLoad = true
+    /// The album of the cover on screen, so a track change can tell whether
+    /// the previous cover still belongs to what is playing.
+    @State private var shownAlbumKey: String?
+    /// Set when a cover for another album takes longer than
+    /// `staleCoverBound`; the placeholder shows instead of the wrong album.
+    @State private var hidesStaleCover = false
+
+    /// How long a previous album's cover may stand in for a new one.
+    static let staleCoverBound: Duration = .milliseconds(350)
+
+    /// One album: its title and artist, normalized.
+    static func albumKey(for track: Track?) -> String? {
+        guard let track else { return nil }
+        let artist = track.albumArtist.flatMap { $0.isEmpty ? nil : $0 } ?? track.artist
+        return "\(track.album)\u{1F}\(artist)"
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
 
     private var cornerRadius: CGFloat {
         switch style {
@@ -55,7 +73,8 @@ struct MorphableArtwork: View {
     /// cover for the same request. Now Playing then starts with the cover the
     /// mini player shows instead of the placeholder during the zoom.
     private var displayedArtwork: ArtworkPresentation.Artwork? {
-        presentation.artwork ?? (awaitsFirstLoad ? MiniPlayerCover.artwork(for: artworkKey) : nil)
+        guard !hidesStaleCover else { return nil }
+        return presentation.artwork ?? (awaitsFirstLoad ? MiniPlayerCover.artwork(for: artworkKey) : nil)
     }
 
     var body: some View {
@@ -104,16 +123,31 @@ struct MorphableArtwork: View {
             awaitsFirstLoad = false
             let trackID = audioService.currentTrack?.id
             let fallback = audioService.currentTrack?.artwork
+            let albumKey = Self.albumKey(for: audioService.currentTrack)
             await presentation.load {
                 guard let trackID else { return nil }
                 return await artworkService?.artwork(for: trackID) ?? fallback
             }
-            guard !Task.isCancelled, style == .compact else { return }
+            guard !Task.isCancelled else { return }
+            shownAlbumKey = albumKey
+            hidesStaleCover = false
+            guard style == .compact else { return }
             MiniPlayerCover.publish(presentation, for: key)
+        }
+        // A cover from the same album stays while the new one loads, so it
+        // does not flicker. One from another album stays only briefly: past
+        // the bound, the placeholder shows rather than the wrong album.
+        .task(id: artworkKey) {
+            hidesStaleCover = false
+            guard let shown = shownAlbumKey, shown != Self.albumKey(for: audioService.currentTrack) else { return }
+            try? await Task.sleep(for: Self.staleCoverBound)
+            guard !Task.isCancelled, shownAlbumKey == shown else { return }
+            hidesStaleCover = true
         }
     }
 
     private var coverTransition: AnyTransition {
+        if style == .immersive { return holdingCrossfade }
         guard style == .sleeve, animation != nil else { return .opacity }
         return .asymmetric(
             insertion: .opacity.combined(with: .offset(y: 8)),
@@ -172,7 +206,7 @@ struct MorphableArtwork: View {
                     .blur(radius: 32)
                     .overlay(.black.opacity(0.65))
                     .id(artwork.id)
-                    .transition(.opacity)
+                    .transition(holdingCrossfade)
             }
 
             LinearGradient(
@@ -189,6 +223,16 @@ struct MorphableArtwork: View {
         .animation(animation, value: displayedArtwork?.id)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    /// A crossfade with no dip toward the black behind it: the new layer
+    /// fades in while the old one stays opaque, and the old one leaves once
+    /// the new one covers it.
+    private var holdingCrossfade: AnyTransition {
+        .asymmetric(
+            insertion: .opacity,
+            removal: .opacity.animation(animation?.delay(DesignTokens.Animation.quickFadeDuration))
+        )
     }
 
     private func cover(_ image: UIImage) -> some View {

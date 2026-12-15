@@ -68,6 +68,21 @@ struct ThemePalette: Equatable, Sendable {
         )
     }
 
+    /// The accent for small text on the always-dark Now Playing surface:
+    /// at least 4.5:1, brightened before it is paled, so a dark cover's hue
+    /// stays recognizable instead of turning gray.
+    var accentTextOnDarkSurface: Color {
+        Self.legibleText(dominant, onBackgroundLuminance: Self.darkSurfaceLuminance)
+    }
+
+    /// The accent for small text on this palette's own background, at least 4.5:1.
+    var legibleAccentText: Color {
+        Self.legibleText(
+            dominant,
+            onBackgroundLuminance: colorScheme == .dark ? Self.darkSurfaceLuminance : 1
+        )
+    }
+
     /// Black or white, whichever reads better as text or a glyph on `color`.
     static func readableForeground(on color: Color) -> Color {
         guard let components = RGB(color) else { return .white }
@@ -77,6 +92,9 @@ struct ThemePalette: Equatable, Sendable {
 
     /// WCAG 2.x minimum contrast for user-interface components and graphics.
     static let minimumControlContrast = 3.0
+
+    /// WCAG 2.x minimum contrast for normal-size text.
+    static let minimumTextContrast = 4.5
 
     /// Relative luminance of the darkest grouped surface the app draws on
     /// (secondary system background in dark mode), so an accent that passes
@@ -164,6 +182,65 @@ struct ThemePalette: Equatable, Sendable {
             }
         }
         return blended(upper)
+    }
+
+    /// Like `adjusted`, but on a dark background it first raises the
+    /// brightness, keeping hue and saturation, and pales the color toward
+    /// white only for what brightness alone cannot reach.
+    static func adjustedForText(
+        _ color: RGB,
+        backgroundLuminance: Double,
+        minimumRatio: Double
+    ) -> RGB {
+        func ratio(_ candidate: RGB) -> Double {
+            contrastRatio(relativeLuminance(candidate), backgroundLuminance)
+        }
+        guard ratio(color) < minimumRatio else { return color }
+        guard backgroundLuminance < 0.5 else {
+            return adjusted(color, backgroundLuminance: backgroundLuminance, minimumRatio: minimumRatio)
+        }
+
+        var hue: CGFloat = 0
+        var saturation: CGFloat = 0
+        var brightness: CGFloat = 0
+        var alpha: CGFloat = 0
+        UIColor(red: color.red, green: color.green, blue: color.blue, alpha: 1)
+            .getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        func brightened(_ value: Double) -> RGB {
+            var red: CGFloat = 0
+            var green: CGFloat = 0
+            var blue: CGFloat = 0
+            UIColor(hue: hue, saturation: saturation, brightness: value, alpha: 1)
+                .getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+            return RGB(red: Double(red), green: Double(green), blue: Double(blue))
+        }
+
+        let brightest = brightened(1)
+        guard ratio(brightest) >= minimumRatio else {
+            return adjusted(brightest, backgroundLuminance: backgroundLuminance, minimumRatio: minimumRatio)
+        }
+        var lower = Double(brightness)
+        var upper = 1.0
+        for _ in 0 ..< 16 {
+            let middle = (lower + upper) / 2
+            if ratio(brightened(middle)) >= minimumRatio {
+                upper = middle
+            } else {
+                lower = middle
+            }
+        }
+        return brightened(upper)
+    }
+
+    private static func legibleText(_ color: Color, onBackgroundLuminance background: Double) -> Color {
+        guard let components = RGB(color) else { return color }
+        let adjusted = adjustedForText(
+            components,
+            backgroundLuminance: background,
+            minimumRatio: minimumTextContrast
+        )
+        guard adjusted != components else { return color }
+        return Color(red: adjusted.red, green: adjusted.green, blue: adjusted.blue)
     }
 
     private static func legible(_ color: Color, onBackgroundLuminance background: Double) -> Color {

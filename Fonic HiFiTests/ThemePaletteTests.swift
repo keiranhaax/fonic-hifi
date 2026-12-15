@@ -12,6 +12,37 @@ final class ThemePaletteTests: XCTestCase {
 
     // MARK: - Neutral Palette Tests
 
+    func testTextAccentReachesTextContrastAndKeepsItsHue() throws {
+        let navy = Color(red: 0.08, green: 0.12, blue: 0.35)
+        let palette = ThemePalette(dominant: navy, colorScheme: .dark)
+        let text = try XCTUnwrap(ThemePalette.RGB(palette.accentTextOnDarkSurface))
+        let control = try XCTUnwrap(ThemePalette.RGB(palette.accentOnDarkSurface))
+        let textRatio = ThemePalette.contrastRatio(
+            ThemePalette.relativeLuminance(text), ThemePalette.darkSurfaceLuminance
+        )
+        let controlRatio = ThemePalette.contrastRatio(
+            ThemePalette.relativeLuminance(control), ThemePalette.darkSurfaceLuminance
+        )
+
+        XCTAssertGreaterThanOrEqual(textRatio, ThemePalette.minimumTextContrast - 0.01)
+        // Brightened before it is paled: blue still leads, instead of a gray.
+        XCTAssertGreaterThan(text.blue, text.red)
+        XCTAssertGreaterThan(text.blue, text.green)
+        XCTAssertLessThan(controlRatio, textRatio, "Controls keep the lighter-touch 3:1 accent")
+    }
+
+    func testTextAccentLeavesAlreadyLegibleColorsAlone() throws {
+        let light = Color(red: 0.95, green: 0.8, blue: 0.4)
+        let original = try XCTUnwrap(ThemePalette.RGB(light))
+        let text = try XCTUnwrap(ThemePalette.RGB(
+            ThemePalette(dominant: light, colorScheme: .dark).accentTextOnDarkSurface
+        ))
+
+        XCTAssertEqual(text.red, original.red, accuracy: 0.001)
+        XCTAssertEqual(text.green, original.green, accuracy: 0.001)
+        XCTAssertEqual(text.blue, original.blue, accuracy: 0.001)
+    }
+
     func testNeutralPaletteHasExpectedDominantColor() {
         let palette = ThemePalette.neutral
 

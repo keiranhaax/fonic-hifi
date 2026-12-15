@@ -167,6 +167,9 @@ struct SleepTimerSheet: View {
                         .accessibilityLabel("Fade Out Duration")
                         .accessibilityValue("\(Int(fadeOutDuration)) seconds")
                         .accessibilityIdentifier("FadeOutDurationSlider")
+                        // A tick per step, like the crossfade slider in Audio
+                        // Settings; iOS plays none for a stepped slider itself.
+                        .hapticFeedback(.selection, trigger: fadeOutDuration)
                 }
             }
         } header: {

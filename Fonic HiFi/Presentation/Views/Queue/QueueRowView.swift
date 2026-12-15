@@ -34,9 +34,10 @@ struct QueueRowView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     /// Now Playing presents the queue dark even in light appearance, where
-    /// the palette's own accent is tuned for a white background.
+    /// the palette's own accent is tuned for a white background. The status
+    /// is small text, so it takes the 4.5:1 text accent.
     private var statusAccent: Color {
-        colorScheme == .dark ? theme.accentOnDarkSurface : theme.legibleAccent
+        colorScheme == .dark ? theme.accentTextOnDarkSurface : theme.legibleAccentText
     }
 
     var body: some View {

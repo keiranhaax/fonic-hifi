@@ -20,6 +20,7 @@ struct QueueView: View {
     @State private var deleteFeedbackTrigger = 0
     @State private var moveFeedbackTrigger = 0
     @State private var clearFeedbackTrigger = 0
+    @State private var jumpFeedbackTrigger = 0
 
     private var isQueueEmpty: Bool {
         audioService.queueState.currentTrack == nil
@@ -55,8 +56,12 @@ struct QueueView: View {
                         // Nothing to reorder or delete without Up Next.
                         .disabled(!hasUpNext)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                // While editing, the Edit button reads Done; a second Done
+                // that closes the queue would sit beside it.
+                if !editMode.isEditing {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
                 }
             }
             // The sheet covers Now Playing's banner, so a failed row tap shows here.
@@ -67,6 +72,8 @@ struct QueueView: View {
             )
             // One haptic for each edit: a light impact for a removed track,
             // a selection tick for a moved one, a warning for a cleared list.
+            // A row tap that plays its track ticks like a track row elsewhere.
+            .hapticFeedback(.impact(weight: .light), trigger: jumpFeedbackTrigger)
             .hapticFeedback(.impact(weight: .light), trigger: deleteFeedbackTrigger)
             .hapticFeedback(.selection, trigger: moveFeedbackTrigger)
             .hapticFeedback(.warning, trigger: clearFeedbackTrigger)
@@ -84,6 +91,7 @@ struct QueueView: View {
         if let current = audioService.queueManager.queueState.currentTrack {
             Section("Now Playing") {
                 QueueRowView(track: current, state: audioService.isPlaying ? .playing : .paused) {
+                    jumpFeedbackTrigger += 1
                     Task {
                         await jump(to: current)
                     }
@@ -95,11 +103,22 @@ struct QueueView: View {
     @ViewBuilder
     private var upNextSection: some View {
         let remaining = audioService.queueManager.queueState.remainingTracks
-        if !remaining.isEmpty {
+        if remaining.isEmpty {
+            // A playing track with nothing after it: say so, and how to add more.
+            if audioService.queueManager.queueState.currentTrack != nil {
+                Section("Up Next") {
+                    Text("Nothing is queued next. Choose Play Next or Add to Queue on any track.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("QueueUpNextEmpty")
+                }
+            }
+        } else {
             Section {
                 // A track queued twice is two rows; each row is its entry.
                 ForEach(remaining, id: \.entryID) { track in
                     QueueRowView(track: track, state: .upNext) {
+                        jumpFeedbackTrigger += 1
                         Task {
                             await jump(to: track)
                         }
