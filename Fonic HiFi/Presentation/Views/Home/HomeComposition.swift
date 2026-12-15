@@ -75,7 +75,7 @@ struct HomeCollection: Identifiable {
 
     var subtitle: LocalizedStringKey {
         switch kind {
-        case .mix: "Your most played"
+        case .mix: "Most played"
         case .favorites: "Tracks you love"
         case .rediscover: "Worth another listen"
         }

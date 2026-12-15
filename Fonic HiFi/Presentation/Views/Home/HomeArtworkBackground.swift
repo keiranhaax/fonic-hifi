@@ -5,6 +5,7 @@ import SwiftUI
 struct HomeArtworkBackground: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.artworkService) private var artworkService
+    @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -51,7 +52,9 @@ struct HomeArtworkBackground: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .task(id: audioEngine.currentTrack?.id) {
+        // Keyed on the artwork revision too, as the player's cover is, so
+        // downloaded artwork replaces the backdrop of the track it belongs to.
+        .task(id: "\(audioEngine.currentTrack?.id.uuidString ?? "none"):\(artworkRevision)") {
             let trackID = audioEngine.currentTrack?.id
             let fallback = audioEngine.currentTrack?.artwork
             await presentation.load {

@@ -58,6 +58,11 @@ enum LibraryMosaicColumns {
 }
 
 enum LibraryMosaicLayout {
+    /// Fewer items than this stay a uniform grid. A featured tile in a small
+    /// collection leaves most of its band empty, and two featured covers of
+    /// very different sizes read as a broken layout.
+    static let minimumItemsForFeaturing = 12
+
     /// Builds deterministic, order-preserving bands for a set of items.
     ///
     /// A medium or large item starts a featured band. Its span is bounded by
@@ -264,9 +269,15 @@ final class MosaicLayoutCache<Item: Identifiable & Equatable> {
 
     func bands(for newItems: [Item], columns: Int, playCount: (Item) -> Int) -> [MosaicBand<Item>] {
         if newItems != items {
-            tiers = LibraryMosaicLayout.stableTiers(items: newItems, placed: placedTiers, playCount: playCount)
-            for (item, tier) in zip(newItems, tiers) where placedTiers[item.id] == nil {
-                placedTiers[item.id] = tier
+            if newItems.count < LibraryMosaicLayout.minimumItemsForFeaturing {
+                // Not recorded as placed, so the items can still be featured
+                // once the collection grows past the minimum.
+                tiers = Array(repeating: .small, count: newItems.count)
+            } else {
+                tiers = LibraryMosaicLayout.stableTiers(items: newItems, placed: placedTiers, playCount: playCount)
+                for (item, tier) in zip(newItems, tiers) where placedTiers[item.id] == nil {
+                    placedTiers[item.id] = tier
+                }
             }
             items = newItems
             bandsByColumns = [:]

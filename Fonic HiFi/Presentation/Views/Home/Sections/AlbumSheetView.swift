@@ -14,16 +14,83 @@ struct AlbumSheetView: View {
     let album: Album
     let onPlay: (([Track], Int) -> Void)?
     let onShuffle: (([Track]) -> Void)?
+    @Environment(\.dismiss) private var dismiss
+    @State private var path: [Album] = []
+    @State private var selectedDetent: PresentationDetent = .fraction(0.67)
+
+    init(album: Album, onPlay: (([Track], Int) -> Void)? = nil, onShuffle: (([Track]) -> Void)? = nil) {
+        self.album = album
+        self.onPlay = onPlay
+        self.onShuffle = onShuffle
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let progress = expansion(in: geometry)
+            NavigationStack(path: $path) {
+                page(album, progress: progress)
+                    .navigationDestination(for: Album.self) { related in
+                        page(related, progress: progress)
+                    }
+            }
+            .sheetFeedback()
+        }
+        .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
+        .presentationDragIndicator(.visible)
+        .presentationContentInteraction(.resizes)
+    }
+
+    private func page(_ item: Album, progress: CGFloat) -> some View {
+        AlbumSheetPage(album: item, onPlay: onPlay, onShuffle: onShuffle, progress: progress, openAlbum: openAlbum, close: { dismiss() })
+    }
+
+    private func openAlbum(_ related: Album) {
+        if related.id == album.id {
+            path.removeAll()
+        } else if let index = path.firstIndex(where: { $0.id == related.id }) {
+            path.removeSubrange((index + 1)...)
+        } else {
+            path.append(related)
+        }
+    }
+
+    private func expansion(in geometry: GeometryProxy) -> CGFloat {
+        let bottom = geometry.frame(in: .global).maxY
+        let compactHeight = bottom * 0.67
+        let fullHeight = bottom - max(geometry.safeAreaInsets.top, 54)
+        return min(1, max(0, (geometry.size.height - compactHeight) / max(1, fullHeight - compactHeight)))
+    }
+
+    static func trackPredicate(for album: Album) -> Predicate<Track> {
+        AlbumSheetPage.trackPredicate(for: album)
+    }
+}
+
+private struct AlbumSheetPage: View {
+    let album: Album
+    let onPlay: (([Track], Int) -> Void)?
+    let onShuffle: (([Track]) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Query private var tracks: [Track]
     @Query private var storedAlbums: [Album]
+    @State private var barBottom: CGFloat = 0
+    @State private var isTitleCollapsed = false
+    let progress: CGFloat
+    let openAlbum: (Album) -> Void
+    let close: () -> Void
 
     init(
         album: Album,
         onPlay: (([Track], Int) -> Void)? = nil,
-        onShuffle: (([Track]) -> Void)? = nil
+        onShuffle: (([Track]) -> Void)? = nil,
+        progress: CGFloat,
+        openAlbum: @escaping (Album) -> Void,
+        close: @escaping () -> Void
     ) {
+        self.progress = progress
+        self.openAlbum = openAlbum
+        self.close = close
         self.album = album
         self.onPlay = onPlay
         self.onShuffle = onShuffle
@@ -72,69 +139,51 @@ struct AlbumSheetView: View {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var colorScheme
-    @State private var selectedDetent: PresentationDetent = .fraction(0.67)
 
     var body: some View {
-        GeometryReader { geometry in
-            let progress = expansion(in: geometry)
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        AlbumHeroHeader(
-                            albumID: album.id, title: album.title, artist: album.albumArtist,
-                            summary: summary, notes: album.notes, expansion: progress
-                        )
-                        VStack(alignment: .leading, spacing: 28) {
-                            CollectionPlaybackButtons(isEmpty: tracks.isEmpty, play: play, shuffle: shuffle)
-                            tracksSection
-                            RelatedAlbumsSection(album: album, onPlay: onPlay, onShuffle: onShuffle)
-                            CollectionCredits(credits: credits)
-                            if let label = album.label {
-                                Text(label).font(.footnote).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.horizontal, DesignTokens.Spacing.large)
-                        .padding(.bottom, DesignTokens.Spacing.section)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                AlbumHeroHeader(
+                    albumID: album.id, title: album.title, artist: album.albumArtist,
+                    summary: summary, notes: album.notes, expansion: progress,
+                    barBottom: barBottom, onTitleCollapse: { isTitleCollapsed = $0 }
+                )
+                VStack(alignment: .leading, spacing: 28) {
+                    CollectionPlaybackButtons(isEmpty: tracks.isEmpty, play: play, shuffle: shuffle)
+                    tracksSection
+                    RelatedAlbumsSection(album: album, openAlbum: openAlbum)
+                    CollectionCredits(credits: credits)
+                    if let label = album.label {
+                        Text(label).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                .accessibilityIdentifier("AlbumDetailScroll")
-                .background {
-                    CollectionCanvas.color(for: colorScheme).opacity(progress)
-                }
-                .ignoresSafeArea(.container, edges: .top)
-                .navigationTitle(album.title)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbarBackground(.hidden, for: .navigationBar)
-                .toolbar {
-                    ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
-                    }
-                }
-                .trackActionsHost()
+                .padding(.horizontal, DesignTokens.Spacing.large)
+                .padding(.bottom, DesignTokens.Spacing.section)
             }
-            // Inside the reader, so a banner's inset leaves the measured
-            // sheet height, and the artwork's expansion, alone.
-            .sheetFeedback()
         }
-        .presentationDetents([.fraction(0.67), .large], selection: $selectedDetent)
-        .presentationDragIndicator(.visible)
-        .presentationContentInteraction(.resizes)
+        .accessibilityIdentifier("AlbumDetailScroll")
+        .background {
+            CollectionCanvas.color(for: colorScheme).opacity(progress)
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .readsBarBottom { barBottom = $0 }
+        .collapsedBarScrollEdge(isCollapsed: isTitleCollapsed)
+        .collapsedBarBackdrop(isCollapsed: isTitleCollapsed, canvas: CollectionCanvas.color(for: colorScheme))
+        .navigationTitle(album.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(isTitleCollapsed ? .visible : .hidden, for: .navigationBar)
+        .collapsingBarTitle(album.title, isVisible: isTitleCollapsed)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done", action: close)
+            }
+        }
+        .trackActionsHost()
         // The library prunes an album whose last track was removed; its sheet
         // closes rather than showing an album with no tracks.
         .onChange(of: storedAlbums.isEmpty) { _, isGone in
             if isGone { dismiss() }
         }
-    }
-
-    private func expansion(in geometry: GeometryProxy) -> CGFloat {
-        // Measure the viewport, never the scroll content. This keeps scrolling
-        // independent from resizing and follows the native sheet's interactive layout.
-        let bottom = geometry.frame(in: .global).maxY
-        let compactHeight = bottom * 0.67
-        let fullHeight = bottom - max(geometry.safeAreaInsets.top, 54)
-        let distance = max(1, fullHeight - compactHeight)
-        return min(1, max(0, (geometry.size.height - compactHeight) / distance))
     }
 
     private var summary: String {
@@ -221,27 +270,21 @@ struct AlbumSheetView: View {
 private struct RelatedAlbumsSection: View {
     @Query private var albums: [Album]
     @Environment(\.locale) private var locale
-    let onPlay: (([Track], Int) -> Void)?
-    let onShuffle: (([Track]) -> Void)?
-    @State private var selectedAlbum: Album?
+    let openAlbum: (Album) -> Void
 
-    init(album: Album, onPlay: (([Track], Int) -> Void)?, onShuffle: (([Track]) -> Void)?) {
+    init(album: Album, openAlbum: @escaping (Album) -> Void) {
         let artist = album.albumArtist
         let albumID = album.id
         _albums = Query(
             filter: #Predicate<Album> { $0.albumArtist == artist && $0.id != albumID },
             sort: [SortDescriptor(\Album.year, order: .reverse), SortDescriptor(\Album.title)]
         )
-        self.onPlay = onPlay
-        self.onShuffle = onShuffle
+        self.openAlbum = openAlbum
     }
 
     var body: some View {
         CollectionAlbumShelf(albums: albums.map { CollectionAlbumInfo(album: $0, locale: locale) }) { id in
-            selectedAlbum = albums.first { $0.id == id }
-        }
-        .sheet(item: $selectedAlbum) { album in
-            AlbumSheetView(album: album, onPlay: onPlay, onShuffle: onShuffle)
+            if let related = albums.first(where: { $0.id == id }) { openAlbum(related) }
         }
     }
 }

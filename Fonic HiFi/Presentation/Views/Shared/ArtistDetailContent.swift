@@ -130,10 +130,11 @@ struct ArtistDetailContent<TracksContent: View>: View {
     }
 
     /// Portrait keeps the tall hero. A phone in landscape (compact height)
-    /// caps it to part of the visible height, so the name and Play stay on screen.
+    /// caps it to half the visible height, so the name, Play and the Albums
+    /// picker stay above the mini player.
     private func heroHeight(in size: CGSize) -> CGFloat {
         let portraitHeight = size.width * 1.08
         guard verticalSizeClass == .compact else { return portraitHeight }
-        return min(portraitHeight, size.height * 0.75)
+        return min(portraitHeight, size.height * 0.5)
     }
 }

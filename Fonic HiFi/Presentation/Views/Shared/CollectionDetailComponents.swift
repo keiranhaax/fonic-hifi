@@ -79,6 +79,19 @@ struct CollectionArtwork: View {
                     .frame(height: fadeHeight(heroHeight: geometry.size.height))
                     .opacity(expansion)
             }
+            // The expanded hero runs under the status bar, whose clock and
+            // indicators follow the appearance, not the cover: a short band
+            // of the page color keeps them legible on any artwork.
+            .overlay(alignment: .top) {
+                LinearGradient(
+                    colors: [canvas.opacity(0.55), canvas.opacity(0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: Self.statusBandHeight)
+                .opacity(expansion)
+                .allowsHitTesting(false)
+            }
             .clipShape(.rect(cornerRadius: 14 * (1 - expansion)))
         }
         .accessibilityHidden(true)
@@ -93,6 +106,9 @@ struct CollectionArtwork: View {
     }
 
     private var canvas: Color { CollectionCanvas.color(for: colorScheme) }
+
+    /// How far the status-bar band reaches down the hero.
+    static let statusBandHeight: CGFloat = 110
 
     /// The hero's lower fade into the page, tuned here only. Dark mode runs a
     /// long fade over the lower half (dark into black shows no haze). Light
@@ -145,7 +161,7 @@ struct AlbumHeroHeader: View {
     @State private var fullNotesHeight: CGFloat = 0
 
     var body: some View {
-        AlbumHeaderLayout(expansion: effectiveExpansion) {
+        AlbumHeaderLayout(expansion: effectiveExpansion, isCompactHeight: verticalSizeClass == .compact) {
             CollectionArtwork(source: .album(albumID), expansion: effectiveExpansion)
                 .accessibilityHidden(false)
                 .accessibilityElement(children: .ignore)
@@ -217,6 +233,9 @@ struct AlbumHeroHeader: View {
 
 private struct AlbumHeaderLayout: Layout {
     var expansion: CGFloat
+    /// A phone in landscape: a smaller cover under a shorter bar, so Play and
+    /// Shuffle sit above the mini player instead of under it.
+    var isCompactHeight = false
 
     var animatableData: CGFloat {
         get { expansion }
@@ -241,13 +260,14 @@ private struct AlbumHeaderLayout: Layout {
         guard subviews.count == 2 else { return (.zero, .zero) }
         let progress = min(1, max(0, expansion))
         let inset: CGFloat = 20
-        let compactSize = min(180, width * 0.38)
+        let compactSize = min(isCompactHeight ? 112 : 180, width * 0.38)
+        let compactTop: CGFloat = isCompactHeight ? 44 : 64
         let artworkSize = compactSize + (width - compactSize) * progress
-        let artworkTop = 64 * (1 - progress)
+        let artworkTop = compactTop * (1 - progress)
         let metadataX = inset + (compactSize + 16) * (1 - progress)
         let metadataWidth = max(1, width - inset - metadataX)
         let metadata = subviews[1].sizeThatFits(ProposedViewSize(width: metadataWidth, height: nil))
-        let compactY = 64 + max(0, (compactSize - metadata.height) / 2)
+        let compactY = compactTop + max(0, (compactSize - metadata.height) / 2)
         let metadataY = compactY + (width - 28 - compactY) * progress
         return (
             CGRect(x: inset * (1 - progress), y: artworkTop, width: artworkSize, height: artworkSize),
@@ -266,20 +286,28 @@ struct CollectionPlaybackButtons: View {
     var shuffleIdentifier = "ShuffleAlbum"
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Play and Shuffle start playback, so they tick like a track row does.
+    @State private var playbackTaps = 0
 
     var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: 12))
             : AnyLayout(HStackLayout(spacing: 12))
         layout {
-            Button(action: play) {
+            Button {
+                playbackTaps += 1
+                play()
+            } label: {
                 Label("Play", systemImage: "play.fill")
                     .frame(maxWidth: .infinity, minHeight: 32)
                     .modifier(PlayCapsuleLabelColor())
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier(playIdentifier)
-            Button(action: shuffle) {
+            Button {
+                playbackTaps += 1
+                shuffle()
+            } label: {
                 Label("Shuffle", systemImage: "shuffle").frame(maxWidth: .infinity, minHeight: 32)
             }
             .buttonStyle(.bordered)
@@ -290,6 +318,7 @@ struct CollectionPlaybackButtons: View {
         .disabled(isEmpty)
         // Play and Shuffle fade to enabled when the tracks arrive.
         .animation(reduceMotion ? nil : .snappy, value: isEmpty)
+        .hapticFeedback(.impact(weight: .light), trigger: playbackTaps)
     }
 }
 
@@ -337,13 +366,18 @@ struct CollectionTrackRow<MenuContent: View>: View {
     @Environment(\.themePalette) private var theme
     /// The number column grows with the text size, like the numbers in it.
     @ScaledMetric(relativeTo: .subheadline) private var numberWidth: CGFloat = CollectionTrackRowMetrics.numberWidth
+    /// A tap that plays the row ticks, as track rows in Library and Search do.
+    @State private var playTaps = 0
 
     var body: some View {
         let isAccessibilitySize = dynamicTypeSize.isAccessibilitySize
         // Accessibility sizes stack the duration under the title so the title
         // gets the row's width, and the More button sits at the top.
         HStack(alignment: isAccessibilitySize ? .top : .center, spacing: 4) {
-            Button(action: play) {
+            Button {
+                playTaps += 1
+                play()
+            } label: {
                 HStack(
                     alignment: isAccessibilitySize ? .firstTextBaseline : .center,
                     spacing: CollectionTrackRowMetrics.numberSpacing
@@ -407,6 +441,7 @@ struct CollectionTrackRow<MenuContent: View>: View {
             reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
             value: isCurrent
         )
+        .hapticFeedback(.impact(weight: .light), trigger: playTaps)
     }
 
     private var durationText: some View {
@@ -558,10 +593,12 @@ extension View {
     /// bar, whose bottom edge is `barBottom` in global coordinates. The value
     /// is a Bool, so `onChange` runs only when the title crosses that edge,
     /// never on every scroll frame. A nil `barBottom` turns tracking off.
+    /// It counts as under the bar once half of it is, so a large title does
+    /// not slide fully beneath the bar's buttons before the bar takes over.
     func reportsTitleCollapse(barBottom: CGFloat?, _ onChange: @escaping (Bool) -> Void) -> some View {
         onGeometryChange(for: Bool.self) { proxy in
             guard let barBottom else { return false }
-            return proxy.frame(in: .global).maxY <= barBottom
+            return proxy.frame(in: .global).midY <= barBottom
         } action: { isCollapsed in
             onChange(isCollapsed)
         }
@@ -683,8 +720,59 @@ struct PlaylistHeader: View {
     var onTitleCollapse: (Bool) -> Void = { _ in }
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        // A phone in landscape: a small cover beside the text, so the header
+        // leaves room for Play and the tracks above the mini player.
+        if verticalSizeClass == .compact && !dynamicTypeSize.isAccessibilitySize {
+            compactHeader
+        } else {
+            regularHeader
+        }
+    }
+
+    private var compactHeader: some View {
+        HStack(alignment: .center, spacing: 16) {
+            PlaylistCoverArtwork(trackIDs: coverTrackIDs, isSmart: isSmart, size: 72, cornerRadius: 12)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name)
+                    .font(.title3)
+                    .fontWeight(.semibold)
+                    .lineLimit(2)
+                    .reportsTitleCollapse(barBottom: barBottom, onTitleCollapse)
+
+                if let description, !description.isEmpty {
+                    Text(description)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                if isSmart {
+                    Label("Smart Playlist", systemImage: "sparkles")
+                        .font(.caption)
+                        .foregroundStyle(.tint)
+                }
+                summaryText
+                    .multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var summaryText: some View {
+        Text(verbatim: summaryParts.joined(separator: " · "))
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .contentTransition(.numericText())
+            .animation(reduceMotion ? nil : .snappy, value: trackCount)
+            .accessibilityLabel(Text(verbatim: summaryParts.joined(separator: ", ")))
+    }
+
+    private var regularHeader: some View {
         VStack(spacing: 12) {
             PlaylistCoverArtwork(trackIDs: coverTrackIDs, isSmart: isSmart, size: 112, cornerRadius: 16)
 
@@ -707,13 +795,8 @@ struct PlaylistHeader: View {
                         .font(.caption)
                         .foregroundStyle(.tint)
                 }
-                Text(verbatim: summaryParts.joined(separator: " · "))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                summaryText
                     .multilineTextAlignment(.center)
-                    .contentTransition(.numericText())
-                    .animation(reduceMotion ? nil : .snappy, value: trackCount)
-                    .accessibilityLabel(Text(verbatim: summaryParts.joined(separator: ", ")))
             }
         }
     }

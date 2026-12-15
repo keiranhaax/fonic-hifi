@@ -148,6 +148,20 @@ final class LibraryMosaicLayoutTests: XCTestCase {
         XCTAssertEqual(grown.flatMap(\.originalIndices), Array(appended.indices))
     }
 
+    @MainActor
+    func testLayoutCacheKeepsSmallCollectionsUniform() {
+        let cache = MosaicLayoutCache<Item>()
+        let few = [Item(id: 0, playCount: 100), Item(id: 1, playCount: 1)]
+        let bands = cache.bands(for: few, columns: 4, playCount: \.playCount)
+
+        XCTAssertTrue(bands.allSatisfy { $0.featuredTile == nil }, "Two items never become one huge tile and one small one")
+        XCTAssertEqual(bands.flatMap(\.originalIndices), [0, 1])
+
+        let many = (0 ..< LibraryMosaicLayout.minimumItemsForFeaturing).map { Item(id: $0, playCount: $0 == 3 ? 50 : 0) }
+        let grown = cache.bands(for: many, columns: 4, playCount: \.playCount)
+        XCTAssertEqual(grown.compactMap(\.featuredTile).map(\.item.id), [3], "Past the minimum, play counts feature tiles again")
+    }
+
     func testSingleItemInputIsRetained() {
         let item = Item(id: 42, playCount: 10)
         let bands = LibraryMosaicLayout.bands(items: [item], tier: { _ in .large }, columns: 6)

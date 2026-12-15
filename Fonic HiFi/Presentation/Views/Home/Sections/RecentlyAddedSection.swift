@@ -7,6 +7,7 @@ struct RecentlyAddedSection: View {
     let tracks: [Track]
     let onTrackTap: (Track) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         Group {
@@ -24,7 +25,9 @@ struct RecentlyAddedSection: View {
                 }
                 .tabViewStyle(.page(indexDisplayMode: tracks.count > 1 ? .always : .never))
                 // Landscape artwork leaves room for the shelves in the reference.
-                .aspectRatio(1.6, contentMode: .fit)
+                // A phone in landscape gets a wider banner, so the title and
+                // Play stay above the tab bar instead of below the fold.
+                .aspectRatio(verticalSizeClass == .compact ? 2.8 : 1.6, contentMode: .fit)
             }
         }
         .padding(.horizontal, DesignTokens.Spacing.large)
@@ -99,10 +102,17 @@ struct HomeFeatureCard: View {
             if dynamicTypeSize.isAccessibilitySize {
                 Color.black.opacity(0.65)
             } else {
+                // Dark where the text sits, at the bottom, and clear above
+                // it, so a patterned cover stays vivid without competing
+                // with the title.
                 LinearGradient(
-                    colors: [.black.opacity(0.22), .black.opacity(0.8)],
-                    startPoint: .topTrailing,
-                    endPoint: .bottomLeading
+                    stops: [
+                        .init(color: .black.opacity(0.1), location: 0),
+                        .init(color: .black.opacity(0.45), location: 0.4),
+                        .init(color: .black.opacity(0.85), location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
             }
         }
@@ -125,6 +135,34 @@ struct HomeCardArtwork: View {
                 .frame(width: canvas.size.width, height: canvas.size.height)
                 .clipped()
         }
+        // Shows through the translucent placeholder of a track without a
+        // cover: one stable color per album, so such cards are told apart.
+        .background(Self.placeholderTints[Self.placeholderTintIndex(
+            album: track.album,
+            artist: track.albumArtist.flatMap { $0.isEmpty ? nil : $0 } ?? track.artist
+        )])
         .accessibilityHidden(true)
+    }
+
+    static let placeholderTints: [Color] = [
+        DesignTokens.Settings.terracotta,
+        DesignTokens.Settings.slate,
+        DesignTokens.Settings.sage,
+        DesignTokens.Settings.amber,
+        DesignTokens.Settings.warmGrey,
+    ]
+
+    /// A stable index into `placeholderTints` for an album: FNV-1a over its
+    /// normalized name and artist, the same on every launch, unlike `hashValue`.
+    static func placeholderTintIndex(album: String, artist: String) -> Int {
+        let key = "\(album)\u{1F}\(artist)"
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return Int(hash % UInt64(placeholderTints.count))
     }
 }
