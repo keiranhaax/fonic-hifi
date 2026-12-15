@@ -138,6 +138,36 @@ final class UICharacterEnhancementTests: XCTestCase {
         capture("Now Playing - Animations Disabled", in: app)
     }
 
+    func testPlayingTrackSurvivesBackgroundAndReturnWithoutAnActivationError() {
+        let app = launchApp()
+        let featured = app.buttons["HomeFeaturedTrack"]
+        XCTAssertTrue(featured.waitForExistence(timeout: 10))
+        featured.tap()
+        openPlayer(in: app)
+        assertPlayerTitle("Semantic Track", in: app)
+        let transport = app.buttons["NowPlayingPlayPauseButton"]
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Pause", timeout: 5))
+
+        let progress = app.otherElements["Playback progress"]
+        let before = progress.value as? String
+        XCTAssertNotNil(before)
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
+
+        assertPlayerTitle("Semantic Track", in: app)
+        XCTAssertEqual(transport.label, "Pause")
+        XCTAssertFalse(app.otherElements["NowPlayingPlaybackErrorBanner"].exists)
+        let advanced = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value != nil AND value != %@", before ?? ""),
+            object: progress
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 4), .completed)
+        transport.tap()
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Play", timeout: 5))
+    }
+
     func testPauseInMiniPlayerThenExpandAndResume() {
         let app = launchApp()
         let featured = app.buttons["HomeFeaturedTrack"]

@@ -146,6 +146,8 @@ public final class AudioEngineFacade: ObservableObject {
     private var shutdownTask: Task<Void, Never>?
     private var playbackRequestTask: Task<Void, Error>?
     private var playbackRequestID: UUID?
+    private var userStartGeneration: UInt = 0
+    var hasPendingPlaybackStart: Bool { playbackRequestTask != nil }
     /// Whether the request in flight is a natural-completion advance, which
     /// pause, seek and remote Stop wait for instead of cancelling.
     private var playbackRequestIsNaturalAdvance = false
@@ -892,9 +894,13 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public func resume() async throws {
+        try await resume(afterInterruption: false)
+    }
+
+    func resume(afterInterruption: Bool) async throws {
         assertMainThread()
         restoredTrackAtLaunch = false
-        try await performLatestPlaybackRequest {
+        try await performLatestPlaybackRequest(interruptionResume: afterInterruption) {
             try await self.ensureReadyForPlayback()
             try Task.checkCancellation()
 
@@ -953,9 +959,16 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public func pause() async {
+        await pause(forInterruption: false)
+    }
+
+    func pause(forInterruption: Bool) async {
         assertMainThread()
+        if !forInterruption { stateCoordinator.requireUserStart() }
         guard isReady else { return }
-        await settlePlaybackRequestBeforeTransportCommand()
+        let generation = userStartGeneration
+        await settlePlaybackRequestBeforeTransportCommand(through: generation)
+        guard generation == userStartGeneration else { return }
 
         // After a stop or a failed start nothing is loaded; saving the
         // engine's zero position would overwrite the resumable one.
@@ -978,7 +991,10 @@ public final class AudioEngineFacade: ObservableObject {
 
     public func stop() async {
         assertMainThread()
+        stateCoordinator.requireUserStart()
+        let generation = userStartGeneration
         await cancelPlaybackRequestAndWait()
+        guard generation == userStartGeneration else { return }
         pendingRestoredPosition = nil
 
         await sessionService?.endSession(
@@ -986,12 +1002,16 @@ public final class AudioEngineFacade: ObservableObject {
             wasCompleted: false
         )
 
+        guard generation == userStartGeneration else { return }
         await playbackController.stop()
+        guard generation == userStartGeneration else { return }
 
         // Persist after the audio has stopped; an explicit stop resumes from
         // the start.
         await queueManager.saveState(playbackPosition: 0)
+        guard generation == userStartGeneration else { return }
         await playbackController.releaseOutputNegotiation()
+        guard generation == userStartGeneration else { return }
 
         do {
             try await sessionManager.deactivateAudioSession()
@@ -1008,7 +1028,10 @@ public final class AudioEngineFacade: ObservableObject {
     /// clearing the surface and starting over.
     public func stopFromRemoteCommand() async {
         assertMainThread()
-        await settlePlaybackRequestBeforeTransportCommand()
+        stateCoordinator.requireUserStart()
+        let generation = userStartGeneration
+        await settlePlaybackRequestBeforeTransportCommand(through: generation)
+        guard generation == userStartGeneration else { return }
         guard let track = uiStateStore.currentTrack else {
             await stop()
             return
@@ -1018,15 +1041,20 @@ public final class AudioEngineFacade: ObservableObject {
         // pending restored one.
         let restoredPosition = pendingRestoredPosition.flatMap { $0.trackID == track.id ? $0.position : nil }
         let elapsed = await currentElapsedTime()
+        guard generation == userStartGeneration else { return }
         let position = stateManager.currentState.isActive ? elapsed : (restoredPosition ?? elapsed)
 
         await sessionService?.endSession(wasSkipped: false, wasCompleted: false)
+        guard generation == userStartGeneration else { return }
         await playbackController.stopKeepingSurface(at: position)
+        guard generation == userStartGeneration else { return }
         if position > 0, position.isFinite {
             pendingRestoredPosition = PendingRestoredPosition(trackID: track.id, position: position)
         }
         await queueManager.saveState(playbackPosition: position)
+        guard generation == userStartGeneration else { return }
         await playbackController.releaseOutputNegotiation()
+        guard generation == userStartGeneration else { return }
         do {
             try await sessionManager.deactivateAudioSession()
         } catch {
@@ -1069,10 +1097,13 @@ public final class AudioEngineFacade: ObservableObject {
     /// it covers the window in between.
     public func seek(to time: TimeInterval, expectedEntryID: UUID?, expectedTrackID: UUID?) async throws {
         assertMainThread()
+        let generation = userStartGeneration
         try await ensureReadyForPlayback()
-        await settlePlaybackRequestBeforeTransportCommand()
+        await settlePlaybackRequestBeforeTransportCommand(through: generation)
+        guard generation == userStartGeneration else { return }
         if let expectedEntryID, queueManager.currentTrack?.entryID != expectedEntryID { return }
         if let expectedTrackID, uiStateStore.currentTrack?.id != expectedTrackID { return }
+        stateCoordinator.cancelInterruptionResume()
         sessionService?.recordSeek()
         try await playbackController.seek(to: time)
     }
@@ -1307,6 +1338,7 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     public func replaceQueue(with tracks: [Track], startIndex: Int? = nil) {
+        stateCoordinator.cancelInterruptionResume()
         queueCoordinator.replaceQueue(with: tracks, startIndex: startIndex)
     }
 
@@ -1754,8 +1786,13 @@ public final class AudioEngineFacade: ObservableObject {
     /// cancelling the advance still cancels it.
     func performLatestPlaybackRequest(
         naturalAdvance: Bool = false,
+        interruptionResume: Bool = false,
         _ operation: @escaping @MainActor () async throws -> Void
     ) async throws {
+        if !interruptionResume && !naturalAdvance {
+            userStartGeneration &+= 1
+            stateCoordinator.userRequestedPlayback()
+        }
         let supersededTask = playbackRequestTask
         if !naturalAdvance {
             supersededTask?.cancel()
@@ -1802,6 +1839,7 @@ public final class AudioEngineFacade: ObservableObject {
     }
 
     private func cancelPlaybackRequestAndWait() async {
+        stateCoordinator.cancelInterruptionResume()
         guard let task = playbackRequestTask else { return }
         let requestID = playbackRequestID
         task.cancel()
@@ -1823,8 +1861,10 @@ public final class AudioEngineFacade: ObservableObject {
     /// It repeats until nothing is in flight, so an advance installed while it
     /// waited on a cancelled user request (the track ended meanwhile) is
     /// waited for too.
-    private func settlePlaybackRequestBeforeTransportCommand() async {
+    private func settlePlaybackRequestBeforeTransportCommand(through generation: UInt) async {
         while let task = playbackRequestTask {
+            // A command waiting for a previous start must leave a later Play alone.
+            guard generation == userStartGeneration else { return }
             let requestID = playbackRequestID
             if !playbackRequestIsNaturalAdvance {
                 task.cancel()

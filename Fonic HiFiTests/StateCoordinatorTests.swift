@@ -361,14 +361,15 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
         self.stateManager = stateManager
     }
 
+    var hasPendingPlaybackStart = false
     var isRuntimeMonitoringEnabled: Bool { false }
     var stateCoordinatorMonitor: any AudioPerformanceMonitoring { StateCoordinatorMonitorStub() }
 
-    func resume() async throws {
+    func resume(afterInterruption _: Bool) async throws {
         resumeCount += 1
     }
 
-    func pause() async {
+    func pause(forInterruption _: Bool) async {
         pauseCount += 1
         stateManager.forceUpdateState(.paused(currentTime: 5, duration: 120))
     }

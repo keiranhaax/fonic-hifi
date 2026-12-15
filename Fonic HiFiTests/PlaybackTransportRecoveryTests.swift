@@ -396,6 +396,137 @@ struct PlaybackTransportRecoveryTests {
         await harness.tearDown()
     }
 
+    @Test("A late finish from the interrupted player cannot start another track on unplug")
+    @MainActor
+    func lateCompletionAfterInterruption() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        let activations = harness.sessionManager.activationTransitionCount
+        await harness.sessionManager.handleInterruption(.began)
+        #expect(harness.stateManager.currentState.isPaused)
+        harness.engine.finishCurrentTrack()
+        // Enqueue the disconnect after the engine callback, then settle pending transport.
+        await Task { @MainActor in
+            await harness.sessionManager.handleRouteChange(AudioRouteChange(
+                reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker"
+            ))
+        }.value
+        await harness.sessionManager.handleInterruption(.ended(shouldResume: true))
+        #expect(harness.engine.loadedURLs == [harness.tracks[0].url])
+        #expect(harness.sessionManager.activationTransitionCount == activations)
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(!harness.engine.isPlayingValue)
+        await harness.tearDown()
+    }
+
+    @Test("The resumed track can finish during fade-in before the playing state appears")
+    @MainActor
+    func shortResumeTailAdvancesOnce() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        try await harness.facade.play(track: harness.tracks[0])
+        await harness.sessionManager.handleInterruption(.began)
+        harness.engine.finishDuringNextPlay = true
+        await harness.sessionManager.handleInterruption(.ended(shouldResume: true))
+        let advanced = await pollUntil { harness.queueManager.currentTrack?.id == harness.tracks[1].id }
+        #expect(advanced)
+        #expect(harness.engine.loadedURLs == [harness.tracks[0].url, harness.tracks[1].url])
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
+    @Test("An interruption ending during pause resumes the same entry exactly once")
+    @MainActor
+    func recommendationDuringEnginePause() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        let activations = harness.sessionManager.activationTransitionCount
+        let entry = try #require(harness.queueManager.currentTrack?.entryID)
+        harness.engine.events.removeAll()
+        harness.engine.onPauseBegan = { [weak session = harness.sessionManager] in
+            Task.immediate { @MainActor in
+                await session?.handleInterruption(.ended(shouldResume: true))
+            }
+        }
+        await harness.sessionManager.handleInterruption(.began)
+        harness.engine.onPauseBegan = nil
+        #expect(harness.engine.isPlayingValue)
+        await harness.sessionManager.handleInterruption(.ended(shouldResume: true))
+
+        #expect(harness.engine.events.filter { $0 == .pause || $0 == .play } == [.pause, .play])
+        #expect(harness.stateManager.currentState.isPlaying)
+        #expect(harness.queueManager.currentTrack?.entryID == entry)
+        #expect(harness.sessionManager.activationTransitionCount == activations + 1)
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
+    @Test("A later Play supersedes Pause, Stop or Seek still waiting for an earlier start")
+    @MainActor
+    func newerStartSupersedesPendingTransport() async throws {
+        for command in [RemoteCommand.pause, .stop, .seek(to: 0.1)] {
+            let harness = try await TransportHarness.make(trackCount: 3)
+            let tracks = harness.tracks
+            try await harness.facade.play(track: tracks[0])
+            let gate = TransportLoudnessGate()
+            harness.facade.setLoudnessProfileProvider(gate)
+            gate.heldTrackID = tracks[1].id
+            let first = Task { @MainActor in try await harness.facade.play(track: tracks[1]) }
+            await gate.waitUntilHeld()
+
+            // Enter both commands up to their first suspension before unblocking the old start.
+            let transport = Task.immediate { @MainActor in await harness.facade.audioSessionDidReceiveCommand(command) }
+            let latest = Task.immediate { @MainActor in try await harness.facade.play(track: tracks[2]) }
+            gate.release()
+            _ = await first.result
+            await transport.value
+            try await latest.value
+
+            #expect(harness.facade.currentTrack?.id == tracks[2].id)
+            #expect(harness.stateManager.currentState.isPlaying)
+            #expect(harness.engine.isPlayingValue)
+            #expect(harness.facade.playbackError == nil)
+            await harness.tearDown()
+        }
+    }
+
+    @Test("A suspension save keeps playback active and a later manual pause revokes automatic resume")
+    @MainActor
+    func suspensionAndInterruptedUserPause() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        let activations = harness.sessionManager.activationTransitionCount
+        let deactivations = harness.sessionManager.deactivationTransitionCount
+        await harness.facade.persistQueueStateForSuspension()
+        #expect(harness.engine.isPlayingValue)
+        #expect(harness.sessionManager.activationTransitionCount == activations)
+        #expect(harness.sessionManager.deactivationTransitionCount == deactivations)
+
+        await harness.sessionManager.handleInterruption(.began)
+        #expect(harness.stateManager.currentState.isPaused)
+        await harness.facade.pause()
+        await harness.sessionManager.handleInterruption(.ended(shouldResume: true))
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(!harness.engine.isPlayingValue)
+        #expect(harness.sessionManager.activationTransitionCount == activations)
+        #expect(harness.facade.playbackError == nil)
+        await harness.tearDown()
+    }
+
+    @Test("A seek while interrupted preserves the chosen position without automatically playing")
+    @MainActor
+    func interruptedSeekStaysPaused() async throws {
+        let harness = try await TransportHarness.make(trackCount: 2)
+        try await harness.facade.play(track: harness.tracks[0])
+        await harness.sessionManager.handleInterruption(.began)
+        try await harness.facade.seek(to: 0.1)
+        await harness.sessionManager.handleInterruption(.ended(shouldResume: true))
+        #expect(harness.stateManager.currentState.isPaused)
+        #expect(harness.engine.seekPositions.last == 0.1)
+        #expect(!harness.engine.isPlayingValue)
+        await harness.tearDown()
+    }
+
     @Test("The playback error banner clears after the next successful start")
     @MainActor
     func playbackErrorClearsAfterSuccessfulStart() async throws {
@@ -1028,6 +1159,7 @@ private final class TransportEngineStub: AudioEngineService {
     /// Matches the generated files so progress ticks never change the state.
     var durationValue: TimeInterval = 0.25
     private(set) var isPlayingValue = false
+    var finishDuringNextPlay = false
     private(set) var armedURL: URL?
     var loadErrors: [URL: any Error] = [:]
     private var completionHandler: (() -> Void)?
@@ -1125,6 +1257,11 @@ private final class TransportEngineStub: AudioEngineService {
             pauseSupersededByPlay = true
         }
         isPlayingValue = true
+        if finishDuringNextPlay {
+            finishDuringNextPlay = false
+            finishCurrentTrack()
+            await Task.yield()
+        }
     }
 
     func pause() async {

@@ -14,9 +14,10 @@ import OSLog
 protocol AudioStateCoordinatorOwner: AnyObject {
     var isRuntimeMonitoringEnabled: Bool { get }
     var stateCoordinatorMonitor: any AudioPerformanceMonitoring { get }
+    var hasPendingPlaybackStart: Bool { get }
 
-    func resume() async throws
-    func pause() async
+    func resume(afterInterruption: Bool) async throws
+    func pause(forInterruption: Bool) async
     /// Remote Stop: ends playback but keeps the track and its position.
     func stopFromRemoteCommand() async
     func playNext() async throws
@@ -26,6 +27,17 @@ protocol AudioStateCoordinatorOwner: AnyObject {
     func reportPlaybackControlError(_ error: Error)
     /// Re-measure the signal path once output changes settle.
     func scheduleDiagnosticsRefresh()
+}
+
+/// A recommendation can arrive while the interruption's pause is suspended.
+/// A newer transport command or route loss invalidates the whole request.
+@MainActor
+private final class InterruptedPlayback {
+    enum Phase { case pausing, resumeWhenPaused, waiting, resuming }
+    var phase = Phase.pausing
+    var priorityWasDenied = false
+    var recommendedDuringActivation = false
+    var entryID: UUID?
 }
 
 /// Handles state synchronization and notifications across the audio system
@@ -44,7 +56,8 @@ public final class StateCoordinator {
 
     private var cancellables = Set<AnyCancellable>()
     private let logger = Log.logger(.audioStateCoordinator)
-    private var shouldResumeAfterInterruption = false
+    private var interrupted: InterruptedPlayback?
+    private var requiresUserStart = false
 
     // MARK: - Initialization
 
@@ -193,39 +206,92 @@ public final class StateCoordinator {
 
     // MARK: - Session Interruptions
 
-    /// Handle audio session interruptions
+    func cancelInterruptionResume() {
+        interrupted = nil
+    }
+
+    func requireUserStart() {
+        requiresUserStart = true
+        cancelInterruptionResume()
+    }
+
+    func userRequestedPlayback() {
+        requiresUserStart = false
+        cancelInterruptionResume()
+    }
+
     public func handleSessionInterruption(_ interruption: AudioInterruptionType) async {
+        guard let facade else { return }
         switch interruption {
         case .began:
-            // A track that is loading or seeking is about to play: pause it too.
-            shouldResumeAfterInterruption = stateManager.currentState.isPlayingOrStarting
-            guard shouldResumeAfterInterruption else {
-                logger.info("Audio session interrupted while playback was not active")
+            guard !requiresUserStart else { return }
+            if let interrupted, interrupted.phase != .resuming {
+                if interrupted.priorityWasDenied { cancelInterruptionResume() }
+                if interrupted.phase == .resumeWhenPaused { interrupted.phase = .pausing }
                 return
             }
+            guard stateManager.currentState.isPlayingOrStarting || interrupted?.phase == .resuming
+                || facade.hasPendingPlaybackStart else { return }
 
-            logger.info("Audio session interrupted - preserving play intent and pausing")
-            if let facade {
-                await facade.pause()
+            let request = InterruptedPlayback()
+            request.priorityWasDenied = interrupted?.priorityWasDenied ?? false
+            interrupted = request
+            await facade.pause(forInterruption: true)
+            guard interrupted === request else { return }
+            // A natural advance already in flight settles before the pause.
+            request.entryID = queueManager.currentTrack?.entryID
+            if request.phase == .pausing {
+                request.phase = .waiting
+                return
             }
         case let .ended(shouldResume):
-            let resumeWasIntended = shouldResumeAfterInterruption
-            shouldResumeAfterInterruption = false
-            guard shouldResume, resumeWasIntended else {
-                logger.info("Audio session interruption ended without automatic resume")
+            guard shouldResume else {
+                let wasResuming = interrupted?.phase == .resuming
+                cancelInterruptionResume()
+                if wasResuming { await facade.pause(forInterruption: true) }
                 return
             }
-
-            logger.info("Audio session interruption ended - restoring prior play intent")
-            if let facade {
-                do {
-                    try await facade.resume()
-                } catch {
-                    logger.error("Failed to resume after interruption: \(error.localizedDescription, privacy: .private)")
-                    facade.reportPlaybackControlError(error)
-                }
+            guard let interrupted else { return }
+            switch interrupted.phase {
+            case .pausing, .resumeWhenPaused:
+                interrupted.phase = .resumeWhenPaused
+                return
+            case .resuming:
+                interrupted.recommendedDuringActivation = true
+                return
+            case .waiting:
+                break
             }
         }
+
+        guard let request = interrupted else { return }
+        guard stateManager.currentState.isActive, request.entryID == queueManager.currentTrack?.entryID else {
+            cancelInterruptionResume()
+            return
+        }
+        request.phase = .resuming
+        do {
+            try await facade.resume(afterInterruption: true)
+        } catch {
+            guard interrupted === request else { return }
+            // Only a fresh system recommendation permits a second attempt.
+            // The signal can arrive before the first activation returns.
+            if case AudioError.sessionPriorityDenied = error, !request.priorityWasDenied {
+                request.priorityWasDenied = true
+                request.phase = .waiting
+                if request.recommendedDuringActivation {
+                    await handleSessionInterruption(.ended(shouldResume: true))
+                } else {
+                    logger.notice("Automatic resume deferred until a new system recommendation")
+                }
+                return
+            }
+            if !(error is CancellationError) {
+                logger.error("Automatic resume failed: \(error.localizedDescription, privacy: .private)")
+                facade.reportPlaybackControlError(error)
+            }
+        }
+        if interrupted === request { cancelInterruptionResume() }
     }
 
     /// Handle audio route changes
@@ -244,9 +310,10 @@ public final class StateCoordinator {
             // intent before this route change arrives. Clear the intent even
             // when playback is no longer running; otherwise an interruption
             // .ended(shouldResume:) would resume onto the new route.
-            shouldResumeAfterInterruption = false
-            if stateManager.currentState.isPlayingOrStarting, let facade {
-                await facade.pause()
+            let wasResuming = interrupted?.phase == .resuming
+            requireUserStart()
+            if let facade, stateManager.currentState.isPlayingOrStarting || wasResuming || facade.hasPendingPlaybackStart {
+                await facade.pause(forInterruption: true)
             }
         case .newDeviceAvailable:
             // New device connected
@@ -272,21 +339,29 @@ public final class StateCoordinator {
         guard let facade else { return }
 
         switch command {
+        case .pause, .stop:
+            requireUserStart()
+        case .play, .togglePlayPause, .nextTrack, .previousTrack, .seek:
+            cancelInterruptionResume()
+        default:
+            break
+        }
+        switch command {
         case .play:
             do {
-                try await facade.resume()
+                try await facade.resume(afterInterruption: false)
             } catch {
                 logger.error("Remote play command failed: \(error.localizedDescription, privacy: .private)")
                 facade.reportPlaybackControlError(error)
             }
         case .pause:
-            await facade.pause()
+            await facade.pause(forInterruption: false)
         case .togglePlayPause:
             if stateManager.currentState.isPlaying {
-                await facade.pause()
+                await facade.pause(forInterruption: false)
             } else {
                 do {
-                    try await facade.resume()
+                    try await facade.resume(afterInterruption: false)
                 } catch {
                     logger.error("Remote toggle command failed: \(error.localizedDescription, privacy: .private)")
                     facade.reportPlaybackControlError(error)

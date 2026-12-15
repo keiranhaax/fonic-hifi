@@ -32,6 +32,162 @@ struct StateCoordinatorInterruptionTests {
         #expect(harness.owner.resumeCallCount == expectedResumeCount)
     }
 
+    @Test("A resumption recommendation waits for the interruption pause to finish")
+    @MainActor
+    func earlyRecommendationWaitsForPause() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 10, duration: 120))
+        harness.owner.duringPause = { [weak coordinator = harness.coordinator] in
+            await coordinator?.handleSessionInterruption(.ended(shouldResume: true))
+        }
+
+        await harness.coordinator.handleSessionInterruption(.began)
+
+        #expect(!harness.owner.resumedDuringPause)
+        #expect(harness.owner.resumeCallCount == 1)
+    }
+
+    @Test("A remote Pause or Stop overrides a later system recommendation")
+    @MainActor
+    func explicitPauseOrStopCancelsResume() async {
+        for command in [RemoteCommand.pause, .stop] {
+            let harness = makeHarness(initialState: .playing(currentTime: 10, duration: 120))
+            await harness.coordinator.handleSessionInterruption(.began)
+            await harness.coordinator.handleRemoteCommand(command)
+            await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+            #expect(harness.owner.resumeCallCount == 0)
+        }
+    }
+
+    @Test("An automatic priority denial waits for a fresh recommendation and retries at most once")
+    @MainActor
+    func priorityDenialRequiresFreshRecommendation() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.resumeError = .sessionPriorityDenied(code: 560557684)
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.resumeCallCount == 1)
+        #expect(harness.owner.reportedErrors.isEmpty)
+
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.resumeCallCount == 2)
+        #expect(harness.owner.reportedErrors.count == 1)
+    }
+
+    @Test("A new recommendation can recover after competing audio gives up priority")
+    @MainActor
+    func laterPermissionCanResumeOnce() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.resumeError = .sessionPriorityDenied(code: 560557684)
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        harness.owner.resumeError = nil
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.resumeCallCount == 2)
+        #expect(harness.owner.reportedErrors.isEmpty)
+    }
+
+    @Test("A remote Play denial and a non-priority failure both reach the listener")
+    @MainActor
+    func explicitAndUnexpectedFailuresStayVisible() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.resumeError = .sessionConfigurationFailed(reason: "configuration")
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        harness.owner.resumeError = .sessionPriorityDenied(code: 560557684)
+        await harness.coordinator.handleRemoteCommand(.play)
+        #expect(harness.owner.reportedErrors == [
+            .sessionConfigurationFailed(reason: "configuration"), .sessionPriorityDenied(code: 560557684)
+        ])
+    }
+
+    @Test("Route loss while pause is pending revokes an early recommendation")
+    @MainActor
+    func routeLossDuringPauseWins() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.duringPause = { [weak coordinator = harness.coordinator] in
+            await coordinator?.handleSessionInterruption(.ended(shouldResume: true))
+            await coordinator?.handleRouteChange(AudioRouteChange(
+                reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker"
+            ))
+        }
+        await harness.coordinator.handleSessionInterruption(.began)
+        #expect(harness.owner.resumeCallCount == 0)
+    }
+
+    @Test("An unplug cannot arm resume while its pause is still settling")
+    @MainActor
+    func unplugBeforeInterruptionDoesNotResumeOnSpeaker() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.duringPause = { [weak coordinator = harness.coordinator] in
+            await coordinator?.handleSessionInterruption(.began)
+        }
+        await harness.coordinator.handleRouteChange(AudioRouteChange(
+            reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker"
+        ))
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.pauseCallCount == 1)
+        #expect(harness.owner.resumeCallCount == 0)
+        harness.coordinator.userRequestedPlayback()
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.resumeCallCount == 1)
+    }
+
+    @Test("A negative recommendation during activation stops the automatic start")
+    @MainActor
+    func permissionRevokedDuringActivation() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.duringResume = { [weak coordinator = harness.coordinator] in
+            await coordinator?.handleSessionInterruption(.ended(shouldResume: false))
+        }
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.resumeCallCount == 1)
+        #expect(harness.owner.pauseCallCount == 2)
+    }
+
+    @Test("A new interruption discards a denied resume from the prior interruption")
+    @MainActor
+    func newInterruptionAfterDenialDoesNotRevivePlayback() async {
+        let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+        harness.owner.resumeError = .sessionPriorityDenied(code: 560557684)
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        await harness.coordinator.handleSessionInterruption(.began)
+        await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+        #expect(harness.owner.resumeCallCount == 1)
+    }
+
+    @Test("A second recommendation during activation only retries a priority denial")
+    @MainActor
+    func recommendationDuringActivation() async {
+        for isDenied in [false, true] {
+            let harness = makeHarness(initialState: .playing(currentTime: 30, duration: 180))
+            harness.owner.resumeError = isDenied ? .sessionPriorityDenied(code: 560557684) : nil
+            harness.owner.duringResume = { [weak coordinator = harness.coordinator] in
+                await coordinator?.handleSessionInterruption(.ended(shouldResume: true))
+            }
+            await harness.coordinator.handleSessionInterruption(.began)
+            await harness.coordinator.handleSessionInterruption(.ended(shouldResume: true))
+            #expect(harness.owner.resumeCallCount == (isDenied ? 2 : 1))
+            #expect(harness.owner.reportedErrors.count == (isDenied ? 1 : 0))
+        }
+    }
+
+    @Test("Unplug cancels a pending start even when the last published state is paused")
+    @MainActor
+    func unplugDuringPendingStart() async {
+        let harness = makeHarness(initialState: .paused(currentTime: 30, duration: 180))
+        harness.owner.hasPendingPlaybackStart = true
+        await harness.coordinator.handleRouteChange(AudioRouteChange(
+            reason: .oldDeviceUnavailable, previousRoute: "Headphones", currentRoute: "Speaker"
+        ))
+        #expect(harness.owner.pauseCallCount == 1)
+    }
+
     @Test("Route loss pauses active playback and cancels interruption resume intent")
     @MainActor
     func routeLossPausesActivePlayback() async {
@@ -101,20 +257,37 @@ private struct Harness {
 @MainActor
 private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     let stateCoordinatorMonitor: any AudioPerformanceMonitoring
+    var hasPendingPlaybackStart = false
     var isRuntimeMonitoringEnabled = false
     private(set) var resumeCallCount = 0
     private(set) var pauseCallCount = 0
+    var resumeError: AudioError?
+    private(set) var reportedErrors: [AudioError] = []
+    var duringPause: (@MainActor () async -> Void)?
+    var duringResume: (@MainActor () async -> Void)?
+    private var isPausing = false
+    private(set) var resumedDuringPause = false
 
     init(monitor: any AudioPerformanceMonitoring) {
         stateCoordinatorMonitor = monitor
     }
 
-    func resume() async throws {
+    func resume(afterInterruption _: Bool) async throws {
         resumeCallCount += 1
+        if isPausing { resumedDuringPause = true }
+        let callback = duringResume
+        duringResume = nil
+        await callback?()
+        if let resumeError { throw resumeError }
     }
 
-    func pause() async {
+    func pause(forInterruption _: Bool) async {
         pauseCallCount += 1
+        isPausing = true
+        let callback = duringPause
+        duringPause = nil
+        await callback?()
+        isPausing = false
     }
 
     func stopFromRemoteCommand() async {}
@@ -122,7 +295,9 @@ private final class StateCoordinatorOwnerSpy: AudioStateCoordinatorOwner {
     func playPrevious() async throws {}
     func seek(to _: TimeInterval) async throws {}
     func renegotiateOutput() async {}
-    func reportPlaybackControlError(_: Error) {}
+    func reportPlaybackControlError(_ error: Error) {
+        if let error = error as? AudioError { reportedErrors.append(error) }
+    }
     func scheduleDiagnosticsRefresh() {}
 }
 
