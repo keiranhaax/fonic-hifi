@@ -45,21 +45,28 @@ struct CollectionArtwork: View {
     let source: Source
     var expansion: CGFloat = 1
     @Environment(\.artworkService) private var artworkService
+    @Environment(\.albumArtworkPreviews) private var albumPreviews
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var presentation = ArtworkPresentation()
 
+    private var displayedImage: UIImage? {
+        if let image = presentation.artwork?.image { return image }
+        guard case let .album(id) = source else { return nil }
+        return albumPreviews?.image(for: id, revision: artworkRevision)
+    }
+
     var body: some View {
         GeometryReader { geometry in
             ZStack {
-                if let artwork = presentation.artwork {
+                if let image = displayedImage {
                     // Keyed by the loaded cover, so a first cover fades in over
                     // the placeholder and a replacement crossfades.
-                    Image(uiImage: artwork.image)
+                    Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
-                        .id(artwork.id)
+                        .id(ObjectIdentifier(image))
                         .transition(.opacity)
                 } else {
                     Rectangle().fill(.quaternary)
@@ -101,6 +108,9 @@ struct CollectionArtwork: View {
                 case let .album(id): await artworkService?.albumArtwork(for: id)
                 case let .artist(id): await artworkService?.artistArtwork(for: id)
                 }
+            }
+            if !Task.isCancelled, presentation.artwork == nil, case let .album(id) = source {
+                albumPreviews?.update(nil, for: id, revision: artworkRevision)
             }
         }
     }

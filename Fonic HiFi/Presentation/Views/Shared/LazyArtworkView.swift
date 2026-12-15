@@ -28,6 +28,7 @@ struct LazyArtworkView: View {
     // MARK: - Environment & State
 
     @Environment(\.artworkService) private var artworkService
+    @Environment(\.albumArtworkPreviews) private var albumPreviews
     @Environment(\.artworkRevision) private var artworkRevision
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -87,6 +88,10 @@ struct LazyArtworkView: View {
 
     // MARK: - Body
 
+    private var displayedImage: UIImage? {
+        presentation.artwork?.image ?? albumId.flatMap { albumPreviews?.image(for: $0, revision: artworkRevision) }
+    }
+
     var body: some View {
         artworkContent
             // The cover fades in over the placeholder. Only opacity changes,
@@ -94,7 +99,7 @@ struct LazyArtworkView: View {
             // cover still swaps in place, and Reduce Motion swaps at once.
             .animation(
                 reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
-                value: presentation.artwork != nil
+                value: displayedImage != nil
             )
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -124,7 +129,7 @@ struct LazyArtworkView: View {
 
     private var artworkContent: some View {
         ZStack {
-            if let image = presentation.artwork?.image {
+            if let image = displayedImage {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
@@ -162,6 +167,8 @@ struct LazyArtworkView: View {
             }
             return nil
         }
+        guard !Task.isCancelled, let albumId else { return }
+        albumPreviews?.update(presentation.artwork?.image, for: albumId, revision: artworkRevision)
     }
 }
 

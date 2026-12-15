@@ -25,6 +25,7 @@ struct ContentView: View {
     @AppStorage(AppPreferenceKey.artworkThemingInLightMode) private var artworkThemingLightMode = true
     @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var nowPlayingAnimationsEnabled = true
 
+    @State private var albumArtworkPreviews = AlbumArtworkPreviews()
     @Namespace private var miniPlayerNamespace
     @State private var showingNowPlaying = false
     @State private var selectedTab = RootTab.home
@@ -209,6 +210,7 @@ struct ContentView: View {
             .uiTestAccessibilityTextPreview()
         }
         .environment(\.themePalette, colorService.palette)
+        .environment(\.albumArtworkPreviews, albumArtworkPreviews)
         .task(id: "\(audioService.currentTrack?.id.uuidString ?? "none"):\(artworkRevision)") {
             await colorService.extractColor(for: audioService.currentTrack, refreshArtwork: artworkRevision > 0)
         }

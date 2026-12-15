@@ -80,3 +80,34 @@ final class ArtworkPresentation: ObservableObject {
         return decoded >= requested
     }
 }
+
+/// A window's recently displayed album thumbnails bridge the first frame of
+/// a new layout or detail page. Full-size artwork still loads independently.
+@MainActor
+final class AlbumArtworkPreviews {
+    private let images = NSCache<NSString, UIImage>()
+
+    init() {
+        images.totalCostLimit = 12 * 1024 * 1024
+        images.countLimit = 48
+    }
+
+    func image(for album: UUID, revision: UInt64) -> UIImage? {
+        images.object(forKey: "\(album):\(revision)" as NSString)
+    }
+
+    func update(_ image: UIImage?, for album: UUID, revision: UInt64) {
+        let key = "\(album):\(revision)" as NSString
+        guard let image, let bitmap = image.cgImage else {
+            images.removeObject(forKey: key)
+            return
+        }
+        let cost = bitmap.bytesPerRow * bitmap.height
+        guard cost <= images.totalCostLimit else { return }
+        images.setObject(image, forKey: key, cost: cost)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var albumArtworkPreviews: AlbumArtworkPreviews?
+}

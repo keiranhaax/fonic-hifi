@@ -21,6 +21,20 @@ final class ArtworkPresentationTests: XCTestCase {
         return image.size.width * image.scale
     }
 
+    func testAlbumPreviewIsScopedToWindowAlbumAndArtworkRevision() throws {
+        let previews = AlbumArtworkPreviews()
+        let album = UUID()
+        let image = try XCTUnwrap(UIImage(data: makeCover(side: 120)))
+        previews.update(image, for: album, revision: 1)
+        XCTAssertTrue(previews.image(for: album, revision: 1) === image)
+        XCTAssertNil(AlbumArtworkPreviews().image(for: album, revision: 1))
+        XCTAssertNil(previews.image(for: UUID(), revision: 1))
+        XCTAssertNil(previews.image(for: album, revision: 2))
+
+        previews.update(nil, for: album, revision: 1)
+        XCTAssertNil(previews.image(for: album, revision: 1))
+    }
+
     func testThumbnailSizeFillsTheShorterSideAndKeepsAspectRatio() {
         XCTAssertEqual(ArtworkPresentation.thumbnailSize(for: CGSize(width: 500, height: 500), pixelLength: 168), CGSize(width: 168, height: 168))
         XCTAssertEqual(ArtworkPresentation.thumbnailSize(for: CGSize(width: 500, height: 300), pixelLength: 150), CGSize(width: 250, height: 150))
