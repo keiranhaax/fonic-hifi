@@ -80,7 +80,8 @@ struct SearchView: View {
     @State private var recentSearches: [RecentSearchData] = []
     @State private var selectedAlbum: Album?
     @State private var selectedArtist: Artist?
-    @State private var selectedPlaylist: Playlist?
+    @State private var selectedPlaylist: PlaylistEntity?
+    @State private var trackRequest: Task<Void, Never>?
     @State private var collectionUnavailable = false
     @State private var recentSearchesClearFailed = false
     @State private var observedLibraryRevision: UInt64?
@@ -170,13 +171,15 @@ struct SearchView: View {
             } else if !displayedResults.results.isEmpty {
                 // Show search results
                 let displayed = displayedResults
+                let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
                 SearchResultsListView(
                     viewModel: viewModel,
                     results: displayed.results,
-                    isRefreshing: displayed.isHeld,
-                    onTrackSelected: { tracks, index in
-                        recordRecentSearch(displayed.query(for: .tracks))
-                        playTrackResults(tracks, from: index)
+                    isRefreshing: displayed.isHeld || (isSearching && displayed.queries.values.contains { $0 != query }),
+                    onTrackSelected: { track in
+                        guard let query = displayed.query(for: .tracks) else { return }
+                        recordRecentSearch(query)
+                        playTrackResults(from: track.id, query: query)
                     },
                     onAlbumSelected: { album in
                         recordRecentSearch(displayed.query(for: .albums))
@@ -188,7 +191,7 @@ struct SearchView: View {
                     },
                     onPlaylistSelected: { playlist in
                         recordRecentSearch(displayed.query(for: .playlists))
-                        openCollection(fetch: { try dataManager?.playlist(id: playlist.id) }, selection: $selectedPlaylist)
+                        selectedPlaylist = playlist
                     },
                     onLoadMore: loadMore,
                     failure: standardSearchPresentation.failure,
@@ -224,7 +227,13 @@ struct SearchView: View {
         }
         .sheet(item: $selectedPlaylist) { playlist in
             NavigationStack {
-                PlaylistDetailView(playlist: playlist, showsDismissButton: true)
+                PlaylistEntityDetailView(playlist: playlist)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { selectedPlaylist = nil }
+                        }
+                    }
+                    .trackActionsHost()
             }
             .sheetFeedback()
         }
@@ -250,6 +259,7 @@ struct SearchView: View {
         }
         .onDisappear {
             isVisible = false
+            trackRequest?.cancel()
             searchTask?.cancel()
             searchTask = nil
             cancelPageTasks()
@@ -271,6 +281,7 @@ struct SearchView: View {
     }
 
     private func scheduleSearch(_ query: String) {
+        trackRequest?.cancel()
         searchTask?.cancel()
         cancelPageTasks()
         standardSearchPresentation.beginSearch()
@@ -300,7 +311,7 @@ struct SearchView: View {
     }
 
     private func performSearch(_ query: String) async {
-        guard let dataManager else {
+        guard dataManager != nil else {
             guard query == searchText else { return }
             standardSearchPresentation.recordUnavailable(query: query)
             isSearching = false
@@ -430,32 +441,30 @@ struct SearchView: View {
         }
     }
 
-    /// A track result plays the loaded results from that row, keeping the
-    /// listener's shuffle choice, so the rest of the list follows it.
-    private func playTrackResults(_ results: [TrackEntity], from index: Int) {
-        guard results.indices.contains(index) else { return }
+    private func playTrackResults(from trackID: UUID, query: String) {
         let shuffled = audioService.queueManager.shuffleMode.isActive
-        Task {
-            let artwork = await artworkService?.artwork(for: results[index].id)
-            guard let collection = TrackEntityCollectionPlayback.playableCollection(
-                results,
-                startIndex: index,
-                startArtwork: artwork
-            ) else {
-                logger.info("Unavailable track selection ignored")
-                return
-            }
+        trackRequest?.cancel()
+        trackRequest = Task {
             do {
+                let tracks = try await viewModel.tracksForSearchPlayback(query: query)
+                try Task.checkCancellation()
+                guard let index = tracks.firstIndex(where: { $0.id == trackID && $0.isAvailable }) else {
+                    throw PlaylistPlaybackFailure.trackUnavailable
+                }
+                let artwork = await artworkService?.artwork(for: trackID)
+                try Task.checkCancellation()
+                guard let collection = TrackEntityCollectionPlayback.playableCollection(
+                    tracks, startIndex: index, startArtwork: artwork
+                ) else { throw PlaylistPlaybackFailure.trackUnavailable }
                 try await audioService.playCollection(collection, startIndex: index, shuffled: shuffled)
             } catch is CancellationError {
                 return
             } catch {
-                logger.error("Search track playback failed: \(error.localizedDescription, privacy: .private)")
+                guard !Task.isCancelled else { return }
                 audioService.reportPlaybackControlError(error)
             }
         }
     }
-
 }
 
 private struct StandardSearchFailureView: View {
@@ -511,7 +520,7 @@ private struct SearchResultsListView: View {
     /// The rows are the previous search's while a newer one runs; paging
     /// waits for the new results.
     let isRefreshing: Bool
-    let onTrackSelected: ([TrackEntity], Int) -> Void
+    let onTrackSelected: (TrackEntity) -> Void
     let onAlbumSelected: (AlbumEntity) -> Void
     let onArtistSelected: (ArtistEntity) -> Void
     let onPlaylistSelected: (PlaylistEntity) -> Void
@@ -530,10 +539,10 @@ private struct SearchResultsListView: View {
             // Tracks section
             if !results.tracks.isEmpty {
                 Section("Tracks") {
-                    ForEach(Array(results.tracks.enumerated()), id: \.element.id) { index, track in
+                    ForEach(results.tracks) { track in
                         SearchTrackRow(track: track) {
                             trackPlayTaps += 1
-                            onTrackSelected(results.tracks, index)
+                            onTrackSelected(track)
                         }
                     }
                     loadMore(.tracks, title: "Load more tracks")
@@ -596,10 +605,11 @@ private struct SearchResultsListView: View {
             }
         }
         .listStyle(.plain)
+        .contentMargins(.bottom, DesignTokens.Spacing.large, for: .scrollContent)
         .hapticFeedback(.impact(weight: .light), trigger: trackPlayTaps)
         // The previous search's rows dim while a newer search runs, and the
         // spinner sits at the top, where it shows without scrolling.
-        .opacity(showsStale ? 0.55 : 1)
+        .opacity(isRefreshing ? 0.65 : 1)
         .overlay(alignment: .top) {
             if showsStale {
                 ProgressView()
@@ -607,7 +617,6 @@ private struct SearchResultsListView: View {
                     .glassSurface(cornerRadius: DesignTokens.CornerRadius.medium)
                     .padding(.top, DesignTokens.Spacing.small)
                     .accessibilityLabel(Text("Searching…"))
-                    // The rows under the spinner stay tappable.
                     .allowsHitTesting(false)
                     .transition(.opacity)
             }
@@ -616,8 +625,7 @@ private struct SearchResultsListView: View {
             reduceMotion ? nil : .easeOut(duration: DesignTokens.Animation.quickFadeDuration),
             value: showsStale
         )
-        // A search that returns at once neither dims the list nor flashes the
-        // spinner; the wait ends with the refresh or with this view.
+        // Delay only the spinner so short refreshes do not flash.
         .task(id: isRefreshing) {
             guard isRefreshing else {
                 showsStale = false

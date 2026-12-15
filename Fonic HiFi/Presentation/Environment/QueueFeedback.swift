@@ -147,7 +147,7 @@ enum QueueCommands {
 }
 
 /// One presenter's confirmation: a haptic gated by the Haptic Feedback
-/// setting, a VoiceOver announcement, and a brief message at the top that
+/// setting, a VoiceOver announcement, and a brief message that
 /// never takes taps and leaves after three seconds, long enough to read a
 /// track title. The root view and every `sheetFeedback()` sheet carry one,
 /// and only the topmost acts, so a message is never shown behind a sheet,
@@ -157,6 +157,7 @@ struct QueueFeedbackPresenter: ViewModifier {
     /// The sheet this presenter belongs to, or `nil` for the root view.
     var presenter: FeedbackSheetToken?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .headline) private var barClearance: CGFloat = 64
     /// The haptics follow these, which only the topmost presenter advances.
     @State private var confirmations = 0
     @State private var failures = 0
@@ -165,18 +166,30 @@ struct QueueFeedbackPresenter: ViewModifier {
         center.isTopmost(presenter) ? center.message : nil
     }
 
+    @ViewBuilder
+    private var feedback: some View {
+        if let message = shownMessage {
+            QueueFeedbackBanner(message: message)
+                .transition(reduceMotion ? .opacity : .move(edge: presenter == nil ? .top : .bottom).combined(with: .opacity))
+                .task(id: message.id) {
+                    guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
+                    center.dismiss(message.id)
+                }
+        }
+    }
+
     func body(content: Content) -> some View {
-        content
-            .overlay(alignment: .top) {
-                if let message = shownMessage {
-                    QueueFeedbackBanner(message: message)
-                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                        .task(id: message.id) {
-                            guard (try? await Task.sleep(for: .seconds(3))) != nil else { return }
-                            center.dismiss(message.id)
-                        }
+        Group {
+            if presenter == nil {
+                content.overlay(alignment: .top) {
+                    feedback.padding(.top, barClearance)
+                }
+            } else {
+                content.safeAreaInset(edge: .bottom, spacing: 0) {
+                    feedback.padding(.bottom, DesignTokens.Spacing.small)
                 }
             }
+        }
             .animation(reduceMotion ? nil : .snappy, value: shownMessage?.id)
             .hapticFeedback(.success, trigger: confirmations)
             .hapticFeedback(.error, trigger: failures)

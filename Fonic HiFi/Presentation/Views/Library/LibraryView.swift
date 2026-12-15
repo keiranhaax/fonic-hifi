@@ -72,6 +72,7 @@ struct LibraryView: View {
     @Environment(\.queueFeedback) private var queueFeedback
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Namespace private var albumZoomNamespace
 
     @AppStorage(LibraryLayoutPreferenceKey.viewModeTracks)
@@ -105,6 +106,7 @@ struct LibraryView: View {
     /// Counts taps that start a track, so each one ticks at once while the
     /// track list and the cover are still being fetched.
     @State private var trackPlayTaps = 0
+    @State private var sortChanges = 0
 
     private let logger = Log.logger(.library)
 
@@ -205,7 +207,7 @@ struct LibraryView: View {
                     }
                 }
         }
-        .searchable(text: $searchText, prompt: Text("Search \(Text(selectedTab.title))"))
+        .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("Search \(Text(selectedTab.title))"))
         .sheet(item: $selectedTrack) { track in
             TrackDetailView(track: track)
         }
@@ -309,7 +311,9 @@ struct LibraryView: View {
         case let .noSearchResults(query):
             ContentUnavailableView.search(text: query)
         case let .emptySection(tab):
-            LibrarySectionEmptyView(tab: tab, quickActions: quickActions, isLibraryReadOnly: isLibraryReadOnly)
+            LibrarySectionEmptyView(tab: tab, quickActions: quickActions, isLibraryReadOnly: isLibraryReadOnly) {
+                showingFavorites = true
+            }
         case .emptyLibrary:
             EmptyLibraryView(importUnavailableReason: isLibraryReadOnly ? RecoveryActionReason.importUnavailable : nil) {
                 quickActions?.select(.importMusic)
@@ -346,20 +350,25 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var sortAndViewOptions: some View {
-        Section("Sort") {
-            Picker("Sort", selection: Binding(
-                get: { viewModel.currentSort(for: selectedTab.section) },
-                set: { newSort in
-                    Task { @MainActor in
-                        await viewModel.setSort(newSort, for: selectedTab.section)
+        let options = LibrarySortOption.options(for: selectedTab.section.librarySection)
+        if options.count > 1 {
+            Section("Sort") {
+                Picker("Sort", selection: Binding(
+                    get: { viewModel.currentSort(for: selectedTab.section) },
+                    set: { newSort in
+                        let section = selectedTab.section
+                        guard newSort != viewModel.currentSort(for: section) else { return }
+                        Task {
+                            await viewModel.setSort(newSort, for: section)
+                            if viewModel.contentIdentity(for: section)?.sort == newSort {
+                                sortChanges += 1
+                            }
+                        }
                     }
-                }
-            )) {
-                ForEach(
-                    LibrarySortOption.options(for: selectedTab.section.librarySection),
-                    id: \.self
-                ) { option in
-                    Text(option.title).tag(option)
+                )) {
+                    ForEach(options, id: \.self) { option in
+                        Text(option.title).tag(option)
+                    }
                 }
             }
         }
@@ -402,6 +411,7 @@ struct LibraryView: View {
         }
         .tabViewStyle(.page(indexDisplayMode: .never))
         .hapticFeedback(.impact(weight: .light), trigger: trackPlayTaps)
+        .hapticFeedback(.selection, trigger: sortChanges)
     }
 
     /// The fade for a section's sort, view mode and empty or failed state.
@@ -518,7 +528,7 @@ struct LibraryView: View {
     private var albumsSection: some View {
         ScrollView {
             LazyVGrid(
-                columns: [
+                columns: dynamicTypeSize.isAccessibilitySize ? [GridItem(.flexible())] : [
                     GridItem(
                         .adaptive(
                             minimum: DesignTokens.Grid.adaptiveMinimum,
@@ -688,6 +698,19 @@ struct LibraryView: View {
                     cornerRadius: 0,
                     placeholderIcon: "music.note"
                 )
+                .frame(width: size.width, height: size.height)
+                .overlay(alignment: .bottomLeading) {
+                    if size.width >= 90 {
+                        Text(track.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(size.width >= 140 ? 2 : 1)
+                            .padding(DesignTokens.Spacing.xSmall)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(.black.opacity(0.68))
+                            .accessibilityHidden(true)
+                    }
+                }
             }
             .buttonStyle(PlaybackPressStyle(pressedScale: 0.98))
             .disabled(!track.isAvailable)
@@ -954,7 +977,7 @@ struct LibraryView: View {
     /// track onward, as playlists do; playback continues past the chosen track
     /// instead of appending it to the old queue.
     private func playTracks(_ tracks: [TrackEntity], startingAt trackID: UUID) {
-        playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: false))
+        playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: audioEngine.queueManager.shuffleMode.isActive))
     }
 
     /// A tap in the Tracks list plays the whole list in its current search and
@@ -973,7 +996,7 @@ struct LibraryView: View {
                 audioEngine.reportPlaybackControlError(error)
                 return
             }
-            playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: false))
+            playCollection(tracks, request: PlaylistPlaybackRequest(startTrackID: trackID, shuffled: audioEngine.queueManager.shuffleMode.isActive))
         }
     }
 
@@ -1418,6 +1441,7 @@ private struct TrackQualityBadge: View {
 }
 
 private struct AlbumEntityTile: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let album: AlbumEntity
 
     var body: some View {
@@ -1437,12 +1461,12 @@ private struct AlbumEntityTile: View {
                 Text(album.title)
                     .font(.subheadline)
                     .fontWeight(.medium)
-                    .lineLimit(2)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
 
                 Text(album.albumArtist)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                 if let year = album.year {
                     Text(String(year))
@@ -1676,6 +1700,7 @@ private struct LibrarySectionEmptyView: View {
     let tab: LibraryView.LibraryTab
     let quickActions: QuickActionsContext?
     let isLibraryReadOnly: Bool
+    let openFavorites: () -> Void
 
     var body: some View {
         ContentUnavailableView {
@@ -1698,6 +1723,8 @@ private struct LibrarySectionEmptyView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(quickActions?.availability.isCreatePlaylistDisabled ?? true)
                 .accessibilityIdentifier("LibraryEmptyStateNewPlaylistButton")
+                Button("Favorites", systemImage: "heart", action: openFavorites)
+                    .accessibilityLabel("Open Favorites")
             case .tracks:
                 Button("Import Music", systemImage: "square.and.arrow.down") {
                     quickActions?.select(.importMusic)
@@ -1740,7 +1767,7 @@ private struct LibrarySectionEmptyView: View {
 
 /// A playlist pushed from the Library. Static playlists open the editor,
 /// which plays and edits them; smart playlists open the rule-driven view.
-private struct PlaylistEntityDetailView: View {
+struct PlaylistEntityDetailView: View {
     let playlist: PlaylistEntity
     @Environment(\.dataManager) private var dataManager
     @State private var destination: Destination = .resolving
@@ -1756,7 +1783,7 @@ private struct PlaylistEntityDetailView: View {
         Group {
             switch destination {
             case .resolving:
-                Color.clear
+                ProgressView("Loading playlist…")
                     .navigationTitle(playlist.name)
             case let .editor(store):
                 PlaylistEditorView(playlist: playlist, store: store)

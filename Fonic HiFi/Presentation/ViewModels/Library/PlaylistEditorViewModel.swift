@@ -20,6 +20,7 @@ final class PlaylistEditorViewModel: ObservableObject {
     /// Increments after each saved change, so observers such as the Library's
     /// playlist list can refresh without polling the store.
     @Published private(set) var savedChangeCount = 0
+    @Published private(set) var savedMoveCount = 0
     /// Runs from each successful save, not from the view, so a delete or
     /// reorder that finishes after the editor was left still invalidates the
     /// library.
@@ -115,7 +116,7 @@ final class PlaylistEditorViewModel: ObservableObject {
             tracks: reordered
         )
 
-        let saved = await performMutation {
+        let saved = await performMutation(isMove: true) {
             try await store.moveTracks(moving, inPlaylist: playlistID, before: anchor)
         }
         if !saved {
@@ -130,6 +131,7 @@ final class PlaylistEditorViewModel: ObservableObject {
     }
 
     private func performMutation(
+        isMove: Bool = false,
         _ operation: () async throws -> PlaylistMutationSnapshot
     ) async -> Bool {
         do {
@@ -144,6 +146,7 @@ final class PlaylistEditorViewModel: ObservableObject {
             playlist = try await operation()
             await mutationGate.release()
             isSaving = false
+            if isMove { savedMoveCount += 1 }
             savedChangeCount += 1
             onSavedChange?()
             return true

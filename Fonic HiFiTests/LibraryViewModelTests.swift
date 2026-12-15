@@ -709,6 +709,15 @@ final class LibraryViewModelTests: XCTestCase {
 
         let playable = try await viewModel.allTracksForPlayback()
         XCTAssertEqual(playable.map(\.title), ["Alpha", "Mike", "Zulu"])
+
+        await viewModel.search("Noise")
+        let held = try await viewModel.tracksForSearchPlayback(query: "Signal")
+        XCTAssertEqual(held.map(\.title), ["Alpha", "Mike", "Zulu"])
+        XCTAssertEqual(viewModel.tracks.map(\.title), ["Other"])
+        await viewModel.search("Signal")
+        let paged = try await viewModel.tracksForSearchPlayback(query: "Signal")
+        XCTAssertEqual(paged.map(\.title), ["Alpha", "Mike", "Zulu"])
+        XCTAssertEqual(viewModel.tracks.count, 1)
     }
 
     // MARK: - Sort persistence

@@ -212,14 +212,16 @@ extension View {
 @MainActor
 struct TrackActionsMenu: View {
     let track: TrackActionTarget
+    let allowsLibraryRemoval: Bool
 
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Environment(\.dataManager) private var dataManager
     @Environment(\.trackActionsPresenter) private var presenter
     @Environment(\.queueFeedback) private var queueFeedback
 
-    init(track: TrackActionTarget) {
+    init(track: TrackActionTarget, allowsLibraryRemoval: Bool = true) {
         self.track = track
+        self.allowsLibraryRemoval = allowsLibraryRemoval
     }
 
     private var canEditLibrary: Bool {
@@ -266,11 +268,12 @@ struct TrackActionsMenu: View {
         }
         .disabled(presenter == nil)
 
-        Divider()
-
-        Button("Remove from Library…", systemImage: "trash", role: .destructive) {
-            presenter?.confirmRemoval(track.id, track.title)
+        if allowsLibraryRemoval {
+            Divider()
+            Button("Remove from Library…", systemImage: "trash", role: .destructive) {
+                presenter?.confirmRemoval(track.id, track.title)
+            }
+            .disabled(presenter == nil || !canEditLibrary)
         }
-        .disabled(presenter == nil || !canEditLibrary)
     }
 }

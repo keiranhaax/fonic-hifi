@@ -49,6 +49,42 @@ final class SearchPaginationUITests: XCTestCase {
         XCTAssertFalse(loadMore.exists, "Returning to Search must retain its loaded pages")
     }
 
+    func testPlayingLastVisibleMatchQueuesUnloadedMatches() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-UITestPreviewData", "-UITestQueueData", "-UITestSearchPaginationData",
+            "-automaticMetadataEnrichment", "NO", "-musicBrainzMetadataEnrichment", "NO",
+            "-musicKitMetadataEnrichment", "NO",
+        ]
+        app.launch()
+        addTeardownBlock { app.terminate() }
+        let search = app.tabBars.buttons["Search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        search.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("Semantic Track\n")
+        let first = app.buttons["Play Semantic Track by Semantic Artist"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        let more = app.buttons["SearchLoadMore-tracks"]
+        for _ in 0 ..< 12 where !more.isHittable { app.swipeUp() }
+        XCTAssertTrue(more.isHittable)
+        let last = app.buttons["Play Semantic Track 24 by Semantic Artist"]
+        XCTAssertTrue(last.isHittable)
+        last.tap()
+        let player = app.buttons["Open Now Playing"]
+        let started = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Semantic Track 24"), object: player)
+        XCTAssertEqual(XCTWaiter.wait(for: [started], timeout: 8), .completed)
+        player.tap()
+        let showQueue = app.buttons["Show queue"]
+        XCTAssertTrue(showQueue.waitForExistence(timeout: 5))
+        showQueue.tap()
+        XCTAssertTrue(app.buttons["Semantic Track 25"].waitForExistence(timeout: 5))
+        capture("Search - Playback crosses the page boundary", app: app)
+    }
+
     private func capture(_ name: String, app: XCUIApplication) {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name

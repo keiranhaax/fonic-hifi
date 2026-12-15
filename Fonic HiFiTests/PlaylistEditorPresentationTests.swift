@@ -166,6 +166,8 @@ final class PlaylistEditorPresentationTests: XCTestCase {
         await viewModel.removeTracks(at: IndexSet(integer: 0))
         await viewModel.moveTracks(fromOffsets: IndexSet(integer: 1), toOffset: 0)
 
+        XCTAssertEqual(viewModel.savedMoveCount, 1)
+        XCTAssertEqual(viewModel.savedChangeCount, 2)
         let move = await store.lastMove
         XCTAssertEqual(move?.trackIDs, [gamma.id])
         XCTAssertEqual(move?.anchor, beta.id)

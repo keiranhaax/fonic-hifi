@@ -93,6 +93,8 @@ private struct GenreTrackList: View {
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var detailTrack: TrackEntity?
+    @State private var sortFailures = 0
+    @State private var playbackRequest: Task<Void, Never>?
 
     private let logger = Log.logger(.library)
 
@@ -108,6 +110,10 @@ private struct GenreTrackList: View {
                 value: model.loadedSort
             )
             .hapticFeedback(.selection, trigger: model.loadedSort)
+            .hapticFeedback(.error, trigger: sortFailures)
+            .onChange(of: model.sortChangeFailed) { _, failed in
+                if failed { sortFailures += 1 }
+            }
             // TrackRowView's shared menu presents Add to Playlist, Track Info
             // and removal through this host, inside the sheet.
             .trackActionsHost()
@@ -117,6 +123,7 @@ private struct GenreTrackList: View {
             .task {
                 await model.reload()
             }
+            .onDisappear { playbackRequest?.cancel() }
             // An import, removal or edit elsewhere refreshes the open sheet,
             // keeping every loaded page; bursts collapse into one reload.
             .onReceive(libraryRevisionPublisher) { _ in
@@ -167,7 +174,9 @@ private struct GenreTrackList: View {
             List {
                 ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
                     HStack(spacing: DesignTokens.Spacing.small) {
-                        TrackRowView(track: track) { playFromRow(index) }
+                        TrackRowView(track: track) {
+                            playGenre(shuffled: audioEngine.queueManager.shuffleMode.isActive, from: track.id)
+                        }
 
                         Button {
                             detailTrack = track
@@ -249,50 +258,27 @@ private struct GenreTrackList: View {
     }
 
     /// Play and Shuffle queue the whole genre, not only the loaded pages.
-    private func playGenre(shuffled: Bool) {
-        Task {
+    private func playGenre(shuffled: Bool, from trackID: UUID? = nil) {
+        playbackRequest?.cancel()
+        playbackRequest = Task {
             do {
                 let tracks = try await model.allTracks()
-                // An automatic start skips files known to be unavailable; with
-                // none available the pick falls back to the whole genre.
-                let playable = tracks.indices.filter { tracks[$0].isAvailable }
-                let candidates = playable.isEmpty ? Array(tracks.indices) : playable
-                guard let startIndex = shuffled ? candidates.randomElement() : candidates.first else { return }
+                try Task.checkCancellation()
+                let request = PlaylistPlaybackRequest(startTrackID: trackID, shuffled: shuffled)
+                let startIndex = try request.startIndex(
+                    in: tracks.map(\.id),
+                    unavailableIDs: Set(tracks.filter { !$0.isAvailable }.map(\.id))
+                )
+                guard tracks[startIndex].isAvailable else { throw PlaylistPlaybackFailure.trackUnavailable }
                 let artwork = await artworkService?.artwork(for: tracks[startIndex].id)
-                var collection = tracks.map { $0.asTrackRepresentation() }
-                collection[startIndex] = tracks[startIndex].asTrackRepresentation(artwork: artwork)
+                try Task.checkCancellation()
+                let collection = LibraryCollectionPlayback.queue(for: tracks, startIndex: startIndex, artwork: artwork)
                 try await audioEngine.playCollection(collection, startIndex: startIndex, shuffled: shuffled)
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 logger.error("Genre playback failed: \(error.localizedDescription, privacy: .private)")
-                audioEngine.reportPlaybackControlError(error)
-            }
-        }
-    }
-
-    /// A row plays the loaded list from that track, keeping the listener's
-    /// shuffle choice.
-    private func playFromRow(_ index: Int) {
-        let visible = model.tracks
-        guard visible.indices.contains(index) else { return }
-        let shuffled = audioEngine.queueManager.shuffleMode.isActive
-        Task {
-            let artwork = await artworkService?.artwork(for: visible[index].id)
-            guard let collection = TrackEntityCollectionPlayback.playableCollection(
-                visible,
-                startIndex: index,
-                startArtwork: artwork
-            ) else {
-                logger.info("Unavailable track selection ignored")
-                return
-            }
-            do {
-                try await audioEngine.playCollection(collection, startIndex: index, shuffled: shuffled)
-            } catch is CancellationError {
-                return
-            } catch {
-                logger.error("Genre track playback failed: \(error.localizedDescription, privacy: .private)")
                 audioEngine.reportPlaybackControlError(error)
             }
         }

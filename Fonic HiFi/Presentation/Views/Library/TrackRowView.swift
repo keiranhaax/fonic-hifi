@@ -41,6 +41,7 @@ struct TrackRowView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var playTaps = 0
     private let logger = Log.logger(.library)
 
     /// - Parameter onPlay: Replaces single-track playback, for example so a
@@ -132,6 +133,7 @@ struct TrackRowView: View {
         }
         .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
         .disabled(!availabilityPresentation.isPlaybackEnabled)
+        .hapticFeedback(.impact(weight: .light), trigger: playTaps)
         .contextMenu {
             TrackActionsMenu(track: actionTarget)
         }
@@ -163,6 +165,7 @@ struct TrackRowView: View {
     }
 
     private func play() {
+        playTaps += 1
         if let onPlay {
             onPlay()
         } else {

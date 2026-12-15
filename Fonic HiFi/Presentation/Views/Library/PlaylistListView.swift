@@ -17,6 +17,7 @@ struct PlaylistDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dataManager) private var dataManager
     @EnvironmentObject private var audioEngine: AudioEngineFacade
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var smartTracks: [Track] = []
     @State private var isLoadingSmartPlaylist: Bool
     @State private var smartPlaylistError: String?
@@ -108,7 +109,7 @@ struct PlaylistDetailView: View {
                     )
                     .padding(.horizontal)
                 }
-                .padding(.vertical)
+                .padding(.vertical, verticalSizeClass == .compact ? 0 : DesignTokens.Spacing.large)
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets())
@@ -143,7 +144,7 @@ struct PlaylistDetailView: View {
                 Section {
                     ForEach(tracks) { track in
                         TrackRowView(track: track) {
-                            play(tracks, startingAt: track.id, shuffled: false)
+                            play(tracks, startingAt: track.id, shuffled: audioEngine.queueManager.shuffleMode.isActive)
                         }
                         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                     }
@@ -293,9 +294,8 @@ struct CreatePlaylistView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
+                    Button("Cancel") { dismiss() }
+                        .disabled(isSaving)
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
@@ -309,6 +309,7 @@ struct CreatePlaylistView: View {
             }
         }
         .interactiveDismissDisabled(isSaving)
+        .playlistFailureFeedback(alert)
         .alert(
             "Unable to Create Playlist",
             isPresented: Binding(

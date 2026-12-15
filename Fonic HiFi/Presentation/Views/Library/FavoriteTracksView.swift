@@ -47,7 +47,7 @@ struct FavoriteTracksView: View {
                     ),
                     onPlay: {
                         trackPlayTaps += 1
-                        play(startingAt: track.id, shuffled: false)
+                        play(startingAt: track.id, shuffled: audioEngine.queueManager.shuffleMode.isActive)
                     },
                     onInfo: { presenter?.showInfo(TrackDetailPresentation(track: track)) },
                     showsAvailability: true
@@ -134,6 +134,7 @@ struct FavoritesEntryRow: View {
                 .frame(width: 48, height: 48)
                 .overlay {
                     Image(systemName: "heart.fill")
+                        .font(.system(size: 24))
                         .foregroundStyle(.pink)
                 }
                 .accessibilityHidden(true)

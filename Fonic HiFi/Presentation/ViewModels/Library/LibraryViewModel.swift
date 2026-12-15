@@ -253,6 +253,15 @@ final class LibraryViewModel: ObservableObject {
         return try await repository.allTracks(searchQuery: loaded.query, sort: loaded.sort)
     }
 
+    /// Search can keep the previous query visible while replacement pages load.
+    func tracksForSearchPlayback(query: String) async throws -> [TrackEntity] {
+        guard let query = normalized(query) else { return [] }
+        if state(for: .tracks).loaded?.query == query {
+            return try await allTracksForPlayback()
+        }
+        return try await repository.allTracks(searchQuery: query, sort: .titleAscending)
+    }
+
     func hasMoreResults(in section: Section) -> Bool {
         state(for: section).hasMore
     }

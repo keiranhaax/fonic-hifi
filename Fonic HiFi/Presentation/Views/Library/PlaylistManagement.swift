@@ -16,6 +16,25 @@ struct PlaylistManagementTarget: Identifiable, Equatable {
     }
 }
 
+extension View {
+    func playlistFailureFeedback(_ failure: PlaylistEditorAlert?) -> some View {
+        modifier(PlaylistFailureFeedback(failureID: failure?.id))
+    }
+}
+
+private struct PlaylistFailureFeedback: ViewModifier {
+    let failureID: UUID?
+    @State private var failures = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: failureID) { _, id in
+                if id != nil { failures += 1 }
+            }
+            .hapticFeedback(.error, trigger: failures)
+    }
+}
+
 /// Rename, behind a name prompt, and delete, behind a confirmation, for one
 /// playlist at a time. Both go through DataManager, which bumps the library
 /// revision so every list showing the playlist refreshes.
@@ -31,6 +50,7 @@ private struct PlaylistManagementModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .playlistFailureFeedback(failure)
             .alert(
                 "Rename Playlist",
                 isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),

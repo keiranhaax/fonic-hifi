@@ -136,10 +136,12 @@ struct AddToPlaylistSheet: View {
                 if model.addedPlaylistIDs.isEmpty {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") { dismiss() }
+                            .disabled(model.isWorking)
                     }
                 } else {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { dismiss() }
+                            .disabled(model.isWorking)
                     }
                 }
             }
@@ -165,6 +167,7 @@ struct AddToPlaylistSheet: View {
         }
         .hapticFeedback(.success, trigger: model.completedAdditions)
         .interactiveDismissDisabled(model.isWorking)
+        .playlistFailureFeedback(model.failure)
     }
 
     private func playlistRow(_ playlist: Playlist) -> some View {

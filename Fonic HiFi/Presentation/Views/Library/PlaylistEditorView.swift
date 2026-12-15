@@ -17,6 +17,9 @@ struct PlaylistEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.editMode) private var editMode
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var rowTaps = 0
+    @State private var menuTracks: [UUID: Track] = [:]
     @State private var showingTrackPicker = false
     @State private var renaming: PlaylistManagementTarget?
     @State private var deleting: PlaylistManagementTarget?
@@ -136,6 +139,7 @@ struct PlaylistEditorView: View {
         } message: { alert in
             Text(alert.message)
         }
+        .playlistFailureFeedback(viewModel.alert)
         .onChange(of: viewModel.savedChangeCount) {
             playlistsDidChange?()
         }
@@ -178,7 +182,7 @@ struct PlaylistEditorView: View {
             Section {
                 VStack(spacing: DesignTokens.Spacing.large) {
                     header(for: playlist)
-                        .padding(.vertical)
+                        .padding(.vertical, verticalSizeClass == .compact ? 0 : DesignTokens.Spacing.large)
                         .frame(maxWidth: .infinity)
 
                     if !playlist.isSmart {
@@ -215,7 +219,14 @@ struct PlaylistEditorView: View {
                             isCurrent: audioEngine.currentTrack?.id == track.id,
                             isPlaying: audioEngine.isPlaying
                         ) {
-                            play(playlist, startingAt: track.id, shuffled: false)
+                            rowTaps += 1
+                            play(playlist, startingAt: track.id, shuffled: audioEngine.queueManager.shuffleMode.isActive)
+                        }
+                        .contextMenu {
+                            if editMode?.wrappedValue.isEditing != true,
+                               let item = menuTracks[track.id] {
+                                TrackActionsMenu(track: TrackActionTarget(item), allowsLibraryRemoval: false)
+                            }
                         }
                     }
                     .onDelete(perform: canEdit ? { offsets in
@@ -235,10 +246,20 @@ struct PlaylistEditorView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .task(id: playlist.tracks) {
+            do {
+                let tracks = try dataManager?.fetchTracks(by: playlist.tracks.map(\.id)) ?? []
+                menuTracks = Dictionary(tracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            } catch {
+                menuTracks = [:]
+                viewModel.alert = PlaylistEditorAlert(message: error.localizedDescription)
+            }
+        }
         // Added and removed rows move in and out; a reorder is left to the list.
         .animation(reduceMotion ? nil : .snappy, value: playlist.tracks.count)
-        // One confirmation for each saved add, removal or reorder.
-        .hapticFeedback(.success, trigger: viewModel.savedChangeCount)
+        .hapticFeedback(.impact(weight: .light), trigger: rowTaps)
+        .hapticFeedback(.selection, trigger: viewModel.savedMoveCount)
+        .hapticFeedback(.success, trigger: viewModel.savedChangeCount - viewModel.savedMoveCount)
         .collapsedBarScrollEdge(isCollapsed: isTitleCollapsed)
         .readsBarBottom { barBottom = $0 }
         .collapsedBarBackdrop(isCollapsed: isTitleCollapsed, canvas: Color(uiColor: .systemGroupedBackground))
@@ -457,8 +478,15 @@ private struct PlaylistTrackPickerView: View {
                 } else if visibleTracks.isEmpty {
                     ContentUnavailableView.search(text: searchText)
                 } else {
-                    List(visibleTracks, selection: $selection) { track in
-                        PlaylistTrackPickerRow(track: track)
+                    List(selection: $selection) {
+                        Section {
+                            ForEach(visibleTracks) { track in
+                                PlaylistTrackPickerRow(track: track)
+                                    .tag(track.id)
+                            }
+                        } header: {
+                            Text("Tracks are added in library order.")
+                        }
                     }
                     .environment(\.editMode, .constant(.active))
                 }
@@ -472,9 +500,8 @@ private struct PlaylistTrackPickerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
+                    Button("Cancel") { dismiss() }
+                        .disabled(isSaving)
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
