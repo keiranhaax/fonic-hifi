@@ -16,9 +16,13 @@ struct AboutView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(spacing: 12) {
-                    Image(systemName: "music.note")
-                        .font(.system(size: 60))
-                        .foregroundStyle(.tint)
+                    Image("FonicMark")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 92, height: 92)
+                        .foregroundStyle(.white)
+                        .background(.tint, in: .rect(cornerRadius: 22))
+                        .accessibilityHidden(true)
 
                     Text("Fonic HiFi")
                         .font(.largeTitle)
@@ -32,9 +36,6 @@ struct AboutView: View {
                 .padding()
 
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("About")
-                        .font(.headline)
-
                     Text("Fonic HiFi is a high-fidelity music player designed for audiophiles who demand the best possible sound quality from their digital music collection.")
                         .font(.body)
 
@@ -99,10 +100,6 @@ struct PrivacyPolicyView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Privacy Policy")
-                    .font(.largeTitle)
-                    .fontWeight(.bold)
-
                 Text("Your privacy is important to us. This policy explains how we handle your data.")
                     .font(.body)
 
@@ -153,10 +150,6 @@ struct TermsOfServiceView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Terms of Service")
-                    .font(.largeTitle)
-                    .fontWeight(.bold)
-
                 Text("By using Fonic HiFi, you agree to these terms.")
                     .font(.body)
 

@@ -69,7 +69,7 @@ final class FileManagerViewModel {
     var selectedItems: Set<FileItem> {
         get { selectedItemsStorage }
         set {
-            selectedItemsStorage = newValue.filter { !isLibraryManaged($0) }
+            selectedItemsStorage = newValue.filter { !isLibraryManaged($0) && matchesSearch($0) }
         }
     }
     private(set) var isLoading = false
@@ -81,11 +81,21 @@ final class FileManagerViewModel {
     var showingDeleteConfirmation = false
     var showingFileImporter = false
     var pickerFailure: ImportPickerFailure?
-    var searchText = ""
+    var searchText = "" {
+        didSet {
+            guard !selectedItems.isEmpty else { return }
+            selectedItemsStorage = selectedItemsStorage.filter { matchesSearch($0) }
+            if selectedItems.isEmpty { showingDeleteConfirmation = false }
+        }
+    }
     var sortOption: SortOption = .name
     var selectedFileForDetails: FileItem?
     var showingNewFolderPrompt = false
     var newFolderName = ""
+    var canCreateFolder: Bool {
+        let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+    }
     var failure: FileManagerFailure?
 
     @ObservationIgnored private let rootDirectory: URL
@@ -113,12 +123,12 @@ final class FileManagerViewModel {
         )
     }
 
+    private func matchesSearch(_ item: FileItem) -> Bool {
+        searchText.isEmpty || item.name.localizedCaseInsensitiveContains(searchText)
+    }
+
     var filteredContents: [FileItem] {
-        let filtered = searchText.isEmpty
-            ? directoryContents
-            : directoryContents.filter {
-                $0.name.localizedCaseInsensitiveContains(searchText)
-            }
+        let filtered = searchText.isEmpty ? directoryContents : directoryContents.filter { matchesSearch($0) }
 
         return filtered.sorted { first, second in
             switch sortOption {

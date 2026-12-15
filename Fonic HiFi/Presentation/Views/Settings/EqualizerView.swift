@@ -28,7 +28,7 @@ struct EqualizerView: View {
     var body: some View {
         List {
             // DSP Warning Section
-            if configuration.isEnabled {
+            if configuration.isEnabled, case .applied = audioEngine.equalizerApplicationResult {
                 Section {
                     HStack {
                         // The tint is the app accent, the same hue as the curve.
@@ -63,7 +63,6 @@ struct EqualizerView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Button("Try Again") {
-                        accessibilityApplyTask?.cancel()
                         applyConfiguration()
                     }
                 }
@@ -109,31 +108,20 @@ struct EqualizerView: View {
 
             // Band Sliders Section
             Section("Frequency Bands") {
-                // Every band stays on screen: one row when the width allows,
-                // otherwise two rows of five. The scrolling row is a last
-                // resort for very narrow windows, with visible indicators.
-                ViewThatFits(in: .horizontal) {
-                    bandRow(bandIndices)
-
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.large) {
-                        bandRow(Array(bandIndices.prefix(5)))
-                        bandRow(Array(bandIndices.dropFirst(5)))
+                if dynamicTypeSize.isAccessibilitySize {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: bandColumnWidth))], spacing: DesignTokens.Spacing.large) {
+                        ForEach(bandIndices, id: \.self) { index in
+                            bandColumn(index)
+                        }
                     }
-
-                    ScrollView(.horizontal) {
-                        bandRow(bandIndices)
-                            .padding(.bottom, DesignTokens.Spacing.small)
-                    }
-                    .scrollIndicators(.visible)
+                } else {
+                    standardBands
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, DesignTokens.Spacing.small)
             }
 
             // Reset Button
             Section {
                 Button("Reset to Flat") {
-                    accessibilityApplyTask?.cancel()
                     withAnimation(bandsAnimation) {
                         configuration = EqualizerPresetSelection.flat(keeping: configuration)
                     }
@@ -155,8 +143,26 @@ struct EqualizerView: View {
             selectedPreset = configuration.presetName ?? "Custom"
         }
         .onDisappear {
-            accessibilityApplyTask?.cancel()
+            guard accessibilityApplyTask != nil else { return }
+            applyConfiguration()
         }
+    }
+
+    private var standardBands: some View {
+        ViewThatFits(in: .horizontal) {
+            bandRow(bandIndices)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.large) {
+                bandRow(Array(bandIndices.prefix(5)))
+                bandRow(Array(bandIndices.dropFirst(5)))
+            }
+            ScrollView(.horizontal) {
+                bandRow(bandIndices)
+                    .padding(.bottom, DesignTokens.Spacing.small)
+            }
+            .scrollIndicators(.visible)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, DesignTokens.Spacing.small)
     }
 
     private var bandIndices: [Int] {
@@ -247,7 +253,6 @@ struct EqualizerView: View {
         guard let updated = EqualizerPresetSelection.configuration(applyingPreset: name, to: configuration) else {
             return
         }
-        accessibilityApplyTask?.cancel()
         withAnimation(bandsAnimation) {
             configuration = updated
         }
@@ -255,6 +260,8 @@ struct EqualizerView: View {
     }
 
     private func applyConfiguration(_ configurationToApply: EqualizerConfiguration? = nil) {
+        accessibilityApplyTask?.cancel()
+        accessibilityApplyTask = nil
         let configurationToApply = configurationToApply ?? configuration
         Task {
             await audioEngine.applyEQ(configurationToApply)
@@ -262,7 +269,6 @@ struct EqualizerView: View {
     }
 
     private func commitBandEdit(index: Int, gain: Float) {
-        accessibilityApplyTask?.cancel()
         selectedPreset = "Custom"
         let updatedConfiguration = configurationByUpdatingBand(index: index, gain: gain)
         configuration = updatedConfiguration
@@ -282,6 +288,7 @@ struct EqualizerView: View {
                 return
             }
             guard !Task.isCancelled else { return }
+            accessibilityApplyTask = nil
             await audioEngine.applyEQ(updatedConfiguration)
         }
     }

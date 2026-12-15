@@ -6,6 +6,8 @@ struct MetadataEnrichmentReviewView: View {
     /// False until this screen's first refresh has returned. Until then an
     /// empty list means "not loaded yet", not "nothing to review".
     @State private var hasLoaded = false
+    @State private var pendingRejection: MetadataEnrichmentService.ReviewItem?
+    @State private var removingDownloads = false
 
     var body: some View {
         List {
@@ -63,6 +65,24 @@ struct MetadataEnrichmentReviewView: View {
             }
         }
         .navigationTitle("Artwork & Details")
+        .confirmationDialog(
+            removingDownloads ? "Remove downloaded details?" : "Reject this match?",
+            isPresented: Binding(get: { pendingRejection != nil }, set: { if !$0 { pendingRejection = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingRejection
+        ) { item in
+            Button(removingDownloads ? "Remove Downloaded Details" : "Reject This Match", role: .destructive) {
+                let remove = removingDownloads
+                Task { await service.reject(item, removeDownloads: remove) }
+            }
+            .disabled(service.isRunning)
+        } message: { _ in
+            if removingDownloads {
+                Text("Downloaded details will be removed. Later edits stay. These matches won’t be suggested again.")
+            } else {
+                Text("This match won’t be suggested again.")
+            }
+        }
         .task {
             await service.refreshReviewItems()
             hasLoaded = true
@@ -83,8 +103,11 @@ struct MetadataEnrichmentReviewView: View {
             if let url = candidate.sourceURL { Link("View source on \(candidate.source)", destination: url) }
             Button("Use This Match") { Task { await service.confirm(item) } }
                 .disabled(!enabled || service.isRunning)
-            Button("Reject This Match", role: .destructive) { Task { await service.reject(item) } }
-                .disabled(service.isRunning)
+            Button("Reject This Match", role: .destructive) {
+                removingDownloads = false
+                pendingRejection = item
+            }
+            .disabled(service.isRunning)
         } else if item.target.downloadedSources.isEmpty {
             Text("No accepted download. A reliable match may need more identifying information.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -92,8 +115,11 @@ struct MetadataEnrichmentReviewView: View {
         if !item.target.downloadedSources.isEmpty {
             Text("Sources: \(Set(item.target.downloadedSources.values).sorted().joined(separator: ", "))")
                 .font(.caption).foregroundStyle(.secondary)
-            Button("Remove Downloaded Details", role: .destructive) { Task { await service.reject(item, removeDownloads: true) } }
-                .disabled(service.isRunning)
+            Button("Remove Downloaded Details", role: .destructive) {
+                removingDownloads = true
+                pendingRejection = item
+            }
+            .disabled(service.isRunning)
         }
         Button("Check Again") { service.retry(item.target) }
             .disabled(!enabled || service.isRunning)

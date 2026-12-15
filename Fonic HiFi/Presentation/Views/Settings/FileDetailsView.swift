@@ -19,13 +19,20 @@ struct FileDetailsView: View {
 
     @State private var audioMetadata: AudioMetadata?
     /// False until the metadata read has finished, so the sheet opens on the
-    /// loading row instead of showing "No metadata available" first.
+    /// loading row instead of showing an error first.
     @State private var hasLoadedMetadata = false
 
     private let logger = Log.logger(.presentation)
 
     private var displayName: String {
         file.displayName(showingExtension: showsFileExtension)
+    }
+
+    private var location: String {
+        let root = FileSystemService.defaultDirectory.standardizedFileURL.pathComponents
+        let components = file.url.standardizedFileURL.pathComponents
+        guard components.starts(with: root) else { return displayName }
+        return components.dropFirst(root.count).joined(separator: "/")
     }
 
     var body: some View {
@@ -66,7 +73,7 @@ struct FileDetailsView: View {
                         DetailRowView(label: "Name", value: displayName)
                         DetailRowView(label: "Size", value: file.formattedSize)
                         DetailRowView(label: "Modified", value: DateFormatter.longDateTime.string(from: file.dateModified))
-                        DetailRowView(label: "Path", value: file.url.path)
+                        DetailRowView(label: "Path", value: location)
 
                         if !file.isDirectory {
                             DetailRowView(label: "Type", value: file.fileExtension.uppercased())
@@ -92,7 +99,7 @@ struct FileDetailsView: View {
                             } else if let metadata = audioMetadata {
                                 AudioMetadataView(metadata: metadata)
                             } else {
-                                Text("No metadata available")
+                                Text("The audio information could not be read. The file may be damaged or incomplete.")
                                     .foregroundColor(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .center)
                                     .padding()
@@ -173,10 +180,8 @@ struct FileDetailsView: View {
 
             await MainActor.run {
                 // The file name is already shown as Name, so a title that only
-                // repeats it stays out of the Title row. A duration that is not
-                // a number leaves the section on "No metadata available" rather
-                // than empty.
-                audioMetadata = duration.seconds.isFinite
+                // repeats it stays out of the Title row.
+                audioMetadata = duration.seconds.isFinite && duration.seconds > 0
                     ? AudioMetadata(
                         duration: duration.seconds,
                         title: tags?.title == file.displayName(showingExtension: false) ? nil : tags?.title,
@@ -188,7 +193,6 @@ struct FileDetailsView: View {
                     : nil
             }
         } catch {
-            // Nothing was read, so the section says "No metadata available".
             logger.error("Failed to load audio metadata for \(file.name, privacy: .private(mask: .hash)): \(error.localizedDescription, privacy: .private)")
         }
     }

@@ -62,6 +62,7 @@ struct FileManagerView: View {
 
             ToolbarItem(placement: .topBarTrailing) {
                 EditButton()
+                    .disabled(viewModel.directoryContents.isEmpty && editMode?.wrappedValue.isEditing != true)
             }
 
             ToolbarItem(placement: .topBarTrailing) {
@@ -122,6 +123,7 @@ struct FileManagerView: View {
                     await viewModel.createFolder()
                 }
             }
+            .disabled(!viewModel.canCreateFolder)
             Button("Cancel", role: .cancel) {
                 viewModel.newFolderName = ""
             }
@@ -253,6 +255,7 @@ struct FileManagerView: View {
                 }
             }
         }
+        .controlSize(.large)
     }
 
     /// Selection actions float above the list with the scroll edge effect
@@ -276,6 +279,7 @@ struct FileManagerView: View {
                 }
             }
             .buttonStyle(.glass)
+            .disabled(viewModel.selectedItems.isEmpty)
             .accessibilityIdentifier("DeleteSelectedFilesButton")
 
             if !dynamicTypeSize.isAccessibilitySize {

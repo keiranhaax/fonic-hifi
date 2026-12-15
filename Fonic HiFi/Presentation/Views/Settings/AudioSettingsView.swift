@@ -51,7 +51,7 @@ struct AudioSettingsView: View {
                     section: Text("Audio Engine"),
                     // The UI tests read the output-quality sentence, so it stays in the summary.
                     summary: Text("""
-                    Your preference is used when compatible with the file and playback settings. \
+                    Your preference applies on the next track load when compatible with the file and playback settings. \
                     Source resolution and software eligibility do not verify physical output quality.
                     """),
                     details: Text("The equalizer requires the native engine.")
@@ -108,7 +108,7 @@ struct AudioSettingsView: View {
                 if displayedTransitionMode != .off {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("Crossfade")
+                            Text(displayedTransitionMode == .smart ? "Fallback Duration" : "Crossfade Duration")
                             Spacer()
                             Text(verbatim: crossfadeDescription)
                                 .foregroundStyle(.secondary)
@@ -141,7 +141,7 @@ struct AudioSettingsView: View {
                     Crossfade and Smart transitions overlap the end of one track with the start of the next.
                     """),
                     details: Text("""
-                    Crossfade overlaps compatible tracks for the chosen duration, with a normal transition when unsupported. \
+                    A duration of zero disables fixed crossfades. Crossfade overlaps compatible tracks for the chosen duration. \
                     Smart transitions overlap each pair by its own fade-out and fade-in from loudness analysis, keep album tracks \
                     gapless, and use the crossfade duration when a track has not been analyzed or is skipped by hand. \
                     Audible continuity depends on the device and route.
@@ -185,7 +185,9 @@ struct AudioSettingsView: View {
 
                     With Replay Gain on, Raise Quiet Tracks lets it turn tracks up as well as down. Tracks with a peak measured \
                     by loudness analysis are raised only as far as that peak allows; others are raised by up to 6 dB through \
-                    a peak limiter, which may soften their loudest peaks. Raised tracks are processed, so they are not eligible \
+                    a peak limiter, which may soften their loudest peaks.
+
+                    Raised tracks are processed, so they are not eligible \
                     for bit-perfect output. Only the native engine raises tracks, and only mono or stereo files; the AudioKit \
                     engine only turns tracks down.
 
@@ -260,7 +262,7 @@ struct AudioSettingsView: View {
     private var crossfadeDescription: String {
         let seconds = Int(displayedCrossfadeDuration)
         return seconds == 0
-            ? String(localized: "Off")
+            ? String(localized: "0 seconds")
             : LocalizedFormatters.crossfadeDuration(seconds, locale: locale)
     }
 

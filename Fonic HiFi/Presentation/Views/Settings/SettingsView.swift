@@ -146,6 +146,17 @@ struct SettingsView: View {
                     .accessibilityIdentifier("AutomaticMetadataEnrichmentToggle")
                     .disabled(dataManager?.mutationPolicy != .normal)
 
+                    if !automaticMetadataEnrichment {
+                        if musicKitMetadataEnrichment {
+                            Text("Turning lookups back on will also resume Apple Music fallback.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        if musicBrainzMetadataEnrichment {
+                            Text("Turning lookups back on will also resume MusicBrainz and Cover Art Archive.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+
                     if automaticMetadataEnrichment, let service = dataManager?.metadataEnrichmentService {
                         MetadataEnrichmentStatusView(service: service)
                         MusicKitEnrichmentControl(service: service, enabled: $musicKitMetadataEnrichment)

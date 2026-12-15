@@ -54,6 +54,35 @@ final class FileManagerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.filteredContents.map(\.name), ["Beta.flac", "Alpha.mp3"])
     }
 
+    func testSearchDropsHiddenSelectionsFromBothFileActions() async throws {
+        let model = makeViewModel()
+        for name in ["First", "Second"] {
+            try FileManager.default.createDirectory(at: rootDirectory.appendingPathComponent(name), withIntermediateDirectories: false)
+        }
+        await model.loadDirectoryContents()
+        model.selectedItems = Set(model.directoryContents)
+        model.searchText = "second"
+        XCTAssertEqual(model.selectedItems.map(\.name), ["Second"])
+        model.requestDeleteSelectedFiles()
+        XCTAssertTrue(model.showingDeleteConfirmation)
+        model.searchText = "missing"
+        XCTAssertFalse(model.showingDeleteConfirmation)
+        model.selectedItems = Set(model.directoryContents)
+        model.searchText = ""
+        XCTAssertTrue(model.selectedItems.isEmpty)
+        XCTAssertTrue(model.selectedAudioURLsForImport().isEmpty)
+    }
+
+    func testNewFolderChecksTheTrimmedName() {
+        let model = makeViewModel()
+        for name in ["", "  ", ".", " .. ", "one/two", "\0"] {
+            model.newFolderName = name
+            XCTAssertFalse(model.canCreateFolder)
+        }
+        model.newFolderName = " Saved music "
+        XCTAssertTrue(model.canCreateFolder)
+    }
+
     func testServiceCreatesFolderAndUsesCollisionSafeCopyNames() async throws {
         let sourceDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("FileManagerSource-\(UUID().uuidString)")
