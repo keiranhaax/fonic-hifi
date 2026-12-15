@@ -6,7 +6,7 @@ import XCTest
 
 @MainActor
 final class LibraryLoadingPerformanceTests: XCTestCase {
-    func testLoadingTenThousandTrackLibrary() async throws {
+    private func makeTenThousandTrackLibrary() throws -> DataManager {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
@@ -36,7 +36,11 @@ final class LibraryLoadingPerformanceTests: XCTestCase {
             context.insert(track)
         }
         try context.save()
-        let manager = DataManager(container: container, isFallback: false)
+        return DataManager(container: container, isFallback: false)
+    }
+
+    func testLoadingTenThousandTrackLibrary() async throws {
+        let manager = try makeTenThousandTrackLibrary()
         let repository = manager.makeLibraryRepository()
 
         for iteration in 0 ..< 3 {
@@ -62,6 +66,76 @@ final class LibraryLoadingPerformanceTests: XCTestCase {
             XCTAssertTrue(albumPage.items.allSatisfy { $0.trackCount == 100 })
             XCTAssertTrue(artistPage.items.allSatisfy { $0.trackCount == 200 })
         }
+    }
+
+    func testSearchLatency() async throws {
+        let manager = try makeTenThousandTrackLibrary()
+        manager.mainContext.insert(Playlist(name: "Scale Mix"))
+        try manager.mainContext.save()
+        let search = LibraryViewModel(repository: manager.makeLibraryRepository(), configuration: .init(pageSize: 25))
+        let signposter = OSSignposter(logger: Log.logger(.dataManager))
+
+        func latency(_ query: String) async -> UInt64 {
+            let interval = signposter.beginInterval("Library Search")
+            let start = DispatchTime.now().uptimeNanoseconds
+            await search.search(query)
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            signposter.endInterval("Library Search", interval)
+            XCTAssertNil(search.lastError)
+            XCTAssertTrue(search.sectionErrors.isEmpty)
+            return elapsed
+        }
+
+        // Expected first pages follow the Search tab's title sort (localized standard order).
+        func firstPage(_ prefix: String, of count: Int) -> [String] {
+            Array((0 ..< count).map { "\(prefix) \($0)" }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.prefix(25))
+        }
+        func fixtureIndex(_ title: String) -> Int {
+            Int(title.split(separator: " ").last ?? "") ?? -1
+        }
+        func moreResults() -> [Bool] {
+            [.tracks, .albums, .artists, .playlists].map { search.hasMoreResults(in: $0) }
+        }
+        let expectedAlbums = firstPage("Scale Album", of: 100)
+        let expectedArtists = firstPage("Scale Artist", of: 50)
+
+        // Round 0 is the cold round: recorded, but outside the seven-round median.
+        // Keep fixture setup, checks and reporting outside the timed intervals.
+        var rows = ["round,broad_ns,selective_ns,miss_ns,total_ns"]
+        for round in 0 ... 7 {
+            let broad = await latency("Scale")
+            XCTAssertEqual(search.tracks.map(\.title), (0 ..< 25).map { String(format: "Scale Track %05d", $0) })
+            XCTAssertEqual(search.albums.map(\.title), expectedAlbums)
+            for album in search.albums {
+                let index = fixtureIndex(album.title)
+                XCTAssertEqual(album.trackCount, 100, album.title)
+                XCTAssertEqual(album.playCount, 100 * (index % 5), album.title)
+                XCTAssertEqual(album.totalDuration, 18_000, album.title)
+            }
+            XCTAssertEqual(search.artists.map(\.name), expectedArtists)
+            for artist in search.artists {
+                let index = fixtureIndex(artist.name)
+                XCTAssertEqual(artist.trackCount, 200, artist.name)
+                XCTAssertEqual(artist.playCount, 200 * (index % 5), artist.name)
+                XCTAssertEqual(artist.albumCount, 2, artist.name)
+            }
+            XCTAssertEqual(search.playlists.map(\.name), ["Scale Mix"])
+            XCTAssertEqual(moreResults(), [true, true, true, false])
+
+            let selective = await latency("Track 06842")
+            XCTAssertEqual(search.tracks.map(\.title), ["Scale Track 06842"])
+            XCTAssertTrue(search.albums.isEmpty && search.artists.isEmpty && search.playlists.isEmpty)
+            XCTAssertEqual(moreResults(), [false, false, false, false])
+
+            let miss = await latency("Absent")
+            XCTAssertTrue(search.tracks.isEmpty && search.albums.isEmpty && search.artists.isEmpty && search.playlists.isEmpty)
+            XCTAssertEqual(moreResults(), [false, false, false, false])
+            rows.append("\(round),\(broad),\(selective),\(miss),\(broad + selective + miss)")
+        }
+        let attachment = XCTAttachment(string: rows.joined(separator: "\n"))
+        attachment.name = "SearchLatency"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func record<Result>(_ name: String, operation: () async throws -> Result) async rethrows -> Result {
