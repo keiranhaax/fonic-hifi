@@ -12,12 +12,7 @@ struct PlaybackPressStyle: ButtonStyle {
             .scaleEffect(allowsMotion && configuration.isPressed ? pressedScale : 1)
             .opacity(configuration.isPressed ? 0.8 : 1)
             .animation(
-                allowsMotion
-                    ? .spring(
-                        response: DesignTokens.Animation.collapseSpringResponse,
-                        dampingFraction: DesignTokens.Animation.collapseSpringDamping
-                    )
-                    : nil,
+                allowsMotion ? DesignTokens.Animation.press : nil,
                 value: configuration.isPressed
             )
     }

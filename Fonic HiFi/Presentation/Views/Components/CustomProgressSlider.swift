@@ -56,12 +56,7 @@ struct CustomProgressSlider: View {
     }
 
     private var dragAnimation: Animation? {
-        animationEnabled && !reduceMotion
-            ? .spring(
-                response: DesignTokens.Animation.collapseSpringResponse,
-                dampingFraction: DesignTokens.Animation.collapseSpringDamping
-            )
-            : nil
+        animationEnabled && !reduceMotion ? DesignTokens.Animation.recovery : nil
     }
 
     var body: some View {

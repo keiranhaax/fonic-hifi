@@ -178,7 +178,7 @@ struct ContentView: View {
             if reduceMotion {
                 isMiniPlayerVisible = active
             } else {
-                withAnimation(.smooth(duration: 0.35)) {
+                withAnimation(DesignTokens.Animation.expansion) {
                     isMiniPlayerVisible = active
                 }
             }

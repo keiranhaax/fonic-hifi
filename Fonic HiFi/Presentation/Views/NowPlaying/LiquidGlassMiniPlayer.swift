@@ -136,7 +136,10 @@ struct LiquidGlassMiniPlayer: View {
                 // both and animates. A seek or a track load is neither, so
                 // the glyph's moment of "play" there swaps as before and
                 // gains no motion.
-                .animation(transitionAnimation, value: audioService.currentState.isPaused)
+                .animation(
+                    transitionAnimation == nil ? nil : DesignTokens.Animation.feedback,
+                    value: audioService.currentState.isPaused
+                )
                 .frame(width: 44, height: 44)
                 .contentShape(.rect)
         }

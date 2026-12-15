@@ -163,6 +163,10 @@ struct NowPlayingContent: View {
         return resting
     }
 
+    private var feedbackAnimation: Animation? {
+        motionEnabled ? DesignTokens.Animation.feedback : nil
+    }
+
     private var sleeveAnimation: Animation? {
         guard motionEnabled else { return nil }
         return .spring(
@@ -1082,7 +1086,7 @@ struct NowPlayingContent: View {
                         .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
                         // Marks a saved favorite. Removing one only swaps the glyph.
                         .symbolEffect(.bounce, value: favoriteBounceTrigger)
-                        .animation(transitionAnimation, value: isFavorite)
+                        .animation(feedbackAnimation, value: isFavorite)
                         .frame(width: 44, height: 44)
                         .contentShape(.rect)
                 }
@@ -1203,7 +1207,7 @@ struct NowPlayingContent: View {
                     .font(.system(size: 24, weight: .bold, design: .rounded))
                     .foregroundStyle(ThemePalette.readableForeground(on: accent))
                     .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
-                    .animation(transitionAnimation, value: audioService.isPlaying)
+                    .animation(feedbackAnimation, value: audioService.currentState.isPaused)
             }
             .frame(width: 68, height: 68)
         }
@@ -1279,8 +1283,8 @@ struct NowPlayingContent: View {
         // Turning a mode on or off animates its badge, outline and tint.
         // Repeat keeps all three between "all" and "one", where only the
         // glyph changes.
-        .animation(transitionAnimation, value: isActive)
-        .animation(transitionAnimation, value: systemName)
+        .animation(feedbackAnimation, value: isActive)
+        .animation(feedbackAnimation, value: systemName)
     }
 
     // MARK: - Volume View

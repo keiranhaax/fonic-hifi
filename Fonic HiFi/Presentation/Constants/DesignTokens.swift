@@ -31,6 +31,12 @@ enum DesignTokens {
     }
 
     enum Animation {
+        static let press = SwiftUI.Animation.smooth(duration: 0.14)
+        static let feedback = SwiftUI.Animation.snappy(duration: 0.2, extraBounce: 0)
+        static let expansion = SwiftUI.Animation.smooth(duration: 0.35)
+        static let recovery = SwiftUI.Animation.spring(
+            response: collapseSpringResponse, dampingFraction: collapseSpringDamping
+        )
         static let springResponse: Double = 0.5
         static let springDamping: Double = 0.85
         static let collapseSpringResponse: Double = 0.4
