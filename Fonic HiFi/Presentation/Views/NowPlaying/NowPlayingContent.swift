@@ -18,7 +18,6 @@ struct NowPlayingContent: View {
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.themePalette) private var theme
-    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var animationEnabled = true
@@ -653,9 +652,24 @@ struct NowPlayingContent: View {
 
             spareHeightGap
 
-            playbackControlsView
-                .padding(.vertical, Self.transportGapMinimum)
-                .fixedSize(horizontal: false, vertical: true)
+            NowPlayingTransport(
+                isPlaying: audioService.isPlaying,
+                isPaused: audioService.currentState.isPaused,
+                hasNext: audioService.queueState.hasManualNext,
+                isShuffled: shuffleMode.isActive,
+                repeatMode: repeatMode,
+                accent: accent,
+                motionEnabled: motionEnabled,
+                previousFeedbackTrigger: previousFeedbackTrigger,
+                nextFeedbackTrigger: nextFeedbackTrigger,
+                toggleShuffle: toggleShuffle,
+                playPrevious: playPrevious,
+                togglePlayPause: togglePlayPause,
+                playNext: playNext,
+                cycleRepeatMode: cycleRepeatMode
+            )
+            .padding(.vertical, Self.transportGapMinimum)
+            .fixedSize(horizontal: false, vertical: true)
 
             spareHeightGap
 
@@ -1203,155 +1217,6 @@ struct NowPlayingContent: View {
         )
     }
 
-    // MARK: - Playback Controls
-
-    private var playbackControlsView: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: DesignTokens.Spacing.small) {
-                shuffleButton
-                Spacer(minLength: 0)
-                previousButton
-                Spacer(minLength: 0)
-                playPauseButton
-                Spacer(minLength: 0)
-                nextButton
-                Spacer(minLength: 0)
-                repeatButton
-            }
-
-            VStack(spacing: DesignTokens.Spacing.small) {
-                HStack(spacing: DesignTokens.Spacing.section) {
-                    previousButton
-                    playPauseButton
-                    nextButton
-                }
-
-                HStack(spacing: DesignTokens.Spacing.section) {
-                    shuffleButton
-                    repeatButton
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 68)
-    }
-
-    private var shuffleButton: some View {
-        Button(action: toggleShuffle) {
-            playbackModeIcon(
-                systemName: "shuffle",
-                isActive: shuffleMode.isActive
-            )
-        }
-        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
-        .accessibilityLabel("Shuffle")
-        .accessibilityValue(shuffleMode.isActive ? "On" : "Off")
-        .accessibilityIdentifier("ShuffleButton")
-    }
-
-    private var previousButton: some View {
-        Button(action: playPrevious) {
-            Image(systemName: "backward.fill")
-                .skipFeedback(forward: false, trigger: previousFeedbackTrigger, enabled: motionEnabled)
-                .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
-        .accessibilityLabel("Previous track")
-    }
-
-    private var playPauseButton: some View {
-        Button(action: togglePlayPause) {
-            ZStack {
-                Circle()
-                    .fill(accent)
-                    .shadow(color: accent.opacity(0.3), radius: 6, x: 0, y: 2)
-                Image(systemName: audioService.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 24, weight: .bold, design: .rounded))
-                    .foregroundStyle(ThemePalette.readableForeground(on: accent))
-                    .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
-                    .animation(feedbackAnimation, value: audioService.currentState.isPaused)
-            }
-            .frame(width: 68, height: 68)
-        }
-        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
-        .accessibilityLabel(audioService.isPlaying ? "Pause" : "Play")
-        .accessibilityIdentifier("NowPlayingPlayPauseButton")
-    }
-
-    private var nextButton: some View {
-        Button(action: playNext) {
-            Image(systemName: "forward.fill")
-                .skipFeedback(forward: true, trigger: nextFeedbackTrigger, enabled: motionEnabled)
-                .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
-        // Off when nothing follows, as the widget and Siri already treat it.
-        .disabled(!audioService.queueState.hasManualNext)
-        .opacity(audioService.queueState.hasManualNext ? 1 : 0.4)
-        .accessibilityLabel("Next track")
-    }
-
-    private var repeatButton: some View {
-        Button(action: cycleRepeatMode) {
-            playbackModeIcon(
-                systemName: repeatModeIcon,
-                isActive: repeatMode != .none
-            )
-        }
-        .buttonStyle(PlaybackPressStyle(animated: motionEnabled))
-        .accessibilityLabel("Repeat")
-        .accessibilityValue(repeatModeAccessibilityValue)
-        .accessibilityIdentifier("RepeatButton")
-    }
-
-    private func playbackModeIcon(systemName: String, isActive: Bool) -> some View {
-        let visualState = Self.playbackModeVisualState(
-            isActive: isActive,
-            differentiateWithoutColor: differentiateWithoutColor
-        )
-
-        return ZStack(alignment: .topTrailing) {
-            Image(systemName: systemName)
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(.white.opacity(isActive ? 1.0 : 0.6))
-                .contentTransition(motionEnabled ? .symbolEffect(.replace) : .identity)
-
-            if visualState.showsBadge {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.black, .white)
-                    .offset(x: 7, y: -7)
-                    .accessibilityHidden(true)
-                    .transition(.scale(scale: 0.4).combined(with: .opacity))
-            }
-        }
-        .frame(width: 44, height: 44)
-        .background {
-            if visualState.showsOutline {
-                Circle()
-                    .strokeBorder(
-                        .white.opacity(isActive ? 0.9 : 0.45),
-                        lineWidth: visualState.outlineWidth
-                    )
-                    .padding(4)
-                    .accessibilityHidden(true)
-                    .transition(.opacity)
-            }
-        }
-        .contentShape(Rectangle())
-        // Turning a mode on or off animates its badge, outline and tint.
-        // Repeat keeps all three between "all" and "one", where only the
-        // glyph changes.
-        .animation(feedbackAnimation, value: isActive)
-        .animation(feedbackAnimation, value: systemName)
-    }
-
     // MARK: - Volume View
 
     private var volumeView: some View {
@@ -1396,22 +1261,6 @@ struct NowPlayingContent: View {
     }
 
     // MARK: - Helpers
-
-    private var repeatModeIcon: String {
-        switch repeatMode {
-        case .none: "repeat"
-        case .all: "repeat"
-        case .one: "repeat.1"
-        }
-    }
-
-    private var repeatModeAccessibilityValue: String {
-        switch repeatMode {
-        case .none: String(localized: "Off", comment: "Repeat mode value: no repeat")
-        case .all: String(localized: "All", comment: "Repeat mode value: repeat the queue")
-        case .one: String(localized: "One", comment: "Repeat mode value: repeat the current track")
-        }
-    }
 
     private var hasLyrics: Bool {
         guard let lyrics = currentLyrics else { return false }

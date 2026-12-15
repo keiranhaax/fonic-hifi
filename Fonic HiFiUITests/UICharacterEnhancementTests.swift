@@ -138,6 +138,30 @@ final class UICharacterEnhancementTests: XCTestCase {
         capture("Now Playing - Animations Disabled", in: app)
     }
 
+    func testPauseInMiniPlayerThenExpandAndResume() {
+        let app = launchApp()
+        let featured = app.buttons["HomeFeaturedTrack"]
+        XCTAssertTrue(featured.waitForExistence(timeout: 10))
+        featured.tap()
+        let mini = app.otherElements["MiniPlayer"]
+        let pause = mini.buttons["Pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
+        pause.tap()
+        XCTAssertTrue(mini.buttons["Play"].waitForExistence(timeout: 5))
+
+        mini.buttons["Open Now Playing"].tap()
+        let transport = app.buttons["NowPlayingPlayPauseButton"]
+        XCTAssertTrue(transport.waitForExistence(timeout: 5))
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Play", timeout: 5))
+        assertPlayerTitle("Semantic Track", in: app)
+        transport.tap()
+        XCTAssertTrue(transport.wait(for: \.label, toEqual: "Pause", timeout: 5))
+        app.buttons["DismissNowPlayingButton"].tap()
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
+        openPlayer(in: app)
+        assertPlayerTitle("Semantic Track", in: app)
+    }
+
     func testTrackChangesAndPlayerReopeningKeepControlsUsable() {
         let app = launchApp()
         openPlayer(in: app)
