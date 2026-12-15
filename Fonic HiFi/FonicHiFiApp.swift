@@ -114,17 +114,21 @@ struct FonicHiFiApp: App {
     // MARK: - Scene
 
     var body: some Scene {
-        WindowGroup {
-            rootView
-                #if DEBUG
-                .transformEnvironment(\.dynamicTypeSize) { value in
-                    if ProcessInfo.processInfo.arguments.contains("-UITestPreviewData"),
-                       ProcessInfo.processInfo.arguments.contains("-UITestAccessibilityText") {
-                        value = .accessibility5
-                    }
-                }
-                #endif
+        // Built here, on the main actor; the window's closure only hands it
+        // over. iOS 27's SwiftUI can call that closure from its AsyncRenderer
+        // thread (FB24722147), where a main-actor closure fails its isolation
+        // check and traps. A nonisolated closure that returns a finished value
+        // does no main-actor work there; the content's body runs as every
+        // other view's does.
+        let content = WindowContent(root: AnyView(windowRoot))
+        return WindowGroup { @Sendable in
+            content
         }
+    }
+
+    private var windowRoot: some View {
+        rootView
+            .uiTestAccessibilityTextPreview()
     }
 
     @ViewBuilder
@@ -195,10 +199,11 @@ struct FonicHiFiApp: App {
                 guard !Task.isCancelled else { return }
                 await widgetCoordinator?.syncCurrentState(refreshingArtwork: true)
             }
-            // A top safe-area inset rather than an overlay: the banners can
-            // stay up for the whole session, so they take their own room at
-            // the top, and the root view's own banners sit below them.
-            .safeAreaInset(edge: .top, spacing: 0) {
+            // Stacked above the root view rather than inset into it: the
+            // banners can stay up for the whole session, and a top safe-area
+            // inset did not keep the tabs' navigation bars below them. The
+            // root view's own banners sit below these.
+            .stackedBelow {
                 VStack(spacing: 0) {
                     RecoveryModeBanner(
                         content: .libraryFallback(mode: dataManager.importRecoveryState?.mode ?? .readOnly)
@@ -572,7 +577,21 @@ private extension FonicHiFiApp {
                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: fixtureFrames) {
                 buffer.frameLength = fixtureFrames
                 try? FileManager.default.removeItem(at: fixtureURL)
-                if let file = try? AVAudioFile(forWriting: fixtureURL, settings: format.settings) {
+                // 16-bit integer PCM on disk, matching the fixture track's stored bit depth.
+                let fileSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 44_100,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false,
+                ]
+                if let file = try? AVAudioFile(
+                    forWriting: fixtureURL,
+                    settings: fileSettings,
+                    commonFormat: format.commonFormat,
+                    interleaved: format.isInterleaved
+                ) {
                     try? file.write(from: buffer)
                 }
             }
@@ -888,5 +907,55 @@ private extension FonicHiFiApp {
         )
 
         return dataManagerError
+    }
+}
+
+extension View {
+    /// The UI tests' accessibility-text preview (`-UITestPreviewData` with
+    /// `-UITestAccessibilityText`) at the largest text size. A presentation
+    /// takes its text size from the window, not from the view presenting it,
+    /// so the app root, the Now Playing cover and each sheet root apply it.
+    /// Debug builds only; otherwise the system text size stands.
+    func uiTestAccessibilityTextPreview() -> some View {
+        #if DEBUG
+        let enabled = UITestAccessibilityTextPreview.isEnabled
+        // Sendable over a plain value, so it holds nothing main-actor bound
+        // wherever SwiftUI applies it.
+        return transformEnvironment(\.dynamicTypeSize) { @Sendable value in
+            if enabled {
+                value = .accessibility5
+            }
+        }
+        #else
+        return self
+        #endif
+    }
+}
+
+#if DEBUG
+private enum UITestAccessibilityTextPreview {
+    static let isEnabled = ProcessInfo.processInfo.arguments.contains("-UITestPreviewData")
+        && ProcessInfo.processInfo.arguments.contains("-UITestAccessibilityText")
+}
+#endif
+
+/// The window's root as a concrete view. A view type is main-actor isolated
+/// and so Sendable, which lets the window's closure stay nonisolated.
+private struct WindowContent: View {
+    let root: AnyView
+
+    var body: some View {
+        root
+    }
+}
+
+private extension View {
+    /// Places `banners` above this view in one column, so the view and its
+    /// navigation bars start below them.
+    func stackedBelow<Banners: View>(@ViewBuilder _ banners: () -> Banners) -> some View {
+        VStack(spacing: 0) {
+            banners()
+            self
+        }
     }
 }

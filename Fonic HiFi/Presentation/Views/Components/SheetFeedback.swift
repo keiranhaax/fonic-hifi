@@ -33,12 +33,16 @@ private struct SheetFeedback: ViewModifier {
             )
             .onAppear { center.sheetAppeared(presenter) }
             .onDisappear { center.sheetDisappeared(presenter) }
+            // Each sheet is its own presentation; see uiTestAccessibilityTextPreview().
+            .uiTestAccessibilityTextPreview()
     }
 }
 
 /// The playback error banner for one feedback presenter, the root view or a
-/// sheet, in a top safe-area inset. Only the topmost presenter shows it: a
-/// second banner behind a sheet would move the covered screen for nothing.
+/// sheet. Only the topmost presenter shows it: a second banner behind a sheet
+/// would move the covered screen for nothing. A sheet takes it in a top
+/// safe-area inset; the root view stacks it above its tabs, whose navigation
+/// bars an inset did not move.
 struct PlaybackErrorPresenter: ViewModifier {
     @ObservedObject var center: QueueFeedbackCenter
     /// The sheet this presenter belongs to, or `nil` for the root view.
@@ -47,10 +51,12 @@ struct PlaybackErrorPresenter: ViewModifier {
     @EnvironmentObject private var audioEngine: AudioEngineFacade
 
     func body(content: Content) -> some View {
-        content.playbackErrorInset(
-            center.isTopmost(presenter) ? audioEngine.playbackError : nil,
-            accessibilityIdentifier: accessibilityIdentifier,
-            dismiss: { id in audioEngine.dismissPlaybackControlError(id: id) }
-        )
+        let error = center.isTopmost(presenter) ? audioEngine.playbackError : nil
+        let dismiss: (UUID) -> Void = { id in audioEngine.dismissPlaybackControlError(id: id) }
+        if presenter == nil {
+            content.playbackErrorStack(error, accessibilityIdentifier: accessibilityIdentifier, dismiss: dismiss)
+        } else {
+            content.playbackErrorInset(error, accessibilityIdentifier: accessibilityIdentifier, dismiss: dismiss)
+        }
     }
 }

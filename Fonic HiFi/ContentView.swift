@@ -23,6 +23,7 @@ struct ContentView: View {
     @AppStorage(AppPreferenceKey.appearance) private var appearance = AppearanceMode.initialValue()
     @AppStorage(AppPreferenceKey.artworkTheming) private var artworkThemingEnabled = true
     @AppStorage(AppPreferenceKey.artworkThemingInLightMode) private var artworkThemingLightMode = true
+    @AppStorage(AppPreferenceKey.nowPlayingAnimations) private var nowPlayingAnimationsEnabled = true
 
     @Namespace private var miniPlayerNamespace
     @State private var showingNowPlaying = false
@@ -122,8 +123,6 @@ struct ContentView: View {
                 tabLabel("Settings", systemImage: "gear")
             }
         }
-        // iOS 27.2 did not apply the asset catalog's global accent at runtime, so the root tint names it.
-        .tint(Color("AccentColor"))
         .hapticFeedback(.selection, trigger: selectedTab)
         .preferredColorScheme(appearance.colorScheme)
         .environment(\.quickActions, quickActionsContext)
@@ -184,8 +183,8 @@ struct ContentView: View {
                 }
             }
         }
-        // A top safe-area inset instead of an overlay, so the banner takes
-        // its own room; quiet while a sheet shows the error itself.
+        // Stacked above the tabs, so the banner takes its own room and the
+        // navigation bars start below it; quiet while a sheet shows the error.
         .modifier(PlaybackErrorPresenter(center: queueFeedback, accessibilityIdentifier: "RootPlaybackErrorBanner"))
         // Here once, not on the banners: Now Playing and the queue sheet show
         // the same error over this view.
@@ -210,6 +209,10 @@ struct ContentView: View {
                     // uncovered edge from showing a light band.
                     .background(Color.black, ignoresSafeAreaEdges: .all)
             }
+            // The cover is its own presentation: dark here gives it the light
+            // status-bar icons its dark artwork scrim needs in Light appearance.
+            .preferredColorScheme(.dark)
+            .uiTestAccessibilityTextPreview()
         }
         .environment(\.themePalette, colorService.palette)
         .task(id: "\(audioService.currentTrack?.id.uuidString ?? "none"):\(artworkRevision)") {
@@ -218,8 +221,11 @@ struct ContentView: View {
         .onChange(of: colorScheme) { _, newScheme in
             colorService.updateColorScheme(newScheme)
         }
-        .onChange(of: reduceMotion) { _, enabled in
-            colorService.updateReduceMotion(enabled)
+        .onChange(of: reduceMotion) { _, _ in
+            colorService.updateReduceMotion(paletteMotionReduced)
+        }
+        .onChange(of: nowPlayingAnimationsEnabled) { _, _ in
+            colorService.updateReduceMotion(paletteMotionReduced)
         }
         .onChange(of: artworkThemingEnabled) { _, enabled in
             colorService.updateThemingEnabled(enabled)
@@ -228,7 +234,7 @@ struct ContentView: View {
             colorService.updateLightModeThemingEnabled(enabled)
         }
         .onAppear {
-            colorService.updateReduceMotion(reduceMotion)
+            colorService.updateReduceMotion(paletteMotionReduced)
             colorService.updateColorScheme(colorScheme)
             colorService.updateThemingEnabled(artworkThemingEnabled)
             colorService.updateLightModeThemingEnabled(artworkThemingLightMode)
@@ -242,6 +248,15 @@ struct ContentView: View {
             pendingLink = nil
             open(link)
         }
+        // iOS 27.2 did not apply the asset catalog's global accent at runtime, so the root tint names it.
+        // Outermost, so the sheets and the Now Playing cover above inherit it too.
+        .tint(Color("AccentColor"))
+    }
+
+    /// The artwork-driven palette fade follows the Now Playing Animations
+    /// setting as well as the system Reduce Motion.
+    private var paletteMotionReduced: Bool {
+        reduceMotion || !nowPlayingAnimationsEnabled
     }
 
     private func open(_ link: AppLink) {

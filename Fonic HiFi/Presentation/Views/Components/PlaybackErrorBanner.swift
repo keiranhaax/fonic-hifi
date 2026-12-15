@@ -111,6 +111,35 @@ private struct PlaybackErrorInsetModifier: ViewModifier {
     }
 }
 
+/// The same banner stacked above the content in one column, for the root
+/// view: the content, and the navigation bars in it, start below the banner.
+private struct PlaybackErrorStackModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let error: PlaybackErrorPresentation?
+    let accessibilityIdentifier: String
+    let dismiss: (UUID) -> Void
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            if let error {
+                PlaybackErrorBanner(
+                    error: error,
+                    accessibilityIdentifier: accessibilityIdentifier,
+                    dismiss: { dismiss(error.id) }
+                )
+                .padding(.bottom, DesignTokens.Spacing.small)
+                .transition(PlaybackErrorBanner.presentationTransition(reduceMotion: reduceMotion))
+            }
+            content
+        }
+        .animation(
+            PlaybackErrorBanner.presentationAnimation(reduceMotion: reduceMotion),
+            value: error?.id
+        )
+    }
+}
+
 /// One error haptic for each new playback error, gated by the Haptic
 /// Feedback setting. The banners stay silent, because several can show the
 /// same error at once (the root view, Now Playing, the queue sheet).
@@ -147,6 +176,23 @@ extension View {
     ) -> some View {
         modifier(
             PlaybackErrorInsetModifier(
+                error: error,
+                accessibilityIdentifier: accessibilityIdentifier,
+                dismiss: dismiss
+            )
+        )
+    }
+
+    /// Shows a playback error above the content in one column. Used at the
+    /// root, where a safe-area inset did not keep the tabs' navigation bars
+    /// below the banner.
+    func playbackErrorStack(
+        _ error: PlaybackErrorPresentation?,
+        accessibilityIdentifier: String,
+        dismiss: @escaping (UUID) -> Void
+    ) -> some View {
+        modifier(
+            PlaybackErrorStackModifier(
                 error: error,
                 accessibilityIdentifier: accessibilityIdentifier,
                 dismiss: dismiss
