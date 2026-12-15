@@ -1732,6 +1732,41 @@ final class AVAudioEngineAdapterTests: XCTestCase {
         await adapter.stop()
     }
 
+    func testFinalBufferCallbackAfterPauseWaitsForPlayToComplete() async throws {
+        try await checkFinalBufferCallback(duringFade: false)
+    }
+
+    func testFinalBufferCallbackDuringPauseFadeWaitsForPlayToComplete() async throws {
+        try await checkFinalBufferCallback(duringFade: true)
+    }
+
+    private func checkFinalBufferCallback(duringFade: Bool) async throws {
+        let url = try makePCMTestAudioFile(duration: 1, testCase: self)
+        let adapter = try AVAudioEngineAdapter()
+        var completions = 0
+        adapter.setCompletionHandler { completions += 1 }
+        try await adapter.load(url: url)
+        try await adapter.play()
+        if duringFade {
+            let interrupter = FadeInterrupter()
+            adapter.setTransportFadeSleeperForTesting { [weak adapter] _ in
+                try await interrupter.interruptOnce { adapter?.completeActiveChainForTesting() }
+            }
+        }
+        await adapter.pause()
+        if !duringFade { adapter.completeActiveChainForTesting() }
+        let time = await adapter.currentTime
+        let duration = await adapter.duration
+        XCTAssertEqual(completions, 0)
+        XCTAssertEqual(time, duration, accuracy: 1.0 / 44_100)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+
+        try await adapter.play()
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(adapter.activePlayerCountForTesting, 0)
+        await adapter.stop()
+    }
+
     func testSeekToTheEndWhilePausedStaysAtTheEndAndResumeCompletes() async throws {
         let url = try makePCMTestAudioFile(duration: 1, testCase: self)
         let adapter = try AVAudioEngineAdapter()

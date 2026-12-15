@@ -191,7 +191,7 @@ final class PlaybackController {
     /// advances it, so an arming that resumes after either is stale.
     private var armingGeneration: UInt64 = 0
     /// Advances whenever transport changes owner: a start or crossfade the
-    /// engine committed to, a stop, or a recovery. A natural completion
+    /// engine committed to, a pause, a stop, or a recovery. A natural completion
     /// belongs to the value it saw; a later one means it is obsolete.
     private(set) var transportGeneration: UInt64 = 0
     /// Source of unique transport generations; a crossfade takes its
@@ -561,6 +561,8 @@ final class PlaybackController {
             try Task.checkCancellation()
         }
 
+        // A short tail can finish during the fade, before .playing is published.
+        engine.setCompletionHandler(Self.makeCompletionHandler(owner: self, transport: transportGeneration))
         try await engine.play()
 
         // The engine is audible again. Publish that even if this request was
@@ -603,6 +605,8 @@ final class PlaybackController {
             return
         }
 
+        // A queued finish from the suspended schedule cannot start a new track.
+        transportGeneration = nextTransportGeneration()
         let currentTime = await engine.currentTime
         let duration = await engine.duration
         stateManager.updateState(.paused(currentTime: currentTime, duration: duration))

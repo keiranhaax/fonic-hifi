@@ -2041,6 +2041,11 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
         preparedTransition?.startHostTime
     }
 
+    func completeActiveChainForTesting() {
+        guard let playbackGeneration else { return }
+        handlePlaybackCompletion(generation: playbackGeneration)
+    }
+
     /// Delivers the armed incoming chain's completion as if its file had
     /// rendered shorter than its reported length.
     func completeArmedIncomingChainForTesting() {
@@ -2406,7 +2411,17 @@ public final class AVAudioEngineAdapter: NSObject, AudioEngineService {
             return
         }
         guard playbackGeneration == generation else { return }
-        isSuspendedWithPendingSchedule = false
+        // The last buffer may finish during the pause fade or report back
+        // after it. An armed handover still owns its boundary below.
+        let pausing = transportFadeGeneration != nil && transportFadeGeneration == pauseFadeGeneration
+        if isSuspendedWithPendingSchedule || (pausing && preparedTransition == nil) {
+            if pausing {
+                let player = isPrimaryActive ? primaryPlayerNode : secondaryPlayerNode
+                player.pause()
+            }
+            settleAtTrackEnd(wasPlaying: false)
+            return
+        }
         suspendedPlaybackFrame = nil
 
         if let transition = preparedTransition,
