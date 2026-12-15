@@ -397,6 +397,7 @@ final class MetadataEnrichmentTests: XCTestCase {
         let failedRequests = await transport.requestCount
         XCTAssertEqual(failedRequests, 1)
         XCTAssertEqual(service.revision, 0)
+        XCTAssertEqual(service.status, "Updates paused. Check your connection and reopen Fonic to retry.")
 
         service.setActive(false)
         await transport.clearFailure()
@@ -808,9 +809,10 @@ final class MetadataEnrichmentTests: XCTestCase {
     func testAppleFallbackIsOptInAndSavesMetadataWhenAudioDBIsUnavailable() async throws {
         let fixture = try makeFixture()
         let probe = try appleProbe(fixture)
+        let transport = FixtureTransport(image: Data(), failure: URLError(.notConnectedToInternet))
         let service = MetadataEnrichmentService(
             dataActor: fixture.actor,
-            client: client(fixture, transport: FixtureTransport(image: Data(), failure: URLError(.notConnectedToInternet))),
+            client: client(fixture, transport: transport),
             musicKit: MusicKitClient(lookup: { _ in await probe.lookup() })
         )
         service.setEnabled(true)
@@ -827,6 +829,196 @@ final class MetadataEnrichmentTests: XCTestCase {
         XCTAssertEqual(targets.first { $0.kind == .album }?.downloadedSources["label"], "Apple Music")
         let enabledCount = await probe.count
         XCTAssertEqual(enabledCount, 1)
+        let requests = await transport.requestCount
+        XCTAssertEqual(requests, 2, "Only one request to the unavailable provider per run")
+        XCTAssertEqual(service.status, "Some details are unavailable. Fonic will try again later.")
+    }
+
+    func testAppleMissAlongsideAudioDBOutageStillChecksLaterAlbums() async throws {
+        let fixture = try makeFixture()
+        let context = ModelContext(fixture.container)
+        let artist = try XCTUnwrap(context.fetch(FetchDescriptor<Artist>()).first)
+        let album = Album(title: "Another Album", albumArtist: artist.name)
+        album.artistRelation = artist
+        let track = Track(url: fixture.audioURL, title: "Another song", artist: artist.name, album: album.title, audioFormat: "WAV", duration: 1)
+        track.albumArtist = artist.name
+        track.albumRelation = album
+        track.artistRelation = artist
+        context.insert(track)
+        try context.save()
+
+        let probe = try appleProbe(fixture)
+        let transport = FixtureTransport(image: Data(), failure: URLError(.timedOut))
+        let provider = client(fixture, transport: transport)
+        let service = MetadataEnrichmentService(
+            dataActor: fixture.actor, client: provider,
+            musicKit: MusicKitClient(lookup: { target in
+                let matches = await probe.lookup()
+                return target.title == "Fixture Album" ? matches : []
+            })
+        )
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        service.retry(try XCTUnwrap(targets.first { $0.id == album.id }))
+        service.setMusicKitEnabled(true)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+
+        let appleCount = await probe.count
+        let audioCount = await transport.requestCount
+        XCTAssertEqual(appleCount, 2)
+        XCTAssertEqual(audioCount, 1)
+        XCTAssertEqual(service.revision, 1)
+        XCTAssertEqual(service.status, "Some details are unavailable. Fonic will try again later.")
+        let refreshed = try await fixture.actor.metadataEnrichmentTargets()
+        let soon = await provider.pendingTargets(refreshed, now: Date().addingTimeInterval(1800))
+        let later = await provider.pendingTargets(refreshed, now: Date().addingTimeInterval(3700))
+        XCTAssertTrue(soon.isEmpty)
+        XCTAssertEqual(later.count, refreshed.count)
+    }
+
+    func testManualArtistRetryPrecedesAnUnrelatedFailingAlbum() async throws {
+        let fixture = try makeFixture()
+        let recorder = RequestRecorder()
+        let provider = AudioDBClient(interval: .zero, checkpointURL: fixture.checkpointURL) { request, _ in
+            await recorder.record(request)
+            throw URLError(.timedOut)
+        }
+        let service = MetadataEnrichmentService(dataActor: fixture.actor, client: provider)
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        service.retry(try XCTUnwrap(targets.first { $0.kind == .artist }))
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let urls = await recorder.urls
+        XCTAssertEqual(urls.count, 2)
+        XCTAssertTrue(urls.last?.contains("/artist.php?") == true)
+    }
+
+    func testAppleErrorSurvivesSkippedArtistAndClearsOnSuccessfulEmptySearch() async throws {
+        let fixture = try makeFixture()
+        let probe = try appleProbe(fixture)
+        let service = MetadataEnrichmentService(
+            dataActor: fixture.actor, client: client(fixture, transport: FixtureTransport(image: makeImage())),
+            musicKit: MusicKitClient(lookup: { _ in
+                _ = await probe.lookup()
+                if await probe.count == 1 { throw URLError(.timedOut) }
+                return []
+            })
+        )
+        service.setMusicKitEnabled(true)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let error = MusicKitClient.connectionMessage(URLError(.timedOut))
+        XCTAssertEqual(service.musicKitStatus, error)
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        service.retry(try XCTUnwrap(targets.first { $0.kind == .artist }))
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        XCTAssertEqual(service.musicKitStatus, error)
+        service.retry(try XCTUnwrap(targets.first { $0.kind == .album }))
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        XCTAssertEqual(service.musicKitStatus, "Apple Music catalog connection verified.")
+        service.setMusicKitEnabled(false)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        XCTAssertTrue(service.musicKitStatus.isEmpty)
+    }
+
+    func testAppleThrottleDoesNotBlockAudioDBArtistOrShortenRetryAfter() async throws {
+        let fixture = try makeFixture()
+        let transport = FixtureTransport(image: makeImage())
+        let provider = AudioDBClient(interval: .zero, checkpointURL: fixture.checkpointURL) { request, _ in
+            if request.url?.lastPathComponent == "searchalbum.php" { return Data(#"{"album":null}"#.utf8) }
+            return try await transport.data(for: request)
+        }
+        let service = MetadataEnrichmentService(
+            dataActor: fixture.actor, client: provider,
+            musicKit: MusicKitClient(lookup: { _ in throw AudioDBClient.Failure.throttled(7200) })
+        )
+        service.setMusicKitEnabled(true)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        XCTAssertEqual(service.status, "Some details are unavailable. Fonic will try again later.")
+        XCTAssertEqual(service.musicKitStatus, "Apple Music has temporarily limited requests. Try again later.")
+        let context = ModelContext(fixture.container)
+        XCTAssertNotNil(try context.fetch(FetchDescriptor<Artist>()).first?.artwork)
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        let before = await provider.pendingTargets(targets, now: Date().addingTimeInterval(7100))
+        let after = await provider.pendingTargets(targets, now: Date().addingTimeInterval(7300))
+        XCTAssertTrue(before.isEmpty)
+        XCTAssertEqual(after.map(\.kind), [.album])
+    }
+
+    func testAllSourcesUnavailableStopAfterOneRequestEach() async throws {
+        let fixture = try makeFixture()
+        let audio = FixtureTransport(image: Data(), failure: URLError(.notConnectedToInternet))
+        let brainz = FixtureTransport(image: Data(), failure: URLError(.timedOut))
+        let probe = try appleProbe(fixture)
+        let service = MetadataEnrichmentService(
+            dataActor: fixture.actor, client: client(fixture, transport: audio),
+            musicBrainz: MusicBrainzClient(interval: .zero, transport: { request, _ in try await brainz.data(for: request) }),
+            musicKit: MusicKitClient(lookup: { _ in
+                _ = await probe.lookup()
+                throw MusicKitClient.Failure.authorizationRequired
+            })
+        )
+        service.setMusicBrainzEnabled(true)
+        service.setMusicKitEnabled(true)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let counts = await [audio.requestCount, brainz.requestCount, probe.count]
+        XCTAssertEqual(counts, [1, 1, 1])
+        XCTAssertEqual(service.status, "Updates paused. Check your connection and reopen Fonic to retry.")
+        XCTAssertEqual(service.musicKitStatus, MusicKitClient.connectionMessage(MusicKitClient.Failure.authorizationRequired))
+        XCTAssertEqual(service.revision, 0)
+    }
+
+    func testThrottledRecheckKeepsSuggestionAndHonorsServerDelay() async throws {
+        let fixture = try makeFixture()
+        let context = ModelContext(fixture.container)
+        for state in try context.fetch(FetchDescriptor<MetadataEnrichmentState>()) { state.providerIDs = [:] }
+        try context.save()
+        let first = makeService(fixture, transport: FixtureTransport(image: makeImage()))
+        first.setEnabled(true)
+        first.setActive(true)
+        try await waitUntil({ !first.isRunning }, timeout: 5)
+        let item = try XCTUnwrap(first.reviewItems.first { $0.target.kind == .album })
+        XCTAssertNotNil(item.candidate)
+        first.setEnabled(false)
+
+        let provider = AudioDBClient(interval: .zero, checkpointURL: fixture.checkpointURL) { _, _ in
+            throw AudioDBClient.Failure.throttled(120)
+        }
+        let service = MetadataEnrichmentService(dataActor: fixture.actor, client: provider)
+        service.retry(item.target)
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        XCTAssertEqual(service.status, "Updates paused. Artwork services are limiting requests. Try again later.")
+        let targets = try await fixture.actor.metadataEnrichmentTargets()
+        let suggestions = await provider.reviewCandidates(for: targets)
+        XCTAssertNotNil(suggestions[item.id])
+        let before = await provider.pendingTargets(targets, now: Date().addingTimeInterval(90))
+        let after = await provider.pendingTargets(targets, now: Date().addingTimeInterval(150))
+        XCTAssertTrue(before.isEmpty)
+        XCTAssertEqual(after.map(\.id), [item.target.id])
+    }
+
+    func testRestrictedAuthorizationDoesNotSuggestChangingPermissionOrContactApple() async throws {
+        let fixture = try makeFixture()
+        let service = MetadataEnrichmentService(
+            dataActor: fixture.actor, client: client(fixture, transport: FixtureTransport(image: makeImage())),
+            musicKit: MusicKitClient(authorize: { .restricted }, accessCheck: { XCTFail("Restricted catalog access") })
+        )
+        service.setEnabled(true)
+        service.setActive(true)
+        try await waitUntil({ !service.isRunning }, timeout: 5)
+        let connected = await service.connectMusicKit()
+        XCTAssertFalse(connected)
+        XCTAssertEqual(service.musicKitStatus, "Apple Music access is restricted on this device.")
     }
 
     func testDisablingEnrichmentDuringAppleFallbackPreventsLateWrites() async throws {

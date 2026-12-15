@@ -217,7 +217,6 @@ struct MetadataEnrichmentResult: Sendable {
     /// target is checked again on the normal schedule, not hourly.
     var artworkUnavailable = false
     var tracksFailed = false
-    var providerFailed = false
     var requiresConfirmation = false
     var source = "TheAudioDB"
     var sourceURL: URL?

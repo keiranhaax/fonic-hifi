@@ -103,6 +103,7 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
             needsAnotherPass = false
             task?.cancel()
             status = ""
+            musicKitStatus = ""
         }
     }
 
@@ -141,6 +142,7 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
     func setMusicKitEnabled(_ enabled: Bool) {
         guard musicKitEnabled != enabled else { return }
         musicKitEnabled = enabled
+        if !enabled { musicKitStatus = "" }
         task?.cancel()
         needsAnotherPass = task != nil
         if task == nil { requestRun() }
@@ -151,10 +153,7 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
         isConnectingMusicKit = true
         defer { isConnectingMusicKit = false }
         musicKitStatus = String(localized: "Connecting to Apple Music…")
-        guard await musicKit.requestAuthorization() == .authorized else {
-            musicKitStatus = MusicKitClient.connectionMessage(MusicKitClient.Failure.authorizationRequired)
-            return false
-        }
+        let authorization = await musicKit.requestAuthorization()
         do {
             try Task.checkCancellation()
             // The system authorization prompt deactivates the scene, so only the enrichment switch ends the attempt.
@@ -162,7 +161,14 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
                 musicKitStatus = ""
                 return false
             }
+            guard authorization == .authorized else {
+                musicKitStatus = MusicKitClient.connectionMessage(
+                    authorization == .restricted ? MusicKitClient.Failure.restricted : MusicKitClient.Failure.authorizationRequired
+                )
+                return false
+            }
             try await musicKit.verifyAccess()
+            try Task.checkCancellation()
             guard enabled else {
                 musicKitStatus = ""
                 return false
@@ -170,6 +176,10 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
             musicKitStatus = String(localized: "Apple Music catalog connection verified.")
             return true
         } catch {
+            guard enabled, !Task.isCancelled else {
+                musicKitStatus = ""
+                return false
+            }
             musicKitStatus = MusicKitClient.connectionMessage(error)
             AudioDBClient.logFailure(error, phase: "apple_connection")
             return false
@@ -247,7 +257,8 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
         var failures = 0
         var outcome = "completed"
         var phase = "library"
-        var unresolved = 0
+        var needsReview = false
+        var unavailable: [Provider: any Error] = [:]
         defer {
             let result = Task.isCancelled ? "cancelled" : outcome
             logger.info(
@@ -269,31 +280,39 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
         lastCheckpointFlush = .now
         do {
             await client.setCheckpointScope(checkpointScope)
+            // Check explicit requests first. Then refresh album identities before the artist pass.
+            let priority = forcedTargets
             for kind in [MetadataEnrichmentTarget.Kind.album, .artist] {
-                // Album identities can establish artist identity before the artist pass.
                 let targets = try await dataActor.metadataEnrichmentTargets()
-                let pending = await client.pendingTargets(targets, force: forcedTargets).filter { $0.kind == kind }
+                let due = await client.pendingTargets(targets, force: priority)
+                var pending = due.filter { $0.kind == kind && !priority.contains($0.cacheKey) }
+                if kind == .album, !priority.isEmpty {
+                    pending.insert(contentsOf: due.filter { priority.contains($0.cacheKey) }, at: 0)
+                }
                 for original in pending {
                     try Task.checkCancellation()
                     var target = original
                     forcedTargets.remove(target.cacheKey)
                     attempted += 1
                     phase = "lookup"
+                    let (results, providerRetry) = try await lookup(target, unavailable: &unavailable)
+                    try Task.checkCancellation()
                     do {
-                        let results = try await lookup(target)
-                        candidates[target.cacheKey] = nil
-                        var retryIn: TimeInterval = results.isEmpty ? 24 * 60 * 60 : 7 * 24 * 60 * 60
-                        if results.isEmpty { unresolved += 1 }
+                        if results.isEmpty, providerRetry != nil {
+                            try await retainSuggestion(for: target)
+                        } else {
+                            candidates[target.cacheKey] = nil
+                        }
+                        var retryIn: TimeInterval = providerRetry ?? (results.isEmpty ? 24 * 60 * 60 : 7 * 24 * 60 * 60)
+                        if providerRetry != nil { failures += 1 }
                         for result in results {
                             try Task.checkCancellation()
                             guard enabled, active else { throw CancellationError() }
-                            if result.providerFailed { failures += 1 }
-                            if result.providerFailed || result.artworkFailed || result.tracksFailed {
+                            if result.artworkFailed || result.tracksFailed {
                                 retryIn = min(retryIn, max(60 * 60, result.retryAfter ?? 0))
                             }
                             if result.requiresConfirmation {
                                 candidates[target.cacheKey] = result
-                                unresolved += 1
                                 retryIn = min(retryIn, 24 * 60 * 60)
                                 continue
                             }
@@ -312,17 +331,12 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
                             }
                         }
                         try Task.checkCancellation()
+                        if candidates[target.cacheKey] != nil { needsReview = true }
                         try await recordFinishedLookup(target, retryIn: retryIn)
                     } catch {
                         try Task.checkCancellation()
                         if error is CancellationError { throw error }
                         failures += 1
-                        if case let AudioDBClient.Failure.throttled(delay) = error {
-                            noteFinishedLookup(target, retryIn: delay)
-                            throw error
-                        }
-                        if error is URLError { throw error }
-                        if case let AudioDBClient.Failure.http(code) = error, [401, 403, 429].contains(code) || code >= 500 { throw error }
                         AudioDBClient.logFailure(error, phase: phase)
                         try await recordFinishedLookup(target, retryIn: 60 * 60)
                     }
@@ -334,7 +348,7 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
             outcome = hadFailures ? "partial" : "completed"
             status = hadFailures
                 ? String(localized: "Some details are unavailable. Fonic will try again later.")
-                : unresolved > 0 ? String(localized: "Some matches need review. Existing details were kept.")
+                : needsReview ? String(localized: "Some matches need review. Existing details were kept.")
                 : String(localized: "Finished checking the library.")
         } catch {
             // Keep what this run finished, so the next activation continues
@@ -345,10 +359,18 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
                 return
             }
             outcome = "paused"
-            if phase == "library" { failures += 1 }
+            failures += 1
             AudioDBClient.logFailure(error, phase: phase)
             needsAnotherPass = false
-            status = String(localized: "Updates paused. Fonic will retry when next opened.")
+            if case AudioDBClient.Failure.throttled = error {
+                status = String(localized: "Updates paused. Artwork services are limiting requests. Try again later.")
+            } else if let error = error as? URLError, error.networkUnavailableReason == .constrained {
+                status = String(localized: "Updates paused by Low Data Mode. Reopen Fonic on an unrestricted connection.")
+            } else if error is URLError {
+                status = String(localized: "Updates paused. Check your connection and reopen Fonic to retry.")
+            } else {
+                status = String(localized: "Updates paused. Fonic will retry when next opened.")
+            }
             Log.logger(.dataMetadataExtraction).notice("Automatic metadata update paused")
         }
         await refreshReviewItems()
@@ -365,6 +387,13 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
 
     private var checkpointScope: String {
         "audiodb-v2|mb=\(musicBrainzEnabled)|apple=\(musicKitEnabled)"
+    }
+
+    /// An incomplete search cannot invalidate a suggestion from a previous run.
+    private func retainSuggestion(for target: MetadataEnrichmentTarget) async throws {
+        let stored = await client.reviewCandidates(for: [target])
+        try Task.checkCancellation()
+        candidates[target.cacheKey] = stored[target.cacheKey]?.result
     }
 
     private func noteFinishedLookup(_ target: MetadataEnrichmentTarget, retryIn: TimeInterval) {
@@ -415,11 +444,40 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
         await client.recordAttempts(attempts)
     }
 
-    private func lookup(_ target: MetadataEnrichmentTarget) async throws -> [MetadataEnrichmentResult] {
+    private enum Provider: String {
+        case musicBrainz = "musicbrainz"
+        case audioDB = "audiodb"
+        case apple = "apple_catalog"
+    }
+
+    private func lookup(
+        _ target: MetadataEnrichmentTarget,
+        unavailable: inout [Provider: any Error]
+    ) async throws -> (results: [MetadataEnrichmentResult], retryIn: TimeInterval?) {
         var results: [MetadataEnrichmentResult] = []
         var audioTarget = target
-        var errors: [any Error] = []
-        if musicBrainzEnabled {
+        var itemFailed = false
+
+        func recordFailure(_ error: any Error, from provider: Provider) throws {
+            try Task.checkCancellation()
+            if error is CancellationError { throw error }
+            AudioDBClient.logFailure(error, phase: provider.rawValue)
+            if provider == .apple { musicKitStatus = MusicKitClient.connectionMessage(error) }
+            switch error {
+            case is URLError, is MusicTokenRequestError, is MusicKitClient.Failure, AudioDBClient.Failure.throttled:
+                unavailable[provider] = error
+            case let AudioDBClient.Failure.http(code) where [401, 403, 429].contains(code) || code >= 500:
+                unavailable[provider] = error
+            case let failure as MusicDataRequest.Error where [401, 403, 429].contains(failure.status) || failure.status >= 500:
+                unavailable[provider] = error
+            default:
+                itemFailed = true
+            }
+        }
+
+        let canUseMusicBrainz = musicBrainzEnabled && (target.kind == .album || MusicBrainzClient.artistID(for: target) != nil)
+        let canUseApple = musicKitEnabled && MusicKitClient.canFetch(target)
+        if canUseMusicBrainz, unavailable[.musicBrainz] == nil {
             do {
                 if let result = try await musicBrainz.fetch(target) {
                     results.append(result)
@@ -427,44 +485,52 @@ final class MetadataEnrichmentService: ObservableObject, EnrichmentCheckpointCar
                     if result.artwork != nil { audioTarget.needsArtwork = false }
                 }
             } catch {
-                try Task.checkCancellation()
-                if error is CancellationError { throw error }
-                errors.append(error)
-                AudioDBClient.logFailure(error, phase: "musicbrainz")
+                try recordFailure(error, from: .musicBrainz)
             }
         }
-        do {
-            if let result = try await client.fetch(audioTarget) {
-                let rejected = result.providerIDs[result.source].map { target.rejectedIDs.contains(result.source + ":" + $0) } ?? false
-                if !rejected { results.append(result) }
+        if unavailable[.audioDB] == nil {
+            do {
+                if let result = try await client.fetch(audioTarget) {
+                    let rejected = result.providerIDs[result.source].map { target.rejectedIDs.contains(result.source + ":" + $0) } ?? false
+                    if !rejected { results.append(result) }
+                }
+            } catch {
+                try recordFailure(error, from: .audioDB)
             }
-        } catch {
-            try Task.checkCancellation()
-            if error is CancellationError { throw error }
-            errors.append(error)
-            AudioDBClient.logFailure(error, phase: "audiodb")
         }
-        if musicKitEnabled {
+        if canUseApple, unavailable[.apple] == nil {
             var appleTarget = target
             if results.contains(where: { !$0.requiresConfirmation && $0.artwork != nil }) { appleTarget.needsArtwork = false }
             do {
-                if let result = try await musicKit.fetch(appleTarget) { results.append(result) }
-            } catch {
+                let result = try await musicKit.fetch(appleTarget)
                 try Task.checkCancellation()
-                if error is CancellationError { throw error }
-                errors.append(error)
-                musicKitStatus = MusicKitClient.connectionMessage(error)
-                AudioDBClient.logFailure(error, phase: "apple_catalog")
+                if let result { results.append(result) }
+                let verified = String(localized: "Apple Music catalog connection verified.")
+                if result?.tracksFailed != true, !isConnectingMusicKit, musicKitStatus != verified {
+                    musicKitStatus = verified
+                }
+            } catch {
+                try recordFailure(error, from: .apple)
             }
         }
-        if let error = errors.first {
-            guard !results.isEmpty else { throw error }
-            results[0].providerFailed = true
-            results[0].retryAfter = errors.compactMap { error in
-                if case let AudioDBClient.Failure.throttled(delay) = error { return delay }
-                return nil
-            }.max()
+        // A skipped artist or an empty search says nothing about the next target.
+        let failures = [unavailable[.audioDB], canUseMusicBrainz ? unavailable[.musicBrainz] : nil,
+                        canUseApple ? unavailable[.apple] : nil].compactMap { $0 }
+        guard itemFailed || !failures.isEmpty else { return (results, nil) }
+        let delays = failures.compactMap { error -> TimeInterval? in
+            if case let AudioDBClient.Failure.throttled(delay) = error { return delay }
+            return nil
         }
-        return results
+        if let error = unavailable[.audioDB], !musicBrainzEnabled || unavailable[.musicBrainz] != nil,
+           !musicKitEnabled || unavailable[.apple] != nil {
+            // Leave transient failures due on activation. If all sources are throttled,
+            // resume when the first one can answer again.
+            if delays.count == failures.count, let delay = delays.min() {
+                try await retainSuggestion(for: target)
+                noteFinishedLookup(target, retryIn: delay)
+            }
+            throw error
+        }
+        return (results, delays.max() ?? 60 * 60)
     }
 }

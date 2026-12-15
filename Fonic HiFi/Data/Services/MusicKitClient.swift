@@ -8,7 +8,7 @@ actor MusicKitClient {
     typealias Lookup = @Sendable (MetadataEnrichmentTarget) async throws -> [MetadataEnrichmentResult]
     typealias Authorization = @Sendable () async -> MusicAuthorization.Status
     typealias AccessCheck = @Sendable () async throws -> Void
-    enum Failure: Error { case authorizationRequired }
+    enum Failure: Error { case authorizationRequired, restricted }
 
     private let lookup: Lookup
     private let imageTransport: AudioDBClient.Transport
@@ -31,9 +31,13 @@ actor MusicKitClient {
         }
     }
 
+    static func canFetch(_ target: MetadataEnrichmentTarget) -> Bool {
+        target.kind == .album || target.providerIDs["AppleMusicArtist"] != nil
+    }
+
     func fetch(_ target: MetadataEnrichmentTarget) async throws -> MetadataEnrichmentResult? {
         try Task.checkCancellation()
-        if target.kind == .artist, target.providerIDs["AppleMusicArtist"] == nil { return nil }
+        guard Self.canFetch(target) else { return nil }
         if let retryNotBefore, retryNotBefore > Date() { throw AudioDBClient.Failure.throttled(retryNotBefore.timeIntervalSinceNow) }
         let candidates: [MetadataEnrichmentResult]
         do {
@@ -111,6 +115,8 @@ actor MusicKitClient {
         let authorizationRequired = String(localized: "Allow Apple Music access in Settings to use this fallback.")
         let buildNotAuthenticated = String(localized: "Apple Music could not authenticate this build. Check that MusicKit is enabled for Fonic’s App ID.")
         if case Failure.authorizationRequired = error { return authorizationRequired }
+        if case Failure.restricted = error { return String(localized: "Apple Music access is restricted on this device.") }
+        if case AudioDBClient.Failure.throttled = error { return String(localized: "Apple Music has temporarily limited requests. Try again later.") }
         // MusicKit reports token failures separately from HTTP responses.
         if let error = error as? MusicTokenRequestError {
             switch error {
@@ -130,7 +136,8 @@ actor MusicKitClient {
     }
 
     private static func lookupCatalog(_ target: MetadataEnrichmentTarget) async throws -> [MetadataEnrichmentResult] {
-        guard MusicAuthorization.currentStatus == .authorized else { throw Failure.authorizationRequired }
+        let status = MusicAuthorization.currentStatus
+        guard status == .authorized else { throw status == .restricted ? Failure.restricted : Failure.authorizationRequired }
         if target.kind == .artist { return try await artist(target) }
         let albums: MusicItemCollection<MusicKit.Album>
         if let id = target.providerIDs["AppleMusicAlbum"] {
@@ -160,6 +167,8 @@ actor MusicKitClient {
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError { throw error }
+                // Without a confirmed ID, a failed track request cannot establish a match or a miss.
+                guard target.providerIDs["AppleMusicAlbum"] == album.id.rawValue else { throw error }
                 result.tracksFailed = true
                 if let error = error as? MusicDataRequest.Error, error.status == 429 || error.status == 503 {
                     result.retryAfter = AudioDBClient.retryDelay(error.originalResponse.urlResponse.value(forHTTPHeaderField: "Retry-After"))

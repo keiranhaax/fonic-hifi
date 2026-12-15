@@ -516,6 +516,9 @@
     "Apple Music — catalog details and artwork" : {
 
     },
+    "Apple Music access is restricted on this device." : {
+
+    },
     "Apple Music catalog connection verified." : {
 
     },
@@ -523,6 +526,9 @@
 
     },
     "Apple Music fallback" : {
+
+    },
+    "Apple Music has temporarily limited requests. Try again later." : {
 
     },
     "Apple Music is unavailable. Check your connection and try again." : {
@@ -2953,6 +2959,15 @@
 
     },
     "Up to 192kHz/24-bit audio" : {
+
+    },
+    "Updates paused by Low Data Mode. Reopen Fonic on an unrestricted connection." : {
+
+    },
+    "Updates paused. Artwork services are limiting requests. Try again later." : {
+
+    },
+    "Updates paused. Check your connection and reopen Fonic to retry." : {
 
     },
     "Updates paused. Fonic will retry when next opened." : {

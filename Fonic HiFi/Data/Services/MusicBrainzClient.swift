@@ -166,9 +166,14 @@ actor MusicBrainzClient {
         return url
     }
 
-    private func fetchArtist(_ target: MetadataEnrichmentTarget) async throws -> MetadataEnrichmentResult? {
+    static func artistID(for target: MetadataEnrichmentTarget) -> String? {
         guard let id = target.providerIDs["MusicBrainzArtist"], UUID(uuidString: id) != nil,
               !target.rejectedIDs.contains("MusicBrainz:" + id) else { return nil }
+        return id
+    }
+
+    private func fetchArtist(_ target: MetadataEnrichmentTarget) async throws -> MetadataEnrichmentResult? {
+        guard let id = Self.artistID(for: target) else { return nil }
         let artist: MBArtist = try await request(path: "artist/" + id)
         guard artist.id == id else { return nil }
         var fields = ["strArtist": artist.name]
