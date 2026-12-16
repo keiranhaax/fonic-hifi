@@ -490,4 +490,474 @@ final class LibraryDataPropertyTests: XCTestCase {
             try require(ImportStagingName.sourceName(fromStagedName: staged) == input.name, "round trip of \(staged)")
         }
     }
+
+    private struct RepairRunInput: CustomStringConvertible {
+        let trackCount: Int
+        let batchSize: Int
+        let unreadableIndices: Set<Int>
+        let recoverOnAttempt: Int?
+        let cancelBatch: Int?
+        let isRecovery: Bool
+        let writeFails: Bool
+
+        var description: String {
+            "tracks \(trackCount) batch \(batchSize) unreadable \(unreadableIndices.sorted()) " +
+                "recover \(recoverOnAttempt.map(String.init) ?? "never") cancelBatch \(cancelBatch.map(String.init) ?? "none") " +
+                "recovery \(isRecovery) writeFails \(writeFails)"
+        }
+    }
+
+    /// P-DAT-07: one-time library repairs are bounded and resumable: an incomplete pass
+    /// retries only its unreadable tracks, stops after three incomplete attempts, persists
+    /// its position and unreadable list across interruptions, and skips in recovery mode.
+    @MainActor
+    func testOneTimeBackfillRepairIsBoundedResumableAndSkipsRecovery() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let rates = PropertyHitRates(
+            ["recoveryMode", "cleanPass", "interruptedResume", "retryAndRecover", "exhaustedAttempts", "writeFailureCap"],
+            minimumShare: 0.1
+        )
+        await forAll(cases: 40, { rng -> RepairRunInput in
+            let trackCount = Int.random(in: 2 ... 6, using: &rng)
+            let batchSize = Int.random(in: 1 ... 3, using: &rng)
+            let totalBatches = (trackCount + batchSize - 1) / batchSize
+            switch Int.random(in: 0 ... 5, using: &rng) {
+            case 0:
+                return RepairRunInput(
+                    trackCount: trackCount, batchSize: batchSize, unreadableIndices: [0],
+                    recoverOnAttempt: nil, cancelBatch: nil, isRecovery: true, writeFails: false
+                )
+            case 1:
+                return RepairRunInput(
+                    trackCount: trackCount, batchSize: batchSize, unreadableIndices: [],
+                    recoverOnAttempt: nil, cancelBatch: nil, isRecovery: false, writeFails: false
+                )
+            case 2:
+                let unreadable = Set((0 ..< trackCount).filter { _ in Bool.random(using: &rng) })
+                let cancelBatch = Int.random(in: 0 ..< totalBatches, using: &rng)
+                return RepairRunInput(
+                    trackCount: trackCount, batchSize: batchSize, unreadableIndices: unreadable,
+                    recoverOnAttempt: unreadable.isEmpty ? nil : [nil, 2, 3].pick(using: &rng),
+                    cancelBatch: cancelBatch, isRecovery: false, writeFails: false
+                )
+            case 3:
+                let unreadable = Set([Int.random(in: 0 ..< trackCount, using: &rng)])
+                    .union((0 ..< trackCount).filter { _ in Int.random(in: 0 ... 2, using: &rng) == 0 })
+                return RepairRunInput(
+                    trackCount: trackCount, batchSize: batchSize, unreadableIndices: unreadable,
+                    recoverOnAttempt: [2, 3].pick(using: &rng), cancelBatch: nil, isRecovery: false, writeFails: false
+                )
+            case 4:
+                let unreadable = Set([Int.random(in: 0 ..< trackCount, using: &rng)])
+                    .union((0 ..< trackCount).filter { _ in Int.random(in: 0 ... 2, using: &rng) == 0 })
+                return RepairRunInput(
+                    trackCount: trackCount, batchSize: batchSize, unreadableIndices: unreadable,
+                    recoverOnAttempt: nil, cancelBatch: nil, isRecovery: false, writeFails: false
+                )
+            default:
+                return RepairRunInput(
+                    trackCount: trackCount, batchSize: batchSize, unreadableIndices: [],
+                    recoverOnAttempt: nil, cancelBatch: nil, isRecovery: false, writeFails: true
+                )
+            }
+        }) { input in
+            rates.beginCase()
+            rates.hit("recoveryMode", when: input.isRecovery)
+            rates.hit("cleanPass", when: !input.isRecovery && !input.writeFails && input.unreadableIndices.isEmpty && input.cancelBatch == nil)
+            rates.hit("interruptedResume", when: input.cancelBatch != nil)
+            rates.hit("retryAndRecover", when: !input.isRecovery && !input.unreadableIndices.isEmpty && input.recoverOnAttempt != nil)
+            rates.hit("exhaustedAttempts", when: !input.isRecovery && !input.unreadableIndices.isEmpty && input.recoverOnAttempt == nil)
+            rates.hit("writeFailureCap", when: input.writeFails)
+
+            let suiteName = "LibraryDataPropertyTests.Repair.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+            let setup = ModelContext(container)
+            var tracks: [Track] = []
+            for index in 0 ..< input.trackCount {
+                let staged = index == 0 ? ImportStagingName.stagedFileName(for: "Song \(index)") : "Song \(index)"
+                let track = Track(
+                    url: URL(filePath: "/repair-property/\(UUID().uuidString)-\(index).wav"),
+                    title: staged, artist: "Artist", album: "Album", audioFormat: "WAV", duration: 60
+                )
+                track.dateAdded = Date(timeIntervalSince1970: TimeInterval(index + 1))
+                setup.insert(track)
+                tracks.append(track)
+            }
+            try setup.save()
+
+            let unreadablePaths = Set(input.unreadableIndices.map { tracks[$0].url.path })
+            let unreadableIDs = Set(input.unreadableIndices.map { tracks[$0].id })
+
+            if input.isRecovery {
+                let reader = PropertyTagReader(failingPaths: unreadablePaths)
+                let actor = TrackDataActor(modelContainer: container, mutationPolicy: .readOnly)
+                let changed = await ImportedMetadataRepair(
+                    trackDataActor: actor, tagReader: reader, defaults: defaults, batchSize: input.batchSize
+                ).runIfNeeded()
+                try require(!changed, "recovery mode reported changes")
+                try require(!defaults.bool(forKey: ImportedMetadataRepair.stagedTitlesCompletedKey), "recovery completed staged titles")
+                try require(!defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey), "recovery completed backfill")
+                try require(defaults.object(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == nil, "recovery counted an attempt")
+                try require(defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey) == nil, "recovery stored position")
+                try require(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey) == nil, "recovery stored retries")
+                try require(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsUnreadableKey) == nil, "recovery stored unreadable")
+                let readCount = await reader.readPaths.count
+                try require(readCount == 0, "recovery mode read \(readCount) files")
+                let persisted = try ModelContext(container).fetch(FetchDescriptor<Track>())
+                try require(persisted.allSatisfy { $0.lyrics == nil }, "recovery mutated track tags")
+                return
+            }
+
+            let actor = TrackDataActor(modelContainer: container)
+
+            if input.writeFails {
+                let failingStore = FailingWritePropertyBackfillStore(actor: actor)
+                for attempt in 1 ... ImportedMetadataRepair.maximumIncompleteAttempts {
+                    let reader = PropertyTagReader()
+                    _ = await ImportedMetadataRepair(
+                        trackDataActor: actor, tagReader: reader, defaults: defaults,
+                        batchSize: input.batchSize, backfillStore: failingStore
+                    ).runIfNeeded()
+                    let isLast = attempt == ImportedMetadataRepair.maximumIncompleteAttempts
+                    try require(
+                        defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey) == isLast,
+                        "write failure attempt \(attempt) completion mismatch"
+                    )
+                    if !isLast {
+                        try require(
+                            defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == attempt,
+                            "write failure attempt count \(defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey))"
+                        )
+                    }
+                }
+                let writesAfterCap = await failingStore.writeAttempts
+                let extraReader = PropertyTagReader()
+                _ = await ImportedMetadataRepair(
+                    trackDataActor: actor, tagReader: extraReader, defaults: defaults,
+                    batchSize: input.batchSize, backfillStore: failingStore
+                ).runIfNeeded()
+                let extraWrites = await failingStore.writeAttempts
+                try require(extraWrites == writesAfterCap, "completed repair ran again after write-failure cap")
+                let extraReads = await extraReader.readPaths.count
+                try require(extraReads == 0, "completed repair still read tags")
+                return
+            }
+
+            if let cancelBatch = input.cancelBatch {
+                let cancelStart = cancelBatch * input.batchSize
+                let interruptedReader = PropertyTagReader(
+                    failingPaths: unreadablePaths, cancellingPath: tracks[cancelStart].url.path
+                )
+                _ = await ImportedMetadataRepair(
+                    trackDataActor: actor, tagReader: interruptedReader, defaults: defaults, batchSize: input.batchSize
+                ).runIfNeeded()
+                try require(!defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey), "cancelled pass completed")
+                try require(defaults.object(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == nil, "cancelled pass counted as attempt")
+                try require(
+                    (defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey) != nil) == (cancelBatch > 0),
+                    "position persistence mismatch for cancelBatch \(cancelBatch)"
+                )
+                let priorUnreadable = Set(
+                    input.unreadableIndices.filter { $0 < cancelStart }.map { tracks[$0].id.uuidString }
+                )
+                let storedUnreadable = Set(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsUnreadableKey) ?? [])
+                try require(storedUnreadable == priorUnreadable, "stored unreadable \(storedUnreadable) vs \(priorUnreadable)")
+
+                let resumedReader = PropertyTagReader(failingPaths: unreadablePaths)
+                _ = await ImportedMetadataRepair(
+                    trackDataActor: actor, tagReader: resumedReader, defaults: defaults, batchSize: input.batchSize
+                ).runIfNeeded()
+                let resumedPaths = Set(await resumedReader.readPaths)
+                let expectedRemaining = Set(tracks[cancelStart ..< input.trackCount].map(\.url.path))
+                try require(resumedPaths == expectedRemaining, "resumed pass read \(resumedPaths) instead of \(expectedRemaining)")
+            } else {
+                let firstReader = PropertyTagReader(failingPaths: unreadablePaths)
+                _ = await ImportedMetadataRepair(
+                    trackDataActor: actor, tagReader: firstReader, defaults: defaults, batchSize: input.batchSize
+                ).runIfNeeded()
+                let firstReads = Set(await firstReader.readPaths)
+                try require(firstReads == Set(tracks.map(\.url.path)), "first pass did not scan every track")
+            }
+
+            if input.unreadableIndices.isEmpty {
+                try require(defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey), "clean pass did not complete")
+                try require(defaults.object(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == nil, "clean pass left attempts")
+                try require(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey) == nil, "clean pass left retries")
+                try require(defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey) == nil, "clean pass left position")
+            } else {
+                try require(!defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey), "pass with unreadable files completed early")
+                try require(defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == 1, "first incomplete pass must record attempt 1")
+                let storedRetries = Set((defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey) ?? []).compactMap(UUID.init(uuidString:)))
+                try require(storedRetries == unreadableIDs, "retry list \(storedRetries) != unreadable \(unreadableIDs)")
+                try require(defaults.data(forKey: ImportedMetadataRepair.embeddedTagsPositionKey) == nil, "finished incomplete pass kept position")
+                try require(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsUnreadableKey) == nil, "finished incomplete pass kept unreadable list")
+
+                for attempt in 2 ... ImportedMetadataRepair.maximumIncompleteAttempts {
+                    let recoversNow = input.recoverOnAttempt == attempt
+                    let retryReader = PropertyTagReader(failingPaths: recoversNow ? [] : unreadablePaths)
+                    _ = await ImportedMetadataRepair(
+                        trackDataActor: actor, tagReader: retryReader, defaults: defaults, batchSize: input.batchSize
+                    ).runIfNeeded()
+                    let retriedPaths = Set(await retryReader.readPaths)
+                    try require(retriedPaths == unreadablePaths, "attempt \(attempt) retried \(retriedPaths) instead of \(unreadablePaths)")
+
+                    let shouldComplete = recoversNow || attempt == ImportedMetadataRepair.maximumIncompleteAttempts
+                    try require(
+                        defaults.bool(forKey: ImportedMetadataRepair.embeddedTagsCompletedKey) == shouldComplete,
+                        "attempt \(attempt) completion state mismatch"
+                    )
+                    if shouldComplete {
+                        try require(defaults.object(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == nil, "completed repair left attempts")
+                        try require(defaults.stringArray(forKey: ImportedMetadataRepair.embeddedTagsRetryKey) == nil, "completed repair left retry list")
+                        break
+                    }
+                    try require(defaults.integer(forKey: ImportedMetadataRepair.embeddedTagsAttemptsKey) == attempt, "attempt counter mismatch")
+                }
+            }
+
+            let postCompletionReader = PropertyTagReader()
+            _ = await ImportedMetadataRepair(
+                trackDataActor: actor, tagReader: postCompletionReader, defaults: defaults, batchSize: input.batchSize
+            ).runIfNeeded()
+            let postReads = await postCompletionReader.readPaths
+            try require(postReads.isEmpty, "completed repair scanned again: \(postReads)")
+
+            let finalTracks = try ModelContext(container).fetch(FetchDescriptor<Track>())
+            let expectedWithLyrics = input.recoverOnAttempt != nil || input.unreadableIndices.isEmpty
+                ? Set(tracks.map(\.id))
+                : Set(tracks.map(\.id)).subtracting(unreadableIDs)
+            let actualWithLyrics = Set(finalTracks.filter { $0.lyrics != nil }.map(\.id))
+            try require(actualWithLyrics == expectedWithLyrics, "backfilled tracks mismatch")
+        }
+        rates.assertReached()
+    }
+
+    /// P-DAT-07 (ledger): OneTimeRepairLedger stops after three incomplete attempts or
+    /// immediately on completion, and clears its attempt counter once complete.
+    func testOneTimeRepairLedgerStopsAfterThreeIncompleteAttempts() async {
+        await forAll(cases: 60, { rng -> [Bool] in
+            // true = markComplete, false = recordIncompleteAttempt
+            (0 ..< Int.random(in: 1 ... 6, using: &rng)).map { _ in Int.random(in: 0 ... 4, using: &rng) == 0 }
+        }) { events in
+            let token = UUID().uuidString
+            let completionKey = "test.pdat07.\(token).completed"
+            let attemptsKey = "test.pdat07.\(token).attempts"
+            defer {
+                UserDefaults.standard.removeObject(forKey: completionKey)
+                UserDefaults.standard.removeObject(forKey: attemptsKey)
+            }
+            let ledger = OneTimeRepairLedger(completionKey: completionKey, attemptsKey: attemptsKey)
+            var incompleteCount = 0
+            var complete = false
+            for isSuccess in events {
+                if complete {
+                    try require(ledger.isComplete, "completed ledger reverted to incomplete")
+                    continue
+                }
+                if isSuccess {
+                    ledger.markComplete()
+                    complete = true
+                    try require(ledger.isComplete, "markComplete did not complete ledger")
+                    try require(UserDefaults.standard.object(forKey: attemptsKey) == nil, "markComplete left attempts")
+                } else {
+                    incompleteCount += 1
+                    let reachedCap = ledger.recordIncompleteAttempt()
+                    let expectedCap = incompleteCount >= OneTimeRepairLedger.maximumIncompleteAttempts
+                    try require(reachedCap == expectedCap, "attempt \(incompleteCount) cap \(reachedCap) != \(expectedCap)")
+                    complete = expectedCap
+                    try require(ledger.isComplete == complete, "ledger.isComplete mismatch at attempt \(incompleteCount)")
+                    if complete {
+                        try require(UserDefaults.standard.object(forKey: attemptsKey) == nil, "capped ledger left attempts")
+                    } else {
+                        try require(UserDefaults.standard.integer(forKey: attemptsKey) == incompleteCount, "attempt count mismatch")
+                    }
+                }
+            }
+        }
+    }
+
+    private enum FavoriteStep: CustomStringConvertible {
+        case toggle(Int)
+        case set(Int, Bool)
+        case relocate(Int)
+        case unknownID(isToggle: Bool, value: Bool)
+        case readOnlyReject(Int, isToggle: Bool)
+
+        var description: String {
+            switch self {
+            case let .toggle(index): "toggle(\(index))"
+            case let .set(index, value): "set(\(index), \(value))"
+            case let .relocate(index): "relocate(\(index))"
+            case let .unknownID(isToggle, value): "unknown(\(isToggle ? "toggle" : "set(\(value))"))"
+            case let .readOnlyReject(index, isToggle): "readOnly(\(index), \(isToggle ? "toggle" : "set"))"
+            }
+        }
+    }
+
+    /// Durable favorite toggles: favorites are keyed by durable Track.id, so any sequence
+    /// of toggles and explicit sets survives refetches by ID across fresh contexts, repository
+    /// queries, and path/title updates, while unknown IDs and read-only mode leave state intact.
+    @MainActor
+    func testFavoriteTogglesByDurableTrackIDSurviveRefetchAcrossContextsAndRelocation() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let rates = PropertyHitRates(["toggle", "explicitSet", "relocate", "unknownID", "readOnlyReject"])
+        await forAll(cases: 40, { rng -> (initial: [Bool], steps: [FavoriteStep]) in
+            let count = Int.random(in: 2 ... 7, using: &rng)
+            let initial = (0 ..< count).map { _ in Bool.random(using: &rng) }
+            let steps = (0 ..< Int.random(in: 6 ... 20, using: &rng)).map { _ -> FavoriteStep in
+                let index = Int.random(in: 0 ..< count, using: &rng)
+                switch Int.random(in: 0 ... 7, using: &rng) {
+                case 0, 1, 2: return .toggle(index)
+                case 3, 4: return .set(index, Bool.random(using: &rng))
+                case 5: return .relocate(index)
+                case 6: return .unknownID(isToggle: Bool.random(using: &rng), value: Bool.random(using: &rng))
+                default: return .readOnlyReject(index, isToggle: Bool.random(using: &rng))
+                }
+            }
+            return (initial, steps)
+        }) { input in
+            rates.beginCase()
+            let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+            let setup = ModelContext(container)
+            var ids: [UUID] = []
+            var expected: [UUID: Bool] = [:]
+            for (index, isFavorite) in input.initial.enumerated() {
+                let track = Track(
+                    url: URL(filePath: "/favorites-property/initial-\(index)-\(UUID().uuidString).flac"),
+                    title: "Track \(index)", artist: "Artist \(index)", album: "Album", audioFormat: "FLAC", duration: 120
+                )
+                track.isFavorite = isFavorite
+                setup.insert(track)
+                ids.append(track.id)
+                expected[track.id] = isFavorite
+            }
+            try setup.save()
+
+            let actor = TrackDataActor(modelContainer: container)
+            let readOnlyActor = TrackDataActor(modelContainer: container, mutationPolicy: .readOnly)
+            let repository = SwiftDataLibraryRepository(container: container)
+
+            for (stepIndex, step) in input.steps.enumerated() {
+                switch step {
+                case let .toggle(index):
+                    rates.hit("toggle")
+                    let id = ids[index]
+                    let result = try await actor.toggleFavorite(trackUUID: id)
+                    let next = !(expected[id] ?? false)
+                    expected[id] = next
+                    try require(result == next, "toggle returned \(result), expected \(next)")
+                case let .set(index, value):
+                    rates.hit("explicitSet")
+                    let id = ids[index]
+                    let result = try await actor.setFavorite(trackUUID: id, isFavorite: value)
+                    expected[id] = value
+                    try require(result == value, "setFavorite returned \(result), expected \(value)")
+                case let .relocate(index):
+                    rates.hit("relocate")
+                    let id = ids[index]
+                    let repairContext = ModelContext(container)
+                    let descriptor = FetchDescriptor<Track>(predicate: #Predicate { $0.id == id })
+                    let track = try XCTUnwrap(repairContext.fetch(descriptor).first)
+                    let movedURL = URL(filePath: "/favorites-property/relocated-\(stepIndex)-\(UUID().uuidString).flac")
+                    track.url = movedURL
+                    track.fileName = movedURL.deletingPathExtension().lastPathComponent
+                    track.title = "Renamed \(stepIndex)"
+                    try repairContext.save()
+                case let .unknownID(isToggle, value):
+                    rates.hit("unknownID")
+                    let missing = UUID()
+                    do {
+                        if isToggle {
+                            _ = try await actor.toggleFavorite(trackUUID: missing)
+                        } else {
+                            _ = try await actor.setFavorite(trackUUID: missing, isFavorite: value)
+                        }
+                        throw PropertyViolation(description: "mutating unknown UUID succeeded")
+                    } catch let TrackDataError.trackUUIDNotFound(failedID) {
+                        try require(failedID == missing, "reported wrong missing UUID")
+                    }
+                case let .readOnlyReject(index, isToggle):
+                    rates.hit("readOnlyReject")
+                    let id = ids[index]
+                    do {
+                        if isToggle {
+                            _ = try await readOnlyActor.toggleFavorite(trackUUID: id)
+                        } else {
+                            _ = try await readOnlyActor.setFavorite(trackUUID: id, isFavorite: !(expected[id] ?? false))
+                        }
+                        throw PropertyViolation(description: "read-only favorite mutation succeeded")
+                    } catch DataMutationError.readOnly {
+                        // Expected.
+                    }
+                }
+
+                // Refetch every track by durable ID from a fresh context after each step.
+                let freshContext = ModelContext(container)
+                for id in ids {
+                    let descriptor = FetchDescriptor<Track>(predicate: #Predicate { $0.id == id })
+                    let refetched = try XCTUnwrap(freshContext.fetch(descriptor).first)
+                    try require(refetched.isFavorite == expected[id], "fresh context favorite mismatch for \(id)")
+                }
+            }
+
+            // Cross-check repository refetch by ID and favoriteTracks query.
+            for id in ids {
+                let entity = try await repository.track(id: id)
+                try require(entity?.isFavorite == expected[id], "repository.track(id:) mismatch for \(id)")
+            }
+            let expectedFavoriteIDs = Set(expected.filter(\.value).keys)
+            let listedFavorites = try await repository.favoriteTracks(page: 0, pageSize: ids.count + 1)
+            let listedCount = try await repository.favoriteTrackCount()
+            try require(Set(listedFavorites.items.map(\.id)) == expectedFavoriteIDs, "favoriteTracks set mismatch")
+            try require(listedCount == expectedFavoriteIDs.count, "favoriteTrackCount \(listedCount) != \(expectedFavoriteIDs.count)")
+        }
+        rates.assertReached()
+    }
+}
+
+private actor PropertyTagReader: EmbeddedTagReading {
+    private let failingPaths: Set<String>
+    private let cancellingPath: String?
+    private(set) var readPaths: [String] = []
+
+    init(failingPaths: Set<String> = [], cancellingPath: String? = nil) {
+        self.failingPaths = failingPaths
+        self.cancellingPath = cancellingPath
+    }
+
+    func extractEmbeddedTags(from url: URL) async throws -> EmbeddedTagValues {
+        readPaths.append(url.path)
+        if url.path == cancellingPath { throw CancellationError() }
+        if failingPaths.contains(url.path) { throw CocoaError(.fileReadCorruptFile) }
+        return EmbeddedTagValues(lyrics: "Lyrics for \(url.lastPathComponent)")
+    }
+}
+
+private actor FailingWritePropertyBackfillStore: ImportedTagBackfillStore {
+    let actor: TrackDataActor
+    private(set) var writeAttempts = 0
+
+    init(actor: TrackDataActor) {
+        self.actor = actor
+    }
+
+    func importedTagBackfillPositions() async throws -> [ImportedTagBackfillPosition] {
+        try await actor.importedTagBackfillPositions()
+    }
+
+    func importedTagBackfillCandidates(ids: [UUID]) async throws -> [ImportedTagBackfillCandidate] {
+        try await actor.importedTagBackfillCandidates(ids: ids)
+    }
+
+    func applyImportedTagBackfill(_: [ImportedTagBackfillUpdate]) async throws -> Int {
+        writeAttempts += 1
+        throw TrackDataError.saveFailed(CocoaError(.fileWriteOutOfSpace))
+    }
+
+    func metadataEnrichmentTargets() async throws -> [MetadataEnrichmentTarget] {
+        try await actor.metadataEnrichmentTargets()
+    }
 }
