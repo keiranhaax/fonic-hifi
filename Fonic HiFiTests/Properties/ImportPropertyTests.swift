@@ -90,6 +90,89 @@ final class ImportPropertyTests: XCTestCase {
         )
     }
 
+    /// P-ENR-05: each new import replaces the local-only name record for this source.
+    @MainActor
+    func testFolderNamesStayOutOfLookupTargetsAcrossReimports() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        for artistTagged in [false, true] {
+            for albumTagged in [false, true] {
+                let root = try makeTemporaryTestDirectory(named: "LocalNames", testCase: self)
+                let picked = root.appendingPathComponent("Music")
+                let folder = picked.appendingPathComponent("Folder Artist/Folder Album")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let source = folder.appendingPathComponent("01 Song.flac")
+                let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+                let actor = TrackDataActor(modelContainer: container)
+                let processor = FileImportProcessor(
+                    trackDataActor: actor,
+                    metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+                    musicContainerURL: root.appendingPathComponent("Managed")
+                )
+                for (artist, album) in [(false, false), (artistTagged, albumTagged), (true, true)] {
+                    var comments: [(String, String)] = []
+                    if artist { comments.append(("ARTIST", "Tag Artist")) }
+                    if album { comments.append(("ALBUM", "Tag Album")) }
+                    let fixture = try TaggedAudioFixture.flac(comments: comments, testCase: self)
+                    try FileManager.default.copyItem(at: fixture, to: source)
+                    let results = await processor.processFiles(await processor.discoverAudioFiles(from: [picked]))
+                    XCTAssertEqual(results.filter(\.succeeded).count, 1)
+                    let targets = try await actor.metadataEnrichmentTargets()
+                    XCTAssertFalse(targets.contains { $0.artist == "Folder Artist" || $0.title == "Folder Album" })
+                    if artist && album {
+                        XCTAssertTrue(targets.contains { $0.artist == "Tag Artist" && $0.title == "Tag Album" })
+                    }
+                    let context = ModelContext(container)
+                    let records = try context.fetch(FetchDescriptor<MetadataEnrichmentState>())
+                        .filter { $0.key.hasPrefix(TrackDataActor.locallyInferredNamesKeyPrefix) }
+                    let expected = Set([artist ? nil : "artist", album ? nil : "album"].compactMap { $0 })
+                    XCTAssertEqual(records.count, expected.isEmpty ? 0 : 1)
+                    XCTAssertEqual(Set(records.flatMap { $0.sources.keys }), expected)
+                    for track in try context.fetch(FetchDescriptor<Track>()) { context.delete(track) }
+                    try context.save()
+                    try FileManager.default.removeItem(at: source)
+                }
+            }
+        }
+    }
+
+    /// P-IMP-07: every track keeps its managed name even if its copy goes missing.
+    @MainActor
+    func testImportsCannotReuseNamesOwnedByMissingTracks() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        await forAll(cases: 20, { rng in
+            let name = ["Track", "Track 2", "01 Song", "Música", "A.B"].pick(using: &rng)
+            return (name, Int.random(in: 2 ... 5, using: &rng), Bool.random(using: &rng))
+        }) { input in
+            let (name, count, loseEveryCopy) = input
+            let managed = try makeTemporaryTestDirectory(named: "ManagedNames", testCase: self)
+            let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+            let processor = FileImportProcessor(
+                trackDataActor: TrackDataActor(modelContainer: container),
+                metadataExtractor: MetadataExtractionService(formatDetectionService: AudioFormatDetectionManager()),
+                musicContainerURL: managed
+            )
+            var owners: [UUID: URL] = [:]
+            for index in 0 ..< count {
+                let directory = try makeTemporaryTestDirectory(named: "SourceNames", testCase: self)
+                let url = directory.appendingPathComponent(name).appendingPathExtension("wav")
+                try makeValidPCMTestWAVData(frameCount: 4410 + index).write(to: url)
+                let source = FileImportProcessor.DiscoveredAudioFile(originalURL: url, securityScopedBookmark: nil)
+                let results = await processor.processFiles([source], maxConcurrentTasks: 1)
+                try require(results.count == 1 && results[0].succeeded, "import failed at step \(index)")
+                let tracks = try ModelContext(container).fetch(FetchDescriptor<Track>())
+                try require(tracks.count == index + 1, "new recording replaced a track")
+                try require(Set(tracks.map(\.fileName)).count == tracks.count, "managed name was reused")
+                try require(tracks.allSatisfy { owners[$0.id] == nil || owners[$0.id] == $0.url }, "prior track moved")
+                let added = try XCTUnwrap(tracks.first { owners[$0.id] == nil })
+                let copy = added.url.standardizedFileURL
+                try require(copy.deletingLastPathComponent().path == managed.standardizedFileURL.path, "copy outside test directory")
+                try require(FileManager.default.fileExists(atPath: copy.path), "missing new copy")
+                owners[added.id] = added.url
+                if index == 0 || loseEveryCopy { try FileManager.default.removeItem(at: copy) }
+            }
+        }
+    }
+
     /// P-IMP-04, P-IMP-05, P-IMP-06: reimporting a known source repairs the existing track
     /// exactly when its managed file is gone, the lengths are within 1 s and the titles agree
     /// (case-insensitive after trimming, either side may be empty). A repair points the same

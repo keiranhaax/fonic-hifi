@@ -5,6 +5,59 @@ import XCTest
 
 /// Library data properties over generated imports into an in-memory store.
 final class LibraryDataPropertyTests: XCTestCase {
+    /// P-DAT-05: backfill acts on the value present at write time and is idempotent.
+    @MainActor
+    func testTagBackfillPreservesPopulatedFields() async throws {
+        let schema = Schema(versionedSchema: SchemaV5.self)
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(isStoredInMemoryOnly: true)])
+        let actor = TrackDataActor(modelContainer: container)
+        let url = try makePCMTestAudioFile(fileExtension: "wav", testCase: self)
+        let tags = EmbeddedTagValues(
+            lyrics: "Words", trackNumber: 3, totalTracks: 12, discNumber: 1, totalDiscs: 2, genre: "Jazz",
+            year: 2001, composer: "Writer", conductor: "Conductor", comment: "Notes", replayGainTrack: -5, replayGainAlbum: -7
+        )
+        await forAll(cases: 60, { rng in
+            (Int.random(in: 0 ..< 4096, using: &rng), [nil, "", "  ", "\n"].pick(using: &rng))
+        }) { input in
+            let (mask, blank) = input
+            let context = ModelContext(container)
+            let track = Track(url: url, title: "Song", artist: "Artist", album: "Album", audioFormat: "WAV", duration: 0.25)
+            let update = ImportedTagBackfillUpdate(trackID: track.id, tags: tags)
+            track.lyrics = mask & 1 == 0 ? blank : "Edited"
+            track.trackNumber = mask & 2 == 0 ? nil : 4
+            track.totalTracks = mask & 4 == 0 ? nil : 14
+            track.discNumber = mask & 8 == 0 ? nil : 2
+            track.totalDiscs = mask & 16 == 0 ? nil : 3
+            track.genre = mask & 32 == 0 ? blank : "Rock"
+            track.year = mask & 64 == 0 ? nil : 1999
+            track.composer = mask & 128 == 0 ? blank : "Original"
+            track.conductor = mask & 256 == 0 ? blank : "Director"
+            track.comments = mask & 512 == 0 ? blank : "Review"
+            track.replayGainTrack = mask & 1024 == 0 ? nil : 0
+            track.replayGainAlbum = mask & 2048 == 0 ? nil : -2
+            context.insert(track)
+            try context.save()
+            let changed = try await actor.applyImportedTagBackfill([update])
+            let repeated = try await actor.applyImportedTagBackfill([update])
+            try require(changed == (mask == 4095 ? 0 : 1) && repeated == 0, "incorrect backfill change count")
+            let id = track.id
+            let descriptor = FetchDescriptor<Track>(predicate: #Predicate { $0.id == id })
+            let saved = try XCTUnwrap(ModelContext(container).fetch(descriptor).first)
+            try require(saved.lyrics == (mask & 1 == 0 ? tags.lyrics : "Edited"), "lyrics")
+            try require(saved.trackNumber == (track.trackNumber ?? tags.trackNumber), "track number")
+            try require(saved.totalTracks == (track.totalTracks ?? tags.totalTracks), "track total")
+            try require(saved.discNumber == (track.discNumber ?? tags.discNumber), "disc number")
+            try require(saved.totalDiscs == (track.totalDiscs ?? tags.totalDiscs), "disc total")
+            try require(saved.genre == (mask & 32 == 0 ? tags.genre : "Rock"), "genre")
+            try require(saved.year == (track.year ?? tags.year), "year")
+            try require(saved.composer == (mask & 128 == 0 ? tags.composer : "Original"), "composer")
+            try require(saved.conductor == (mask & 256 == 0 ? tags.conductor : "Director"), "conductor")
+            try require(saved.comments == (mask & 512 == 0 ? tags.comment : "Review"), "comments")
+            try require(saved.replayGainTrack == (track.replayGainTrack ?? tags.replayGainTrack), "track gain")
+            try require(saved.replayGainAlbum == (track.replayGainAlbum ?? tags.replayGainAlbum), "album gain")
+        }
+    }
+
     private struct Import: CustomStringConvertible {
         let artist: String
         let album: String

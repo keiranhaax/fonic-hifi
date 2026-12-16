@@ -247,7 +247,7 @@ final class AudioProcessingPropertyTests: XCTestCase {
         switch Int.random(in: 0 ..< 5, using: &generator) {
         case 0, 1: Float.random(in: -20 ..< 0, using: &generator)
         case 2, 3: Float.random(in: 0.01 ... 20, using: &generator)
-        default: [Float.nan, Float.infinity, 0].pick(using: &generator)
+        default: [Float.nan, Float.infinity, -Float.infinity, 0].pick(using: &generator)
         }
     }
 
@@ -278,6 +278,9 @@ final class AudioProcessingPropertyTests: XCTestCase {
             rates.hit("attenuating", when: expected < 0)
             rates.hit("positiveRequest", when: input.requestedDB.isFinite && input.requestedDB > 0)
             rates.hit("nonFiniteRequest", when: !input.requestedDB.isFinite)
+            if !input.requestedDB.isFinite {
+                try require(plan == .unity, "non-finite request produced a gain or a limit: \(plan)")
+            }
             try require(plan.appliedDB == expected && plan.trimDB == expected, "rendered \(plan.trimDB) dB for a request of \(input.requestedDB) dB")
             try require(plan.boostDB == 0 && plan.headroomDB == 0 && !plan.limiterEngaged, "boost or headroom with both options off")
             let other = GainStagePolicy.Context(

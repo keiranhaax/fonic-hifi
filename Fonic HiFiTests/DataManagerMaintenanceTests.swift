@@ -28,6 +28,34 @@ final class DataManagerMaintenanceTests: XCTestCase {
         }
     }
 
+    /// P-DAT-06: another check of the same files must not invalidate every library list.
+    func testLibraryRevisionChangesOnlyOnAvailabilityTransitions() async throws {
+        let directory = try makeTemporaryTestDirectory(named: "Availability", testCase: self)
+        await forAll(cases: 25, { rng in
+            (0 ..< Int.random(in: 1 ... 8, using: &rng)).map { _ in Bool.random(using: &rng) }
+        }) { present in
+            let manager = try self.makeManager()
+            var missing: [URL] = []
+            for exists in present {
+                let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+                if exists { try makeValidPCMTestWAVData().write(to: url) } else { missing.append(url) }
+                manager.mainContext.insert(Track(url: url, title: "Recording", artist: "Artist", audioFormat: "WAV"))
+            }
+            try manager.mainContext.save()
+            for restoring in [false, true] {
+                if restoring {
+                    for url in missing { try makeValidPCMTestWAVData().write(to: url) }
+                }
+                let before = manager.libraryRevision
+                let removed = try await manager.cleanupMissingFiles()
+                let after = manager.libraryRevision
+                try require(removed == 0 && (after > before) == !missing.isEmpty, "incorrect availability revision")
+                let repeated = try await manager.cleanupMissingFiles()
+                try require(repeated == 0 && manager.libraryRevision == after, "unchanged check invalidated library")
+            }
+        }
+    }
+
     func testLaunchCleanupBumpsTheLibraryRevisionOnlyWhenARecordChanged() async throws {
         let manager = try makeManager()
         let presentURL = try makeTemporaryFile(testCase: self)

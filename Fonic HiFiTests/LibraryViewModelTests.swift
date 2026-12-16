@@ -124,6 +124,57 @@ final class LibraryViewModelTests: XCTestCase {
         XCTAssertNil(viewModel.lastError)
     }
 
+    /// P-LIB-01: a stale success or failure cannot replace the newest committed page.
+    func testRefreshOwnershipAcrossCompletionOrders() async {
+        await forAll(cases: 30, { rng in
+            let count = Int.random(in: 2 ... 5, using: &rng)
+            return (Array(0 ..< count).shuffled(using: &rng), Int.random(in: 0 ..< (1 << count), using: &rng))
+        }) { input in
+            let (order, failures) = input
+            let repository = ControlledLibraryRepository()
+            let model = LibraryViewModel(repository: repository)
+            let initial = Task { await model.refresh(section: .tracks, query: nil) }
+            await repository.waitForTrackRequestCount(1)
+            await repository.failTrackRequest(query: nil)
+            await initial.value
+            try require(!model.hasLoaded(.tracks) && model.error(for: .tracks) != nil, "failure committed an empty page")
+
+            let shown = self.makeTrackEntity(index: 0)
+            let retry = Task { await model.retry(section: .tracks) }
+            await repository.waitForTrackRequestCount(2)
+            await repository.completeTrackRequest(page: 0, query: nil, with: Page(items: [shown], hasMore: false, nextPage: 1))
+            await retry.value
+            let items = order.indices.map { self.makeTrackEntity(index: $0 + 1) }
+            var requests: [Task<Void, Never>] = []
+            for index in order.indices {
+                requests.append(Task { await model.refreshInBackground(section: .tracks, query: "q\(index)", libraryRevision: 1) })
+                await repository.waitForTrackRequestCount(index + 3)
+            }
+            let latest = order.count - 1
+            var expected = shown.id
+            var coherent = model.tracks.map(\.id) == [expected]
+            for index in order {
+                let query = "q\(index)"
+                if index != latest && failures & (1 << index) != 0 {
+                    await repository.failTrackRequest(query: query)
+                } else {
+                    let page = Page(items: [items[index]], hasMore: false, nextPage: 1)
+                    await repository.completeTrackRequest(page: 0, query: query, with: page)
+                }
+                await requests[index].value
+                if index == latest { expected = items[index].id }
+                coherent = coherent && model.tracks.map(\.id) == [expected] && model.error(for: .tracks) == nil
+            }
+            try require(coherent, "stale request changed the visible page or error")
+            let query = "q\(latest)"
+            let returned = Task { await model.refreshInBackground(section: .tracks, query: query, libraryRevision: 1) }
+            await repository.waitForTrackRequestCount(order.count + 3)
+            await repository.completeTrackRequest(page: 0, query: query, with: Page(items: [shown], hasMore: false, nextPage: 1))
+            await returned.value
+            try require(model.tracks.map(\.id) == [shown.id], "return did not refresh the same revision")
+        }
+    }
+
     func testNewQueryRejectsOutOfOrderCompletionFromCancelledRequest() async {
         let repository = ControlledLibraryRepository()
         let viewModel = LibraryViewModel(
@@ -689,6 +740,41 @@ final class LibraryViewModelTests: XCTestCase {
 
         let playable = try await viewModel.allTracksForPlayback()
         XCTAssertEqual(playable.map(\.id), ([first] + rest).map(\.id), "Playback continues past the loaded page")
+    }
+
+    /// P-LIB-02: playback uses the complete filtered list even when only one page is visible.
+    func testPlayAllMatchesTheFilteredOrderAcrossPageSizes() async {
+        await forAll(cases: 24, { rng in
+            let count = Int.random(in: 2 ... 12, using: &rng)
+            return (Array(0 ..< count).shuffled(using: &rng), Int.random(in: 1 ... count + 1, using: &rng))
+        }) { input in
+            let (order, size) = input
+            let container = try self.makeInMemoryContainer()
+            let repository = SwiftDataLibraryRepository(container: container)
+            for (index, number) in (order + [-1]).enumerated() {
+                let title = number < 0 ? "Other" : String(format: "Song %02d", number)
+                let track = Track(
+                    url: URL(fileURLWithPath: "/tmp/collection-\(index).wav"), title: title,
+                    artist: String(format: "Artist %02d", index), audioFormat: "WAV"
+                )
+                track.genre = number < 0 ? "Other" : "Jazz"
+                container.mainContext.insert(track)
+            }
+            try container.mainContext.save()
+            let configuration = LibraryPaginationConfiguration(pageSize: size, prefetchThreshold: 1)
+            let model = LibraryViewModel(repository: repository, configuration: configuration)
+            let genre = GenreTrackListModel(genre: "Jazz", repository: repository, configuration: configuration)
+            for sort in [LibrarySortOption.titleAscending, .artistAscending] {
+                await model.setSort(sort, for: .tracks)
+                await model.refresh(section: .tracks, query: "Song")
+                await genre.reload(sort: sort)
+                let expected = (sort == .titleAscending ? order.sorted() : order).map { String(format: "Song %02d", $0) }
+                let tracks = try await model.allTracksForPlayback()
+                let jazz = try await genre.allTracks()
+                try require(tracks.map(\.title) == expected && jazz.map(\.title) == expected, "incorrect play-all order for \(sort)")
+                try require(model.tracks.map(\.title) == Array(expected.prefix(size)), "play-all changed the visible page")
+            }
+        }
     }
 
     func testRealRepositoryPlaybackListFollowsTheListsQueryAndSort() async throws {

@@ -419,6 +419,12 @@ final class SignalPathPropertyTests: XCTestCase {
 
             rates.hit("vouched", when: built.readout.pathIsLosslessAtSourceRate)
             rates.hit("refused", when: !built.readout.pathIsLosslessAtSourceRate)
+            if vouches, let measured = built.snapshot.outputFormat.sampleRate {
+                try require(
+                    !TechnicalReadout.pathIsLossless(built.snapshot, trackID: built.track.id, atSourceRate: measured * 2),
+                    "eligible output vouched for a different source rate"
+                )
+            }
             if built.readout.pathIsLosslessAtSourceRate {
                 try require(vouches, "the pill vouched for a path that does not meet the grade")
             }

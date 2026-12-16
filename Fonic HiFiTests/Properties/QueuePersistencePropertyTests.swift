@@ -23,18 +23,67 @@ final class QueuePersistencePropertyTests: XCTestCase {
 
     /// Files that exist, so a restore keeps the entries pointing at them.
     private func makeFilePool(count: Int) throws -> [URL] {
-        try (0 ..< count).map { index in
+        try (0 ..< count).map { _ in
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("QueuePersistencePropertyTests-\(UUID().uuidString)")
-                .appendingPathExtension("flac")
-            try Data("pool \(index)".utf8).write(to: url)
+                .appendingPathExtension("wav")
+            try makeValidPCMTestWAVData().write(to: url)
             temporaryFiles.append(url)
             return url
         }
     }
 
     private nonisolated static func makeTrack(at url: URL, title: String) -> AudioTrack {
-        AudioTrack(title: title, artist: "Artist", album: "Album", url: url, duration: 180, audioFormat: "FLAC")
+        AudioTrack(title: title, artist: "Artist", album: "Album", url: url, duration: 180, audioFormat: "WAV")
+    }
+
+    func testRemovingTheLastEntryPreservesHistoryAcrossRelaunch() async throws {
+        let files = try makeFilePool(count: 3)
+        let suite = "QueuePersistencePropertyTests.\(UUID().uuidString)"
+        suiteNames.append(suite)
+        let history = files.dropFirst().map { Self.makeTrack(at: $0, title: "Played") }
+        try QueueState(
+            tracks: [Self.makeTrack(at: files[0], title: "Queued")],
+            currentIndex: nil,
+            history: history
+        ).save(to: XCTUnwrap(UserDefaults(suiteName: suite)))
+        let queue = AudioQueueManager(queueStateSuiteName: suite)
+        let loaded = await queue.restoreState()
+        XCTAssertTrue(loaded)
+        queue.removeRemaining(at: IndexSet(integer: 0))
+        XCTAssertTrue(queue.tracks.isEmpty)
+        XCTAssertEqual(queue.history.map(\.entryID), history.map(\.entryID))
+        await queue.saveState()
+        let restored = AudioQueueManager(queueStateSuiteName: suite)
+        _ = await restored.restoreState()
+        XCTAssertTrue(restored.tracks.isEmpty)
+        XCTExpectFailure("P-QUE-05 — Empty queue history, perf run invariant report") {
+            XCTAssertEqual(restored.history.map(\.entryID), history.map(\.entryID))
+        }
+    }
+
+    /// P-QUE-08: cancellation of the caller cannot drop an explicit position save.
+    func testCancelledSavePersistsTheSelectedEntryAndPosition() async throws {
+        let files = try makeFilePool(count: 5)
+        await forAll(cases: 40, { generator in
+            let count = Int.random(in: 1 ... files.count, using: &generator)
+            return (count, Int.random(in: 0 ..< count, using: &generator), Double.random(in: 1 ... 179, using: &generator))
+        }, { input in
+            let (count, index, position) = input
+            let suite = "QueuePersistencePropertyTests.\(UUID().uuidString)"
+            self.suiteNames.append(suite)
+            let queue = AudioQueueManager(queueStateSuiteName: suite)
+            queue.enqueue(tracks: files.prefix(count).map { Self.makeTrack(at: $0, title: "Queued") })
+            try require(queue.setCurrentIndex(index), "failed to select entry")
+            await queue.flushPendingPersistence()
+            let save = Task { @MainActor in await queue.saveState(playbackPosition: position) }
+            save.cancel()
+            await save.value
+            let restored = AudioQueueManager(queueStateSuiteName: suite)
+            let loaded = await restored.restoreState()
+            try require(loaded && restored.currentTrack?.entryID == queue.currentTrack?.entryID, "lost selected entry")
+            try require(abs(restored.queueState.lastPlaybackPosition - position) < 0.001, "cancelled save lost position")
+        })
     }
 
     // MARK: - Stored records against the live queue
