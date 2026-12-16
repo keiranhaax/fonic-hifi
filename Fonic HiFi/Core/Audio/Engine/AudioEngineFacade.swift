@@ -1364,20 +1364,25 @@ public final class AudioEngineFacade: ObservableObject {
     public func removeLibraryTracks(_ trackIDs: Set<UUID>) async {
         assertMainThread()
         guard !trackIDs.isEmpty else { return }
-        let currentWasRemoved = queueManager.removeEntries(forTrackIDs: trackIDs)
-            || uiStateStore.currentTrack.map { trackIDs.contains($0.id) } == true
-        guard currentWasRemoved else { return }
+        func removeEntriesLeavingCurrent() -> Bool {
+            queueManager.removeEntries(forTrackIDs: trackIDs)
+                || uiStateStore.currentTrack.map { trackIDs.contains($0.id) } == true
+        }
+        guard removeEntriesLeavingCurrent() else { return }
 
         if isPlaying, let next = queueManager.peekNextManually(), !trackIDs.contains(next.id) {
             do {
                 try await playNext()
-                queueManager.removeEntries(forTrackIDs: trackIDs)
-                return
             } catch is CancellationError {
-                return
+                // A pause or seek cancels only the advance, so the removal goes on.
+                if Task.isCancelled { return }
             } catch {
                 reportPlaybackControlError(error)
             }
+            // A start that superseded the advance selects its track only once it
+            // has loaded; until then the removed entry is still the current one.
+            await waitForPlaybackRequestsInFlight()
+            guard removeEntriesLeavingCurrent() else { return }
         }
 
         let removedEntryID = queueManager.currentTrack?.entryID

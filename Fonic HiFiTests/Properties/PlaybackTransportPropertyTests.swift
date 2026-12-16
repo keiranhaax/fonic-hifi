@@ -649,10 +649,6 @@ final class PlaybackTransportPropertyTests: XCTestCase {
             }
         }
 
-        var isSuperseding: Bool {
-            if case .startSupersedingTheAdvance = self { true } else { false }
-        }
-
         var isStartedAfter: Bool {
             if case .startedAfter = self { true } else { false }
         }
@@ -773,6 +769,37 @@ final class PlaybackTransportPropertyTests: XCTestCase {
         })
     }
 
+    /// P-QUE-07: a pause cancels the removal's advance instead of replacing it. The removed track
+    /// must still leave the queue and the surface, and nothing may keep playing.
+    func testAPauseThatCancelsTheRemovalsAdvanceLeavesNoRemovedEntryBehind() async throws {
+        let harness = try await TransportHarness.make(trackCount: 3)
+        do {
+            try await harness.facade.play(track: harness.tracks[0])
+            let loadsBefore = harness.engine.loadedURLs.count
+            harness.engine.holdingLoad = true
+            let removal = Task { @MainActor in await harness.facade.removeLibraryTracks([harness.tracks[0].id]) }
+            let advancing = await pollUntil { harness.engine.loadedURLs.count > loadsBefore }
+            let pause = Task { @MainActor in await harness.facade.pause() }
+            let cancelled = await pollUntil { harness.engine.loadWasCancelled }
+            harness.engine.holdingLoad = false
+            await removal.value
+            await pause.value
+            try require(advancing && cancelled, "the pause never cancelled the removal's advance")
+            let kept = harness.tracks.dropFirst().map(\.id)
+            try require(harness.queueManager.tracks.map(\.id) == kept, "the removed track stayed in the queue")
+            try require(
+                harness.facade.currentTrack?.id == kept.first && harness.queueManager.currentTrack?.id == kept.first,
+                "the entry after the removed track is not selected"
+            )
+            try require(!harness.engine.isPlayingValue && !harness.stateManager.currentState.isPlaying, "playback continued")
+        } catch {
+            harness.engine.holdingLoad = false
+            await harness.tearDown()
+            throw error
+        }
+        await harness.tearDown()
+    }
+
     /// Runs one removal scenario and checks the contract. `rates` is nil for a scenario list whose
     /// coverage the generator fixes by construction.
     private func checkLibraryRemoval(_ input: LibraryRemovalInput, rates: PropertyHitRates?) async throws {
@@ -832,26 +859,10 @@ final class PlaybackTransportPropertyTests: XCTestCase {
             let queueAfter = harness.queueManager.tracks.map(\.id)
             let historyAfter = harness.queueManager.history.map(\.id)
             let expectedQueue = queueBefore.filter { !removedIDs.contains($0) }
-            if input.ordering.isSuperseding {
-                // Known gap: the removal's advance commits the queue only after its load, so a start
-                // that supersedes it leaves the removed current entry queued. Everything else in this
-                // test still has to hold; this one equality is expected to fail until production does.
-                // Nothing else may differ: dropping only the formerly current entry must give the
-                // exact expected queue, so no other extra, missing or reordered entry can pass.
-                let formerlyCurrent = harness.tracks[input.current].id
-                try require(
-                    queueAfter.filter { $0 != formerlyCurrent } == expectedQueue,
-                    "queue differs from the expected one by more than the formerly current entry"
-                )
-                XCTExpectFailure("P-QUE-07 — Removed current entry retained by a superseding start, perf run invariant report", strict: true) {
-                    XCTAssertEqual(queueAfter, expectedQueue)
-                }
-            } else {
-                try require(
-                    queueAfter == expectedQueue,
-                    "queue has \(queueAfter.count) entries after removing \(removedIDs.count) of \(queueBefore.count): a removed track stayed or another entry changed"
-                )
-            }
+            try require(
+                queueAfter == expectedQueue,
+                "queue has \(queueAfter.count) entries after removing \(removedIDs.count) of \(queueBefore.count): a removed track stayed or another entry changed"
+            )
             try require(
                 historyAfter == historyBefore.filter { !removedIDs.contains($0) },
                 "history is \(historyAfter.count) entries after removing \(removedIDs.count): a removed track stayed, or another entry was lost or reordered"
