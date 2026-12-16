@@ -272,6 +272,35 @@ final class AudioEngineFacadeSettingsTests: XCTestCase {
         XCTAssertNotNil(facade.diagnosticsStatus.metrics)
     }
 
+    /// P-SET-01: settings changes must compose in memory and in a newly opened store.
+    func testSettingsComposeAcrossRepeatedIndependentUpdates() async {
+        await forAll(cases: 20, { rng in
+            (0 ..< 8).map { _ in
+                (PerformanceMode.allCases.pick(using: &rng), Double(Int.random(in: 0 ... 8, using: &rng)),
+                 Bool.random(using: &rng), Bool.random(using: &rng))
+            }
+        }) { updates in
+            let suite = "SettingsProperties.\(UUID().uuidString)"
+            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            let facade = AudioEngineFacade(
+                stateManager: PlaybackStateManager(), queueManager: AudioQueueManager(queueStateSuiteName: suite),
+                monitor: AudioMonitor(), playbackSettingsStore: AudioPlaybackSettingsStore(suiteName: suite),
+                runtimeMonitoringEnabled: false
+            )
+            for (mode, duration, modeFirst, gapless) in updates {
+                if modeFirst { await facade.updatePerformanceMode(mode) }
+                await facade.updateCrossfadeDuration(duration)
+                await facade.updateGaplessEnabled(gapless)
+                if !modeFirst { await facade.updatePerformanceMode(mode) }
+                let restored = await AudioPlaybackSettingsStore(suiteName: suite).configuration(merging: .default)
+                try require(facade.isGaplessEnabled == gapless && restored.enableGapless == gapless, "lost gapless setting")
+                try require(facade.performanceMode == mode && facade.crossfadeDuration == duration, "lost an update in memory")
+                try require(restored.performanceMode == mode && restored.crossfadeDuration == duration, "lost a persisted update")
+            }
+            await facade.shutdown()
+        }
+    }
+
     func testPerformanceModeUpdateAppliesTheCurrentConfigurationAndPersists() async {
         let suiteName = "AudioEngineFacadeSettingsTests.performance-mode.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }

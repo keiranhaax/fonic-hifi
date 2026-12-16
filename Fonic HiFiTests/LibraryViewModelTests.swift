@@ -837,6 +837,32 @@ final class LibraryViewModelTests: XCTestCase {
 
     // MARK: - Helpers
 
+    /// P-NPL-01: let a newer load finish while the previous track or lyrics read is suspended.
+    func testNowPlayingRejectsAnOlderLoadCancelledDuringEitherRead() async {
+        await forAll(cases: 24, { rng in
+            (UUID.random(using: &rng), UUID.random(using: &rng), Bool.random(using: &rng))
+        }) { input in
+            let (oldID, newID, holdLyrics) = input
+            let repository = ControlledLibraryRepository()
+            let clock = ControlledTestClock()
+            let old = self.makeTrackEntity(index: 0, id: oldID)
+            let new = self.makeTrackEntity(index: 1, id: newID)
+            await repository.configureDetails(tracks: [old, new], suspendedID: oldID, holdLyrics: holdLyrics, clock: clock)
+            let previous = Task { try await NowPlayingTrackDetails.load(trackID: oldID, from: repository) }
+            defer { previous.cancel() }
+            try await clock.waitUntilSleeperCount()
+            let current = try await NowPlayingTrackDetails.load(trackID: newID, from: repository)
+            previous.cancel()
+            let result = await previous.result
+            guard case let .failure(error) = result, error is CancellationError else {
+                throw PropertyViolation(description: "cancelled read returned stale details")
+            }
+            try require(current.track?.id == newID && current.lyrics == new.title, "newer detail fields mixed tracks")
+            let requests = await repository.lyricRequests
+            try require(requests == (holdLyrics ? [oldID, newID] : [newID]), "unexpected lyrics read after cancellation")
+        }
+    }
+
     private func makeTrackEntity(index: Int, playCount: Int = 0, id: UUID = UUID()) -> TrackEntity {
         TrackEntity(
             id: id,
@@ -872,8 +898,26 @@ private actor ControlledLibraryRepository: LibraryRepository {
     func artist(id: UUID) async throws -> ArtistEntity? { nil }
     func albums(by artist: String) async throws -> [AlbumEntity] { [] }
     func tracks(by artist: String) async throws -> [TrackEntity] { [] }
-    func track(id _: UUID) async throws -> TrackEntity? { nil }
-    func lyrics(forTrack _: UUID) async throws -> String? { nil }
+    private var details: [TrackEntity] = []
+    private var detailGate: (id: UUID, lyrics: Bool, clock: ControlledTestClock)?
+    private(set) var lyricRequests: [UUID] = []
+
+    func configureDetails(tracks: [TrackEntity], suspendedID: UUID, holdLyrics: Bool, clock: ControlledTestClock) {
+        details = tracks
+        detailGate = (suspendedID, holdLyrics, clock)
+    }
+
+    // Simulate a storage read that still delivers its value when the caller cancels.
+    func track(id: UUID) async throws -> TrackEntity? {
+        if let gate = detailGate, gate.id == id, !gate.lyrics { try? await gate.clock.sleep(for: .seconds(1)) }
+        return details.first { $0.id == id }
+    }
+
+    func lyrics(forTrack id: UUID) async throws -> String? {
+        lyricRequests.append(id)
+        if let gate = detailGate, gate.id == id, gate.lyrics { try? await gate.clock.sleep(for: .seconds(1)) }
+        return details.first { $0.id == id }?.title
+    }
     func tracks(inGenre _: String, page: Int, pageSize _: Int, sort _: LibrarySortOption) async throws -> Page<TrackEntity> {
         Page(items: [], hasMore: false, nextPage: page + 1, totalCount: 0)
     }

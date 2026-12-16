@@ -438,6 +438,179 @@ final class SignalPathPropertyTests: XCTestCase {
         rates.assertReached()
     }
 
+    // MARK: - P-SIG-03 the DSP label
+
+    private enum EngineEvidenceKind: CaseIterable, CustomStringConvertible {
+        case missing
+        case noTrackLoaded
+        case bypassing
+        case processing
+
+        var description: String {
+            switch self {
+            case .missing: "no engine evidence"
+            case .noTrackLoaded: "engine with no track loaded"
+            case .bypassing: "measured bypass"
+            case .processing: "measured processing"
+            }
+        }
+    }
+
+    private struct DSPLabelInput: CustomStringConvertible {
+        var engine: EngineEvidenceKind
+        var equalizerEnabled: Bool
+        var systemVolume: Float
+        var applicationVolume: Float
+        var routeCodec: Bool
+        var systemMixer: Bool
+
+        var description: String {
+            "\(engine), equalizer \(equalizerEnabled), system volume \(systemVolume), app volume \(applicationVolume), "
+                + "route codec \(routeCodec), system mixer \(systemMixer)"
+        }
+    }
+
+    private static func dspLabelInput(using generator: inout QueueSeededRandomNumberGenerator) -> DSPLabelInput {
+        DSPLabelInput(
+            engine: EngineEvidenceKind.allCases.pick(using: &generator),
+            equalizerEnabled: Int.random(in: 0 ..< 4, using: &generator) == 0,
+            systemVolume: [Float(1), 1, 0, Float.random(in: 0 ... 1, using: &generator)].pick(using: &generator),
+            applicationVolume: [Float(1), 1, Float.random(in: 0 ... 1, using: &generator)].pick(using: &generator),
+            routeCodec: Bool.random(using: &generator),
+            systemMixer: Bool.random(using: &generator)
+        )
+    }
+
+    /// The DSP node of a snapshot built from `input`, through the real snapshot and timeline.
+    private static func dspNode(for input: DSPLabelInput) throws -> SignalPathTimelineNode {
+        func loaded(processing: Bool) -> AudioEngineFormatEvidence {
+            AudioEngineFormatEvidence(
+                isTrackLoaded: true,
+                loadedSampleRate: 96_000,
+                loadedChannelCount: 2,
+                engineOutputSampleRate: 96_000,
+                engineOutputChannelCount: 2,
+                hasEngineProcessing: processing
+            )
+        }
+        let evidence: AudioEngineFormatEvidence? = switch input.engine {
+        case .missing: nil
+        case .noTrackLoaded: AudioEngineFormatEvidence(
+                isTrackLoaded: false,
+                loadedSampleRate: nil,
+                loadedChannelCount: nil,
+                engineOutputSampleRate: nil,
+                engineOutputChannelCount: nil,
+                hasEngineProcessing: false
+            )
+        case .bypassing: loaded(processing: false)
+        case .processing: loaded(processing: true)
+        }
+        var stages: [AudioProcessingStage] = []
+        if input.systemVolume < 1 {
+            stages.append(AudioProcessingStage(
+                type: .volumeControl, description: "Digital volume scaling", affectsBitPerfect: true, performanceImpact: 0.1
+            ))
+        }
+        if input.routeCodec {
+            stages.append(AudioProcessingStage(
+                type: .bluetoothCodec, description: "Bluetooth codec", affectsBitPerfect: true, performanceImpact: 0.2, quality: .lossy
+            ))
+        }
+        if input.systemMixer {
+            stages.append(AudioProcessingStage(
+                type: .systemMixer, description: "System mixer", affectsBitPerfect: false, performanceImpact: 0.05
+            ))
+        }
+        let source = AudioFileInfo(
+            url: URL(fileURLWithPath: "/synthetic/dsp-label.flac"),
+            format: .flac,
+            duration: 1,
+            bitDepth: 24,
+            sampleRate: 96_000,
+            channels: 2,
+            fileSize: 1,
+            codec: "FLAC"
+        )
+        let context = BitPerfectEligibilityContext(
+            engineIdentifier: AudioEngineType.avAudioEngine.rawValue,
+            applicationVolume: input.applicationVolume,
+            playbackRate: 1,
+            replayGainEnabled: false,
+            equalizerEnabled: input.equalizerEnabled,
+            engineEvidence: evidence
+        )
+        let result = BitPerfectValidationResult(
+            isValid: true,
+            measurementEvidence: [.sourceFormat, .actualEngineOutputFormat],
+            expectedSampleRate: 96_000,
+            actualSampleRate: 96_000,
+            expectedBitDepth: 24,
+            actualBitDepth: 24,
+            outputRoutes: [input.routeCodec ? .bluetooth : .usbAudio],
+            hasAudioProcessing: !stages.isEmpty,
+            processingStages: stages,
+            systemVolume: input.systemVolume,
+            applicationVolume: input.applicationVolume
+        )
+        let snapshot = SignalPathSnapshot(sourceFormat: source, context: context, validationResult: result, device: nil)
+        guard let node = SignalPathTimelineModel(snapshot: snapshot).nodes.first(where: { $0.kind == .dsp }) else {
+            throw PropertyViolation(description: "the timeline has no DSP node")
+        }
+        return node
+    }
+
+    /// P-SIG-03: the DSP label is Fonic's own state and the engine's measured graph, nothing else.
+    /// It reads Active when the application applies DSP or the measured graph processes, Bypassed
+    /// when the graph was measured and neither does, and Unverified when the engine has not
+    /// measured one. System volume, the application volume, the route codec and the system mixer
+    /// each have a row of their own and never move it: the same Fonic and engine state with every
+    /// one of them removed carries the same label and evidence level. Volume is listed once, and
+    /// every other stage keeps its own row.
+    func testTheDSPLabelDependsOnlyOnFonicsDSPAndTheMeasuredGraph() async {
+        let rates = PropertyHitRates(
+            ["active", "bypassed", "unverified", "volumeBelowUnity", "routeCodec"],
+            minimumShare: 0.15
+        )
+        await forAll(cases: 150, { generator in Self.dspLabelInput(using: &generator) }, { input in
+            let node = try Self.dspNode(for: input)
+            let engineMeasured = input.engine == .bypassing || input.engine == .processing
+            let expected = if input.equalizerEnabled || input.engine == .processing {
+                "Active"
+            } else if input.engine == .bypassing {
+                "Bypassed"
+            } else {
+                "Unverified"
+            }
+            let row = node.evidence.first { $0.id == "processing" }
+            try require(row?.value == expected, "the label is \(String(describing: row?.value)), expected \(expected)")
+            let expectedLevel: SignalPathEvidenceLevel = engineMeasured ? .measured : .unavailable
+            try require(row?.level == expectedLevel, "the label's evidence level is \(String(describing: row?.level))")
+            try require(node.summary.hasPrefix("\(expected) · "), "the node summary does not start with \(expected): \(node.summary)")
+
+            var plain = input
+            plain.systemVolume = 1
+            plain.applicationVolume = 1
+            plain.routeCodec = false
+            plain.systemMixer = false
+            let plainRow = try Self.dspNode(for: plain).evidence.first { $0.id == "processing" }
+            try require(plainRow == row, "volume or the route changed the label from \(String(describing: plainRow)) to \(String(describing: row))")
+
+            let volumeRows = node.evidence.filter { $0.id == "volume" }.count
+            try require(volumeRows == 1, "volume is listed \(volumeRows) times")
+            let otherStages = (input.routeCodec ? 1 : 0) + (input.systemMixer ? 1 : 0)
+            try require(node.evidence.count == 2 + otherStages, "\(node.evidence.count) rows for \(otherStages) route and mixer stages")
+
+            rates.beginCase()
+            rates.hit("active", when: expected == "Active")
+            rates.hit("bypassed", when: expected == "Bypassed")
+            rates.hit("unverified", when: expected == "Unverified")
+            rates.hit("volumeBelowUnity", when: input.systemVolume < 1)
+            rates.hit("routeCodec", when: input.routeCodec)
+        })
+        rates.assertReached()
+    }
+
     // MARK: - P-SIG-04 gain graded at the rendered gain
 
     private struct GainGradingInput {

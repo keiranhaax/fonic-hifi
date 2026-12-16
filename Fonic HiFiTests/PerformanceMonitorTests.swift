@@ -2,6 +2,26 @@
 import XCTest
 
 final class PerformanceMonitorTests: XCTestCase {
+    @MainActor
+    func testDiagnosticHistoryRetainsOnlyTheNewestEvents() async {
+        await forAll(cases: 16, { rng in
+            (Int.random(in: 0 ... 50, using: &rng), Int.random(in: 0 ... 350, using: &rng))
+        }) { input in
+            let (capacity, count) = input
+            let log = PlaybackHealthEventLog(capacity: capacity)
+            let monitor = PerformanceMonitor()
+            let labels = (0 ..< count).map { "event-\($0)" }
+            for label in labels {
+                log.record(.mediaServicesResetDetected, detail: label)
+                await monitor.recordCrash(label)
+            }
+            let report = await monitor.generateReport()
+            try require(log.events.compactMap(\.detail) == Array(labels.suffix(max(1, capacity))), "incorrect health timeline")
+            try require(report.errorMetrics.crashReasons == Array(labels.suffix(200)), "incorrect crash history")
+            try require(report.errorMetrics.crashCount == count, "trimming lost the aggregate count")
+        }
+    }
+
     func testReportPreservesAggregatesWhileBoundingRetainedDetail() async {
         let monitor = PerformanceMonitor()
 

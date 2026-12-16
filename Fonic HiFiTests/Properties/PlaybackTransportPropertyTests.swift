@@ -452,6 +452,540 @@ final class PlaybackTransportPropertyTests: XCTestCase {
         })
     }
 
+    // MARK: - P-PLY-04
+
+    private enum SavedPositionEvent: CustomStringConvertible {
+        case play(Int)
+        case moveTo(Double)
+        case pause
+        case resume
+        case stop
+        case remoteStop
+        case suspend
+        case endOfQueue
+
+        var description: String {
+            switch self {
+            case let .play(index): "play(\(index))"
+            case let .moveTo(time): "moveTo(\(time))"
+            case .pause: "pause"
+            case .resume: "resume"
+            case .stop: "stop"
+            case .remoteStop: "remoteStop"
+            case .suspend: "suspend"
+            case .endOfQueue: "endOfQueue"
+            }
+        }
+    }
+
+    private enum SavedPositionPhase {
+        case idle
+        case playing
+        case paused
+        case stopped
+        case remoteStopped
+        case ended
+    }
+
+    /// Episodes of play, a move to a position and a way to end it, so each saved-position rule is
+    /// reached from a state where it matters (a non-zero position that a wrong save would change).
+    private static func savedPositionEvents(using generator: inout QueueSeededRandomNumberGenerator) -> [SavedPositionEvent] {
+        var events: [SavedPositionEvent] = []
+        for _ in 0 ..< Int.random(in: 1 ... 3, using: &generator) {
+            let time = Double(Int.random(in: 5 ... 20, using: &generator)) / 100
+            let episodes: [[SavedPositionEvent]] = [
+                [.play(0), .moveTo(time), .pause, .suspend, .resume],
+                [.play(0), .moveTo(time), .pause, .stop, .suspend],
+                [.play(1), .moveTo(time), .pause, .stop, .suspend],
+                [.play(0), .moveTo(time), .remoteStop, .suspend],
+                [.play(1), .moveTo(time), .remoteStop, .suspend, .stop],
+                [.play(1), .moveTo(time), .pause, .resume, .endOfQueue, .suspend],
+                [.play(1), .moveTo(time), .pause, .resume, .endOfQueue, .suspend],
+                [.play(0), .moveTo(time), .suspend, .pause],
+                [.play(0), .stop, .suspend],
+            ]
+            events += episodes.pick(using: &generator)
+        }
+        return events
+    }
+
+    /// P-PLY-04: the persisted resume position is fixed by each transport event. A pause saves the
+    /// position it settled on; a stop and the natural end of the queue save zero; a remote Stop
+    /// saves the position it stopped at and keeps the track; and suspension saves the playing
+    /// position, or leaves the saved position alone once nothing is playing (after any kind of stop).
+    func testTheSavedResumePositionIsFixedByEachTransportEvent() async {
+        let rates = PropertyHitRates(
+            ["pausedAtAPosition", "stopAfterAPosition", "remoteStopKeptThroughSuspension", "queueEndAfterAPosition"],
+            minimumShare: 0.15,
+            relaxed: ["remoteStopKeptThroughSuspension": 0.08, "queueEndAfterAPosition": 0.08]
+        )
+        await forAll(cases: 40, { generator in Self.savedPositionEvents(using: &generator) }, { events in
+            let harness = try await TransportHarness.make(trackCount: 2)
+            // A stopped engine reports no position, as the real engines do.
+            harness.engine.stopResetsPosition = true
+            var hits: Set<String> = []
+            do {
+                var phase = SavedPositionPhase.idle
+                var index = 0
+                for event in events {
+                    let before = harness.queueManager.queueState.lastPlaybackPosition
+                    let enginePosition = harness.engine.currentTimeValue
+                    switch (event, phase) {
+                    case let (.play(target), _):
+                        try await harness.facade.play(track: harness.tracks[target])
+                        index = target
+                        phase = .playing
+                    case let (.moveTo(time), .playing), let (.moveTo(time), .paused):
+                        harness.engine.currentTimeValue = time
+                    case (.pause, .playing):
+                        await harness.facade.pause()
+                        phase = .paused
+                        let saved = harness.queueManager.queueState.lastPlaybackPosition
+                        try require(abs(saved - enginePosition) < 0.001, "pause saved \(saved) at \(enginePosition)")
+                        if enginePosition > 0 { hits.insert("pausedAtAPosition") }
+                    case (.resume, .paused):
+                        try await harness.facade.resume()
+                        phase = .playing
+                    case (.stop, .playing), (.stop, .paused), (.stop, .remoteStopped):
+                        await harness.facade.stop()
+                        phase = .stopped
+                        let saved = harness.queueManager.queueState.lastPlaybackPosition
+                        try require(saved == 0, "stop saved \(saved)")
+                        if before > 0 { hits.insert("stopAfterAPosition") }
+                    case (.remoteStop, .playing), (.remoteStop, .paused):
+                        await harness.facade.stopFromRemoteCommand()
+                        phase = .remoteStopped
+                        let saved = harness.queueManager.queueState.lastPlaybackPosition
+                        try require(abs(saved - enginePosition) < 0.001, "remote stop saved \(saved) at \(enginePosition)")
+                        try require(
+                            harness.facade.currentTrack?.id == harness.tracks[index].id
+                                && harness.queueManager.currentTrack?.id == harness.tracks[index].id,
+                            "remote stop dropped the track"
+                        )
+                    case (.suspend, .playing), (.suspend, .paused):
+                        await harness.facade.persistQueueStateForSuspension()
+                        let saved = harness.queueManager.queueState.lastPlaybackPosition
+                        try require(abs(saved - enginePosition) < 0.001, "suspension saved \(saved) at \(enginePosition)")
+                    case (.suspend, .stopped), (.suspend, .remoteStopped), (.suspend, .ended):
+                        await harness.facade.persistQueueStateForSuspension()
+                        let saved = harness.queueManager.queueState.lastPlaybackPosition
+                        try require(saved == before, "suspension after a stop changed the saved position from \(before) to \(saved)")
+                        if phase == .remoteStopped, before > 0 { hits.insert("remoteStopKeptThroughSuspension") }
+                    case (.endOfQueue, .playing) where index == 1:
+                        harness.engine.finishCurrentTrack()
+                        let settled = await pollUntil {
+                            harness.stateManager.currentState == .stopped
+                                && harness.queueManager.queueState.lastPlaybackPosition == 0
+                        }
+                        try require(
+                            settled,
+                            "the queue ended with \(harness.queueManager.queueState.lastPlaybackPosition) saved, state \(harness.stateManager.currentState)"
+                        )
+                        phase = .ended
+                        if before > 0 { hits.insert("queueEndAfterAPosition") }
+                    default:
+                        continue
+                    }
+                }
+            } catch {
+                await harness.tearDown()
+                throw error
+            }
+            await harness.tearDown()
+            rates.beginCase()
+            for name in ["pausedAtAPosition", "stopAfterAPosition", "remoteStopKeptThroughSuspension", "queueEndAfterAPosition"] {
+                rates.hit(name, when: hits.contains(name))
+            }
+        })
+        rates.assertReached()
+    }
+
+    /// P-PLY-04: an automatic advance that cannot start its successor ends playback on its stopped
+    /// surface and saves position zero, so the position an earlier pause saved does not survive.
+    func testAFailedAutomaticAdvanceSavesPositionZero() async {
+        await forAll(cases: 15, { generator in
+            (Int.random(in: 0 ... 2, using: &generator), Double(Int.random(in: 5 ... 20, using: &generator)) / 100)
+        }, { input in
+            let (start, time) = input
+            let harness = try await TransportHarness.make(trackCount: start + 3, missing: start + 1)
+            harness.engine.stopResetsPosition = true
+            do {
+                try await harness.facade.play(track: harness.tracks[start])
+                harness.engine.currentTimeValue = time
+                await harness.facade.pause()
+                let saved = harness.queueManager.queueState.lastPlaybackPosition
+                try require(abs(saved - time) < 0.001, "pause saved \(saved) at \(time)")
+                try await harness.facade.resume()
+                harness.engine.finishCurrentTrack()
+                let reset = await pollUntil { harness.queueManager.queueState.lastPlaybackPosition == 0 }
+                try require(
+                    reset,
+                    "a failed advance left \(harness.queueManager.queueState.lastPlaybackPosition) saved, state \(harness.stateManager.currentState)"
+                )
+            } catch {
+                await harness.tearDown()
+                throw error
+            }
+            await harness.tearDown()
+        })
+    }
+
+    // MARK: - P-QUE-07
+
+    private enum RemovalOrdering: CustomStringConvertible {
+        /// No other command.
+        case alone
+        /// The removal finishes, then the user starts this track.
+        case startedAfter(Int)
+        /// The user starts this track while the removal's own advance is in flight, so the start
+        /// is the newer command.
+        case startSupersedingTheAdvance(Int)
+
+        var description: String {
+            switch self {
+            case .alone: "alone"
+            case let .startedAfter(index): "startedAfter(\(index))"
+            case let .startSupersedingTheAdvance(index): "startSupersedingTheAdvance(\(index))"
+            }
+        }
+
+        var isSuperseding: Bool {
+            if case .startSupersedingTheAdvance = self { true } else { false }
+        }
+
+        var isStartedAfter: Bool {
+            if case .startedAfter = self { true } else { false }
+        }
+    }
+
+    private struct LibraryRemovalInput: CustomStringConvertible {
+        var trackCount: Int
+        /// The index playback walked forward from to reach `current`, which fills the history.
+        var walkFrom: Int?
+        var current: Int
+        var phase: Int
+        var removed: Set<Int>
+        var ordering: RemovalOrdering
+
+        var description: String {
+            "\(trackCount) tracks, history walked from \(String(describing: walkFrom)), current \(current), "
+                + ["idle", "playing", "paused"][phase]
+                + ", removing \(removed.sorted()), \(ordering)"
+        }
+    }
+
+    private static func libraryRemovalInput(
+        supersedingStart: Bool,
+        using generator: inout QueueSeededRandomNumberGenerator
+    ) -> LibraryRemovalInput {
+        let count = Int.random(in: 3 ... 6, using: &generator)
+        var removed: Set<Int> = []
+        for index in 0 ..< count {
+            if Int.random(in: 0 ..< 3, using: &generator) == 0 { removed.insert(index) }
+        }
+        let current: Int
+        let phase: Int
+        let survivorAfterCurrent: Int?
+        if supersedingStart || Int.random(in: 0 ..< 3, using: &generator) == 0 {
+            // A playing track that is removed, with a kept track after it to advance to.
+            current = Int.random(in: 0 ..< (count - 1), using: &generator)
+            survivorAfterCurrent = Int.random(in: (current + 1) ..< count, using: &generator)
+            removed.insert(current)
+            removed.remove(survivorAfterCurrent ?? 0)
+            phase = 1
+        } else {
+            current = Int.random(in: 0 ..< count, using: &generator)
+            survivorAfterCurrent = nil
+            phase = Int.random(in: 0 ..< 3, using: &generator)
+            if Bool.random(using: &generator) {
+                removed.insert(current)
+            } else {
+                removed.remove(current)
+                if removed.isEmpty { removed.insert((current + 1) % count) }
+            }
+        }
+        let walkFrom = phase > 0 && current > 0 && Int.random(in: 0 ..< 3, using: &generator) != 0
+            ? Int.random(in: 0 ..< current, using: &generator) : nil
+        if let walkFrom, Bool.random(using: &generator) { removed.insert(walkFrom) }
+        if removed.count == count { removed.remove(survivorAfterCurrent ?? (current + 1) % count) }
+        let survivors = (0 ..< count).filter { !removed.contains($0) }
+        let ordering: RemovalOrdering
+        if supersedingStart {
+            ordering = .startSupersedingTheAdvance(survivors.pick(using: &generator))
+        } else if Bool.random(using: &generator) {
+            ordering = .startedAfter(survivors.pick(using: &generator))
+        } else {
+            ordering = .alone
+        }
+        return LibraryRemovalInput(trackCount: count, walkFrom: walkFrom, current: current, phase: phase, removed: removed, ordering: ordering)
+    }
+
+    func testRemovingTheWholeLibraryClearsQueueHistoryAndSelection() async {
+        await forAll(cases: 12, { rng in
+            (Int.random(in: 1 ... 5, using: &rng), Bool.random(using: &rng))
+        }) { input in
+            let (count, pause) = input
+            let harness = try await TransportHarness.make(trackCount: count)
+            do {
+                try await harness.facade.play(track: harness.tracks[0])
+                if count > 1 { try await harness.facade.playNext() }
+                if pause { await harness.facade.pause() }
+                await harness.facade.removeLibraryTracks(Set(harness.tracks.map(\.id)))
+                try require(harness.queueManager.tracks.isEmpty && harness.queueManager.history.isEmpty, "removed tracks survived")
+                try require(harness.queueManager.currentTrack == nil && harness.facade.currentTrack == nil, "selection survived")
+                try require(!harness.engine.isPlayingValue && !harness.stateManager.currentState.isPlaying, "playback survived")
+            } catch {
+                await harness.tearDown()
+                throw error
+            }
+            await harness.tearDown()
+        }
+    }
+
+    /// P-QUE-07: removing library tracks removes exactly those tracks from the queue and from the
+    /// history, keeps every other entry in its order, leaves playback alone when the current track
+    /// is not among them, never leaves a removed track on the surface, and never changes a track
+    /// the user started once the removal had finished.
+    func testRemovingLibraryTracksRemovesExactlyThemAndLeavesAStartedTrackAlone() async {
+        let rates = PropertyHitRates(
+            ["currentRemoved", "currentKept", "startedAfter", "historyHadARemovedTrack"],
+            minimumShare: 0.15,
+            relaxed: ["startedAfter": 0.05, "historyHadARemovedTrack": 0.05]
+        )
+        await forAll(cases: 100, { generator in
+            Self.libraryRemovalInput(supersedingStart: false, using: &generator)
+        }, { input in
+            try await self.checkLibraryRemoval(input, rates: rates)
+        })
+        rates.assertReached()
+    }
+
+    /// P-QUE-07: the same contract when the user starts a track while the removal is still moving
+    /// playback off the removed one. The order is explicit: the removal's advance is held inside
+    /// the engine's load until the start has superseded it, so the start is always the newer
+    /// command and owns the surface; the removed entries must still be gone from the queue and the
+    /// history once both have finished.
+    func testAStartThatSupersedesTheRemovalsAdvanceLeavesNoRemovedEntryBehind() async {
+        await forAll(cases: 15, { generator in
+            Self.libraryRemovalInput(supersedingStart: true, using: &generator)
+        }, { input in
+            try await self.checkLibraryRemoval(input, rates: nil)
+        })
+    }
+
+    /// Runs one removal scenario and checks the contract. `rates` is nil for a scenario list whose
+    /// coverage the generator fixes by construction.
+    private func checkLibraryRemoval(_ input: LibraryRemovalInput, rates: PropertyHitRates?) async throws {
+        let harness = try await TransportHarness.make(trackCount: input.trackCount, populateQueue: false)
+        do {
+            harness.facade.replaceQueue(with: harness.tracks, startIndex: input.current)
+            if let walkFrom = input.walkFrom {
+                // Only navigation writes history, so walk forward to the current track.
+                try await harness.facade.play(track: harness.tracks[walkFrom])
+                for _ in walkFrom ..< input.current { try await harness.facade.playNext() }
+            } else if input.phase > 0 {
+                try await harness.facade.play(track: harness.tracks[input.current])
+            }
+            if input.phase == 2 { await harness.facade.pause() }
+            let removedIDs = Set(input.removed.map { harness.tracks[$0].id })
+            let queueBefore = harness.queueManager.tracks.map(\.id)
+            let historyBefore = harness.queueManager.history.map(\.id)
+            if let walkFrom = input.walkFrom {
+                try require(
+                    historyBefore == (walkFrom ..< input.current).reversed().map { harness.tracks[$0].id },
+                    "the setup did not build the history it describes"
+                )
+            }
+            let currentEntryBefore = harness.queueManager.currentTrack?.entryID
+            let wasPlaying = harness.stateManager.currentState.isPlaying
+            let wasPaused = harness.stateManager.currentState.isPaused
+            let loadsBefore = harness.engine.loadedURLs.count
+            var startedTrack: Int?
+
+            switch input.ordering {
+            case .alone:
+                await harness.facade.removeLibraryTracks(removedIDs)
+            case let .startedAfter(started):
+                await harness.facade.removeLibraryTracks(removedIDs)
+                try await harness.facade.play(track: harness.tracks[started])
+                startedTrack = started
+            case let .startSupersedingTheAdvance(started):
+                // Hold the removal's own load, issue the start once the advance is inside the
+                // engine, and let both go only after the start has reached the engine as well.
+                harness.engine.holdingLoad = true
+                let removal = Task { @MainActor in await harness.facade.removeLibraryTracks(removedIDs) }
+                let advancing = await pollUntil { harness.engine.loadedURLs.count > loadsBefore }
+                let start = Task { @MainActor in try await harness.facade.play(track: harness.tracks[started]) }
+                var superseding = false
+                if advancing {
+                    superseding = await pollUntil { harness.engine.loadedURLs.count >= loadsBefore + 2 }
+                }
+                harness.engine.holdingLoad = false
+                await removal.value
+                let startResult = await start.result
+                try require(advancing, "the removal never advanced playback inside the engine (\(input))")
+                try require(superseding, "the newer start never reached the engine (\(input))")
+                try startResult.get()
+                startedTrack = started
+            }
+
+            let queueAfter = harness.queueManager.tracks.map(\.id)
+            let historyAfter = harness.queueManager.history.map(\.id)
+            let expectedQueue = queueBefore.filter { !removedIDs.contains($0) }
+            if input.ordering.isSuperseding {
+                // Known gap: the removal's advance commits the queue only after its load, so a start
+                // that supersedes it leaves the removed current entry queued. Everything else in this
+                // test still has to hold; this one equality is expected to fail until production does.
+                // Nothing else may differ: dropping only the formerly current entry must give the
+                // exact expected queue, so no other extra, missing or reordered entry can pass.
+                let formerlyCurrent = harness.tracks[input.current].id
+                try require(
+                    queueAfter.filter { $0 != formerlyCurrent } == expectedQueue,
+                    "queue differs from the expected one by more than the formerly current entry"
+                )
+                XCTExpectFailure("P-QUE-07 — Removed current entry retained by a superseding start, perf run invariant report", strict: true) {
+                    XCTAssertEqual(queueAfter, expectedQueue)
+                }
+            } else {
+                try require(
+                    queueAfter == expectedQueue,
+                    "queue has \(queueAfter.count) entries after removing \(removedIDs.count) of \(queueBefore.count): a removed track stayed or another entry changed"
+                )
+            }
+            try require(
+                historyAfter == historyBefore.filter { !removedIDs.contains($0) },
+                "history is \(historyAfter.count) entries after removing \(removedIDs.count): a removed track stayed, or another entry was lost or reordered"
+            )
+            try require(
+                harness.facade.currentTrack.map { !removedIDs.contains($0.id) } ?? true,
+                "a removed track is still displayed"
+            )
+            try require(
+                harness.queueManager.currentTrack.map { !removedIDs.contains($0.id) } ?? true,
+                "a removed track is still the queue's current entry"
+            )
+            if let startedTrack {
+                let track = harness.tracks[startedTrack]
+                try require(
+                    harness.facade.currentTrack?.id == track.id && harness.queueManager.currentTrack?.id == track.id,
+                    "the track the user started was replaced"
+                )
+                try require(harness.stateManager.currentState.isPlaying, "the track the user started was stopped")
+            } else if !input.removed.contains(input.current) {
+                try require(
+                    harness.queueManager.currentTrack?.entryID == currentEntryBefore
+                        && harness.stateManager.currentState.isPlaying == wasPlaying
+                        && harness.stateManager.currentState.isPaused == wasPaused
+                        && harness.engine.loadedURLs.count == loadsBefore,
+                    "removing other tracks touched the current one"
+                )
+            }
+            rates?.beginCase()
+            rates?.hit("currentRemoved", when: input.removed.contains(input.current))
+            rates?.hit("currentKept", when: !input.removed.contains(input.current))
+            rates?.hit("startedAfter", when: input.ordering.isStartedAfter)
+            rates?.hit("historyHadARemovedTrack", when: historyBefore.contains { removedIDs.contains($0) })
+        } catch {
+            harness.engine.holdingLoad = false
+            await harness.tearDown()
+            throw error
+        }
+        await harness.tearDown()
+    }
+
+    // MARK: - P-SIG-05
+
+    private enum DiagnosticsChange: CustomStringConvertible {
+        case rate(Double)
+        case crossfade(TimeInterval)
+        case transitionMode(TransitionMode)
+        case volume(Float)
+        case route(AudioRouteChangeReason)
+
+        var description: String {
+            switch self {
+            case let .rate(rate): "rate(\(rate))"
+            case let .crossfade(seconds): "crossfade(\(seconds))"
+            case let .transitionMode(mode): "transitionMode(\(mode))"
+            case let .volume(volume): "volume(\(volume))"
+            case let .route(reason): "route(\(reason))"
+            }
+        }
+    }
+
+    private struct DiagnosticsInput: CustomStringConvertible {
+        /// 0 idle, 1 playing, 2 paused.
+        var phase: Int
+        var changes: [DiagnosticsChange]
+
+        var description: String {
+            "\(["idle", "playing", "paused"][phase]): \(changes)"
+        }
+    }
+
+    private static func diagnosticsInput(using generator: inout QueueSeededRandomNumberGenerator) -> DiagnosticsInput {
+        let reasons: [AudioRouteChangeReason] = [.oldDeviceUnavailable, .categoryChange, .override, .wakeFromSleep, .noSuitableRouteForCategory, .unknown]
+        var changes: [DiagnosticsChange] = []
+        for _ in 0 ..< Int.random(in: 3 ... 7, using: &generator) {
+            let change: DiagnosticsChange = switch Int.random(in: 0 ..< 5, using: &generator) {
+            case 0: .rate([0.75, 1, 1.25, 1.5, 2].pick(using: &generator))
+            case 1: .crossfade([0, 1, 3, 6, 10].pick(using: &generator))
+            case 2: .transitionMode([TransitionMode.off, .crossfade, .smart].pick(using: &generator))
+            case 3: .volume([0.25, 0.5, 1].pick(using: &generator))
+            default: .route(reasons.pick(using: &generator))
+            }
+            changes.append(change)
+        }
+        return DiagnosticsInput(phase: Int.random(in: 0 ..< 3, using: &generator), changes: changes)
+    }
+
+    /// P-SIG-05: every setting change that feeds the eligibility verdict (rate, crossfade, transition
+    /// mode, volume) and every route change, whatever its reason, schedules a re-measurement, whether
+    /// a track is playing, paused or not loaded.
+    func testEverySettingOrRouteChangeSchedulesAMeasurementPlayingOrPaused() async {
+        let rates = PropertyHitRates(["playing", "paused", "idle", "routeChange", "settingChange"], minimumShare: 0.2)
+        await forAll(cases: 25, { generator in Self.diagnosticsInput(using: &generator) }, { input in
+            let harness = try await TransportHarness.make(trackCount: 2)
+            let counter = DiagnosticsScheduleCounter()
+            harness.facade.diagnosticsRefreshSleeper = { _ in counter.count += 1 }
+            do {
+                if input.phase > 0 { try await harness.facade.play(track: harness.tracks[0]) }
+                if input.phase == 2 { await harness.facade.pause() }
+                await harness.facade.settleDiagnosticsRefresh()
+                for change in input.changes {
+                    let before = counter.count
+                    switch change {
+                    case let .rate(rate):
+                        await harness.facade.updatePlaybackRate(rate)
+                    case let .crossfade(seconds):
+                        await harness.facade.updateCrossfadeDuration(seconds)
+                    case let .transitionMode(mode):
+                        await harness.facade.updateTransitionMode(mode)
+                    case let .volume(volume):
+                        await harness.facade.setVolume(volume)
+                    case let .route(reason):
+                        await harness.facade.audioSessionRouteDidChange(
+                            AudioRouteChange(reason: reason, previousRoute: "Headphones", currentRoute: "Speaker")
+                        )
+                    }
+                    await harness.facade.settleDiagnosticsRefresh()
+                    try require(counter.count > before, "\(change) scheduled no measurement while \(["idle", "playing", "paused"][input.phase])")
+                }
+            } catch {
+                await harness.tearDown()
+                throw error
+            }
+            await harness.tearDown()
+            rates.beginCase()
+            rates.hit("playing", when: input.phase == 1)
+            rates.hit("paused", when: input.phase == 2)
+            rates.hit("idle", when: input.phase == 0)
+            rates.hit("routeChange", when: input.changes.contains { if case .route = $0 { true } else { false } })
+            rates.hit("settingChange", when: input.changes.contains { if case .route = $0 { false } else { true } })
+        })
+        rates.assertReached()
+    }
+
     // MARK: - P-PLY-12
 
     func testMediaResetCancelsUncommittedSelectionBeforeRecovery() async {
@@ -605,6 +1139,12 @@ private func pollUntil(timeout: Duration = .seconds(5), _ condition: @MainActor 
     return true
 }
 
+/// Counts the measurements a setting or route change scheduled.
+@MainActor
+private final class DiagnosticsScheduleCounter {
+    var count = 0
+}
+
 /// What a stale completion must leave alone.
 private struct TransportSnapshot: Equatable {
     var displayedTrack: UUID?
@@ -743,6 +1283,8 @@ private final class TransportEngineDouble: AudioEngineService {
     private(set) var isPlayingValue = false
     /// A pause that does not keep the frame, as an adapter may not.
     var pauseLosesPosition = false
+    /// A stop that leaves no position behind, as the real engines report after one.
+    var stopResetsPosition = false
     private var completionHandlers: [() -> Void] = []
 
     var completionHandlerCount: Int { completionHandlers.count }
@@ -824,6 +1366,9 @@ private final class TransportEngineDouble: AudioEngineService {
     func stop() async {
         events.append(.stop)
         isPlayingValue = false
+        if stopResetsPosition {
+            currentTimeValue = 0
+        }
     }
 
     func seek(to time: TimeInterval) async throws {
