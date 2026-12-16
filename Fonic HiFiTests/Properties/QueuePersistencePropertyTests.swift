@@ -57,9 +57,7 @@ final class QueuePersistencePropertyTests: XCTestCase {
         let restored = AudioQueueManager(queueStateSuiteName: suite)
         _ = await restored.restoreState()
         XCTAssertTrue(restored.tracks.isEmpty)
-        XCTExpectFailure("P-QUE-05 — Empty queue history, perf run invariant report") {
-            XCTAssertEqual(restored.history.map(\.entryID), history.map(\.entryID))
-        }
+        XCTAssertEqual(restored.history.map(\.entryID), history.map(\.entryID))
     }
 
     /// P-QUE-08: cancellation of the caller cannot drop an explicit position save.
@@ -262,14 +260,10 @@ final class QueuePersistencePropertyTests: XCTestCase {
                 restored.currentIndex == queue.currentIndex,
                 "restored selection \(String(describing: restored.currentIndex)), live \(String(describing: queue.currentIndex))"
             )
-            // A stored queue with no entries counts as nothing stored, so the history of an empty
-            // queue is not restored (restoreState rejects it by design).
-            if !queue.tracks.isEmpty {
-                try require(
-                    restored.history.map(\.entryID) == queue.history.map(\.entryID),
-                    "restored history \(restored.history.map(\.title)) differs from the live history \(queue.history.map(\.title))"
-                )
-            }
+            try require(
+                restored.history.map(\.entryID) == queue.history.map(\.entryID),
+                "restored history \(restored.history.map(\.title)) differs from the live history \(queue.history.map(\.title))"
+            )
             if queue.currentIndex != nil {
                 try require(
                     abs(restored.queueState.lastPlaybackPosition - input.finalPosition) < 0.001,

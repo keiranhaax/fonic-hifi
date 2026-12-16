@@ -164,13 +164,12 @@ private actor QueueStatePersistenceWorker {
     }
 
     func load() -> QueueState? {
-        guard let persistedState = QueueState.load(from: defaults),
-              !persistedState.tracks.isEmpty
-        else {
-            return nil
-        }
+        guard let persistedState = QueueState.load(from: defaults) else { return nil }
 
         let validatedState = persistedState.validatedForRestore()
+        // A queue stored without entries still carries its history. One whose
+        // files are all missing may only be unavailable for now, so it is not adopted.
+        guard !persistedState.tracks.isEmpty else { return validatedState }
         guard !validatedState.tracks.isEmpty else { return nil }
         guard persistedState.currentTrack?.entryID == validatedState.currentTrack?.entryID else { return nil }
         return validatedState

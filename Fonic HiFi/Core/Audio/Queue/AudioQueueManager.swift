@@ -906,7 +906,8 @@ public final class AudioQueueManager: AudioQueue {
     /// queue loads are kept: they follow the restored entries in play order,
     /// as an Add to Queue made after the load would, and their selection is
     /// kept only when the stored queue has none.
-    /// - Returns: true if state was restored, false otherwise
+    /// A queue stored without entries restores only its history.
+    /// - Returns: true if a queue with entries was restored, false otherwise
     @discardableResult
     public func restoreState() async -> Bool {
         let mutationsBeforeLoad = committedMutationCount
@@ -918,6 +919,12 @@ public final class AudioQueueManager: AudioQueue {
             // Whatever is stored was not adopted, so it no longer matches the
             // queue in memory; the next save must write every record.
             unsavedParts.formUnion([.body, .history])
+            if let storedHistory = loadedState?.history, !storedHistory.isEmpty {
+                beginQueueStateMutation()
+                history = storedHistory
+                markQueueStateEmissionPending()
+                endQueueStateMutation()
+            }
             saveChangesDeferredByRestoreIfNeeded()
             return false
         }
