@@ -5,6 +5,71 @@ import XCTest
 
 @MainActor
 final class WidgetDataCoordinatorTests: XCTestCase {
+    /// P-WID-02: artwork refreshes and queue changes cannot publish before activation.
+    func testActivationPublishesOnlyTheLastRestoredSelection() async {
+        await forAll(cases: 25, { rng in
+            (Int.random(in: 1 ... 5, using: &rng), Double.random(in: 1 ... 179, using: &rng))
+        }) { input in
+            let (count, position) = input
+            let source = WidgetCoordinatorSource()
+            let manager = RecordingWidgetSharedStateManager()
+            let coordinator = self.makeCoordinator(
+                source: source, manager: manager, cache: RecordingWidgetArtworkCache(), waitsForActivation: true
+            )
+            let tracks = (0 ..< count).map { self.makeTrack(title: "Restored \($0)") }
+            for index in tracks.indices {
+                source.sendQueue(QueueState(tracks: tracks, currentIndex: index, lastPlaybackPosition: position))
+                await coordinator.syncCurrentState(refreshingArtwork: true)
+                await coordinator.waitForPendingQueueUpdate()
+                try require(manager.trackInfo == nil && manager.upNextTracks.isEmpty, "early queue publication")
+                try require(manager.persistedPlaybackStates.isEmpty && manager.reloadCount == 0, "early playback publication")
+            }
+            coordinator.activate()
+            await coordinator.waitForPendingQueueUpdate()
+            await coordinator.waitForPendingReload()
+            try require(manager.trackInfo?.id == tracks.last?.id && manager.reloadCount == 1, "stale or unpublished selection")
+            try require(!manager.playbackState.isPlaying && manager.playbackState.playbackRate == 0, "restored playback advanced")
+            try require(manager.persistedPlaybackStates.first?.currentTime == position, "first snapshot lost the saved position")
+        }
+    }
+
+    /// P-WID-03: termination flushes both a pending reload and the final playback position.
+    func testTerminationFlushesExactlyOnceAcrossPendingChanges() async {
+        await forAll(cases: 25, { rng in
+            (Bool.random(using: &rng), Double.random(in: 1 ... 179, using: &rng))
+        }) { input in
+            let (playing, position) = input
+            let source = WidgetCoordinatorSource()
+            let manager = RecordingWidgetSharedStateManager()
+            let gate = ReloadGate()
+            let termination = PassthroughSubject<Void, Never>()
+            let coordinator = self.makeCoordinator(
+                source: source, manager: manager, cache: RecordingWidgetArtworkCache(),
+                reloadDelay: { try await gate.wait() }, terminationPublisher: termination.eraseToAnyPublisher()
+            )
+            await coordinator.waitForPendingQueueUpdate()
+            let track = self.makeTrack(title: "Selected")
+            source.playbackState = playing ? .playing(currentTime: position, duration: 180) : .paused(currentTime: position, duration: 180)
+            source.sendQueue(QueueState(tracks: [track], currentIndex: 0))
+            await coordinator.waitForPendingQueueUpdate()
+            do {
+                try await gate.waitForTotalWaitCount(1)
+            } catch {
+                await gate.releaseAll()
+                await coordinator.waitForPendingReload()
+                throw error
+            }
+            let before = manager.reloadCount
+            termination.send(())
+            let flushed = manager.reloadCount == 1 && manager.trackInfo?.id == track.id
+                && !manager.playbackState.isPlaying && manager.playbackState.currentTime == position && manager.playbackState.playbackRate == 0
+            await gate.releaseAll()
+            await coordinator.waitForPendingReload()
+            let failures = await gate.failureMessages
+            try require(before == 0 && flushed && manager.reloadCount == 1 && failures.isEmpty, "missing or repeated termination flush")
+        }
+    }
+
     func testDrivenQueueStreamUpdatesCurrentTrackAndEveryUpNextSnapshot() async {
         let source = WidgetCoordinatorSource()
         let manager = RecordingWidgetSharedStateManager()

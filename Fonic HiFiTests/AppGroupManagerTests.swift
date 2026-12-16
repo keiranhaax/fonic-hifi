@@ -125,6 +125,22 @@ final class AppGroupManagerTests: XCTestCase {
         XCTAssertNil(manager.loadTrackInfo())
     }
 
+    func testRepeatedUpNextPayloadLeavesTheSyncDateUntouched() async {
+        await forAll({ rng in Int.random(in: 1 ... 10, using: &rng) }) { count in
+            let suite = "UpNextProperty.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let manager = AppGroupManager(defaults: defaults)
+            let tracks = (0 ..< count).map { self.makeTrackInfo(title: "Track \($0)", artist: "Artist") }
+            try require(manager.updateUpNextTracks(tracks), "new queue ignored")
+            defaults.removeObject(forKey: WidgetConstants.Keys.lastUpdated)
+            let visible = Array(tracks.prefix(5))
+            try require(!manager.updateUpNextTracks(visible), "unchanged payload written twice")
+            try require(defaults.object(forKey: WidgetConstants.Keys.lastUpdated) == nil, "sync date changed")
+            try require(manager.loadUpNextTracks() == visible, "stored entries differ")
+        }
+    }
+
     func testUpdateUpNextTracksTruncatesToFive() {
         let tracks = (0 ..< 7).map { index in
             makeTrackInfo(title: "Track-\(index)", artist: "Artist-\(index)")

@@ -5,6 +5,46 @@ import XCTest
 
 @MainActor
 final class WidgetArtworkCacheTests: XCTestCase {
+    /// P-WID-04: eviction follows display order, then pruning and format changes invalidate only stale thumbnails.
+    func testCacheFollowsDisplayOrderAndInvalidatesLegacyThumbnails() async throws {
+        let data = try makePatternImageData()
+        let probe = makeCacheDirectory()
+        let id = UUID()
+        _ = try await WidgetArtworkCache(cacheDirectory: probe).storeArtworkData(data, forTrackId: id)
+        let bytes = try XCTUnwrap(probe.appendingPathComponent("\(id.uuidString).jpg").resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        await forAll(cases: 12, { rng in
+            let ids = (0 ..< Int.random(in: 2 ... 6, using: &rng)).map { _ in UUID.random(using: &rng) }
+            return (ids, UUID.random(using: &rng))
+        }) { input in
+            let (ids, newest) = input
+            let directory = self.makeCacheDirectory()
+            let cap = Int64(bytes * ids.count + bytes / 2)
+            let cache = WidgetArtworkCache(cacheDirectory: directory, maxCacheSize: cap)
+            for key in ids.reversed() { _ = try await cache.storeArtworkData(data, forTrackId: key) }
+            for key in ids { _ = await cache.existingArtworkKeys(for: [key]) }
+            _ = try await cache.storeArtworkData(data, forTrackId: newest)
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey])
+            let size = try files.reduce(Int64(0)) { total, file in
+                let length = try XCTUnwrap(file.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+                return total + Int64(length)
+            }
+            try require(size <= cap, "cache used \(size) bytes with a \(cap)-byte limit")
+            let actual = await cache.cachedTrackIds()
+            let expected = Set((ids + [newest]).suffix(actual.count))
+            try require(!actual.isEmpty && actual.count <= ids.count && Set(actual) == expected, "incorrect cache eviction")
+            await cache.removeArtwork(forTrackIds: [newest])
+            let retained = await cache.cachedTrackIds()
+            try require(Set(retained) == expected.subtracting([newest]), "prune removed unrelated artwork")
+            try Data("legacy".utf8).write(to: directory.appendingPathComponent(".format"))
+            let reopened = WidgetArtworkCache(cacheDirectory: directory, maxCacheSize: cap)
+            let legacy = await reopened.cachedTrackIds()
+            try require(legacy.isEmpty, "stale format survived")
+            _ = try await reopened.storeArtworkData(data, forTrackId: newest)
+            let regenerated = await reopened.cachedTrackIds()
+            try require(regenerated == [newest], "cache did not regenerate")
+        }
+    }
+
     func testStoreAndLoadArtworkRoundTrip() async throws {
         let cache = makeCache()
         let trackId = UUID()
