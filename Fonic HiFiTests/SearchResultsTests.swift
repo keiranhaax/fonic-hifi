@@ -11,6 +11,30 @@ final class SearchResultsTests: XCTestCase {
         ))])
     }
 
+    /// P-SRH-01: each visible section retains the query that produced its rows.
+    @MainActor
+    func testResultQueryFollowsTheDisplayedGeneration() async {
+        let sections: [LibraryViewModel.Section] = [.tracks, .artists, .albums, .playlists]
+        await forAll({ rng in
+            (Int.random(in: 0 ... 15, using: &rng), Bool.random(using: &rng), Bool.random(using: &rng))
+        }) { input in
+            let (mask, empty, loading) = input
+            let held = HeldSearchResults(
+                queries: Dictionary(uniqueKeysWithValues: sections.map { ($0, "previous") }),
+                results: self.results("Previous"), isHeld: true
+            )
+            var live: [LibraryViewModel.Section: String] = [:]
+            for index in sections.indices where mask & (1 << index) != 0 { live[sections[index]] = "query \(index)" }
+            let shown = HeldSearchResults.displayed(
+                live: empty ? SearchResults() : self.results("Current"), liveQueries: live, held: held, isSearching: loading
+            )
+            for section in sections {
+                let expected = empty && loading ? "previous" : live[section]
+                try require(shown.query(for: section) == expected, "incorrect source query for \(section)")
+            }
+        }
+    }
+
     func testPreviousResultsStayWhileTheNextSearchRuns() {
         let previous = HeldSearchResults(queries: [.tracks: "be"], results: results("Beat"), isHeld: true)
 

@@ -8,6 +8,50 @@ final class LibraryMosaicLayoutTests: XCTestCase {
         let playCount: Int
     }
 
+    /// P-LIB-07: only played items determine percentiles, and later pages cannot resize earlier tiles.
+    func testTiersStayStableWhenAppendingPages() async {
+        await forAll({ rng in
+            (0 ..< Int.random(in: 3 ... 60, using: &rng)).map { _ in Int.random(in: 0 ... 5, using: &rng) }
+        }) { counts in
+            let items = counts.indices.map { Item(id: $0, playCount: counts[$0]) }
+            let first = Array(items.prefix(items.count / 2))
+            let tiers = LibraryMosaicLayout.percentileTiers(items: first, playCount: \.playCount)
+            let placed = Dictionary(uniqueKeysWithValues: zip(first.map(\.id), tiers))
+            let final = LibraryMosaicLayout.stableTiers(items: items, placed: placed, playCount: \.playCount)
+            try require(Array(final.prefix(first.count)) == tiers, "appending a page resized earlier tiles")
+            let played = items.filter { $0.playCount > 0 }
+            let all = LibraryMosaicLayout.percentileTiers(items: items, playCount: \.playCount)
+            for item in items {
+                let below = played.filter { $0.playCount < item.playCount }.count
+                let above = played.filter { $0.playCount > item.playCount }.count
+                // Percentiles use played rows. The cap on tied groups uses all loaded rows.
+                func qualifies(_ divisor: Int) -> Bool {
+                    item.playCount > 0 && above <= (played.count - 1) / divisor
+                        && played.count - below <= (items.count + divisor - 1) / divisor
+                }
+                let expected: MosaicTier = qualifies(20) ? .large : qualifies(4) ? .medium : .small
+                try require(all[item.id] == expected, "wrong tier for count \(item.playCount)")
+            }
+        }
+    }
+
+    @MainActor
+    func testPlaylistTilesUseTheFirstTrackOfEachDistinctAlbumAndArtist() async {
+        await forAll({ rng in
+            (0 ..< Int.random(in: 1 ... 20, using: &rng)).map { _ in
+                (UUID.random(using: &rng), Int.random(in: 0 ... 2, using: &rng), Int.random(in: 0 ... 2, using: &rng))
+            }
+        }) { tracks in
+            let ids = PlaylistCoverArtwork.coverTrackIDs(
+                tracks, id: { $0.0 }, album: { "Album \($0.1)" }, albumArtist: { "Artist \($0.2)" }
+            )
+            let first = tracks.indices.filter { index in
+                !tracks[..<index].contains { $0.1 == tracks[index].1 && $0.2 == tracks[index].2 }
+            }
+            try require(ids == first.prefix(4).map { tracks[$0].0 }, "playlist cover merged or duplicated albums")
+        }
+    }
+
     func testBandsPreserveOrderAndCarryOriginalIndices() {
         let items = (0..<14).map { Item(id: $0, playCount: $0 == 0 ? 100 : 0) }
         let tiers = Dictionary(uniqueKeysWithValues: items.indices.map { index in

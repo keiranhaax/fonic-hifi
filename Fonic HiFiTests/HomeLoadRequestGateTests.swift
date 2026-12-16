@@ -3,6 +3,28 @@ import XCTest
 
 @MainActor
 final class HomeLoadRequestGateTests: XCTestCase {
+    /// P-HOM-02: appearances consume the revision they read, including a revision repeated by an observer.
+    func testRepeatedRevisionEventsReloadOnceBetweenAppearances() async {
+        await forAll({ rng in
+            (0 ..< 30).map { _ in Int.random(in: 0 ... 3, using: &rng) }
+        }) { events in
+            var tracker = HomeLibraryRevisionTracker()
+            var current: UInt64 = 0
+            var consumed: UInt64?
+            for event in events {
+                if event == 0 {
+                    tracker.recordLoad(at: current)
+                    consumed = current
+                } else {
+                    if event == 1 { current += 1 }
+                    let reload = tracker.shouldReload(for: current)
+                    try require(reload == (consumed != nil && consumed != current), "incorrect reload at revision \(current)")
+                    if reload { consumed = current }
+                }
+            }
+        }
+    }
+
     func testNewRequestInvalidatesOlderRequest() {
         var gate = HomeLoadRequestGate()
 

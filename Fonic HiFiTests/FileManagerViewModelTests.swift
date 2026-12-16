@@ -523,6 +523,57 @@ final class FileManagerViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.directoryContents.map(\.name), ["Alpha.mp3"])
     }
 
+    /// P-FIL-01: a partial copy changes the source listing, but must not take over a newly opened folder.
+    func testPartialCopiesRefreshOnlyTheirOwnVisibleFolder() async throws {
+        let root = try XCTUnwrap(rootDirectory)
+        let child = root.appendingPathComponent("Next", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        enum Navigation: CaseIterable { case stay, opening, opened }
+        for navigation in Navigation.allCases {
+            let navigate = navigation != .stay
+            for count in 1 ... 4 {
+                let service = GatedListFileSystemService(rootDirectory: root)
+                let model = FileManagerViewModel(rootDirectory: root, service: service)
+                await model.loadDirectoryContents()
+                let folder = try XCTUnwrap(model.directoryContents.first { $0.url.standardizedFileURL == child.standardizedFileURL })
+                let sources = try makeTemporaryTestDirectory(named: "PartialCopy", testCase: self)
+                let urls = try (0 ..< count).map { index in
+                    let url = sources.appendingPathComponent("Part-\(count)-\(navigation)-\(index).wav")
+                    try makeValidPCMTestWAVData().write(to: url)
+                    return url
+                }
+                let started = expectation(description: "Copy reached its last item")
+                await service.pauseBeforeCopyFailure { started.fulfill() }
+                let copy = Task { await model.copyImportedFiles(urls + [sources.appendingPathComponent("Missing.wav")]) }
+                await fulfillment(of: [started], timeout: 5)
+                var opening: Task<Void, Never>?
+                if navigation == .opened {
+                    await model.open(folder)
+                } else {
+                    let listing = expectation(description: "Folder listing began")
+                    await service.holdNextList { listing.fulfill() }
+                    if navigate {
+                        opening = Task { await model.open(folder) }
+                    } else {
+                        await service.releaseCopy()
+                    }
+                    await fulfillment(of: [listing], timeout: 5)
+                    XCTAssertNil(model.failure, "The partial result must load before the error appears")
+                }
+                if navigate { await service.releaseCopy() } else { await service.releaseHeldList() }
+                await copy.value
+                XCTAssertEqual(model.failure?.operation, .copy)
+                await service.releaseHeldList()
+                await opening?.value
+                let listings = await service.listings
+                XCTAssertEqual(listings, [root.standardizedFileURL, (navigate ? child : root).standardizedFileURL])
+                XCTAssertEqual(model.currentDirectory.standardizedFileURL, (navigate ? child : root).standardizedFileURL)
+                let names = Set(model.directoryContents.map(\.name))
+                XCTAssertEqual(names.intersection(urls.map(\.lastPathComponent)).count, navigate ? 0 : count)
+            }
+        }
+    }
+
     func testCopyCancellationSurfacesTypedState() async {
         let viewModel = FileManagerViewModel(
             rootDirectory: rootDirectory,
@@ -585,6 +636,19 @@ private struct SuspendedFileSystemService: FileSystemServicing {
 /// Lists the real folder, but can hold one listing until released.
 private actor GatedListFileSystemService: FileSystemServicing {
     private let service: FileSystemService
+    private(set) var listings: [URL] = []
+    private var beforeFailure: (@Sendable () -> Void)?
+    private var copyHeld = false
+
+    func pauseBeforeCopyFailure(_ notify: @escaping @Sendable () -> Void) {
+        beforeFailure = notify
+        copyHeld = true
+    }
+
+    func releaseCopy() {
+        copyHeld = false
+    }
+
     private var holdsNextList = false
     private var heldList: CheckedContinuation<Void, Never>?
     private var holdObservers: [CheckedContinuation<Void, Never>] = []
@@ -593,7 +657,10 @@ private actor GatedListFileSystemService: FileSystemServicing {
         service = FileSystemService(rootDirectory: rootDirectory)
     }
 
-    func holdNextList() {
+    private var listStarted: (@Sendable () -> Void)?
+
+    func holdNextList(onStart: (@Sendable () -> Void)? = nil) {
+        listStarted = onStart
         holdsNextList = true
     }
 
@@ -608,8 +675,11 @@ private actor GatedListFileSystemService: FileSystemServicing {
     }
 
     func listDirectory(at directory: URL) async throws -> [FileItem] {
+        listings.append(directory.standardizedFileURL)
         if holdsNextList {
             holdsNextList = false
+            listStarted?()
+            listStarted = nil
             await withCheckedContinuation { continuation in
                 heldList = continuation
                 holdObservers.forEach { $0.resume() }
@@ -625,6 +695,17 @@ private actor GatedListFileSystemService: FileSystemServicing {
     }
 
     func copyItems(at sourceURLs: [URL], to directory: URL) async throws {
+        if let beforeFailure {
+            try await service.copyItems(at: Array(sourceURLs.dropLast()), to: directory)
+            beforeFailure()
+            let deadline = ContinuousClock.now + .seconds(5)
+            while copyHeld && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            XCTAssertFalse(copyHeld, "Partial copy was not released before its deadline")
+            throw FileSystemServiceError.copyFailed
+        }
+
         try await service.copyItems(at: sourceURLs, to: directory)
     }
 

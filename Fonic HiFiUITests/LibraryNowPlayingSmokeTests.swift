@@ -599,6 +599,39 @@ final class LibraryNowPlayingSmokeTests: XCTestCase {
         searchField.typeText("test\n")
     }
 
+    /// P-SRH-01: successful debounced prefixes alone must not populate recent searches.
+    func testOnlySubmittedQueriesBecomeRecentSearchesWhileTyping() throws {
+        let app = launchPreviewApp(arguments: ["-UITestLibraryData"])
+        let tab = tabButton("Search", in: app)
+        XCTAssertTrue(tab.waitForExistence(timeout: 10))
+        tab.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        let clear = field.buttons["Clear text"].firstMatch
+        let recents = app.buttons["ClearRecentSearches"]
+        let row = app.buttons["Play Semantic Track by Semantic Artist"]
+        for prefix in ["Sem", "Seman", "Semantic"] {
+            field.tap()
+            field.typeText(prefix)
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            XCTAssertTrue(clear.waitForExistence(timeout: 3))
+            clear.tap()
+            XCTAssertTrue(app.staticTexts["Search your library"].waitForExistence(timeout: 5))
+            XCTAssertFalse(recents.exists)
+        }
+        field.tap()
+        field.typeText("Semantic")
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        field.typeText("\n")
+        XCTAssertTrue(clear.waitForExistence(timeout: 3))
+        clear.tap()
+        XCTAssertTrue(recents.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Semantic"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Sem"].exists)
+        XCTAssertFalse(app.buttons["Seman"].exists)
+        recents.tap()
+    }
+
     func testSearchRecordsRecentSearchesAndClears() throws {
         let app = launchPreviewApp(arguments: ["-UITestLibraryData"])
 

@@ -46,6 +46,58 @@ final class GenreTrackListModelTests: XCTestCase {
         )
     }
 
+    /// P-LIB-03: a cancelled row cannot lose its page and refresh retries preserve the loaded prefix.
+    func testGenrePagesSurviveCancelledRowsAndFailedRefreshes() async {
+        await forAll(cases: 25, { rng in
+            (Int.random(in: 3 ... 18, using: &rng), Int.random(in: 1 ... 5, using: &rng), Bool.random(using: &rng))
+        }) { input in
+            let (count, size, cancel) = input
+            let titles = (0 ..< count).map { String(format: "Song %02d", $0) }
+            let repository = SortFailingRepository(base: try self.makeRepository(jazzTitles: titles.reversed()), failingSort: .artistAscending)
+            let model = self.makeModel(repository, pageSize: size)
+            await model.reload()
+            for end in stride(from: size, to: count, by: size) {
+                let row = Task { await model.loadMoreIfNeeded(currentIndex: end - 1) }
+                if cancel { row.cancel() }
+                await row.value
+                let visible = Array(titles.prefix(end + size))
+                try require(model.tracks.map(\.title) == visible, "page missing or duplicated")
+                await repository.failNextRefresh()
+                await model.reload()
+                try require(model.refreshFailed && model.tracks.map(\.title) == visible, "failed refresh changed rows")
+                await model.loadMoreIfNeeded(currentIndex: visible.count - 1)
+                try require(model.tracks.map(\.title) == visible, "stale paging resumed before retry")
+                await model.reload()
+                try require(!model.refreshFailed && model.tracks.map(\.title) == visible, "retry lost a loaded page")
+            }
+            try require(model.tracks.map(\.title) == titles, "incomplete genre")
+        }
+    }
+
+    func testCancellationWhileLoadingAndRefreshingDoesNotDuplicateGenreRows() async {
+        await forAll(cases: 16, { rng in
+            (Int.random(in: 1 ... 4, using: &rng), Bool.random(using: &rng))
+        }) { input in
+            let (size, refresh) = input
+            let titles = (0 ..< size * 3).map { String(format: "Song %02d", $0) }
+            let held = self.expectation(description: "Genre page requested")
+            let repository = PageHoldingRepository(
+                base: try self.makeRepository(jazzTitles: titles.reversed()), onHold: { held.fulfill() }
+            )
+            let model = self.makeModel(repository, pageSize: size)
+            await model.reload()
+            let row = Task { await model.loadMoreIfNeeded(currentIndex: size - 1) }
+            await self.fulfillment(of: [held], timeout: 5)
+            row.cancel()
+            if refresh { await model.reload() }
+            await repository.releaseHeldPage()
+            await row.value
+            try require(model.tracks.map(\.title) == Array(titles.prefix(2 * size)), "cancelled caller lost or duplicated a page")
+            await model.loadMoreIfNeeded(currentIndex: 2 * size - 1)
+            try require(model.tracks.map(\.title) == titles, "paging did not resume at the next offset")
+        }
+    }
+
     func testFirstPageShowsOnlyTheGenreWithItsTotal() async throws {
         let model = makeModel(try makeRepository(jazzTitles: ["C", "A", "E", "B", "D"]))
 
@@ -242,6 +294,12 @@ private actor SortFailingRepository: LibraryRepository {
     struct Failure: Error {}
 
     private let base: SwiftDataLibraryRepository
+    private var rejectRefresh = false
+
+    func failNextRefresh() {
+        rejectRefresh = true
+    }
+
     private let failingSort: LibrarySortOption
 
     init(base: SwiftDataLibraryRepository, failingSort: LibrarySortOption) {
@@ -250,6 +308,11 @@ private actor SortFailingRepository: LibraryRepository {
     }
 
     func tracks(inGenre genre: String, page: Int, pageSize: Int, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        if page == 0 && rejectRefresh {
+            rejectRefresh = false
+            throw Failure()
+        }
+
         if sort == failingSort { throw Failure() }
         return try await base.tracks(inGenre: genre, page: page, pageSize: pageSize, sort: sort)
     }
