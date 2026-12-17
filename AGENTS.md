@@ -15,12 +15,12 @@ Correct playback, user-data safety, and existing work take priority over speed o
 
 ## Hard Stop Conditions
 
-Stop the affected operation and report the condition below; continue independent authorized work. Do not bypass the blocked requirement:
+Stop the affected operation and ask Keiran for the one approval or prerequisite it needs (exact package and version, entitlement, or command). Do not bypass the blocked requirement or build a substitute, stub or reduced version of the blocked part; continue only work that does not depend on it:
 
 - `Fonic HiFi.xcodeproj/project.pbxproj` or SwiftPM `Package.resolved` is missing or locally deleted. Do not restore, recreate, or substitute a sample project.
 - Required changes to signing, entitlements, App Groups, bundle identifiers, privacy declarations, deployment targets, dependencies, StoreKit, or CloudKit behavior lack explicit scope and review. Obtain the missing authority before the affected action; do not ask again for scope already approved.
 - A persistence, migration, import, or playback problem could only be "fixed" by deleting the user store, library, bookmarks, or imported media. Never do this.
-- A required tool (SwiftLint, SwiftFormat, an iOS 27 runtime) is missing. Report the affected check as `UNVERIFIED`; do not install or substitute tools.
+- A required tool (SwiftLint, SwiftFormat, an iOS 27 runtime) is missing. Report the affected check as `UNVERIFIED` and give the install command for Keiran to approve; do not install it yourself or ship a version that avoids needing it.
 
 ## Project Constraints
 
