@@ -89,6 +89,24 @@ public protocol LibraryRepository: Sendable {
         searchQuery: String?,
         sort: LibrarySortOption
     ) async throws -> Page<ArtistEntity>
+    /// When `includingTotals` is false, repositories may omit track counts,
+    /// play counts and duration. Callers must ignore those fields.
+    func albums(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption,
+        includingTotals: Bool
+    ) async throws -> Page<AlbumEntity>
+    /// When `includingTotals` is false, callers may still use album counts
+    /// but must ignore track and play counts.
+    func artists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption,
+        includingTotals: Bool
+    ) async throws -> Page<ArtistEntity>
     func playlists(
         page: Int,
         pageSize: Int,
@@ -136,6 +154,16 @@ public extension LibraryRepository {
 
     func artists(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<ArtistEntity> {
         try await artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: .titleAscending)
+    }
+
+    /// A store without a cheaper page loads the totals anyway.
+    func albums(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption, includingTotals _: Bool) async throws -> Page<AlbumEntity> {
+        try await albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    /// A store without a cheaper page loads the totals anyway.
+    func artists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption, includingTotals _: Bool) async throws -> Page<ArtistEntity> {
+        try await artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
     }
 
     func playlists(page: Int, pageSize: Int, searchQuery: String?) async throws -> Page<PlaylistEntity> {

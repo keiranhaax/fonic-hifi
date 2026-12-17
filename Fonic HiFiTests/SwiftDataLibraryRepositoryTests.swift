@@ -619,4 +619,161 @@ final class SwiftDataLibraryRepositoryTests: XCTestCase {
         XCTAssertEqual(last.items.map(\.title), ["Jazz 4"])
         XCTAssertFalse(last.hasMore)
     }
+
+    /// Three albums by two artists: album k holds tracks k and k + 3, each played
+    /// as many times as its index, and artist j makes the albums k with k % 2 == j.
+    private func makeTotalsLibrary() throws -> SwiftDataLibraryRepository {
+        let container = try makeInMemoryContainer()
+        let context = container.mainContext
+        let artists = (0 ..< 2).map { Artist(name: "Echo Artist \($0)") }
+        let albums = (0 ..< 3).map { Album(title: "Echo Album \($0)", albumArtist: artists[$0 % 2].name) }
+        artists.forEach(context.insert)
+        for (index, album) in albums.enumerated() {
+            album.artistRelation = artists[index % 2]
+            context.insert(album)
+        }
+        for index in 0 ..< 6 {
+            let album = albums[index % 3]
+            let track = Track(
+                url: URL(fileURLWithPath: "/tmp/totals-\(index).flac"), title: "Echo Track \(index)",
+                artist: album.albumArtist, album: album.title, audioFormat: "FLAC", duration: 60
+            )
+            track.playCount = index
+            track.albumRelation = album
+            track.artistRelation = album.artistRelation
+            context.insert(track)
+        }
+        try context.save()
+        return SwiftDataLibraryRepository(container: container)
+    }
+
+    /// Search and a filtered Library list page through the same albums and
+    /// artists. Only the Library pages carry track, play and duration totals;
+    /// both keep album counts.
+    func testSearchPagesLeaveOutTotalsThatFilteredLibraryPagesKeep() async throws {
+        let repository = try makeTotalsLibrary()
+        let configuration = LibraryPaginationConfiguration(pageSize: 1, prefetchThreshold: 1)
+        let library = LibraryViewModel(repository: repository, configuration: configuration)
+        let search = LibraryViewModel(repository: repository, configuration: configuration)
+        await library.refreshInBackground(section: .albums, query: "Echo", libraryRevision: 0)
+        await library.refreshInBackground(section: .artists, query: "Echo", libraryRevision: 0)
+        await search.search("Echo")
+        for _ in 0 ..< 2 {
+            for model in [library, search] {
+                await model.loadNextPageIfNeeded(section: .albums, currentItemIndex: .max, query: "Echo")
+                await model.loadNextPageIfNeeded(section: .artists, currentItemIndex: .max, query: "Echo")
+            }
+        }
+
+        XCTAssertTrue(library.sectionErrors.isEmpty)
+        XCTAssertTrue(search.sectionErrors.isEmpty)
+        XCTAssertEqual(library.albums.map(\.title), ["Echo Album 0", "Echo Album 1", "Echo Album 2"])
+        XCTAssertEqual(library.artists.map(\.name), ["Echo Artist 0", "Echo Artist 1"])
+        XCTAssertEqual(search.albums.map(\.id), library.albums.map(\.id))
+        XCTAssertEqual(search.artists.map(\.id), library.artists.map(\.id))
+        XCTAssertEqual(library.albums.map(\.trackCount), [2, 2, 2])
+        XCTAssertEqual(library.albums.map(\.playCount), [3, 5, 7])
+        XCTAssertEqual(library.albums.map(\.totalDuration), [120, 120, 120])
+        XCTAssertEqual(library.artists.map(\.trackCount), [4, 2])
+        XCTAssertEqual(library.artists.map(\.playCount), [10, 5])
+        XCTAssertEqual(library.artists.map(\.albumCount), [2, 1])
+        XCTAssertEqual(search.albums.map(\.trackCount), [0, 0, 0])
+        XCTAssertEqual(search.albums.map(\.playCount), [0, 0, 0])
+        XCTAssertEqual(search.albums.map(\.totalDuration), [nil, nil, nil])
+        XCTAssertEqual(search.artists.map(\.trackCount), [0, 0])
+        XCTAssertEqual(search.artists.map(\.playCount), [0, 0])
+        XCTAssertEqual(search.artists.map(\.albumCount), [2, 1])
+    }
+
+    /// A retried first or next page asks for what its list asked for: Search
+    /// leaves the totals out, the Library keeps them.
+    func testRetriedPagesKeepWhetherTheirListLoadsTotals() async throws {
+        let base = try makeTotalsLibrary()
+        for searches in [true, false] {
+            let repository = TotalsRecordingRepository(base: base)
+            let model = LibraryViewModel(repository: repository, configuration: .init(pageSize: 1, prefetchThreshold: 1))
+            await repository.failNextAlbumPage()
+            if searches {
+                await model.search("Echo")
+            } else {
+                await model.refreshInBackground(section: .albums, query: "Echo", libraryRevision: 0)
+            }
+            XCTAssertNotNil(model.error(for: .albums))
+            await model.retry(section: .albums)
+            await repository.failNextAlbumPage()
+            await model.loadNextPageIfNeeded(section: .albums, currentItemIndex: .max, query: "Echo")
+            XCTAssertNotNil(model.error(for: .albums))
+            await model.retry(section: .albums)
+
+            XCTAssertNil(model.error(for: .albums))
+            XCTAssertEqual(model.albums.map(\.title), ["Echo Album 0", "Echo Album 1"])
+            XCTAssertEqual(model.albums.map(\.trackCount), searches ? [0, 0] : [2, 2])
+            let requests = await repository.albumRequestsIncludingTotals
+            XCTAssertEqual(requests, Array(repeating: !searches, count: 4), searches ? "Search" : "Library")
+        }
+    }
+}
+
+/// Forwards to a real repository, records whether each album page asked for
+/// totals, and fails the next album page when told to.
+private actor TotalsRecordingRepository: LibraryRepository {
+    struct Failure: Error {}
+
+    private let base: SwiftDataLibraryRepository
+    private var failsNextAlbumPage = false
+    private(set) var albumRequestsIncludingTotals: [Bool] = []
+
+    init(base: SwiftDataLibraryRepository) {
+        self.base = base
+    }
+
+    func failNextAlbumPage() {
+        failsNextAlbumPage = true
+    }
+
+    func albums(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption, includingTotals: Bool) async throws -> Page<AlbumEntity> {
+        albumRequestsIncludingTotals.append(includingTotals)
+        if failsNextAlbumPage {
+            failsNextAlbumPage = false
+            throw Failure()
+        }
+        return try await base.albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort, includingTotals: includingTotals)
+    }
+
+    func albums(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<AlbumEntity> {
+        try await albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort, includingTotals: true)
+    }
+
+    func artists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption, includingTotals: Bool) async throws -> Page<ArtistEntity> {
+        try await base.artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort, includingTotals: includingTotals)
+    }
+
+    func artists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<ArtistEntity> {
+        try await base.artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func tracks(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        try await base.tracks(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func playlists(page: Int, pageSize: Int, searchQuery: String?, sort: LibrarySortOption) async throws -> Page<PlaylistEntity> {
+        try await base.playlists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort)
+    }
+
+    func tracks(inAlbum albumId: UUID) async throws -> [TrackEntity] { try await base.tracks(inAlbum: albumId) }
+    func album(id: UUID) async throws -> AlbumEntity? { try await base.album(id: id) }
+    func artist(id: UUID) async throws -> ArtistEntity? { try await base.artist(id: id) }
+    func albums(by artist: String) async throws -> [AlbumEntity] { try await base.albums(by: artist) }
+    func tracks(by artist: String) async throws -> [TrackEntity] { try await base.tracks(by: artist) }
+    func recentAdditions(limit: Int) async throws -> [TrackEntity] { try await base.recentAdditions(limit: limit) }
+    func libraryStatistics() async throws -> LibraryStatisticsEntity { try await base.libraryStatistics() }
+    func uniqueGenres() async throws -> [String] { try await base.uniqueGenres() }
+    func track(id: UUID) async throws -> TrackEntity? { try await base.track(id: id) }
+    func lyrics(forTrack id: UUID) async throws -> String? { try await base.lyrics(forTrack: id) }
+    func tracks(inGenre genre: String, page: Int, pageSize: Int, sort: LibrarySortOption) async throws -> Page<TrackEntity> {
+        try await base.tracks(inGenre: genre, page: page, pageSize: pageSize, sort: sort)
+    }
+    func allTracks(searchQuery: String?, sort: LibrarySortOption) async throws -> [TrackEntity] {
+        try await base.allTracks(searchQuery: searchQuery, sort: sort)
+    }
 }

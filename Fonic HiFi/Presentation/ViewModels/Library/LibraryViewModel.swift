@@ -61,6 +61,9 @@ final class LibraryViewModel: ObservableObject {
         let sort: LibrarySortOption
         /// `nil` when the caller does not track library revisions.
         let libraryRevision: UInt64?
+        /// False for Search, whose album and artist rows show no track, play
+        /// or duration totals, so its pages skip computing them.
+        var includesTotals = true
 
         var identity: ContentIdentity {
             ContentIdentity(query: query, sort: sort)
@@ -275,15 +278,17 @@ final class LibraryViewModel: ObservableObject {
         resetErrors()
     }
 
+    /// Loads every section's first page for the Search tab. Its pages, their
+    /// next pages and retries leave out album and artist totals.
     func search(_ query: String) async {
         guard !Task.isCancelled else { return }
         clearSearch()
         guard let query = normalized(query) else { return }
         for section in Section.allCases { sortOptions[section] = .titleAscending }
-        async let tracks: Void = refresh(section: .tracks, query: query)
-        async let albums: Void = refresh(section: .albums, query: query)
-        async let artists: Void = refresh(section: .artists, query: query)
-        async let playlists: Void = refresh(section: .playlists, query: query)
+        async let tracks: Void = loadSearchResults(section: .tracks, query: query)
+        async let albums: Void = loadSearchResults(section: .albums, query: query)
+        async let artists: Void = loadSearchResults(section: .artists, query: query)
+        async let playlists: Void = loadSearchResults(section: .playlists, query: query)
         _ = await (tracks, albums, artists, playlists)
     }
 
@@ -329,12 +334,20 @@ final class LibraryViewModel: ObservableObject {
 
     // MARK: - Internal Fetching
 
+    /// A reload, retry or sort change keeps whether the section's items carry totals.
     private func target(for section: Section, query: String?) -> RequestTarget {
         RequestTarget(
             query: query?.isEmpty == true ? nil : query,
             sort: currentSort(for: section),
-            libraryRevision: libraryRevision
+            libraryRevision: libraryRevision,
+            includesTotals: (pendingTargets[section] ?? state(for: section).loaded)?.includesTotals ?? true
         )
+    }
+
+    private func loadSearchResults(section: Section, query: String) async {
+        var target = target(for: section, query: query)
+        target.includesTotals = false
+        await loadFirstPage(section: section, target: target)
     }
 
     /// Replaces the section's items with a fresh first page. A refresh of the
@@ -365,6 +378,7 @@ final class LibraryViewModel: ObservableObject {
     /// Requests `pageCount` configured pages starting at `page`.
     private func request(section: Section, target: RequestTarget, page: Int, pageCount: Int) async {
         let repository = repository
+        let includesTotals = target.includesTotals
         switch section {
         case .tracks:
             let load: PageLoader<TrackEntity> = { page, pageSize, query, sort in
@@ -373,12 +387,12 @@ final class LibraryViewModel: ObservableObject {
             await request(section: section, state: \.trackState, published: \.tracks, target: target, page: page, pageCount: pageCount, load: load)
         case .albums:
             let load: PageLoader<AlbumEntity> = { page, pageSize, query, sort in
-                try await repository.albums(page: page, pageSize: pageSize, searchQuery: query, sort: sort)
+                try await repository.albums(page: page, pageSize: pageSize, searchQuery: query, sort: sort, includingTotals: includesTotals)
             }
             await request(section: section, state: \.albumState, published: \.albums, target: target, page: page, pageCount: pageCount, load: load)
         case .artists:
             let load: PageLoader<ArtistEntity> = { page, pageSize, query, sort in
-                try await repository.artists(page: page, pageSize: pageSize, searchQuery: query, sort: sort)
+                try await repository.artists(page: page, pageSize: pageSize, searchQuery: query, sort: sort, includingTotals: includesTotals)
             }
             await request(section: section, state: \.artistState, published: \.artists, target: target, page: page, pageCount: pageCount, load: load)
         case .playlists:

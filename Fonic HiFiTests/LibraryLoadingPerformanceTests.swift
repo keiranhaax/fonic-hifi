@@ -90,9 +90,6 @@ final class LibraryLoadingPerformanceTests: XCTestCase {
         func firstPage(_ prefix: String, of count: Int) -> [String] {
             Array((0 ..< count).map { "\(prefix) \($0)" }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.prefix(25))
         }
-        func fixtureIndex(_ title: String) -> Int {
-            Int(title.split(separator: " ").last ?? "") ?? -1
-        }
         func moreResults() -> [Bool] {
             [.tracks, .albums, .artists, .playlists].map { search.hasMoreResults(in: $0) }
         }
@@ -106,19 +103,7 @@ final class LibraryLoadingPerformanceTests: XCTestCase {
             let broad = await latency("Scale")
             XCTAssertEqual(search.tracks.map(\.title), (0 ..< 25).map { String(format: "Scale Track %05d", $0) })
             XCTAssertEqual(search.albums.map(\.title), expectedAlbums)
-            for album in search.albums {
-                let index = fixtureIndex(album.title)
-                XCTAssertEqual(album.trackCount, 100, album.title)
-                XCTAssertEqual(album.playCount, 100 * (index % 5), album.title)
-                XCTAssertEqual(album.totalDuration, 18_000, album.title)
-            }
             XCTAssertEqual(search.artists.map(\.name), expectedArtists)
-            for artist in search.artists {
-                let index = fixtureIndex(artist.name)
-                XCTAssertEqual(artist.trackCount, 200, artist.name)
-                XCTAssertEqual(artist.playCount, 200 * (index % 5), artist.name)
-                XCTAssertEqual(artist.albumCount, 2, artist.name)
-            }
             XCTAssertEqual(search.playlists.map(\.name), ["Scale Mix"])
             XCTAssertEqual(moreResults(), [true, true, true, false])
 
@@ -136,6 +121,37 @@ final class LibraryLoadingPerformanceTests: XCTestCase {
         attachment.name = "SearchLatency"
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    /// The Library tab's album and artist pages, with and without a filter,
+    /// carry the per-entity totals its rows and detail views show. Not timed:
+    /// the Search rows show none of these values, so the latency benchmark
+    /// leaves them to this test.
+    func testLibraryPagesCarryCollectionTotals() async throws {
+        let manager = try makeTenThousandTrackLibrary()
+        let library = LibraryViewModel(repository: manager.makeLibraryRepository())
+        func fixtureIndex(_ title: String) -> Int {
+            Int(title.split(separator: " ").last ?? "") ?? -1
+        }
+        for query in [nil, "Scale"] as [String?] {
+            await library.refreshInBackground(section: .albums, query: query, libraryRevision: 0)
+            await library.refreshInBackground(section: .artists, query: query, libraryRevision: 0)
+            XCTAssertTrue(library.sectionErrors.isEmpty)
+            XCTAssertEqual(library.albums.count, 100)
+            XCTAssertEqual(library.artists.count, 50)
+            for album in library.albums {
+                let index = fixtureIndex(album.title)
+                XCTAssertEqual(album.trackCount, 100, album.title)
+                XCTAssertEqual(album.playCount, 100 * (index % 5), album.title)
+                XCTAssertEqual(album.totalDuration, 18_000, album.title)
+            }
+            for artist in library.artists {
+                let index = fixtureIndex(artist.name)
+                XCTAssertEqual(artist.trackCount, 200, artist.name)
+                XCTAssertEqual(artist.playCount, 200 * (index % 5), artist.name)
+                XCTAssertEqual(artist.albumCount, 2, artist.name)
+            }
+        }
     }
 
     private func record<Result>(_ name: String, operation: () async throws -> Result) async rethrows -> Result {

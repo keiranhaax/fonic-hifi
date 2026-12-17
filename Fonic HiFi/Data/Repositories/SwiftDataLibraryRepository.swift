@@ -58,6 +58,16 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         searchQuery: String?,
         sort: LibrarySortOption = .titleAscending
     ) async throws -> Page<AlbumEntity> {
+        try await albums(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort, includingTotals: true)
+    }
+
+    public func albums(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption,
+        includingTotals: Bool
+    ) async throws -> Page<AlbumEntity> {
         let context = try makeContext()
         var descriptor = FetchDescriptor<Album>(sortBy: albumSortDescriptors(for: sort))
 
@@ -71,7 +81,7 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
             pageSize: pageSize,
         )
         let result = try fetch.execute(in: context)
-        let mapped = try albumEntities(result.items, in: context)
+        let mapped = try albumEntities(result.items, includingTotals: includingTotals, in: context)
         return Page(items: mapped, hasMore: result.hasMore, nextPage: page + 1)
     }
 
@@ -80,6 +90,16 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         pageSize: Int,
         searchQuery: String?,
         sort: LibrarySortOption = .titleAscending
+    ) async throws -> Page<ArtistEntity> {
+        try await artists(page: page, pageSize: pageSize, searchQuery: searchQuery, sort: sort, includingTotals: true)
+    }
+
+    public func artists(
+        page: Int,
+        pageSize: Int,
+        searchQuery: String?,
+        sort: LibrarySortOption,
+        includingTotals: Bool
     ) async throws -> Page<ArtistEntity> {
         let context = try makeContext()
         var descriptor = FetchDescriptor<Artist>(sortBy: artistSortDescriptors(for: sort))
@@ -95,7 +115,7 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
             pageSize: pageSize,
         )
         let result = try fetch.execute(in: context)
-        let mapped = try artistEntities(result.items, in: context)
+        let mapped = try artistEntities(result.items, includingTotals: includingTotals, in: context)
         return Page(items: mapped, hasMore: result.hasMore, nextPage: page + 1)
     }
 
@@ -372,17 +392,22 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
         return totals
     }
 
-    private func albumEntities(_ albums: [Album], in context: ModelContext) throws -> [AlbumEntity] {
+    /// Without `includingTotals` the albums' tracks are not read, and the
+    /// entities report no tracks, plays or duration.
+    private func albumEntities(_ albums: [Album], includingTotals: Bool = true, in context: ModelContext) throws -> [AlbumEntity] {
         guard !albums.isEmpty else { return [] }
         let ids = albums.map(\.id)
-        let totals = try trackTotals(
-            in: context,
-            predicate: #Predicate { track in
-                if let album = track.albumRelation { ids.contains(album.id) } else { false }
-            },
-            relationship: \Track.albumRelation,
-            groupID: { $0.albumRelation?.id }
-        )
+        var totals: [UUID: TrackTotals] = [:]
+        if includingTotals {
+            totals = try trackTotals(
+                in: context,
+                predicate: #Predicate { track in
+                    if let album = track.albumRelation { ids.contains(album.id) } else { false }
+                },
+                relationship: \Track.albumRelation,
+                groupID: { $0.albumRelation?.id }
+            )
+        }
         return albums.map { album in
             let total = totals[album.id, default: (0, 0, 0)]
             return AlbumEntity(
@@ -391,22 +416,27 @@ public actor SwiftDataLibraryRepository: LibraryRepository {
                 dateAdded: album.dateAdded, playCount: total.plays, label: album.label,
                 notes: album.notes, genre: album.primaryGenre,
                 releaseType: album.releaseType == .unknown ? nil : album.releaseType.rawValue,
-                producer: album.producer, totalDuration: total.duration
+                producer: album.producer, totalDuration: includingTotals ? total.duration : nil
             )
         }
     }
 
-    private func artistEntities(_ artists: [Artist], in context: ModelContext) throws -> [ArtistEntity] {
+    /// Without `includingTotals` the artists' tracks are not read, and the
+    /// entities report no tracks or plays.
+    private func artistEntities(_ artists: [Artist], includingTotals: Bool = true, in context: ModelContext) throws -> [ArtistEntity] {
         guard !artists.isEmpty else { return [] }
         let ids = artists.map(\.id)
-        let totals = try trackTotals(
-            in: context,
-            predicate: #Predicate { track in
-                if let artist = track.artistRelation { ids.contains(artist.id) } else { false }
-            },
-            relationship: \Track.artistRelation,
-            groupID: { $0.artistRelation?.id }
-        )
+        var totals: [UUID: TrackTotals] = [:]
+        if includingTotals {
+            totals = try trackTotals(
+                in: context,
+                predicate: #Predicate { track in
+                    if let artist = track.artistRelation { ids.contains(artist.id) } else { false }
+                },
+                relationship: \Track.artistRelation,
+                groupID: { $0.artistRelation?.id }
+            )
+        }
         return artists.map { artist in
             let representative = artist.albums.first
             let total = totals[artist.id, default: (0, 0, 0)]
