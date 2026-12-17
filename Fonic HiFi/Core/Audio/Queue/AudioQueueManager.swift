@@ -8,14 +8,11 @@
 import Combine
 import Foundation
 import Observation
-import OSLog
 
 /// Main actor class that manages the audio playback queue
 @MainActor
 @Observable
 public final class AudioQueueManager: AudioQueue {
-    private let logger = Log.logger(.audioQueueManager)
-
     // MARK: - Published Properties
 
     /// All tracks in the queue

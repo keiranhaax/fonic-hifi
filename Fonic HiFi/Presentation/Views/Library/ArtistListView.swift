@@ -16,7 +16,6 @@ struct ArtistDetailView: View {
     var onShuffle: (([Track]) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
-    @Environment(\.dataManager) private var dataManager
     @EnvironmentObject private var audioEngine: AudioEngineFacade
     @Query private var albums: [Album]
     @Query private var tracks: [Track]

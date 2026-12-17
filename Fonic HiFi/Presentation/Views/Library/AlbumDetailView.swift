@@ -11,7 +11,6 @@ struct AlbumDetailView: View {
 
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
-    @Environment(\.dataManager) private var dataManager
     @Environment(\.dismiss) private var dismiss
     @State private var refreshedAlbum: AlbumEntity?
     @Environment(\.colorScheme) private var colorScheme

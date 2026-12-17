@@ -17,8 +17,6 @@ struct TechnicalReadout: Equatable {
     /// the playback lossless; otherwise it names the source.
     let pathIsLosslessAtSourceRate: Bool
 
-    var codec: String? { format }
-
     init(
         currentTrack: PlayableTrackSnapshot?,
         signalPath: SignalPathSnapshot?
@@ -88,13 +86,6 @@ struct TechnicalReadout: Equatable {
         return outputRate == sourceRate
     }
 
-    static func make(
-        currentTrack: PlayableTrackSnapshot?,
-        signalPath: SignalPathSnapshot?
-    ) -> Self {
-        Self(currentTrack: currentTrack, signalPath: signalPath)
-    }
-
     func string(
         locale: Locale = .current,
         bundle: Bundle = .main
@@ -132,8 +123,6 @@ struct TechnicalReadout: Equatable {
         guard !components.isEmpty else { return nil }
         return components.joined(separator: " · ")
     }
-
-    var text: String? { string() }
 
     /// Lossless tier for the visible quality badge, or `nil` for lossy or
     /// unknown sources. Hi-Res matches the library's quality labels: lossless

@@ -206,17 +206,6 @@ enum LocalizedFormatters {
         )
     }
 
-    static func gainNumber(
-        _ decibels: Float,
-        locale: Locale = .current
-    ) -> String {
-        Double(decibels).formatted(
-            .number
-                .precision(.fractionLength(1))
-                .locale(locale)
-        )
-    }
-
     static func gainAccessibilityValue(
         _ decibels: Float,
         locale: Locale = .current,
@@ -260,21 +249,6 @@ enum LocalizedFormatters {
             bundle: bundle,
             locale: locale,
             comment: "Artist and album metadata; translators may reorder placeholders and punctuation"
-        )
-    }
-
-    static func titleArtist(
-        title: String,
-        artist: String,
-        locale: Locale = .current,
-        bundle: Bundle = .main
-    ) -> String {
-        guard !artist.isEmpty else { return title }
-        return String(
-            localized: "\(title) • \(artist)",
-            bundle: bundle,
-            locale: locale,
-            comment: "Track title and artist metadata; translators may reorder placeholders and punctuation"
         )
     }
 

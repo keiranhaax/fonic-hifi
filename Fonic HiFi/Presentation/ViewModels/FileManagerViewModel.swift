@@ -162,10 +162,6 @@ final class FileManagerViewModel {
         isRootDirectory ? nil : currentDirectory.lastPathComponent
     }
 
-    var managedMediaRoot: URL {
-        FileSystemService.managedMediaRoot(for: rootDirectory)
-    }
-
     func isLibraryManaged(_ item: FileItem) -> Bool {
         isLibraryManaged(item.url)
     }

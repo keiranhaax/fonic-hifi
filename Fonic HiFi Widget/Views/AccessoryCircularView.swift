@@ -14,7 +14,6 @@ import WidgetKit
 /// Adapts for StandBy mode with thicker strokes for visibility
 struct AccessoryCircularView: View {
     @Environment(\.showsWidgetContainerBackground) private var showsBackground
-    @Environment(\.widgetRenderingMode) private var renderingMode
 
     let entry: NowPlayingEntry
 

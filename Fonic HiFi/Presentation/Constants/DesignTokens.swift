@@ -56,7 +56,5 @@ enum DesignTokens {
         static let large: CGFloat = 16
         static let xLarge: CGFloat = 24
         static let section: CGFloat = 32
-        static let horizontal: CGFloat = 12
-        static let vertical: CGFloat = 16
     }
 }

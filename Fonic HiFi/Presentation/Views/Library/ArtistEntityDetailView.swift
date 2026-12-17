@@ -11,7 +11,6 @@ struct ArtistEntityDetailView: View {
     let onPlayAlbum: ([TrackEntity], Bool) -> Void
     @Environment(\.locale) private var locale
     @Environment(\.artworkRevision) private var artworkRevision
-    @Environment(\.dataManager) private var dataManager
     @Environment(\.dismiss) private var dismiss
     @State private var refreshedArtist: ArtistEntity?
     @EnvironmentObject private var audioEngine: AudioEngineFacade

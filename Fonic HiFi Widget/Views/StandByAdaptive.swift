@@ -100,11 +100,6 @@ struct StandBySizes {
         showsBackground ? 24 : 32
     }
 
-    /// Progress bar height
-    var progressHeight: CGFloat {
-        showsBackground ? 4 : 6
-    }
-
     /// Standard spacing
     var spacing: CGFloat {
         showsBackground ? 8 : 12
