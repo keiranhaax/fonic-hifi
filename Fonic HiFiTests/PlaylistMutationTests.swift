@@ -5,6 +5,123 @@ import XCTest
 
 @MainActor
 final class PlaylistMutationTests: XCTestCase {
+    func testPopulatedDraftReopensWithExactDisplayOrderAndMembership() async throws {
+        let url = try makeStoreURL()
+        let saved: PlaylistMutationSnapshot
+        let order: [UUID]
+        do {
+            let container = try makeContainer(at: url)
+            let tracks = ["First", "Second", "Third"].map { makeTrack(title: $0) }
+            for track in tracks { container.mainContext.insert(track) }
+            try container.mainContext.save()
+            let actor = TrackDataActor(modelContainer: container)
+            order = [tracks[2].id, tracks[0].id, tracks[1].id]
+            saved = try await actor.createPopulatedPlaylist(
+                name: "  Night  ",
+                description: "  After dark  ",
+                entries: order.map { PlaylistDraftEntry(id: $0, origin: .picked) }
+            )
+            XCTAssertEqual(saved.tracks.map(\.id), order)
+            XCTAssertFalse(saved.isSmart)
+            XCTAssertEqual(saved.name, "Night")
+            XCTAssertEqual(saved.playlistDescription, "After dark")
+        }
+        let reopened = try makeContainer(at: url)
+        let actor = TrackDataActor(modelContainer: reopened)
+        let snapshot = try await actor.playlistSnapshot(playlistID: saved.id)
+        XCTAssertEqual(snapshot, saved)
+        let playlists = try reopened.mainContext.fetch(FetchDescriptor<Playlist>())
+        XCTAssertEqual(playlists.count, 1)
+        let playlist = try XCTUnwrap(playlists.first)
+        XCTAssertEqual(playlist.trackIds, order)
+        XCTAssertEqual(Set(playlist.tracks.map(\.id)), Set(order))
+        XCTAssertTrue(playlist.tracks.allSatisfy { $0.playlists.map(\.id) == [saved.id] })
+    }
+
+    func testUnavailablePickBlocksSaveButHandReAddSucceedsAndUndoRestoresCheck() async throws {
+        let container = try makeInMemoryContainer()
+        let track = makeTrack(title: "Pick")
+        container.mainContext.insert(track)
+        try container.mainContext.save()
+        let actor = TrackDataActor(modelContainer: container)
+        let pool = try await actor.playlistCandidates(for: PlaylistRequest(.init()))
+        let picked = try pool.select().tracks.map { PlaylistDraftEntry(id: $0.id, origin: .picked) }
+        track.unavailableCheckCount = 1
+        try container.mainContext.save()
+        await assertRejected(actor, entries: picked, expected: .pickedTrackUnavailable(track.id))
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<Playlist>()), 0)
+
+        let manual = [PlaylistDraftEntry(id: track.id, origin: .manual)]
+        let saved = try await actor.createPopulatedPlaylist(name: "Manual", description: "  ", entries: manual)
+        XCTAssertEqual(saved.tracks.map(\.id), [track.id])
+        XCTAssertNil(saved.playlistDescription)
+        await assertRejected(actor, entries: picked, expected: .pickedTrackUnavailable(track.id))
+        XCTAssertEqual(try ModelContext(container).fetchCount(FetchDescriptor<Playlist>()), 1)
+    }
+
+    func testValidationAndRecoveryModeNeverInsertPartialDrafts() async throws {
+        let container = try makeInMemoryContainer()
+        let actor = TrackDataActor(modelContainer: container)
+        let readOnly = TrackDataActor(modelContainer: container, mutationPolicy: .readOnly)
+        let kept = makeTrack(title: "Kept")
+        let lost = makeTrack(title: "Lost")
+        container.mainContext.insert(kept)
+        container.mainContext.insert(lost)
+        try container.mainContext.save()
+        let picked = PlaylistDraftEntry(id: kept.id, origin: .picked)
+        let manual = PlaylistDraftEntry(id: lost.id, origin: .manual)
+        container.mainContext.delete(lost)
+        try container.mainContext.save()
+        await assertRejected(readOnly, entries: [picked], expected: .readOnly)
+        await assertRejected(actor, entries: [picked], name: "  ", expected: .emptyName)
+        await assertRejected(actor, entries: [], expected: .emptyTracks)
+        await assertRejected(actor, entries: [picked, manual], expected: .missingTrack(manual.id))
+        await assertRejected(actor, entries: [picked, .init(id: picked.id, origin: .manual)], expected: .duplicateTrack(picked.id))
+        let context = ModelContext(container)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<Playlist>()).isEmpty)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<Track>()).allSatisfy { $0.playlists.isEmpty })
+    }
+
+    func testRejectedStoreWriteLeavesNoPlaylistOrInverse() async throws {
+        let url = try makeStoreURL()
+        let entry: PlaylistDraftEntry
+        do {
+            let container = try makeContainer(at: url)
+            let track = makeTrack(title: "Survivor")
+            container.mainContext.insert(track)
+            try container.mainContext.save()
+            entry = PlaylistDraftEntry(id: track.id, origin: .picked)
+        }
+        do {
+            // Normal actor permissions, but the store itself rejects the write.
+            let container = try makeContainer(at: url, allowsSave: false)
+            let actor = TrackDataActor(modelContainer: container)
+            await assertRejected(actor, entries: [entry], expected: .writeFailed)
+        }
+        let reopened = try makeContainer(at: url)
+        let context = reopened.mainContext
+        XCTAssertTrue(try context.fetch(FetchDescriptor<Playlist>()).isEmpty)
+        let track = try XCTUnwrap(context.fetch(FetchDescriptor<Track>()).first)
+        XCTAssertEqual(track.id, entry.id)
+        XCTAssertTrue(track.playlists.isEmpty)
+    }
+
+    private func assertRejected(
+        _ actor: TrackDataActor,
+        entries: [PlaylistDraftEntry],
+        name: String = "Draft",
+        expected: PlaylistDraftSaveError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        do {
+            _ = try await actor.createPopulatedPlaylist(name: name, description: nil, entries: entries)
+            XCTFail("Unexpected playlist creation", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error, expected, file: file, line: line)
+        }
+    }
+
     func testCreateAddReorderAndRemoveSurviveStoreRelaunch() async throws {
         let storeURL = try makeStoreURL()
         let firstTrackID: UUID
@@ -275,13 +392,13 @@ final class PlaylistMutationTests: XCTestCase {
         return directory.appendingPathComponent("Library.store")
     }
 
-    private func makeContainer(at storeURL: URL) throws -> ModelContainer {
+    private func makeContainer(at storeURL: URL, allowsSave: Bool = true) throws -> ModelContainer {
         let schema = Schema(versionedSchema: SchemaV3.self)
         let configuration = ModelConfiguration(
             "PlaylistMutationFixture",
             schema: schema,
             url: storeURL,
-            allowsSave: true,
+            allowsSave: allowsSave,
             cloudKitDatabase: .none
         )
         return try ModelContainer(

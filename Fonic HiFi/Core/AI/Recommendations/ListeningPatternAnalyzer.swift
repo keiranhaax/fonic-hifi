@@ -70,13 +70,24 @@ public enum ListeningPatternAnalyzer {
         let weekdayCount = sessions.filter { (2...6).contains($0.dayOfWeek) }.count
         let weekendCount = sessions.count - weekdayCount
 
+        // Shares rounded to tens: one more play rarely changes the summary,
+        // so it rarely changes the prompt the recommendation cache keys on.
         var context = "User listening patterns:\n"
         context += "- Prefers \(dominantTimePeriod(morning: morningCount, afternoon: afternoonCount, evening: eveningCount, night: nightCount)) listening\n"
-        context += "- Average completion: \(Int(avgCompletion * 100))%\n"
-        context += "- Completed \(completedCount) tracks, skipped \(skippedCount)\n"
+        context += "- Average completion: about \(roundedToTen(avgCompletion * 100))%\n"
+        context += "- Completed about \(roundedShare(completedCount, of: sessions.count))% of recent tracks, "
+            + "skipped about \(roundedShare(skippedCount, of: sessions.count))%\n"
         context += "- \(weekdayCount > weekendCount ? "Mostly weekday" : "Mostly weekend") listener\n"
 
         return context
+    }
+
+    private static func roundedToTen(_ percent: Double) -> Int {
+        Int((percent / 10).rounded()) * 10
+    }
+
+    private static func roundedShare(_ count: Int, of total: Int) -> Int {
+        roundedToTen(Double(count) / Double(max(total, 1)) * 100)
     }
 
     private static func dominantTimePeriod(morning: Int, afternoon: Int, evening: Int, night: Int) -> String {
@@ -109,13 +120,23 @@ public enum ListeningPatternAnalyzer {
                 "genre=\(genre)",
                 "year=\(year)",
                 "favorite=\(favorite)",
-                "plays=\(candidate.playCount)",
+                "plays=\(playCountBucket(candidate.playCount))",
                 "lastPlayed=\(recencyDescription(for: candidate.lastPlayed))",
                 "recentlyPlayed=\(recentlyPlayed)",
             ]
             context += "- \(candidate.token): \(fields.joined(separator: "; "))\n"
         }
         return context
+    }
+
+    /// Play counts in a few buckets, so one more play rarely changes the prompt.
+    static func playCountBucket(_ playCount: Int) -> String {
+        switch playCount {
+        case ..<1: "0"
+        case 1 ..< 5: "1-4"
+        case 5 ..< 20: "5-19"
+        default: "20+"
+        }
     }
 
     private static func recencyDescription(for date: Date?) -> String {

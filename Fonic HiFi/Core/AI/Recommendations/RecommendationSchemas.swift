@@ -9,7 +9,7 @@ struct GeneratedTimeBasedGreeting: Sendable {
     @Guide(description: "Candidate tokens that match the time of day mood", .count(5))
     var candidateTokens: [String]
 
-    @Guide(description: "A brief description of the mood or theme")
+    @Guide(description: "A short title for the mix's mood, at most 14 characters")
     var moodDescription: String
 }
 
@@ -19,17 +19,22 @@ public struct TimeBasedGreeting: Sendable {
     public var trackIDs: [UUID]
     public var moodDescription: String
     public var source: RecommendationSource
+    /// The tracks the model itself chose, in its order. Validation fills the
+    /// rest of `trackIDs` locally, so only these count as model picks.
+    public var modelPickedTrackIDs: [UUID]
 
     public init(
         greeting: String,
         trackIDs: [UUID],
         moodDescription: String,
-        source: RecommendationSource = .local
+        source: RecommendationSource = .local,
+        modelPickedTrackIDs: [UUID] = []
     ) {
         self.greeting = greeting
         self.trackIDs = trackIDs
         self.moodDescription = moodDescription
         self.source = source
+        self.modelPickedTrackIDs = modelPickedTrackIDs
     }
 }
 

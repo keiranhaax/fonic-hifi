@@ -57,7 +57,7 @@ public actor TrackDataActor {
     private var mutationPolicy: DataMutationPolicy = .normal
     private var isCheckingMissingFiles = false
     private let logger = Log.logger(.dataTrackActor)
-    private let unknownArtistName = "Unknown Artist"
+    let unknownArtistName = "Unknown Artist"
     private let unknownAlbumTitle = "Unknown Album"
 
     public init(
@@ -1175,9 +1175,24 @@ public actor TrackDataActor {
 
     // MARK: - AI Recommendations Support
 
-    /// Return a bounded, relevance-oriented set of available tracks for local recommendations.
+    /// Surprise Me takes available tracks round-robin from favorites, most played,
+    /// recent additions and unplayed tracks, skipping duplicate IDs.
     public func getRecommendationCandidates(limit: Int) throws -> [RecommendationCandidateData] {
+        try recommendationPool(limit: limit, forHomeMix: false)
+    }
+
+    /// Home favors older or unplayed tracks by distinct artists, retaining
+    /// each known artist from the round-robin shortlist before adding repeats.
+    public func getHomeMixCandidates(limit: Int) throws -> [RecommendationCandidateData] {
+        let pool = try recommendationPool(limit: limit, forHomeMix: true)
+        try Task.checkCancellation()
+        return recommendationShortlist(from: pool, limit: limit, now: .now)
+    }
+
+    /// Only Home needs the rest of the four bounded reads and stable ties for its cache.
+    func recommendationPool(limit: Int, forHomeMix: Bool) throws -> [RecommendationCandidateData] {
         guard limit > 0 else { return [] }
+        let tieBreak = forHomeMix ? [SortDescriptor(\Track.id)] : []
 
         let favorites = try fetchRecommendationTracks(
             predicate: #Predicate<Track> { track in
@@ -1186,7 +1201,7 @@ public actor TrackDataActor {
             sortBy: [
                 SortDescriptor(\Track.playCount, order: .reverse),
                 SortDescriptor(\Track.dateAdded, order: .reverse)
-            ],
+            ] + tieBreak,
             limit: limit
         )
         try Task.checkCancellation()
@@ -1198,7 +1213,7 @@ public actor TrackDataActor {
             sortBy: [
                 SortDescriptor(\Track.playCount, order: .reverse),
                 SortDescriptor(\Track.dateAdded, order: .reverse)
-            ],
+            ] + tieBreak,
             limit: limit
         )
         try Task.checkCancellation()
@@ -1207,7 +1222,7 @@ public actor TrackDataActor {
             predicate: #Predicate<Track> { track in
                 track.unavailableCheckCount == 0
             },
-            sortBy: [SortDescriptor(\Track.dateAdded, order: .reverse)],
+            sortBy: [SortDescriptor(\Track.dateAdded, order: .reverse)] + tieBreak,
             limit: limit
         )
         try Task.checkCancellation()
@@ -1216,7 +1231,7 @@ public actor TrackDataActor {
             predicate: #Predicate<Track> { track in
                 track.unavailableCheckCount == 0 && track.playCount == 0
             },
-            sortBy: [SortDescriptor(\Track.dateAdded)],
+            sortBy: [SortDescriptor(\Track.dateAdded)] + tieBreak,
             limit: limit
         )
 
@@ -1224,9 +1239,10 @@ public actor TrackDataActor {
         var bucketIndices = Array(repeating: 0, count: buckets.count)
         var seenTrackIDs = Set<UUID>()
         var candidates: [RecommendationCandidateData] = []
-        candidates.reserveCapacity(limit)
+        candidates.reserveCapacity(buckets.reduce(0) { $0 + $1.count })
 
-        while candidates.count < limit {
+        while true {
+            try Task.checkCancellation()
             var addedCandidate = false
 
             for bucketIndex in buckets.indices {
@@ -1237,17 +1253,65 @@ public actor TrackDataActor {
                     guard seenTrackIDs.insert(track.id).inserted else { continue }
 
                     candidates.append(RecommendationCandidateData(track: track))
+                    if !forHomeMix, candidates.count == limit { return candidates }
                     addedCandidate = true
                     break
                 }
-
-                if candidates.count == limit { break }
             }
 
             if !addedCandidate { break }
         }
 
         return candidates
+    }
+
+    /// Admit new artists only into spare slots. An original artist with no
+    /// older track gets a recent pick before repeats fill the remaining slots.
+    nonisolated func recommendationShortlist(
+        from pool: [RecommendationCandidateData], limit: Int, now: Date
+    ) -> [RecommendationCandidateData] {
+        guard limit > 0 else { return [] }
+        let cutoff = now.addingTimeInterval(-7 * 86_400)
+        let unknown = PlaylistRequest.key(unknownArtistName)
+        let originalArtists = Set(pool.prefix(limit).map { PlaylistRequest.key($0.artist) }).subtracting(["", unknown])
+        var spareSlots = limit - originalArtists.count
+        var seen = Set<String>()
+        var first: [RecommendationCandidateData] = []
+        var repeats: [RecommendationCandidateData] = []
+        var recent: [(track: RecommendationCandidateData, artist: String)] = []
+        for track in pool {
+            let key = PlaylistRequest.key(track.artist)
+            let artist = key == unknown ? "" : key
+            if let lastPlayed = track.lastPlayed, lastPlayed >= cutoff {
+                recent.append((track, artist))
+            } else if !artist.isEmpty, seen.insert(artist).inserted {
+                if !originalArtists.contains(artist) {
+                    guard spareSlots > 0 else { continue }
+                    spareSlots -= 1
+                }
+                first.append(track)
+            } else {
+                repeats.append(track)
+            }
+        }
+
+        var recentFirst: [RecommendationCandidateData] = []
+        var recentRepeats: [RecommendationCandidateData] = []
+        for (track, artist) in recent {
+            if !artist.isEmpty, seen.insert(artist).inserted {
+                if originalArtists.contains(artist) {
+                    first.append(track)
+                } else {
+                    recentFirst.append(track)
+                }
+            } else {
+                recentRepeats.append(track)
+            }
+        }
+        first.append(contentsOf: repeats)
+        first.append(contentsOf: recentFirst)
+        first.append(contentsOf: recentRepeats)
+        return Array(first.prefix(limit))
     }
 
     private func fetchRecommendationTracks(

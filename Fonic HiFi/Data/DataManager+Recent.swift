@@ -247,4 +247,23 @@ public extension DataManager {
 
         return ids.compactMap { trackMap[$0] }
     }
+
+    /// The generated mix's tracks in `ids` order, only those with no
+    /// availability miss: the rule the recommendation candidates use. The
+    /// store evaluates it, so a track another context marked unavailable drops
+    /// out even while this context still holds it.
+    func fetchMixTracks(by ids: [UUID]) throws -> [Track] {
+        guard !ids.isEmpty else { return [] }
+
+        let descriptor = FetchDescriptor<Track>(
+            predicate: #Predicate<Track> { track in
+                ids.contains(track.id) && track.unavailableCheckCount == 0
+            }
+        )
+        let tracksByID = Dictionary(
+            try mainContext.fetch(descriptor).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return ids.compactMap { tracksByID[$0] }
+    }
 }

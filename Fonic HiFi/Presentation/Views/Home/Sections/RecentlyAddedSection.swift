@@ -50,13 +50,12 @@ struct RecentlyAddedSection: View {
     }
 }
 
-/// Shared visual treatment for a featured track or a real local collection.
+/// Visual treatment for a featured track.
 struct HomeFeatureCard: View {
     let track: Track
     let eyebrow: LocalizedStringKey
     let title: String
     let subtitle: String
-    var isGeneratedOnDevice = false
     var reservesPageIndicator = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -73,18 +72,6 @@ struct HomeFeatureCard: View {
                 .font(.subheadline)
                 .foregroundStyle(.white.opacity(0.85))
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-            if isGeneratedOnDevice {
-                Label {
-                    Text(
-                        "Generated on device",
-                        comment: "Marks Home recommendations chosen or described by the on-device model"
-                    )
-                } icon: {
-                    Image(systemName: "sparkles")
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.85))
-            }
             Image(systemName: "play.fill")
                 .font(.system(size: 20, weight: .semibold))
                 .frame(width: 48, height: 48)

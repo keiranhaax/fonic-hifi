@@ -567,9 +567,12 @@ private extension FonicHiFiApp {
         }
 
         let hasQueueFixture = ProcessInfo.processInfo.arguments.contains("-UITestQueueData")
+        let hasGeneratedMixFixture = ProcessInfo.processInfo.arguments.contains(
+            UITestRecommendationGenerationProvider.launchArgument
+        )
         let fixtureUIState = AudioUIState()
         var queueFixtureTracks: [Track] = []
-        if ProcessInfo.processInfo.arguments.contains("-UITestLibraryData") || hasQueueFixture {
+        if ProcessInfo.processInfo.arguments.contains("-UITestLibraryData") || hasQueueFixture || hasGeneratedMixFixture {
             let fixtureDuration: TimeInterval = hasQueueFixture ? 60 : 10
             let fixtureFrames = AVAudioFrameCount(44_100 * fixtureDuration)
             let fixtureURL = FileManager.default.temporaryDirectory.appendingPathComponent("semantic-track.wav")
@@ -629,12 +632,15 @@ private extension FonicHiFiApp {
             }
             track.artistRelation = artist
             track.albumRelation = album
-            playlist.addTrack(track.id)
-            playlist.tracks = [track]
             dataManager.container.mainContext.insert(track)
             dataManager.container.mainContext.insert(artist)
             dataManager.container.mainContext.insert(album)
-            dataManager.container.mainContext.insert(playlist)
+            // -UITestNoPlaylists keeps the tracks and leaves the playlists empty.
+            if !ProcessInfo.processInfo.arguments.contains("-UITestNoPlaylists") {
+                playlist.addTrack(track.id)
+                playlist.tracks = [track]
+                dataManager.container.mainContext.insert(playlist)
+            }
             if hasQueueFixture {
                 queueFixtureTracks = [track]
                 let titles = ["Second Movement", "Night Signal", "Uncovered Track"]
@@ -661,6 +667,25 @@ private extension FonicHiFiApp {
                     }
                     dataManager.container.mainContext.insert(queued)
                     queueFixtureTracks.append(queued)
+                }
+            }
+            if hasGeneratedMixFixture {
+                // Enough candidates for the generated mix, which needs five.
+                for index in 1 ... 5 {
+                    let item = Track(
+                        url: fixtureURL,
+                        title: "Mix Track \(index)",
+                        artist: "Mix Artist \(index)",
+                        album: "Mix Album",
+                        audioFormat: "WAV",
+                        duration: fixtureDuration,
+                        sampleRate: 44_100,
+                        bitDepth: 16,
+                        channels: 2,
+                        isLossless: true
+                    )
+                    item.dateAdded = track.dateAdded.addingTimeInterval(-Double(index) * 60)
+                    dataManager.container.mainContext.insert(item)
                 }
             }
             if ProcessInfo.processInfo.arguments.contains("-UITestAlbumScrolling") {

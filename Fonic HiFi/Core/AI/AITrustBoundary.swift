@@ -8,9 +8,12 @@ enum GeneratedTrackTokenValidator {
     ) -> [UUID] {
         guard limit > 0 else { return [] }
 
-        let offeredTrackIDsByToken = Dictionary(
-            uniqueKeysWithValues: offeredCandidates.map { ($0.token, $0.trackID) }
-        )
+        var offeredTrackIDsByToken: [String: UUID] = [:]
+        for candidate in offeredCandidates {
+            guard !candidate.token.isEmpty,
+                  offeredTrackIDsByToken.updateValue(candidate.trackID, forKey: candidate.token) == nil
+            else { return [] }
+        }
         var seenTrackIDs = Set<UUID>()
         var validatedTrackIDs: [UUID] = []
         validatedTrackIDs.reserveCapacity(min(limit, candidateTokens.count))
@@ -36,6 +39,10 @@ enum AIUntrustedData {
     enum Kind: String {
         case availableTracks = "available-tracks"
         case listeningHistory = "listening-history"
+        case playlistRequest = "playlist-request"
+        case acceptedCriteria = "accepted-criteria"
+        case libraryGenres = "library-genres"
+        case mood
     }
 
     static func section(_ kind: Kind, content: String) -> String {

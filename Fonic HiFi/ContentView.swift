@@ -41,7 +41,7 @@ struct ContentView: View {
     @State private var queueFeedback = QueueFeedbackCenter()
 
     // Quick Actions (navigation bar menu on Home and Library)
-    @State private var recommendationService = RecommendationService()
+    @State private var recommendationService = ContentView.makeRecommendationService()
     @State private var surpriseMeRequestGate = SurpriseMeRequestGate()
     @State private var showingFilePicker = false
     @State private var pickerFailure: ImportPickerFailure?
@@ -67,6 +67,35 @@ struct ContentView: View {
         dataManager?.mutationPolicy == .readOnly
     }
 
+    private func playlistCreated(_ playlist: PlaylistMutationSnapshot) {
+        dataManager?.invalidateLibrary()
+        // Home shows no playlists, so the sheet closing proved nothing.
+        queueFeedback.post(.playlistCreated, subject: playlist.name)
+    }
+
+    /// One generation service per presentation of the sheet.
+    private static func makePlaylistGenerator(dataManager: DataManager) -> any PlaylistGenerating {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        if let generator = UITestPlaylistGenerator.forLaunch(arguments: arguments, dataActor: dataManager.trackDataActor) {
+            return generator
+        }
+        if let provider = UITestUnavailablePlaylistModel.forLaunch(arguments: arguments) {
+            return PlaylistGenerationService(dataActor: dataManager.trackDataActor, provider: provider)
+        }
+        #endif
+        return PlaylistGenerationService(dataActor: dataManager.trackDataActor)
+    }
+
+    private static func makeRecommendationService() -> RecommendationService {
+        #if DEBUG
+        if let service = RecommendationService.uiTestService(launchArguments: ProcessInfo.processInfo.arguments) {
+            return service
+        }
+        #endif
+        return RecommendationService()
+    }
+
     private var quickActionsContext: QuickActionsContext {
         QuickActionsContext(
             availability: QuickActionAvailability(
@@ -81,7 +110,9 @@ struct ContentView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab(value: RootTab.home) {
-                HomeView(recommendationService: recommendationService)
+                // The standalone sheet's request takes the on-device model; Home's
+                // mix pauses while it is open and resumes after.
+                HomeView(recommendationService: recommendationService, isMixGenerationPaused: showingCreatePlaylist)
                     .importStatusBar(acknowledgement: $importAcknowledgement)
             } label: {
                 tabLabel("Home", systemImage: "house.fill")
@@ -153,10 +184,16 @@ struct ContentView: View {
             Text(verbatim: failure.message)
         }
         .sheet(isPresented: $showingCreatePlaylist) {
-            CreatePlaylistView { playlist in
-                dataManager?.invalidateLibrary()
-                // Home shows no playlists, so the sheet closing proved nothing.
-                queueFeedback.post(.playlistCreated, subject: playlist.name)
+            if let dataManager {
+                NewPlaylistView(
+                    generator: Self.makePlaylistGenerator(dataManager: dataManager),
+                    store: dataManager.trackDataActor,
+                    loadGenres: { (try? await dataManager.getUniqueGenres()) ?? [] },
+                    onCreated: playlistCreated
+                )
+                .uiTestAccessibilityTextPreview()
+            } else {
+                CreatePlaylistView(onCreated: playlistCreated)
             }
         }
         .tabBarMinimizeBehavior(.never)

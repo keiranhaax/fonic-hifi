@@ -155,17 +155,15 @@ struct HomeView: View {
     @State private var playTaps = 0
     @State private var rediscoverTracks: [Track] = []
 
-    // AI recommendations
+    // The on-device mix at the head of Made for You
     private let recommendationService: RecommendationService
-    @State private var timeBasedGreeting: TimeBasedGreeting?
-    @State private var greetingTracks: [Track] = []
-    @State private var greetingTask: Task<Void, Never>?
+    @State private var mixTask: Task<Void, Never>?
 
     // UI state
     @State private var loadPhase = HomeLoadPhase()
     @State private var hasLoadedOnce = false
     @State private var loadPresentation = HomeLoadPresentationState()
-    @State private var loadRequestGate = HomeLoadRequestGate()
+    @State private var loads = HomeLoadCoordinator<Track>()
     @State private var refreshTask: Task<Void, Never>?
     @State private var revisionTracker = HomeLibraryRevisionTracker()
     @State private var isVisible = false
@@ -176,8 +174,13 @@ struct HomeView: View {
 
     private let logger = Log.logger(.presentation)
 
-    init(recommendationService: RecommendationService) {
+    /// The root opened the standalone New Playlist sheet over Home: the mix's
+    /// model work pauses for the sheet's request and resumes after it closes.
+    private let isMixGenerationPaused: Bool
+
+    init(recommendationService: RecommendationService, isMixGenerationPaused: Bool = false) {
         self.recommendationService = recommendationService
+        self.isMixGenerationPaused = isMixGenerationPaused
     }
 
     var body: some View {
@@ -226,15 +229,17 @@ struct HomeView: View {
             }
             .task {
                 guard !hasLoadedOnce else { return }
-                await loadData(showLoading: true)
+                await loadData(request: startLoad(blocking: true), showLoading: true)
                 hasLoadedOnce = true
             }
             .onAppear {
                 isVisible = true
                 guard hasLoadedOnce else { return }
+                openWaitingMix()
                 refreshTask?.cancel()
+                let request = startLoad(blocking: false)
                 refreshTask = Task {
-                    await loadData(showLoading: false)
+                    await loadData(request: request, showLoading: false)
                 }
             }
             // An import or library edit (for example from the empty state's
@@ -256,13 +261,31 @@ struct HomeView: View {
                 GenreTracksView(genre: selection.name)
             }
         }
+        .onChange(of: isMixGenerationPaused) { _, paused in
+            if paused {
+                guard isVisible else { return }
+                refreshTask?.cancel()
+                refreshTask = nil
+                mixTask?.cancel()
+                mixTask = nil
+                loads.pause()
+            } else if loads.resume(), isVisible {
+                // The sheet never took Home off screen. A deferred opening
+                // still waits for onAppear, even if this refresh hits cache.
+                refreshTask?.cancel()
+                let request = startLoad(blocking: false)
+                refreshTask = Task {
+                    await loadData(request: request, showLoading: false)
+                }
+            }
+        }
         .onDisappear {
             isVisible = false
             refreshTask?.cancel()
             refreshTask = nil
-            greetingTask?.cancel()
-            greetingTask = nil
-            loadRequestGate.invalidate()
+            mixTask?.cancel()
+            mixTask = nil
+            loads.disappear()
         }
     }
 
@@ -283,24 +306,14 @@ struct HomeView: View {
                 isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
             )
         )
-        let collections = HomeCollection.madeForYou(
-            mostListened: mostListened,
-            favorites: favoriteTracks,
-            rediscover: rediscoverTracks
-        )
+        let collections = madeForYouCollections
         let presence = HomeSectionPresence(
             sections: [
                 !recentAdditions.spotlight.isEmpty, !collections.isEmpty, !artists.isEmpty,
                 !recentAdditions.shelf.isEmpty, !continueListening.isEmpty, !genres.isEmpty,
                 !albums.isEmpty, !recentlyPlayed.isEmpty,
             ],
-            recommendationTitle: timeBasedGreeting.flatMap { greeting in
-                greetingTracks.isEmpty ? nil : HomeRecommendationCopy(
-                    greeting: greeting,
-                    trackCount: greetingTracks.count,
-                    locale: locale
-                ).title
-            }
+            mixPhase: loads.mixSlot.phase
         )
 
         ScrollView {
@@ -324,7 +337,7 @@ struct HomeView: View {
                 }
 
                 if !collections.isEmpty {
-                    HomeCollectionsSection(collections: collections) { tracks in
+                    HomeCollectionsSection(collections: collections, onPlayGenerated: playGeneratedMix) { tracks in
                         playTaps += 1
                         playAlbum(tracks, startIndex: tracks.firstIndex(where: \.isAvailable) ?? 0)
                     }
@@ -342,33 +355,6 @@ struct HomeView: View {
                 if !recentAdditions.shelf.isEmpty {
                     HomeTrackShelf(title: "Recently Added", tracks: recentAdditions.shelf, onTrackTap: playTrack)
                         .transition(.opacity)
-                }
-
-                if let greeting = timeBasedGreeting, let track = greetingTracks.first {
-                    let copy = HomeRecommendationCopy(
-                        greeting: greeting,
-                        trackCount: greetingTracks.count,
-                        locale: locale
-                    )
-                    Button {
-                        playTaps += 1
-                        playAlbum(greetingTracks, startIndex: greetingTracks.firstIndex(where: \.isAvailable) ?? 0)
-                    } label: {
-                        HomeFeatureCard(
-                            track: track,
-                            eyebrow: "For You",
-                            title: copy.title,
-                            subtitle: copy.subtitle,
-                            isGeneratedOnDevice: copy.isGeneratedOnDevice
-                        )
-                    }
-                    .buttonStyle(PlaybackPressStyle(pressedScale: 0.985))
-                    .accessibilityLabel("Play your recommendations")
-                    .accessibilityValue(Text(verbatim: copy.accessibilityValue))
-                    .padding(.horizontal, DesignTokens.Spacing.large)
-                    // The generated mix replaces the local one with a fade.
-                    .contentTransition(.opacity)
-                    .transition(.opacity)
                 }
 
                 if !continueListening.isEmpty {
@@ -426,32 +412,64 @@ struct HomeView: View {
     /// Imports and enrichment change the library in bursts, so a short pause
     /// lets one quiet reload cover the burst.
     private func scheduleLibraryChangeRefresh() {
+        // While the first load blocks Home its reads stay valid; one refresh
+        // follows it.
+        guard case let .refresh(request) = loads.revisionArrived() else { return }
+        mixTask?.cancel()
+        mixTask = nil
+        scheduleRefresh(request)
+    }
+
+    /// Runs load `request` after a short pause, so one quiet reload covers a
+    /// burst of changes.
+    private func scheduleRefresh(_ request: UInt) {
         refreshTask?.cancel()
         refreshTask = Task {
             do {
                 try await Task.sleep(for: .milliseconds(400))
             } catch {
+                endLoad(request)
                 return
             }
-            await loadData(showLoading: false)
+            await loadData(request: request, showLoading: false)
         }
     }
 
-    private func loadData(showLoading: Bool) async {
-        let request = loadRequestGate.begin()
+    /// Every exit of load `request` comes here; a follow-up it was owed runs.
+    private func endLoad(_ request: UInt) {
+        guard let followUp = loads.loadEnded(request) else { return }
+        mixTask?.cancel()
+        mixTask = nil
+        scheduleRefresh(followUp)
+    }
+
+    /// Begins a load at once, even one that waits before reading, so the last
+    /// load's mix work stops here and a placeholder passes to the new load.
+    private func startLoad(blocking: Bool) -> UInt {
+        mixTask?.cancel()
+        mixTask = nil
+        return loads.beginLoad(blocking: blocking)
+    }
+
+    private func loadData(request: UInt, showLoading: Bool) async {
+        guard loads.isCurrent(request) else {
+            endLoad(request)
+            return
+        }
         let hasContent = !isEmpty
 
         loadPhase.beginLibraryLoad(showLoading: showLoading)
         loadPresentation.beginRequest()
 
         defer {
-            if loadRequestGate.isCurrent(request) {
+            if loads.isCurrent(request) {
                 loadPhase.finishLibraryLoad()
             }
+            endLoad(request)
         }
 
         guard let dataManager else {
-            if loadRequestGate.isCurrent(request) {
+            if loads.isCurrent(request) {
                 loadPresentation.recordFailure(hasContent: hasContent)
             }
             return
@@ -461,37 +479,51 @@ struct HomeView: View {
         do {
             // Fresh library data
             let loadedRecentlyAdded = try await dataManager.getRecentlyAddedTracks(limit: 10)
+            try checkCurrent(request)
             let loadedArtists = try await dataManager.getAllArtists(limit: 15)
+            try checkCurrent(request)
             let loadedAlbums = try await dataManager.getAllAlbums(limit: 10)
+            try checkCurrent(request)
 
             // Active library data
             let loadedRecentlyPlayed = try await dataManager.getRecentlyPlayedTracks(limit: 10)
+            try checkCurrent(request)
             let loadedMostListened = try await dataManager.getMostListenedTracks(limit: 10)
+            try checkCurrent(request)
             let loadedFavoriteTracks = try await dataManager.getFavoriteTracks(limit: 10)
                 .map { $0.asTrackRepresentation() }
+            try checkCurrent(request)
 
-            guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
+            // The mix's slot is decided here, so Made for You first appears
+            // with it instead of moving when it arrives. A failed mix read
+            // keeps the shelves.
+            let mix = try await mixLoad(request: request, dataManager: dataManager)
+                .run(current: loads.mixSlot.mix, currentTracks: loads.mixSlot.tracks)
+            try checkCurrent(request)
 
+            let rowOnScreen = isMadeForYouOnScreen
             recentlyAdded = loadedRecentlyAdded
             artists = loadedArtists
             albums = loadedAlbums
             recentlyPlayed = loadedRecentlyPlayed
             mostListened = loadedMostListened
             favoriteTracks = loadedFavoriteTracks
+            loads.publish(request, mix: mix.outcome, kept: mix.kept, rowOnScreen: rowOnScreen)
             loadPhase.finishLibraryLoad()
 
-            scheduleGreetingLoad(
-                request: request,
-                dataManager: dataManager
-            )
+            if case .generating = mix.outcome, let inputs = mix.inputs {
+                scheduleMixGeneration(request: request, inputs: inputs, dataManager: dataManager)
+            }
 
             // Complete secondary sections after the bounded shelves are visible.
             let loadedGenres = try await dataManager.getUniqueGenres()
+            try checkCurrent(request)
             let loadedContinueListening = try await dataManager.continueListeningItems(
                 limit: 3, positions: ListeningSessionService.ResumePoint.load(from: .standard)
             )
+            try checkCurrent(request)
             let loadedRediscoverTracks = try await dataManager.getRediscoverTracks(limit: 10)
-            guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
+            try checkCurrent(request)
             genres = loadedGenres
             continueListening = loadedContinueListening.map(\.track)
             resumeTimes = Dictionary(uniqueKeysWithValues: loadedContinueListening.compactMap { item in
@@ -502,81 +534,127 @@ struct HomeView: View {
             return
         } catch {
             logger.error("Home library load failed: \(error.localizedDescription, privacy: .private)")
-            guard loadRequestGate.isCurrent(request) else { return }
+            guard !Task.isCancelled, loads.isCurrent(request) else { return }
             loadPresentation.recordFailure(hasContent: !isEmpty)
         }
     }
 
-    private func scheduleGreetingLoad(
+    /// A superseded or cancelled load stops at its next check.
+    private func checkCurrent(_ request: UInt) throws {
+        try Task.checkCancellation()
+        guard loads.isCurrent(request) else { throw CancellationError() }
+    }
+
+    private func mixLoad(request: UInt, dataManager: DataManager) -> HomeMixLoad<Track> {
+        HomeMixLoad(
+            isModelAvailable: { await recommendationService.isFoundationModelsAvailable() },
+            readCandidates: { try await dataManager.trackDataActor.getHomeMixCandidates(limit: 20) },
+            readSessions: { try await dataManager.trackDataActor.getListeningSessions(limit: 50) },
+            cachedMix: { sessions, candidates in
+                recommendationService.cachedTimeBasedGreeting(sessions: sessions, candidates: candidates)
+            },
+            resolve: { ids in try dataManager.fetchMixTracks(by: ids) },
+            canRunModel: { isVisible && !loads.isPaused },
+            checkCurrent: { try checkCurrent(request) },
+            report: { error in
+                logger.error("Home mix read failed: \(error.localizedDescription, privacy: .private)")
+            }
+        )
+    }
+
+    private func scheduleMixGeneration(
         request: UInt,
+        inputs: HomeMixInputs,
         dataManager: DataManager
     ) {
-        greetingTask?.cancel()
-        greetingTask = nil
-
+        mixTask?.cancel()
         loadPhase.beginGreetingLoad()
-        greetingTask = Task { @MainActor in
+        mixTask = Task { @MainActor in
             defer {
-                if loadRequestGate.isCurrent(request) {
+                if loads.isCurrent(request) {
                     loadPhase.finishGreetingLoad()
                 }
+                loads.mixSlot.endGeneration(request)
             }
 
+            var result: TimeBasedGreeting?
+            var resolved: [Track] = []
             do {
-                let candidates = try await dataManager.trackDataActor.getRecommendationCandidates(limit: 20)
-                let localGreeting = recommendationService.fallbackTimeBasedGreeting(candidates: candidates)
-                let localTracks = try dataManager.fetchTracks(by: localGreeting.trackIDs)
-                let modelAvailable = localTracks.isEmpty
-                    ? false
-                    : await recommendationService.isFoundationModelsAvailable()
-                guard !Task.isCancelled, loadRequestGate.isCurrent(request) else { return }
-
-                // A result already generated for this part of the day and these
-                // candidates is shown as is, with no second swap.
-                if modelAvailable,
-                   let cached = recommendationService.cachedTimeBasedGreeting(candidates: candidates) {
-                    let cachedTracks = try dataManager.fetchTracks(by: cached.trackIDs)
-                    if !cachedTracks.isEmpty {
-                        timeBasedGreeting = cached
-                        greetingTracks = cachedTracks
-                        return
-                    }
-                }
-
-                // The local mix shows at once when there is no card yet or the
-                // model can't run. Otherwise the current card stays until the
-                // new one is ready, with its tracks read again so a track
-                // deleted meanwhile is neither shown nor played.
-                let keptTracks = try timeBasedGreeting.map { try dataManager.fetchTracks(by: $0.trackIDs) } ?? []
-                let interim = HomeGreetingCard.interim(
-                    current: timeBasedGreeting,
-                    keptTracks: keptTracks,
-                    local: localGreeting,
-                    localTracks: localTracks,
-                    modelAvailable: modelAvailable
-                )
-                timeBasedGreeting = interim.greeting
-                greetingTracks = interim.tracks
-
-                // The model runs only for Home on screen; a hidden reload keeps
-                // the local or cached card until Home appears again.
-                guard modelAvailable, isVisible else { return }
-
-                let sessions = try await dataManager.trackDataActor.getListeningSessions(limit: 50)
                 let greeting = try await recommendationService.generateTimeBasedGreeting(
-                    sessions: sessions,
-                    candidates: candidates
+                    sessions: inputs.sessions,
+                    candidates: inputs.candidates
                 )
-                try Task.checkCancellation()
-                let tracks = try dataManager.fetchTracks(by: greeting.trackIDs)
-                guard !tracks.isEmpty, loadRequestGate.isCurrent(request) else { return }
-                timeBasedGreeting = greeting
-                greetingTracks = tracks
+                try checkCurrent(request)
+                // Home shows no tile for the local fallback.
+                if greeting.source == .onDeviceModel {
+                    resolved = try dataManager.fetchMixTracks(by: greeting.trackIDs)
+                    result = greeting
+                }
             } catch is CancellationError {
                 return
             } catch {
-                logger.error(
-                    "Home greeting load failed: \(error.localizedDescription, privacy: .private)"
+                logger.error("Home mix generation failed: \(error.localizedDescription, privacy: .private)")
+                guard !Task.isCancelled, loads.isCurrent(request) else { return }
+            }
+            loads.mixSlot.applyGeneration(result, resolved: resolved, request: request, rowOnScreen: isMadeForYouOnScreen)
+        }
+    }
+
+    /// A mix that was ready while the row was on screen opens as Home
+    /// appears, before that appearance's refresh starts.
+    private func openWaitingMix() {
+        guard let dataManager, let waitingMix = loads.mixSlot.waitingMix else { return }
+        do {
+            loads.mixSlot.openWaitingMix(resolved: try dataManager.fetchMixTracks(by: waitingMix.trackIDs))
+        } catch {
+            logger.error("Home mix lookup failed: \(error.localizedDescription, privacy: .private)")
+        }
+    }
+
+    /// Plays the mix's tracks read again, in order, once; the slot closes if
+    /// no model pick is left. A failed read leaves the queue as it was.
+    private func playGeneratedMix() {
+        guard let dataManager else { return }
+        let survivors: [Track]
+        do {
+            survivors = try loads.mixSlot.tap { ids in try dataManager.fetchMixTracks(by: ids) }
+        } catch {
+            logger.error("Home mix lookup failed: \(error.localizedDescription, privacy: .private)")
+            audioEngine.reportPlaybackControlError(error)
+            return
+        }
+        guard !survivors.isEmpty else { return }
+        playTaps += 1
+        playAlbum(survivors, startIndex: 0)
+    }
+
+    /// Made for You is showing on visible Home, so opening the mix's slot
+    /// would move the tiles under a finger.
+    private var isMadeForYouOnScreen: Bool {
+        isVisible && !loadPhase.blocksHomeContent && loadPresentation.failure?.context != .initial
+            && !isEmpty && !madeForYouCollections.isEmpty
+    }
+
+    private var madeForYouCollections: [HomeCollection] {
+        HomeCollection.madeForYou(
+            generated: generatedMixTile,
+            mostListened: mostListened,
+            favorites: favoriteTracks,
+            rediscover: rediscoverTracks
+        )
+    }
+
+    private var generatedMixTile: HomeGeneratedMixTile? {
+        switch loads.mixSlot.phase {
+        case .absent:
+            nil
+        case .pending:
+            .pending
+        case .playable:
+            loads.mixSlot.mix.map { mix in
+                .playable(
+                    HomeGeneratedMixCopy(mix: mix, trackCount: loads.mixSlot.tracks.count, locale: locale),
+                    tracks: loads.mixSlot.tracks
                 )
             }
         }
@@ -632,8 +710,10 @@ struct HomeView: View {
 
     private func retryLoad() {
         refreshTask?.cancel()
+        let showLoading = isEmpty
+        let request = startLoad(blocking: showLoading)
         refreshTask = Task {
-            await loadData(showLoading: isEmpty)
+            await loadData(request: request, showLoading: showLoading)
         }
     }
 
@@ -642,11 +722,11 @@ struct HomeView: View {
     }
 }
 
-/// Which Home sections are showing, and the For You card's title. Home
+/// Which Home sections are showing, and the state of the mix's slot. Home
 /// animates only when one of these changes.
 private struct HomeSectionPresence: Equatable {
     let sections: [Bool]
-    let recommendationTitle: String?
+    let mixPhase: HomeMixSlot<Track>.Phase
 }
 
 private struct GenreSelection: Identifiable {

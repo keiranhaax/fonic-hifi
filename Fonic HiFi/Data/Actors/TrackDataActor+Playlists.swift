@@ -420,7 +420,7 @@ extension TrackDataActor: PlaylistMutationStore {
         return playlist
     }
 
-    private func resolveTracks(with ids: [UUID]) throws -> [Track] {
+    private func resolveTracks(with ids: [UUID], in context: ModelContext? = nil) throws -> [Track] {
         let descriptor = FetchDescriptor<Track>(
             predicate: #Predicate<Track> { track in
                 ids.contains(track.id)
@@ -428,7 +428,7 @@ extension TrackDataActor: PlaylistMutationStore {
         )
 
         do {
-            return try modelContext.fetch(descriptor)
+            return try (context ?? modelContext).fetch(descriptor)
         } catch {
             throw PlaylistMutationError.persistenceFailure(
                 operation: "fetch tracks",
@@ -600,15 +600,76 @@ extension TrackDataActor: PlaylistMutationStore {
         )
     }
 
-    private func savePlaylistMutation(operation: String) throws {
+    private func savePlaylistMutation(operation: String, in context: ModelContext? = nil) throws {
         do {
-            try modelContext.saveOrRollback()
+            try (context ?? modelContext).saveOrRollback()
         } catch {
             throw PlaylistMutationError.persistenceFailure(
                 operation: operation,
                 reason: error.localizedDescription
             )
         }
+    }
+}
+
+extension TrackDataActor: PlaylistDraftSaving {
+    func createPopulatedPlaylist(
+        name: String,
+        description: String?,
+        entries: [PlaylistDraftEntry]
+    ) async throws(PlaylistDraftSaveError) -> PlaylistMutationSnapshot {
+        do {
+            try requireMutationAllowed()
+        } catch {
+            throw .readOnly
+        }
+        guard !Task.isCancelled else { throw .cancelled }
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw .emptyName }
+        guard !entries.isEmpty else { throw .emptyTracks }
+        var seen = Set<UUID>()
+        for entry in entries {
+            guard seen.insert(entry.id).inserted else { throw .duplicateTrack(entry.id) }
+        }
+
+        // Re-read in a fresh writing context so an earlier registered model
+        // cannot mask a deletion or availability change during review.
+        let context = ModelContext(modelContainer)
+        context.autosaveEnabled = false
+        let ids = entries.map(\.id)
+        var tracks: [UUID: Track] = [:]
+        do {
+            for track in try resolveTracks(with: ids, in: context) {
+                guard tracks.updateValue(track, forKey: track.id) == nil else {
+                    throw PlaylistDraftSaveError.duplicateTrack(track.id)
+                }
+            }
+        } catch let error as PlaylistDraftSaveError {
+            throw error
+        } catch {
+            throw .writeFailed
+        }
+        var ordered: [Track] = []
+        for entry in entries {
+            guard let track = tracks[entry.id] else { throw .missingTrack(entry.id) }
+            if entry.origin == .picked, track.unavailableCheckCount != 0 {
+                throw .pickedTrackUnavailable(entry.id)
+            }
+            ordered.append(track)
+        }
+
+        guard !Task.isCancelled else { throw .cancelled }
+        let details = description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let playlist = Playlist(name: name, playlistDescription: details?.isEmpty == true ? nil : details, type: .static)
+        context.insert(playlist)
+        playlist.trackIds = ids
+        playlist.tracks = ordered
+        do {
+            try savePlaylistMutation(operation: "create", in: context)
+        } catch {
+            throw .writeFailed
+        }
+        return makePlaylistSnapshot(playlist)
     }
 }
 

@@ -421,7 +421,7 @@ private struct PlaylistEditorTrackRow: View {
 
 /// Searchable, multi-select track picker. Nothing is saved until the explicit
 /// Add confirmation, which adds every selected track in one change.
-private struct PlaylistTrackPickerView: View {
+struct PlaylistTrackPickerView: View {
     let tracks: [PlaylistTrackSnapshot]
     /// The library list is still loading; nothing is known to be missing yet.
     let isLoading: Bool

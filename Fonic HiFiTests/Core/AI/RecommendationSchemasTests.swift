@@ -28,4 +28,27 @@ struct RecommendationSchemasTests {
         #expect(result.candidateTokens == ["T01", "T02"])
         #expect(result.moodDescription == "A mellow evening mix")
     }
+
+    @Test("The mood's guide asks for the same bound Home validates the title against")
+    func moodGuideCarriesTheTitleBound() throws {
+        let schema = try JSONEncoder().encode(GeneratedTimeBasedGreeting.generationSchema)
+        let json = try #require(String(data: schema, encoding: .utf8))
+
+        #expect(json.contains("at most \(RecommendationService.mixTitleCharacterLimit) characters"))
+    }
+
+    @Test("A validated greeting carries the model's own picks")
+    func timeBasedGreetingCarriesModelPicks() {
+        let picks = [UUID()]
+        let greeting = TimeBasedGreeting(
+            greeting: "Good Evening",
+            trackIDs: picks + [UUID()],
+            moodDescription: "Night Drive",
+            source: .onDeviceModel,
+            modelPickedTrackIDs: picks
+        )
+
+        #expect(greeting.modelPickedTrackIDs == picks)
+        #expect(TimeBasedGreeting(greeting: "", trackIDs: [], moodDescription: "").modelPickedTrackIDs.isEmpty)
+    }
 }

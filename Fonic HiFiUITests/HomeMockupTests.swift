@@ -64,6 +64,10 @@ final class HomeMockupTests: XCTestCase {
         XCTAssertLessThan(featured.frame.height, featured.frame.width * 0.8)
         XCTAssertTrue(app.buttons["Play My Mix"].isHittable)
         XCTAssertTrue(app.buttons["Open artist Semantic Artist"].isHittable)
+        // Preview launches report the model unavailable and this fixture seeds
+        // four tracks, so Made for You stays local and no card replaces it.
+        XCTAssertFalse(app.descendants(matching: .any)["HomeGeneratedMix"].exists)
+        XCTAssertFalse(app.buttons["Play your recommendations"].exists)
         capture("Home - Initial Composition", in: app)
 
         featured.swipeLeft()
